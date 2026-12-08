@@ -56,7 +56,6 @@ vi.mock("../src/cli/startup-ui.ts", async (importOriginal) => ({
 const { consumeStartupInput, startEarlyInputCapture } = await import("../src/main-early-input.ts");
 const { runFirstTimeSetup } = await import("../src/main-first-time-setup.ts");
 const { showStartupInput } = await import("../src/cli/startup-ui.ts");
-const { showDeprecationWarnings } = await import("../src/migrations.ts");
 const { confirmStartupQuestion, promptForMissingSessionCwd } = await import("../src/main-session.ts");
 const { selectSession } = await import("../src/cli/session-picker.ts");
 const { initTheme } = await import("../src/modes/interactive/theme/theme.js");
@@ -289,27 +288,6 @@ test("keeps text typed during first-time setup theme detection (#5241)", async (
 	await press(DOWN, UP, ENTER, ENTER);
 	await setup;
 	assert.equal(consumeStartupInput(capture).text, "gap2");
-});
-
-test("the deprecation notice keeps type-ahead and the key that closes it as a draft", async () => {
-	const stdin = new FakeStdin();
-	const capture = startCapture(stdin);
-	stdin.emit("reply with PONG\r");
-	const log = vi.spyOn(console, "log").mockImplementation(() => {});
-	try {
-		const notice = showDeprecationWarnings(["Old extension path"], stdin);
-		await vi.waitFor(() => assert.ok(log.mock.calls.some(([text]) => String(text).includes("Press any key"))));
-		stdin.emit("and more");
-		await notice;
-	} finally {
-		log.mockRestore();
-	}
-
-	assert.deepEqual(consumeStartupInput(capture), {
-		text: "reply with PONG\nand more",
-		submissions: [],
-		heldForStartupDecision: true,
-	});
 });
 
 test("the dirty-checkout question keeps type-ahead, explains how to answer, and guards Enter (#5241)", async () => {

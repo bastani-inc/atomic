@@ -131,7 +131,6 @@ async function executorFixture(config: ExtensionConfig) {
 		config: { intercomBridge: { mode: "off" }, ...config },
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [agent] }),
 		runtime: { runSync },
 	});

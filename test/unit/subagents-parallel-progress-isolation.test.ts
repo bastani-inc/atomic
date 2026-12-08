@@ -93,7 +93,6 @@ function executor(root: string, runSync: SubagentExecutorRuntimeDeps["runSync"])
 		config: { parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(root, "temp-artifacts"),
 		getSubagentSessionRoot: () => join(root, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [progressAgent()] }),
 		runtime: { runSync },
 	});

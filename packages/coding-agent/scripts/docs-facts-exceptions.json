@@ -48,10 +48,7 @@
 		"ATOMIC_VOL_PATH": "Internal, not for users: Atomic passes the observed Windows volume path from a mount receipt to the PowerShell process that rolls back the mount.",
 		"PI_GREP_WORKERS": "Internal, not for users: a tuning override of the native search worker count."
 	},
-	"undocumentedSettings": {
-		"skills.enableSkillCommands": "The deprecated object form of skills, which settings.md describes as migrating automatically; use enableSkillCommands.",
-		"skills.customDirectories": "The deprecated object form of skills, which settings.md describes as migrating automatically; use skills."
-	},
+	"undocumentedSettings": {},
 	"slashCommands": {
 		"clear": "slash-commands.md names it as a command an extension might register, not a built-in.",
 		"rewind": "slash-commands.md names it as a command an extension might register, not a built-in."

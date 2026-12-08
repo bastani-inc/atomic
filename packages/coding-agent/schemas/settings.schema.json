@@ -196,11 +196,6 @@
           "description": "Turn worktree snapshots on. They are saved only when snapshots.storage is also set. `atomic snapshots on` and `off` write this key.",
           "default": false
         },
-        "enabled": {
-          "type": "boolean",
-          "description": "The switch of Atomic 0.10's older snapshots. Ignored since 0.11: it no longer turns snapshots on. Use snapshots.on.",
-          "deprecated": true
-        },
         "storage": {
           "type": "string",
           "description": "Snapshot storage URL (az://<account>/<container>[/<prefix>], abfss://<container>@<account>.dfs.core.windows.net[/<prefix>], https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], or file:///abs/path). Credentials are never permitted in this URL."
@@ -511,11 +506,6 @@
               "default": 60000
             }
           }
-        },
-        "maxDelayMs": {
-          "type": "number",
-          "description": "Legacy retry delay setting. Use provider.maxRetryDelayMs instead.",
-          "deprecated": true
         }
       }
     },
@@ -751,29 +741,10 @@
       "description": "Local extension file paths or directories."
     },
     "skills": {
-      "anyOf": [
-        {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        {
-          "type": "object",
-          "properties": {
-            "enableSkillCommands": {
-              "type": "boolean"
-            },
-            "customDirectories": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          },
-          "deprecated": true
-        }
-      ],
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
       "description": "Local skill file paths or directories."
     },
     "prompts": {
@@ -1204,25 +1175,6 @@
         }
       ],
       "description": "Maximum wait for provider stream progress (keepalives do not count), as milliseconds, a duration such as \"30s\", or \"disabled\"; 0 or \"disabled\" disables the progress timer."
-    },
-    "queueMode": {
-      "anyOf": [
-        {
-          "type": "string",
-          "const": "all"
-        },
-        {
-          "type": "string",
-          "const": "one-at-a-time"
-        }
-      ],
-      "description": "Legacy setting migrated to steeringMode.",
-      "deprecated": true
-    },
-    "websockets": {
-      "type": "boolean",
-      "description": "Legacy setting migrated to transport.",
-      "deprecated": true
     }
   },
   "additionalProperties": true,

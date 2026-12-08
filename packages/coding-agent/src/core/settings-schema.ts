@@ -63,13 +63,6 @@ const SnapshotSettingsSchema = Type.Object({
 			default: SETTINGS_DEFAULTS.snapshots.on,
 		}),
 	),
-	enabled: Type.Optional(
-		Type.Boolean({
-			description:
-				"The switch of Atomic 0.10's older snapshots. Ignored since 0.11: it no longer turns snapshots on. Use snapshots.on.",
-			deprecated: true,
-		}),
-	),
 	storage: Type.Optional(
 		Type.String({
 			description:
@@ -350,12 +343,6 @@ const RetrySettingsSchema = Type.Object({
 		}),
 	),
 	provider: Type.Optional(ProviderRetrySettingsSchema),
-	maxDelayMs: Type.Optional(
-		Type.Number({
-			description: "Legacy retry delay setting. Use provider.maxRetryDelayMs instead.",
-			deprecated: true,
-		}),
-	),
 });
 
 const TerminalSettingsSchema = Type.Object({
@@ -546,22 +533,6 @@ const PackageSourceSchema = Type.Union(
 		description:
 			"Package source for npm or git packages. Use the string form to load all resources or the object form to filter resources.",
 	},
-);
-
-const StringArraySchema = Type.Array(Type.String());
-
-const SkillsInputSchema = Type.Union(
-	[
-		StringArraySchema,
-		Type.Object(
-			{
-				enableSkillCommands: Type.Optional(Type.Boolean()),
-				customDirectories: Type.Optional(StringArraySchema),
-			},
-			{ deprecated: true },
-		),
-	],
-	{ description: "Local skill file paths or directories." },
 );
 
 export const StorageSelectionSchema = Type.Union([
@@ -795,7 +766,7 @@ export const SettingsSchema = Type.Object(
 		extensions: Type.Optional(
 			Type.Array(Type.String(), { description: "Local extension file paths or directories." }),
 		),
-		skills: Type.Optional(SkillsInputSchema),
+		skills: Type.Optional(Type.Array(Type.String(), { description: "Local skill file paths or directories." })),
 		prompts: Type.Optional(
 			Type.Array(Type.String(), { description: "Local prompt template file paths or directories." }),
 		),
@@ -928,15 +899,6 @@ export const SettingsSchema = Type.Object(
 					'Maximum wait for provider stream progress (keepalives do not count), as milliseconds, a duration such as "30s", or "disabled"; 0 or "disabled" disables the progress timer.',
 			}),
 		),
-		queueMode: Type.Optional(
-			Type.Union([Type.Literal("all"), Type.Literal("one-at-a-time")], {
-				description: "Legacy setting migrated to steeringMode.",
-				deprecated: true,
-			}),
-		),
-		websockets: Type.Optional(
-			Type.Boolean({ description: "Legacy setting migrated to transport.", deprecated: true }),
-		),
 	},
 	{ additionalProperties: true },
 );
@@ -949,7 +911,7 @@ export interface SessionSummarySettings extends Static<typeof SessionSummarySett
 export interface SnapshotSettings extends Static<typeof SnapshotSettingsSchema> {}
 export interface ResumeSettings extends Static<typeof ResumeSettingsSchema> {}
 export interface ProviderRetrySettings extends Static<typeof ProviderRetrySettingsSchema> {}
-export interface RetrySettings extends Omit<Static<typeof RetrySettingsSchema>, "maxDelayMs"> {}
+export interface RetrySettings extends Static<typeof RetrySettingsSchema> {}
 export interface TerminalSettings extends Static<typeof TerminalSettingsSchema> {}
 export interface ImageSettings extends Static<typeof ImageSettingsSchema> {}
 export interface SearchSettings extends Static<typeof SearchSettingsSchema> {}
@@ -966,7 +928,4 @@ export type TransportSetting = NonNullable<SettingsInput["transport"]>;
 export type PackageSource = Static<typeof PackageSourceSchema>;
 export type FullscreenExitOutput = NonNullable<SettingsInput["fullscreenExitOutput"]>;
 export type CacheWarmingMode = NonNullable<SettingsInput["cacheWarming"]>;
-export interface Settings extends Omit<SettingsInput, "queueMode" | "retry" | "skills" | "websockets"> {
-	retry?: RetrySettings;
-	skills?: string[];
-}
+export interface Settings extends SettingsInput {}

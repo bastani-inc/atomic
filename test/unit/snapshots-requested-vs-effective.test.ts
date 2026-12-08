@@ -97,18 +97,6 @@ const SETTINGS_0_10_31_WITH_SNAPSHOTS = {
 	resume: { setupCommand: "npm ci" },
 };
 
-const REMOVED_0_10_31_KEYS = [
-	"snapshots.fullEvery",
-	"snapshots.autoCollect",
-	"snapshots.collectIntervalSeconds",
-	"snapshots.graceSeconds",
-	"snapshots.pool",
-	"snapshots.includeUntracked",
-	"snapshots.maxFileBytes",
-	"snapshots.maxSnapshotBytes",
-	"resume.setupCommand",
-];
-
 interface Workspace {
 	readonly root: string;
 	readonly agentDir: string;
@@ -313,7 +301,6 @@ interface SwitchReport {
 	readonly active?: boolean;
 	readonly source?: string;
 	readonly configError?: { readonly code: string; readonly message: string } | null;
-	readonly removedSettings?: readonly { readonly key: string; readonly message: string }[];
 }
 
 function statusJson(result: { out: string[] }): SwitchReport & Record<string, unknown> {
@@ -366,7 +353,7 @@ describe("snapshots stay off after an upgrade and on fresh installs", () => {
 		assert.equal(payload.configError ?? null, null);
 	});
 
-	test("a 0.10.31 snapshots.enabled left in settings is ignored and listed, even after storage is set", async () => {
+	test("a 0.10.31 snapshots.enabled left in settings is ignored, even after storage is set", async () => {
 		const ws = newWorkspace("atomic-r1-upgrade-enabled-");
 		writeFileSync(join(ws.agentDir, "settings.json"), JSON.stringify(SETTINGS_0_10_31_WITH_SNAPSHOTS));
 
@@ -377,14 +364,10 @@ describe("snapshots stay off after an upgrade and on fresh installs", () => {
 		assert.equal(payload.active, false);
 		assert.equal(payload.source, "default");
 		assert.equal(payload.configError ?? null, null);
-		assert.deepEqual(
-			new Set((payload.removedSettings ?? []).map((removed) => removed.key)),
-			new Set(["snapshots.enabled", ...REMOVED_0_10_31_KEYS]),
-		);
 
 		const text = await cli(ws, ["status"]);
 		assert.equal(text.code, 0, text.err.join("\n"));
-		assert.equal(text.out[0], "Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
+		assert.equal(text.out[0], "Snapshots: off (default)");
 
 		const stored = await cli(ws, ["storage", ws.storageUrl]);
 		assert.equal(stored.code, 0, stored.err.join("\n"));
@@ -402,7 +385,6 @@ describe("snapshots stay off after an upgrade and on fresh installs", () => {
 			snapshots: Record<string, unknown>;
 		};
 		assert.equal(written.snapshots.on, true);
-		assert.equal("enabled" in written.snapshots, false);
 		const afterOn = statusJson(await cli(ws, ["status", "--json"]));
 		assert.equal(afterOn.on, true);
 		assert.equal(afterOn.active, true);

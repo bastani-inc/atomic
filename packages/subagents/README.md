@@ -480,7 +480,6 @@ The following table lists the parameters for the `subagent` tool:
 | `artifacts` | boolean | `true` | Write debug artifacts under artifact storage. |
 | `includeProgress` | boolean | `false` | Include runtime progress telemetry in waited tool results. Independent of file-based `progress`. |
 | `control` | object | Config defaults | Attention-tracking thresholds and notification channels for the run. |
-| `sessionDir` | string | Deprecated (ignored) | Deprecated and ignored; a subagent's session is always kept in the launching session's session storage. |
 
 `context: "fork"` fails fast if the parent session isn't persisted, its leaf is missing, or the branch can't be created. It never downgrades silently to `fresh`. If any agent in a launch declares `defaultContext: fork` and the call omits `context`, the whole launch uses forked context.
 
@@ -610,10 +609,6 @@ Set the startup timeout budget per child in milliseconds (default `300000`, 5 mi
 ```json
 { "sessionStartTimeoutMs": 600000 }
 ```
-
-### `defaultSessionDir` (deprecated)
-
-`defaultSessionDir` is deprecated and ignored with a warning. A subagent's session is always kept in the launching parent's session storage (SQLite by default, configured shared PostgreSQL session storage, JSONL when the parent uses JSONL, or memory for `--no-session` parents). Remove `defaultSessionDir` from `config.json` and `sessionDir` from launch calls.
 
 ### `intercomBridge`
 

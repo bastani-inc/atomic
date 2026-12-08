@@ -277,12 +277,12 @@ describe("atomic snapshots status says what was asked for and why nothing is sav
 		);
 	});
 
-	test("settings.json's 0.10 enabled switch is reported as ignored when nothing else turns snapshots on", async () => {
+	test("settings.json's 0.10 enabled switch is ignored when nothing else turns snapshots on", async () => {
 		const ws = newWorkspace("atomic-status-legacy-enabled-");
 		writeFileSync(join(ws.agentDir, "settings.json"), JSON.stringify({ snapshots: { enabled: true } }));
 		const result = await cli(ws, ["status"]);
 		assert.equal(result.code, 0);
-		assert.equal(result.out[0], "Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
+		assert.equal(result.out[0], "Snapshots: off (default)");
 
 		const turnedOn = await cli(ws, ["status", "--snapshots", "--storage", ws.storageUrl]);
 		assert.equal(turnedOn.out[0], "Snapshots: on (CLI flag)", "another layer that turns them on wins");

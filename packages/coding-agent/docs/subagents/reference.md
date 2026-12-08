@@ -41,7 +41,6 @@ Model selection follows these rules:
 - **Deterministic selection.** No router model runs, and task wording doesn't change selection. An explicit per-call `model` overrides `auto`.
 - **Inheritance when `model` is omitted.** If a custom agent omits both `model` and `fallbackModels` (or a built-in override sets `model: false`) and no per-call `model` is passed, it inherits the launching session's current model and thinking level. If it declares `fallbackModels` without `model`, it starts from its first fallback candidate and thinking configuration.
 - **Fallbacks.** An `auto` subagent falls back through the agent's `fallbackModels`, then the launching session's model (see [Fallback models](#fallback-models)).
-- **Legacy fields.** Deprecated `taskNeeds` and `modelConstraints` are ignored and automatically cleaned from saved built-in overrides in global and trusted project settings on startup with a one-time notice.
 
 To override a built-in agent's model, effort, tools, or default context persistently in `settings.json` (or set `subagents.disableBuiltins: true`), add a `subagents.agentOverrides` entry. Set `model: false` to clear `model: "auto"` so it inherits the session model; set `thinking: false` to clear and inherit the session's thinking level, or `thinking: ""` to prevent inheriting the session's thinking level so the model or settings default applies (see [Override or disable built-in agents](/subagents/authoring#overriding-or-disabling-built-in-agents)):
 
@@ -149,12 +148,6 @@ The following table lists every supported `config.json` key:
 | `control.notifyOn` | `["active_long_running", "needs_attention"]` | Control event types that emit parent notices. |
 | `control.notifyChannels` | `["event", "intercom"]` | Delivery channels for control notices: `"event"` renders an accented `⚠ Subagent needs attention` / `active long running` notice box in chat (with `Nudge`, `Status`, and `Quit` hints) and emits `subagent:control-event`; `"intercom"` sends an Intercom notice to the supervisor. |
 
-### Deprecated `config.json` fields
-
-The following `config.json` field is deprecated:
-
-- **`defaultSessionDir`:** Deprecated: remove this key because subagent sessions always stay in the launching session's [session storage](/storage). Ignored with a one-time warning.
-
 ### Worktree setup hook contract {#worktree-setup-hook-contract}
 
 When `worktreeSetupHook` is configured, Atomic runs the hook once for each temporary worktree created by `worktree: true` before starting its subagent:
@@ -231,14 +224,6 @@ Each surface reports them as follows:
 - **Startup and resume states in `status`.** Because the **Children** section reads saved records, it answers while a subagent starts and after you reopen the session. A new subagent shows `starting` until its first turn begins (without a background task host—see [Subagent children in the SDK](/sdk#subagent-children)—only while waiting for a concurrency slot); a resumed or woken subagent shows `running` after its saved session is set up.
 - **Script `status`.** Each entry of `children` has the four fields, plus `agent`, `state`, and `resumable` (with `resumeCall` when resumable).
 - **Script `pause`, `quit`, and `resume`.** Each entry of `children` has the four fields and the subagent's state after the call. `resume` reports the new `taskId`, which the direct `resume` result also names.
-
-### Deprecated and legacy tool parameters
-
-The following tool parameters are deprecated:
-
-- **`runId`:** Deprecated: use `id` instead. Legacy alias of `id` for `status`, `pause`, `resume`, and `quit`; accepted in direct tool calls and rejected in codemode scripts (`"Use id instead of runId in subagent scripts."`).
-- **`sessionDir`:** Deprecated: remove this parameter because subagent sessions always stay in the launching session's session storage. Ignored with a one-time warning.
-- **`share`:** Deprecated: remove this parameter; it is a no-op and nothing is uploaded or shared.
 
 ## SDK integration and errors {#sdk-integration-and-errors}
 

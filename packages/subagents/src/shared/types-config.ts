@@ -198,7 +198,6 @@ export interface RunSyncOptions {
 		leafId: string | null;
 		leafSeq?: number;
 	}) => void;
-	share?: boolean;
 	outputPath?: string;
 	outputMode?: OutputMode;
 	/** Current session depth passed to the in-process admission door. */
@@ -305,8 +304,6 @@ interface TopLevelParallelConfig {
 }
 
 export interface ExtensionConfig {
-	/** Deprecated and ignored: a subagent's session is always kept in its parent's store. Names only the run's control root. */
-	defaultSessionDir?: string;
 	control?: ControlConfig;
 	parallel?: TopLevelParallelConfig;
 	worktreeSetupHook?: string;

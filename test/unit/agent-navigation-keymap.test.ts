@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { getKeybindings, setKeybindings, stripHintMarkers, visibleWidth } from "@bastani/atomic-tui";
 import { test } from "vitest";
-import { KeybindingsManager, migrateKeybindingsConfig } from "../../packages/coding-agent/src/core/keybindings.js";
+import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.js";
 import { bindOwnerTaskStore } from "../../packages/coding-agent/src/core/tasks/owner-store.js";
 import {
 	type StopAllBackgroundOutcome,
@@ -50,14 +50,6 @@ test("the navigation actions have their documented defaults (#5224)", () => {
 	assert.deepEqual(keys.getKeys("app.agents.stopAll"), ["ctrl+k"]);
 	assert.deepEqual(keys.getKeys("app.auth.copyUrl"), ["ctrl+x"], "the OAuth copy key is unchanged");
 	assert.deepEqual(keys.getKeys("app.interrupt"), ["escape"]);
-});
-
-test("old task ids migrate to the list ids, and a new id already set wins (#5224)", () => {
-	const migrated = migrateKeybindingsConfig({ "app.tasks.inspect": "ctrl+e", "app.tasks.cancel": "ctrl+k" });
-	assert.equal(migrated.migrated, true);
-	assert.deepEqual(migrated.config, { "app.list.open": "ctrl+e", "app.list.stop": "ctrl+k" });
-	const both = migrateKeybindingsConfig({ "app.tasks.cancel": "ctrl+k", "app.list.stop": "ctrl+s" });
-	assert.deepEqual(both.config, { "app.list.stop": "ctrl+s" });
 });
 
 const KEYS: readonly NavKey[] = [

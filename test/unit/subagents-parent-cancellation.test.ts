@@ -489,7 +489,6 @@ test("artifacts-disabled parent cancel still removes run-scoped progress storage
 			config: {},
 			tempArtifactsDir: join(root, "artifacts"),
 			getSubagentSessionRoot: () => join(root, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [sampleAgent()] }),
 			runtime: {
 				runSync: async (cwd, agents, agentName, task, options) => {

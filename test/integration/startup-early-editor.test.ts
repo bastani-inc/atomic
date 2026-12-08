@@ -791,38 +791,6 @@ for (const [capture, ordinaryOutputFirst] of [
 		REAL_CLI_TEST_TIMEOUT_MS,
 	);
 
-test(
-	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",
-	async () => {
-		// A hooks/ directory in the agent directory makes startup print a warning and wait for a key before the session.
-		const program = startCli(["--approve"], {}, (agentDir) => mkdirSync(join(agentDir, "hooks")));
-		await program.waitForScreen(
-			(screen) => screen.includes("Press any key to continue"),
-			CLI_TIMEOUT_MS,
-			"the warning",
-		);
-		assert.ok(program.output().includes("❯"), "the early editor showed before the warning");
-		// As without the early editor: the screen shows the warning and no line of the prompt.
-		const lines = program
-			.screen()
-			.split("\n")
-			.map((line) => line.trimEnd())
-			.filter((line) => line !== "");
-		assert.deepEqual(
-			lines.filter((line) => /[❯─]/u.test(line)),
-			[],
-			`the prompt's lines are gone:\n${lines.join("\n")}`,
-		);
-		assert.ok(
-			lines.some((line) => line.includes("hooks/ directory found")),
-			`the warning is shown:\n${lines.join("\n")}`,
-		);
-		program.write("x");
-		await program.waitForScreen((screen) => screen.includes(SESSION_HEADER), CLI_TIMEOUT_MS, "the session");
-	},
-	REAL_CLI_TEST_TIMEOUT_MS,
-);
-
 // While the session's screen is up, Windows' pseudo console redraws it in its own output instead of passing the
 // switch to it through, so the screen under it cannot be read there; the line is read there once Atomic exits.
 for (const after of ["Atomic exits", "the session starts"] as const)

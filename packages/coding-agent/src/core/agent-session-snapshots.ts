@@ -395,8 +395,6 @@ async function openNoticeText(
 	if (report.status !== "conversation-only") return undefined;
 	switch (report.why) {
 		case "snapshots-off": {
-			const legacy = await legacyEnabledNotice(options);
-			if (legacy !== undefined) return legacy;
 			// Off is the default: say so only when this session saved worktree snapshots before.
 			return options.sessionManager
 				.getEntries()
@@ -418,25 +416,6 @@ async function openNoticeText(
 
 const NOT_A_WORKTREE_NOTICE =
 	"Snapshots are on, but this folder is not a snapshot worktree, so nothing here is saved. To make one, prepare a base with `atomic snapshots base create --repo <url>`, then run `atomic snapshots init --base <baseId> --worktree <empty-folder>` and open Atomic in that folder.";
-
-/** The notice for a 0.10 `snapshots.enabled` still in a settings file, which no longer turns snapshots on. */
-async function legacyEnabledNotice(options: {
-	readonly cwd: string;
-	readonly agentDir: string;
-	readonly snapshots: SnapshotSdkOptions | undefined;
-}): Promise<string | undefined> {
-	try {
-		const config = await resolveEffectiveSnapshotConfig({
-			cwd: options.cwd,
-			agentDir: options.agentDir,
-			sdk: options.snapshots,
-			requireStorageWhenEnabled: false,
-		});
-		return config.removedSettings.find((removed) => removed.key === "snapshots.enabled")?.message;
-	} catch {
-		return undefined;
-	}
-}
 
 /** Whether `cwd` holds a worktree image that `atomic snapshots init` (or a restore) set up. */
 async function isSnapshotWorktree(options: {

@@ -118,7 +118,6 @@ test.skipIf(process.platform !== "win32")(
 			},
 			config: { intercomBridge: { mode: "off" }, parallel: { concurrency: 4, maxTasks: 50 } },
 			getSubagentSessionRoot: () => join(cwd, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({
 				agents: [
 					{

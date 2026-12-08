@@ -33,7 +33,6 @@ export {
 	resolveSnapshotStorageRequest,
 	resolveSnapshotsOnRequest,
 	type SnapshotConfigResolutionInput,
-	type SnapshotRemovedSettingNotice,
 	type SnapshotSettingLayer,
 	snapshotStorageError,
 	toOpenSnapshotBaseStoreOptions,

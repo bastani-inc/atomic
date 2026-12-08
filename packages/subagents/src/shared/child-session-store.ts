@@ -1,5 +1,4 @@
 import type { SessionStore } from "@bastani/atomic";
-import { warnDeprecationOnce } from "./removed-routing-warning.js";
 
 /**
  * The store a child's own session is created in: always the store its parent's session is in, whatever it is (SQLite
@@ -11,13 +10,6 @@ export function childSessionStore(parent: {
 }): SessionStore | undefined {
 	// Only a session manager that names no store of its own (an older or partial one) has none to share.
 	return typeof parent.getSessionStore === "function" ? parent.getSessionStore() : undefined;
-}
-
-/** Warn once that a session directory for subagents, the launch's `sessionDir` or config's `defaultSessionDir`, is ignored. */
-export function warnIgnoredSessionDir(option: "sessionDir" | "defaultSessionDir"): void {
-	warnDeprecationOnce(
-		`"${option}" is ignored: a subagent's session is always kept in the session store of the session that launched it.`,
-	);
 }
 
 /**

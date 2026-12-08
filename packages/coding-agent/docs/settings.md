@@ -23,10 +23,10 @@ Atomic loads, validates, and saves `settings.json` using these rules:
 - **Durations.** Numeric timeouts, delays, and intervals must be finite and non-negative. Atomic names invalid settings when it loads the file. Retry fields with invalid values fall back to the next settings scope or the default; invalid transport timeouts still stop requests that use them. Options that accept a duration such as `30s` or `"disabled"` keep accepting it.
 - **Automatic startup defaults.** Interactive model or thinking switches (`/model`, `/thinking`, or cycling shortcuts) save `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, and `modelThinkingLevels`. `/scoped-models` saves `enabledModels`. SDK calls, session restores, and automatic fallbacks don't overwrite saved defaults unless you request it.
 - **Editor schema and safe merges.** Add `"$schema": "https://raw.githubusercontent.com/bastani-inc/atomic/main/packages/coding-agent/schemas/settings.schema.json"` for editor completion and validation. Atomic preserves `$schema`, unknown keys (such as extension settings like `subagents.agentOverrides`), symlinks, and concurrent external edits. Saving writes only changed fields to `.atomic` (and only changed keys inside object settings such as `modelThinkingLevels`).
-- **Scope merging and legacy `.pi` files.** Within one scope, `.atomic` overrides `.pi` per file, so legacy `queueMode` in `.atomic` beats `steeringMode` in `.pi`, and setting an array to `[]` in `.atomic` clears the `.pi` array in that scope. Across global and project scopes, `packages`, `extensions`, `skills`, `prompts`, and `themes` combine rather than replace; setting `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in that project, not global `~/.atomic/agent/settings.json`. Non-resource arrays (`enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`) replace the global array. Legacy `skills` objects (`{ "enableSkillCommands": ..., "customDirectories": [...] }`) migrate automatically on load.
+- **Scope merging and legacy `.pi` files.** Within one scope, `.atomic` overrides `.pi` per file, so `steeringMode` in `.atomic` beats `steeringMode` in `.pi`, and setting an array to `[]` in `.atomic` clears the `.pi` array in that scope. Across global and project scopes, `packages`, `extensions`, `skills`, `prompts`, and `themes` combine rather than replace; setting `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in that project, not global `~/.atomic/agent/settings.json`. Non-resource arrays (`enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`) replace the global array.
 
 <Note>
-**Validation and invalid values.** Load-time type checks validate **top-level keys and top-level list entries** (plus deprecated `skills` object fields), ignoring wrong-typed values with a one-time warning without rewriting your file. Wrong-typed fields nested inside object settings (such as `retry.maxRetries`, `compaction.enabled`, `terminal.showImages`, or `search.contextBefore`) don't emit a load-time warning and either fall back to defaults or pass through the setting reader—use `$schema` in your editor to catch nested mistakes.
+**Validation and invalid values.** Load-time type checks validate **top-level keys and top-level list entries** ignoring wrong-typed values with a one-time warning without rewriting your file. Wrong-typed fields nested inside object settings (such as `retry.maxRetries`, `compaction.enabled`, `terminal.showImages`, or `search.contextBefore`) don't emit a load-time warning and either fall back to defaults or pass through the setting reader—use `$schema` in your editor to catch nested mistakes.
 
 A few settings fail strictly instead of falling back:
 
@@ -621,9 +621,9 @@ Settings resolve from highest to lowest precedence across surfaces: **RPC** → 
 
 Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
 
-If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it:
+Snapshot and resume settings removed in 0.11.0 are ignored like any unknown key, and Atomic says nothing about them. If your `settings.json` still holds one, this is what replaces it:
 
-- **`snapshots.enabled`:** Atomic 0.10's switch is ignored and doesn't turn snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key.
+- **`snapshots.enabled`:** Atomic 0.10's switch doesn't turn snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL`, which writes `snapshots.on`, then delete the old key.
 - **`snapshots.includeUntracked`, `snapshots.includeIgnored`:** Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts.
 - **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
 - **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.
@@ -691,7 +691,7 @@ The following settings list the resources to load:
 | --- | --- | --- | --- |
 | `packages` | array | `[]` | npm, git, or local packages (string or object filter form) |
 | `extensions` | string[] | `[]` | Local extension files or directories, and `-builtin:NAME` or `+builtin:NAME` entries that turn a [built-in extension resource](/extensions#built-in-extension-resources) off or on |
-| `skills` | string[] | `[]` | Local skill files or directories (legacy `{ enableSkillCommands, customDirectories }` objects migrate automatically) |
+| `skills` | string[] | `[]` | Local skill files or directories |
 | `prompts` | string[] | `[]` | Local prompt template paths or directories |
 | `themes` | string[] | `[]` | Local theme files or directories |
 | `enableSkillCommands` | boolean | `true` | Register skills as `/skill:<name>` commands |

@@ -2,7 +2,6 @@ import { writeSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { join } from "path";
 import { getAgentConfigPaths, getAgentDir, getProjectConfigPaths } from "../config.js";
-import { settingsFileNoticeKey, warnDeprecation } from "../utils/deprecation.js";
 import { parseJsonFileContent } from "../utils/json.ts";
 import { normalizeAzureSettings } from "./azure-provider-compat.js";
 import { isDecisionConfigError } from "./decision/errors.js";
@@ -349,7 +348,7 @@ export class SettingsManager {
 			for (const value of dropWrongTypedSettings(settings)) {
 				invalid.push({ ...value, path: path ?? storage.getFieldPath?.(scope, value.setting) });
 			}
-			return SettingsManager.migrateSettings(settings, { path });
+			return SettingsManager.migrateSettings(settings);
 		});
 		const settings = layers.reduceRight<Settings>((merged, layer) => deepMergeSettings(merged, layer), {});
 		return { settings, invalid, legacyWorkflowPaths };
@@ -448,102 +447,9 @@ export class SettingsManager {
 		}
 	}
 
-	/**
-	 * Migrate old settings format to new format. `path` names the file the settings were read from: a warning about a
-	 * setting it ignores is shown once across starts while that setting keeps its value, and a removed routing setting's
-	 * warning waits while startup still removes that setting from the file (see `removeSavedModelRoutingSettings`).
-	 * `quiet` migrates without warning, for a save, which reports nothing a load has not.
-	 */
-	private static migrateSettings(
-		settings: Record<string, unknown>,
-		{ path, quiet = false }: { path?: string; quiet?: boolean } = {},
-	): Settings {
-		const file = path === undefined ? undefined : settingsFileNoticeKey(path);
-		const about = (value: unknown) => (file === undefined ? undefined : `${file}\0${JSON.stringify(value) ?? ""}`);
-		const warn = quiet ? () => {} : warnDeprecation;
-		// Migrate routerModel -> decisionModel before normalizing provider IDs.
-		if ("routerModel" in settings) {
-			if ("decisionModel" in settings) {
-				warn('Ignored legacy "routerModel" because "decisionModel" is already set.', {
-					once: about(settings.routerModel),
-				});
-			} else if (typeof settings.routerModel === "string" && settings.routerModel.trim() === settings.routerModel) {
-				settings.decisionModel = settings.routerModel;
-			} else {
-				warn(
-					'Ignored invalid legacy "routerModel"; set "decisionModel" to an exact classifier provider/model ID or an empty string.',
-					{ once: about(settings.routerModel) },
-				);
-			}
-			delete settings.routerModel;
-		}
-		// Automatic model routing was removed; its settings are dropped.
-		if ("modelRouting" in settings) {
-			warn(
-				'Ignored removed setting "modelRouting": automatic model routing was removed, so "auto" runs your default model and its provider and model restrictions no longer limit "auto" or any fallback model.',
-				{ hold: file, once: about(settings.modelRouting) },
-			);
-			delete settings.modelRouting;
-		}
-		settings = normalizeAzureSettings(settings as Settings) as Record<string, unknown>;
-		// Migrate queueMode -> steeringMode
-		if ("queueMode" in settings && !("steeringMode" in settings)) {
-			settings.steeringMode = settings.queueMode;
-			delete settings.queueMode;
-		}
-
-		// Migrate legacy websockets boolean -> transport enum
-		if (!("transport" in settings) && typeof settings.websockets === "boolean") {
-			settings.transport = settings.websockets ? "websocket" : "sse";
-			delete settings.websockets;
-		}
-
-		// Migrate old skills object format to new array format
-		if (
-			"skills" in settings &&
-			typeof settings.skills === "object" &&
-			settings.skills !== null &&
-			!Array.isArray(settings.skills)
-		) {
-			const skillsSettings = settings.skills as {
-				enableSkillCommands?: boolean;
-				customDirectories?: unknown;
-			};
-			if (skillsSettings.enableSkillCommands !== undefined && settings.enableSkillCommands === undefined) {
-				settings.enableSkillCommands = skillsSettings.enableSkillCommands;
-			}
-			if (Array.isArray(skillsSettings.customDirectories) && skillsSettings.customDirectories.length > 0) {
-				settings.skills = skillsSettings.customDirectories;
-			} else {
-				delete settings.skills;
-			}
-		}
-
-		// Migrate retry.maxDelayMs -> retry.provider.maxRetryDelayMs
-		if (
-			"retry" in settings &&
-			typeof settings.retry === "object" &&
-			settings.retry !== null &&
-			!Array.isArray(settings.retry)
-		) {
-			const retrySettings = settings.retry as Record<string, unknown>;
-			const providerSettings =
-				typeof retrySettings.provider === "object" && retrySettings.provider !== null
-					? (retrySettings.provider as Record<string, unknown>)
-					: undefined;
-			if (
-				typeof retrySettings.maxDelayMs === "number" &&
-				(providerSettings?.maxRetryDelayMs === undefined || providerSettings?.maxRetryDelayMs === null)
-			) {
-				retrySettings.provider = {
-					...(providerSettings ?? {}),
-					maxRetryDelayMs: retrySettings.maxDelayMs,
-				};
-			}
-			delete retrySettings.maxDelayMs;
-		}
-
-		return settings as Settings;
+	/** Settings as loading reads them: provider IDs in their current form. */
+	private static migrateSettings(settings: Record<string, unknown>): Settings {
+		return normalizeAzureSettings(settings as Settings);
 	}
 
 	getGlobalSettings(): Settings {
@@ -993,9 +899,8 @@ export class SettingsManager {
 
 	/**
 	 * Keep every setting the save did not change: compared as loading reads them, with wrong-typed values dropped and
-	 * legacy forms migrated, any other setting whose value would change is written in its current form. A save that
-	 * replaces a legacy form, such as the `skills` object that also carried `enableSkillCommands`, so writes the other
-	 * values that form held. A key the save leaves on disk stays, even when loading ignores it.
+	 * provider IDs normalized, any other setting whose value would change is written in its current form. A key the save
+	 * leaves on disk stays, even when loading ignores it.
 	 */
 	private static keepDerivedSettings(
 		next: Record<string, unknown>,
@@ -1011,16 +916,16 @@ export class SettingsManager {
 		return next;
 	}
 
-	/** A settings file's settings as loading reads them: wrong-typed values dropped, then legacy forms migrated. */
+	/** A settings file's settings as loading reads them: wrong-typed values dropped, then provider IDs normalized. */
 	private static effectiveFileSettings(raw: Record<string, unknown>): Record<string, unknown> {
 		const settings = structuredClone(raw) as Parameters<typeof dropWrongTypedSettings>[0];
 		dropWrongTypedSettings(settings);
-		return SettingsManager.migrateSettings(settings, { quiet: true }) as Record<string, unknown>;
+		return SettingsManager.migrateSettings(settings) as Record<string, unknown>;
 	}
 
 	/**
-	 * The settings file a save starts from: `saved` holds every key as it is on disk, legacy and unknown keys included,
-	 * except the removed `modelRouting` setting; `migrated` is how loading reads it, to merge a changed field into. A
+	 * The settings file a save starts from: `saved` holds every key as it is on disk, unknown keys included; `migrated`
+	 * is how loading reads it, to merge a changed field into. A
 	 * save rewrites only the fields it changes, so it never drops a key the user saved.
 	 */
 	private static readSavedFile(currentPrimary: string | undefined): {
@@ -1029,9 +934,8 @@ export class SettingsManager {
 		migrated: Settings;
 	} {
 		const raw = currentPrimary ? (parseJsonFileContent(currentPrimary) as Record<string, unknown>) : {};
-		const migrated = SettingsManager.migrateSettings(structuredClone(raw), { quiet: true });
-		const { modelRouting: _removed, ...saved } = raw;
-		return { raw, saved, migrated };
+		const migrated = SettingsManager.migrateSettings(structuredClone(raw));
+		return { raw, saved: { ...raw }, migrated };
 	}
 
 	private static async writePrimary(

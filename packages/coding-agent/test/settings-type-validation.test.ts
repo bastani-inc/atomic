@@ -40,10 +40,9 @@ const LIST_SETTINGS: Record<string, ListGetter> = {
 	themes: (manager) => manager.getThemePaths(),
 };
 
-/** Skills accepts a legacy `{ customDirectories }` object, so its wrong-typed object is a bad legacy shape. */
-const WRONG_VALUES: Record<string, (key: string) => object | string | number> = {
+const WRONG_VALUES: Record<string, () => object | string | number> = {
 	string: () => "./x",
-	object: (key) => (key === "skills" ? { customDirectories: "./skills" } : { path: "./x" }),
+	object: () => ({ path: "./x" }),
 	number: () => 7,
 };
 
@@ -51,7 +50,7 @@ describe("settings type validation (#4902)", () => {
 	for (const [key, read] of Object.entries(LIST_SETTINGS)) {
 		for (const [kind, wrongValue] of Object.entries(WRONG_VALUES)) {
 			test(`a ${kind} ${key} reads as unset and is reported naming the file and key (#4902)`, () => {
-				writeJson(globalPath, { [key]: wrongValue(key), theme: "dark" });
+				writeJson(globalPath, { [key]: wrongValue(), theme: "dark" });
 
 				const manager = SettingsManager.create(projectDir, agentDir);
 
@@ -152,7 +151,7 @@ describe("settings type validation (#4902)", () => {
 			[
 				'"transport" must be string, not number; ignoring it.',
 				'"extensions" must be array of string, not null; ignoring it.',
-				'"skills" must be array of string or object, not number; ignoring it.',
+				'"skills" must be array of string, not number; ignoring it.',
 			],
 		);
 	});
@@ -207,14 +206,17 @@ describe("settings type validation (#4902)", () => {
 		assert.equal(manager.getGlobalSettings().transport, "pigeon");
 	});
 
-	test("the legacy skills object keeps migrating when its fields have the right types (#4902)", () => {
+	test("an old skills object is a wrong type, ignored with the same notice (#4902)", () => {
 		writeJson(globalPath, { skills: { enableSkillCommands: false, customDirectories: ["./legacy-skills"] } });
 
 		const manager = SettingsManager.create(projectDir, agentDir);
 
-		assert.deepEqual(manager.drainErrors(), []);
-		assert.deepEqual(manager.getSkillPaths(), ["./legacy-skills"]);
-		assert.equal(manager.getEnableSkillCommands(), false);
+		assert.deepEqual(
+			manager.drainErrors().map(({ error }) => error.message),
+			['"skills" must be array of string, not object; ignoring it.'],
+		);
+		assert.deepEqual(manager.getSkillPaths(), []);
+		assert.equal(manager.getEnableSkillCommands(), true);
 	});
 
 	test("fields inside a current object setting are left to the feature that reads them (#4902)", () => {

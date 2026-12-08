@@ -121,7 +121,6 @@ function executorFor(root: string, emitter: EventEmitter, runtimeRunSync: RunSyn
 		config: { intercomBridge: { mode: "always" }, parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(root, "artifacts"),
 		getSubagentSessionRoot: () => join(root, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker] }),
 		runtime: { runSync: runtimeRunSync },
 	});

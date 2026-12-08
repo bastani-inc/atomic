@@ -1,6 +1,4 @@
 /** Subagent Tool: foreground orchestration extension. */
-import * as os from "node:os";
-import * as path from "node:path";
 import {
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -160,9 +158,6 @@ import { claimStartupCleanup, createSubagentStartupMaintenance } from "./startup
 
 export { loadConfig } from "./config.js";
 
-function expandTilde(p: string): string {
-	return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
-}
 type SubagentToolRenderState = SubagentResultRenderState;
 function rebuildSlashResultContainer(
 	container: Container,
@@ -299,7 +294,6 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			state,
 			config,
 			getSubagentSessionRoot: subagentSessionRoot,
-			expandTilde,
 			discoverAgents,
 		};
 		const executor = createSubagentExecutor(executorDeps);

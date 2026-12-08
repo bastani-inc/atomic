@@ -61,7 +61,6 @@ interface ForegroundParallelRunInput {
 	sessionDirForIndex: (idx?: number) => string | undefined;
 	sessionStore?: SessionStore;
 	sessionManagerForIndex: (idx?: number) => Promise<SessionManager | undefined>;
-	shareEnabled: boolean;
 	artifactConfig: ArtifactConfig;
 	artifactsDir: string;
 	maxOutput?: MaxOutputConfig;
@@ -308,7 +307,6 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			...(input.sessionStore ? { sessionStore: input.sessionStore } : {}),
 			// For task-hosted children, defer fork SessionManager creation until the child leaves the queue and starts.
 			sessionManager: host ? undefined : await input.sessionManagerForIndex(index),
-			share: input.shareEnabled,
 			artifactsDir: input.artifactConfig.enabled ? input.artifactsDir : undefined,
 			artifactConfig: input.artifactConfig,
 			maxOutput: input.maxOutput,

@@ -114,7 +114,6 @@ function makeExecutor(cwd: string, agents: AgentConfig[], runtime: Partial<Subag
 		config: { parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents }),
 		runtime,
 	});

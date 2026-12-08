@@ -507,7 +507,6 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 				// Held for the UI, which may not have started yet: printed now, it would be lost behind the screen (#6977).
 				warnDeprecation(terminalDisplayText(message.message), {
 					forUi: true,
-					...(message.once === undefined ? {} : { once: message.once }),
 					...(message.level === undefined ? {} : { level: message.level }),
 				});
 				return;

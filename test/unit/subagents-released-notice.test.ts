@@ -225,7 +225,6 @@ test(
 				config: {},
 				tempArtifactsDir: `${env.root}/artifacts`,
 				getSubagentSessionRoot: () => `${env.root}/sessions`,
-				expandTilde: (value: string) => value,
 				discoverAgents: () => ({ agents: [agent] }),
 				runtime,
 			} as unknown as Parameters<typeof bindReleasedChildWakes>[0],

@@ -1432,7 +1432,6 @@ async function relaunchChild(
 		...(fresh?.outputPath ? { outputPath: fresh.outputPath } : {}),
 		...(fresh?.outputMode ? { outputMode: fresh.outputMode } : {}),
 		...(fresh?.maxOutput ? { maxOutput: fresh.maxOutput } : {}),
-		...(fresh?.share === undefined ? {} : { share: fresh.share }),
 		...(prompts.followUps.length > 0 && !restoredPaused ? { resumeFollowUps: prompts.followUps } : {}),
 		...(prompts.taskLiteral ? { resumeTaskLiteral: true } : {}),
 		// A pause its record still names but that no longer holds is cleared, so the record says what the child is.

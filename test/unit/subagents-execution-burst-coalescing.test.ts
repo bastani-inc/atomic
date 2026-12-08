@@ -148,7 +148,6 @@ function makeHarness(input?: {
 		config: { parallel: { concurrency: 4, maxTasks: 50 } } as ExecutorDeps["config"],
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: input?.discoverAgents ?? (() => ({ agents })),
 		runtime: { runSync },
 	};

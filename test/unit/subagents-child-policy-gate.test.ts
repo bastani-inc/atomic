@@ -129,7 +129,6 @@ function makeExecutor(policy: SubagentChildPolicy): ExecutorForTest {
 		config: { parallel: { concurrency: 4, maxTasks: 50 } },
 		tempArtifactsDir: path.join(tempRoot, "artifacts"),
 		getSubagentSessionRoot: () => path.join(tempRoot, "sessions"),
-		expandTilde: (p: string) => p,
 		discoverAgents: () => ({ agents: [makeAgent("alpha")] }),
 		childPolicy: policy,
 		allowMutatingManagementActions: policy.managementActions === "full",

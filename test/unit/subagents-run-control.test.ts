@@ -129,8 +129,8 @@ test("a launch aborted during artifact preparation creates no child storage or a
 		return artifacts.promise;
 	});
 	try {
-		const sessionDir = join(h.cwd, "not-created-after-close");
-		const pending = h.call({ agent: "worker", task: "do not start", sessionDir }, controller.signal);
+		const sessionDir = join(h.cwd, "sessions");
+		const pending = h.call({ agent: "worker", task: "do not start" }, controller.signal);
 		await entered.promise;
 		controller.abort();
 		artifacts.resolve(join(h.cwd, "artifacts"));
@@ -2764,7 +2764,6 @@ test("an SDK session without a task host can pause, resume, quit and resume agai
 			config: {},
 			tempArtifactsDir: join(cwd, "artifacts"),
 			getSubagentSessionRoot: () => join(cwd, "sessions"),
-			expandTilde: (value) => value,
 			discoverAgents: () => ({ agents: [agent] }),
 			runtime: { runSync: runSyncFor },
 		};

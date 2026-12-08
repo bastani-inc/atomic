@@ -84,7 +84,6 @@ function startupCaptureEnabledForExplicitPackages(): boolean {
 		sessionCwd: startupCwd,
 		resolvedExtensionPathCount: explicitPackagePaths.length,
 		resolvedResourcePathCount: 0,
-		deprecationWarningCount: 0,
 	});
 }
 

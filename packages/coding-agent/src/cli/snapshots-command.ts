@@ -762,7 +762,6 @@ const STATUS_JSON_KEYS = [
 	"quickCopy",
 	"quickCopyNote",
 	"behind",
-	"removedSettings",
 	"credential",
 	"last",
 	"imageInOtherFolder",
@@ -1027,7 +1026,6 @@ function snapshotsStateLine(
 		readonly on: boolean;
 		readonly active: boolean;
 		readonly configError?: { readonly code: string } | undefined;
-		readonly removedSettings?: readonly { readonly key: string }[] | undefined;
 	},
 	requestLabel: string,
 ): string {
@@ -1039,9 +1037,6 @@ function snapshotsStateLine(
 					? "not writable"
 					: `invalid (${state.configError.code})`;
 		return `Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`;
-	}
-	if (!state.on && state.removedSettings?.some((removed) => removed.key === "snapshots.enabled")) {
-		return "Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off";
 	}
 	return `Snapshots: ${state.active ? "on" : "off"} (${requestLabel})`;
 }
@@ -1960,9 +1955,6 @@ async function runSnapshotsSubcommand(
 						`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${restore}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${folder}\` to keep local work separately.`,
 					),
 				);
-			}
-			for (const removed of shown.removedSettings ?? []) {
-				out(`Removed setting (${removed.key}, ${removed.source}): ${removed.message}`);
 			}
 			if (shown.last) {
 				const enginePart = shown.last.engine ? `, engine ${shown.last.engine}` : "";

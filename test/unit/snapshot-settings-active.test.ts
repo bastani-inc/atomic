@@ -100,7 +100,7 @@ describe("snapshot settings: turned on versus actually saving", () => {
 		}
 	});
 
-	test("a leftover snapshots.engine in settings.json is a removed setting, whatever its value, never a failure", () => {
+	test("a leftover snapshots.engine in settings.json is ignored, whatever its value, never a failure", () => {
 		for (const engine of ["metadata-only", "content", "fast"]) {
 			// As settings.json holds it: a key the settings type no longer has.
 			const globalSettings = { on: true, storage: VALID_STORAGE, engine };
@@ -110,22 +110,10 @@ describe("snapshot settings: turned on versus actually saving", () => {
 			);
 			assert.equal(config.active, true, engine);
 			assert.equal(config.storageError, undefined, engine);
-			assert.deepEqual(
-				config.removedSettings,
-				[
-					{
-						key: "snapshots.engine",
-						source: "global",
-						message:
-							"`snapshots.engine` was removed in 0.11.0; Atomic picks how a save finds changed blocks for each file system, and `atomic snapshots status` shows which one it uses.",
-					},
-				],
-				engine,
-			);
 		}
 	});
 
-	test("a 0.10.x settings file that says enabled: true leaves snapshots off, even with storage, and says why", () => {
+	test("a 0.10.x settings file that says enabled: true leaves snapshots off, even with storage", () => {
 		for (const globalSettings of [{ enabled: true }, { enabled: true, storage: VALID_STORAGE }]) {
 			const config = resolveSnapshotStorageConfig(
 				{ globalSettings, env: {}, agentDir: "/home/user/.atomic/agent", cwd: "/work/repo" },
@@ -134,14 +122,6 @@ describe("snapshot settings: turned on versus actually saving", () => {
 			assert.equal(config.on, false, JSON.stringify(globalSettings));
 			assert.equal(config.onSource, "default");
 			assert.equal(config.active, false);
-			assert.deepEqual(config.removedSettings, [
-				{
-					key: "snapshots.enabled",
-					source: "global",
-					message:
-						"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.",
-				},
-			]);
 		}
 		const turnedOn = resolveSnapshotStorageConfig(
 			{ globalSettings: { on: true }, env: {} },

@@ -11,7 +11,7 @@ import {
 } from "../../intercom/intercom-bridge.js";
 import { ownIntercomSessionId } from "../../intercom/own-intercom-session.js";
 import { getArtifactsDir } from "../../shared/artifacts.js";
-import { childSessionStore, warnIgnoredSessionDir } from "../../shared/child-session-store.js";
+import { childSessionStore } from "../../shared/child-session-store.js";
 import { createForkContextResolver } from "../../shared/fork-context.js";
 import { resolveCurrentSessionId } from "../../shared/session-identity.js";
 import { buildReadInstruction } from "../../shared/settings.js";
@@ -137,7 +137,6 @@ export async function prepareExecutionContext(input: {
 		? resolvedTaskAgents?.map((agent) => applyIntercomBridgeToAgent(agent, intercomBridge))
 		: resolvedTaskAgents;
 	const runId = randomUUID().slice(0, 8);
-	const shareEnabled = effectiveParams.share === true;
 	const hasTasks = (effectiveParams.tasks?.length ?? 0) > 0;
 	const hasSingle = !hasTasks && Boolean(effectiveParams.agent);
 	const validationError = validateExecutionInput(effectiveParams, agents, hasTasks, hasSingle, parallelAgentConfigs);
@@ -172,20 +171,9 @@ export async function prepareExecutionContext(input: {
 		return { error: toExecutionErrorResult(effectiveParams, error) };
 	}
 
-	let sessionRoot: string;
-	if (effectiveParams.sessionDir) {
-		sessionRoot = path.resolve(deps.expandTilde(effectiveParams.sessionDir));
-	} else {
-		const baseSessionRoot = deps.config.defaultSessionDir
-			? path.resolve(deps.expandTilde(deps.config.defaultSessionDir))
-			: deps.getSubagentSessionRoot(parentSessionFile, parentSessionId);
-		sessionRoot = path.join(baseSessionRoot, runId);
-	}
-	// A child's session is always created in its parent's store, so the run needs no directory: a directory the launch or
-	// the config names for sessions only names the run's control root.
+	const sessionRoot = path.join(deps.getSubagentSessionRoot(parentSessionFile, parentSessionId), runId);
+	// A child's session is always created in its parent's store, so the run needs no directory there.
 	const sessionStore = childSessionStore(ctx.sessionManager);
-	if (effectiveParams.sessionDir) warnIgnoredSessionDir("sessionDir");
-	if (deps.config.defaultSessionDir) warnIgnoredSessionDir("defaultSessionDir");
 	try {
 		if (sessionStore === undefined) await mkdir(sessionRoot, { recursive: true });
 	} catch (error) {
@@ -212,7 +200,6 @@ export async function prepareExecutionContext(input: {
 		agents,
 		...(parallelAgentConfigs ? { parallelAgentConfigs } : {}),
 		runId,
-		shareEnabled,
 		sessionRoot,
 		sessionDirForIndex,
 		...(sessionStore === undefined ? {} : { sessionStore }),

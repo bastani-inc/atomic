@@ -249,9 +249,7 @@ async function handleManagementRequest(input: {
 			ctx,
 			{
 				action: action as SubagentRunControlAction,
-				...((paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId)
-					? { id: paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId }
-					: {}),
+				...(paramsWithResolvedCwd.id ? { id: paramsWithResolvedCwd.id } : {}),
 				...(params.message !== undefined ? { message: params.message } : {}),
 				...(params.all !== undefined ? { all: params.all } : {}),
 			},
@@ -261,7 +259,7 @@ async function handleManagementRequest(input: {
 	}
 	if (action === "status" && isScriptSubagentCall(ctx))
 		return scriptResult({ action, children: await subagentScriptChildren(ctx, params.id) });
-	const targetTaskId = paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId;
+	const targetTaskId = paramsWithResolvedCwd.id;
 	const host = action === "status" && targetTaskId ? ctx.getAgentTaskHost?.() : undefined;
 	const lease = host && targetTaskId ? host.resolveTask(targetTaskId as import("@bastani/atomic").TaskId) : undefined;
 	// A task this process runs or ran names its child by its admission, never by a saved record that once had the same
@@ -323,7 +321,7 @@ async function handleManagementRequest(input: {
 			details: { mode: "management", results: [] },
 		};
 	if (action === "status") {
-		const targetRunId = paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId;
+		const targetRunId = paramsWithResolvedCwd.id;
 		const foreground = getForegroundControl(deps.state, targetRunId);
 		// Only runs this session launched: another session's children are not its to pause or quit.
 		const launched = await subagentRunsLaunchedBy(ctx);

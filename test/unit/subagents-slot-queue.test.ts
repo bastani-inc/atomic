@@ -158,7 +158,6 @@ function makeExecutor(input: {
 		discoverAgents: () => ({ agents }),
 		tempArtifactsDir: join(input.cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(input.cwd, "sessions"),
-		expandTilde: (p) => p,
 		runtime: { runSync: input.runSync },
 	});
 }
@@ -879,7 +878,6 @@ describe("automatic subagent admission without fixed default cap", () => {
 			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
 			tempArtifactsDir: join(cwd, "artifacts"),
 			getSubagentSessionRoot: () => join(cwd, "sessions"),
-			expandTilde: (p) => p,
 			runtime: {
 				runSync: async (_c, _a, agent, task) => {
 					started += 1;

@@ -36,7 +36,6 @@ function input(runSync: Input["runtime"]["runSync"]): Input {
 		runId: "parallel-detach",
 		sessionDirForIndex: () => undefined,
 		sessionManagerForIndex: async () => undefined,
-		shareEnabled: false,
 		artifactConfig: {
 			enabled: false,
 			includeInput: false,

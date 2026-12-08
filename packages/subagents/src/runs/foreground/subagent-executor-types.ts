@@ -66,7 +66,6 @@ export interface SubagentParamsLike {
 	/** `action: "wait"` only: how long to wait for the task. */
 	budgetMs?: number;
 	heartbeatMs?: number;
-	runId?: string;
 	message?: string;
 	all?: boolean;
 	agent?: string;
@@ -77,9 +76,7 @@ export interface SubagentParamsLike {
 	worktree?: boolean | NamedWorktreeRequest;
 	[NAMED_WORKTREE]?: NamedWorktree;
 	context?: "fresh" | "fork";
-	share?: boolean;
 	control?: ControlConfig;
-	sessionDir?: string;
 	cwd?: string;
 	maxOutput?: MaxOutputConfig;
 	artifacts?: boolean;
@@ -104,7 +101,6 @@ export interface ExecutorDeps {
 	config: import("../../shared/types.js").ExtensionConfig;
 	tempArtifactsDir?: string;
 	getSubagentSessionRoot: (parentSessionFile: string | null, parentSessionId: string) => string;
-	expandTilde: (p: string) => string;
 	discoverAgents: (
 		cwd: string,
 		scope: AgentScope,
@@ -136,7 +132,6 @@ export interface ExecutionContextData {
 	agents: AgentConfig[];
 	parallelAgentConfigs?: AgentConfig[];
 	runId: string;
-	shareEnabled: boolean;
 	sessionRoot: string;
 	sessionDirForIndex: (idx?: number) => string;
 	/** The store a fresh child's session is created in; undefined when its session is a file in its directory. */

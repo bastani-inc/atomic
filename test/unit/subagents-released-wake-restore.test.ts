@@ -406,7 +406,6 @@ function harness(options: { sessionManager?: SessionManager } = {}): Harness {
 		config: {},
 		tempArtifactsDir: join(cwd, "artifacts"),
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [agent] }),
 		runtime: { runSync: runtime },
 	};

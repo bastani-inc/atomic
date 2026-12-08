@@ -25,7 +25,7 @@ vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async
 	isInteractiveEngineChild: () => true,
 }));
 
-const IGNORED = 'Ignored legacy "routerModel" because "decisionModel" is already set.';
+const IGNORED = "The example option is ignored.";
 let warn: MockInstance<typeof console.warn>;
 
 beforeEach(() => {
@@ -45,7 +45,7 @@ function engineMessages(lines: string[]): InteractiveEngineMessage[] {
 
 test("the engine sends its deprecation warnings to the host as messages, never on its stderr", () => {
 	deferDeprecationWarnings();
-	warnDeprecation(IGNORED, { once: "settings.json\0openai/gpt-6.1-sol" });
+	warnDeprecation(IGNORED);
 	assert.deepEqual(warn.mock.calls, [], "nothing on the engine's stderr, which its host keeps in the debug log");
 
 	const lines: string[] = [];
@@ -58,7 +58,7 @@ test("the engine sends its deprecation warnings to the host as messages, never o
 	assert.deepEqual(
 		engineMessages(lines).filter((message) => message.type === "engine_deprecation_warning"),
 		[
-			{ type: "engine_deprecation_warning", message: IGNORED, once: "settings.json\0openai/gpt-6.1-sol" },
+			{ type: "engine_deprecation_warning", message: IGNORED },
 			{ type: "engine_deprecation_warning", message: "an engine-only notice" },
 		],
 	);
@@ -102,7 +102,7 @@ test("an engine that exits before it can send its warnings writes them to stderr
 	warnDeprecation(IGNORED);
 	finishDeprecationWarningsAtExit();
 	assert.equal(warn.mock.calls.length, 1);
-	assert.match(String(warn.mock.calls[0]?.[0]), /Ignored legacy "routerModel"/);
+	assert.match(String(warn.mock.calls[0]?.[0]), /The example option is ignored/);
 });
 
 /** A host runtime attached to a fake engine connection, and the listeners the engine's messages reach. */
@@ -246,10 +246,9 @@ test("an engine warning with a level the host does not know is still shown, with
 		type: "engine_deprecation_warning",
 		message: "a warning",
 	});
-	assert.deepEqual(parseInteractiveEngineMessage(line({ level: "error", once: "notice" })), {
+	assert.deepEqual(parseInteractiveEngineMessage(line({ level: "error" })), {
 		type: "engine_deprecation_warning",
 		message: "a warning",
-		once: "notice",
 		level: "error",
 	});
 });

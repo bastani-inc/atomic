@@ -174,7 +174,6 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 		config: { parallel: { concurrency: 2, maxTasks: 10 } },
 		tempArtifactsDir: cwd,
 		getSubagentSessionRoot: () => cwd,
-		expandTilde: (value) => value,
 		discoverAgents: () => ({ agents: [worker] }),
 		runtime: {
 			async runSync(runtimeCwd, agents, agent, task, options) {

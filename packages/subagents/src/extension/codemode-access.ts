@@ -58,7 +58,6 @@ export const subagentScriptAccess: ToolScriptAccess<{
 	action?: string;
 	id?: string;
 	all?: boolean;
-	runId?: string;
 	budgetMs?: number;
 }> = {
 	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, wait, pause, quit and resume, also after a restart. taskId names one attempt and a wait by it observes only that attempt; a wait by childId or intercomTarget follows the child's latest attempt. After a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
@@ -137,10 +136,9 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			),
 		}),
 	]),
-	refuse({ action, id, all, runId }) {
+	refuse({ action, id, all }) {
 		if (action !== undefined && !SUBAGENT_SCRIPT_ACTIONS.includes(action))
 			return `subagent "${action}" is model-only: call the subagent tool directly, not from a script.`;
-		if (runId !== undefined) return "Use id instead of runId in subagent scripts.";
 		if (all && action !== "pause" && action !== "quit") return "Only pause and quit accept all: true.";
 		if (
 			(action === "wait" || action === "resume" || ((action === "pause" || action === "quit") && !all)) &&

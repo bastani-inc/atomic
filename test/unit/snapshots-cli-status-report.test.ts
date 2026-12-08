@@ -161,7 +161,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 				headSnapshotId: "snap-4",
 				headUpdatedAt: "2026-12-06T10:00:00.000Z",
 			},
-			removedSettings: [{ key: "snapshots.legacy", source: "global", message: "Removed in 0.11." }],
 			last: {
 				snapshotId: "snap-2",
 				savedAt: "2026-12-06T09:00:00.000Z",
@@ -187,7 +186,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 				"Quick copies: off on this file system.",
 				"Mount helper: /usr/local/bin/mount-helper",
 				`Warning: this worktree is behind the store head (local generation 2, store head generation 4 updated 2026-12-06T10:00:00.000Z). Run \`atomic snapshots restore --chain chain-1 --into ${quoteShellWord(cwd)}\` to pull the newer head, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(cwd)}\` to keep local work separately.`,
-				"Removed setting (snapshots.legacy, global): Removed in 0.11.",
 				"Last snapshot: snap-2 (generation 2, engine clone-base, base base-1, saved 2026-12-06T09:00:00.000Z)",
 				"Chain: chain-1 (CLI flag)",
 				"This folder: the image isn't mounted here.",
@@ -262,17 +260,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 			);
 			assert.ok(!out.includes(RUN_CHECK), out.join("\n"));
 		}
-	});
-
-	it("says a 0.10 snapshots.enabled is ignored only while snapshots are off", async () => {
-		const removedSettings = [{ key: "snapshots.enabled", source: "global", message: "Use snapshots.on instead." }];
-		stubs.report = { ...OFF_REPORT, removedSettings };
-		assert.equal(
-			(await status()).out[0],
-			"Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off",
-		);
-		stubs.report = { ...OFF_REPORT, removedSettings: [{ ...removedSettings[0], key: "snapshots.other" }] };
-		assert.equal((await status()).out[0], "Snapshots: off (default)");
 	});
 
 	it("--check reports the storage and mount checks and exits 1 only when one fails", async () => {
@@ -540,7 +527,6 @@ describe("atomic snapshots status prints each part of the report", () => {
 			quickCopy: null,
 			quickCopyNote: null,
 			behind: null,
-			removedSettings: null,
 			credential: null,
 			last: null,
 			imageInOtherFolder: null,

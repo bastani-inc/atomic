@@ -210,7 +210,6 @@ The following table lists common issues when coordinating multi-step work and ho
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `Use id instead of runId in subagent scripts.` | Codemode scripts reject the legacy `runId` alias. | Pass `id: "TASK_ID"` (for `wait`) or `id: "CHILD_ID"` (for `pause`, `quit`, `resume`, or `status`). |
 | A subagent keeps running after a wait or script timeout | Ending a wait or timing out a script never stops an admitted subagent. | Check `/tasks` or wait again on the same `taskId`; call `tools.subagent({ action: "quit", id: "CHILD_ID" })` to stop it. |
 | `wait` reports a released, paused, or cancelled result, but `/tasks` shows the subagent running | The `taskId` names an earlier run; the subagent runs again under a newer task. | Call `tools.subagent({ action: "status", id: "CHILD_ID" })` and wait on the `taskId` it returns. Don't resume or relaunch it. |
 | `TARGET is live in group GROUP_NAME; join it to send` | The subagent is in an Intercom group the main session hasn't joined, for example after `group: true`. | Run `intercom({ action: "join", group: "GROUP_NAME" })`, then send again. |

@@ -54,7 +54,6 @@ function baseStartupCaptureInput(
 		sessionCwd,
 		resolvedExtensionPathCount: 0,
 		resolvedResourcePathCount: 0,
-		deprecationWarningCount: 0,
 		...overrides,
 	};
 }
@@ -213,15 +212,6 @@ describe("computeStartupInputCaptureEnabled", () => {
 		const input = baseStartupCaptureInput();
 		mkdirSync(join(input.sessionCwd, ".atomic", "workflows"), { recursive: true });
 		writeFileSync(join(input.sessionCwd, ".atomic", "workflows", "check.ts"), "export default {};\n");
-		try {
-			assert.equal(computeStartupInputCaptureEnabled(input), true);
-		} finally {
-			removeTempDir(input.sessionCwd);
-		}
-	});
-
-	it("captures startup input when deprecation warnings will be shown", () => {
-		const input = baseStartupCaptureInput({ deprecationWarningCount: 1 });
 		try {
 			assert.equal(computeStartupInputCaptureEnabled(input), true);
 		} finally {

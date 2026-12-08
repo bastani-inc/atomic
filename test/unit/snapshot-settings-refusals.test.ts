@@ -304,7 +304,7 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 		assert.deepEqual([explicitUndefined.on, explicitUndefined.onSource], [false, "sdk"]);
 	});
 
-	it("ignores settings.json's 0.10 enabled switch, reports it per file, and still applies the rest of the file", () => {
+	it("ignores settings.json's 0.10 enabled switch and still applies the rest of the file", () => {
 		const resolved = resolveSnapshotStorageConfig({
 			globalSettings: { enabled: true, keepGenerations: 3 },
 			projectSettings: { enabled: false, compression: "none" },
@@ -315,12 +315,6 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 		assert.equal(resolved.onSource, "default");
 		assert.deepEqual([resolved.keepGenerations, resolved.keepGenerationsSource], [3, "global"]);
 		assert.deepEqual([resolved.compression, resolved.compressionSource], ["none", "project"]);
-		const legacy =
-			"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.";
-		assert.deepEqual(resolved.removedSettings, [
-			{ key: "snapshots.enabled", source: "global", message: legacy },
-			{ key: "snapshots.enabled", source: "project", message: legacy },
-		]);
 	});
 
 	it("uses a mount helper, base credential file and local folders only when they hold more than spaces", () => {

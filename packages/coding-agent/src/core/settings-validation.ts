@@ -23,7 +23,6 @@ interface SchemaNode {
 	anyOf?: SchemaNode[];
 	items?: SchemaNode;
 	properties?: Record<string, SchemaNode>;
-	deprecated?: boolean;
 }
 
 type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
@@ -60,16 +59,6 @@ function arrayItems(schema: SchemaNode): SchemaNode {
 }
 
 /**
- * A deprecated object form, such as the legacy `skills: { customDirectories }`, is migrated into current settings by
- * code that trusts its field types, so its declared fields must have the right types too.
- */
-function hasWrongTypedLegacyFields(schema: SchemaNode, value: JsonValue): boolean {
-	const legacy = schema.anyOf?.find((member) => member.deprecated)?.properties ?? {};
-	const fields = jsonTypeOf(value) === "object" ? (value as { [key: string]: JsonValue }) : {};
-	return Object.entries(legacy).some(([key, field]) => key in fields && !hasType(field, fields[key]!));
-}
-
-/**
  * Settings whose readers already reject a wrong type with their own typed error, so a mistake there fails the request
  * instead of quietly switching to another model, provider, store or timeout.
  */
@@ -84,32 +73,6 @@ const SELF_VALIDATED_SETTINGS: ReadonlySet<string> = new Set([
 	"streamDeadlineMs",
 ]);
 
-/**
- * Drop the wrong-typed entries of a deprecated object form's list fields, such as `skills.customDirectories[0]`. Runs
- * after {@link hasWrongTypedLegacyFields} accepted the value, so a legacy form is an object and each of its list fields
- * is a list.
- */
-function dropWrongTypedLegacyEntries(
-	setting: string,
-	schema: SchemaNode,
-	value: JsonValue,
-	invalid: InvalidSettingValue[],
-): void {
-	const legacy = schema.anyOf?.find((member) => member.deprecated)?.properties ?? {};
-	const fields = value as { [key: string]: JsonValue };
-	for (const [field, fieldSchema] of Object.entries(legacy)) {
-		const entries = fields[field];
-		if (!Array.isArray(entries)) continue;
-		const items = fieldSchema.items!;
-		fields[field] = entries.filter((item, index) => {
-			if (hasType(items, item)) return true;
-			const key = `${setting}.${field}[${index}]`;
-			invalid.push({ setting, key, expected: describe(items), actual: jsonTypeOf(item) });
-			return false;
-		});
-	}
-}
-
 function collect(
 	properties: Record<string, SchemaNode>,
 	settings: { [key: string]: JsonValue },
@@ -118,15 +81,12 @@ function collect(
 	for (const [setting, schema] of Object.entries(properties)) {
 		if (!Object.hasOwn(settings, setting) || SELF_VALIDATED_SETTINGS.has(setting)) continue;
 		const value = settings[setting]!;
-		if (!hasType(schema, value) || hasWrongTypedLegacyFields(schema, value)) {
+		if (!hasType(schema, value)) {
 			invalid.push({ setting, key: setting, expected: describe(schema), actual: jsonTypeOf(value) });
 			delete settings[setting];
 			continue;
 		}
-		if (!Array.isArray(value)) {
-			dropWrongTypedLegacyEntries(setting, schema, value, invalid);
-			continue;
-		}
+		if (!Array.isArray(value)) continue;
 		const items = arrayItems(schema);
 		settings[setting] = value.filter((item, index) => {
 			if (hasType(items, item)) return true;
@@ -139,7 +99,6 @@ function collect(
 const DURATION_PATHS = [
 	["retry", "baseDelayMs"],
 	["retry", "maxAgentDelayMs"],
-	["retry", "maxDelayMs"],
 	["retry", "provider", "timeoutMs"],
 	["retry", "provider", "maxRetryDelayMs"],
 	["tasks", "heartbeatMs"],
