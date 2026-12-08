@@ -1,9 +1,10 @@
 // Decides whether a `test.yml` run includes the release gate tests: the tests that build, pack, install and update
 // Atomic. `test/helpers/release-gate-tests.json` lists the tests and the paths that make a pull request run them.
 //
-// Usage: printf '%s\n' CHANGED_PATHS | node scripts/release-gate-tests.mjs decide --event EVENT --head-ref HEAD_REF
+// Usage: git diff --name-only -z BASE HEAD | node scripts/release-gate-tests.mjs decide -z --event EVENT --head-ref HEAD_REF
 //
-// It prints `run` or `skip` and gives the reason on stderr. See docs/ci.md ("Release gate tests").
+// Standard input holds the changed paths, one a line, or separated by NUL bytes with -z. It prints `run` or `skip`
+// and gives the reason on stderr. See docs/ci.md ("Release gate tests").
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -15,7 +16,10 @@ export const releaseGateTests = manifest.tests;
 /** The path patterns that make a pull request run the release gate tests. A change to a release gate test does too. */
 export const releaseGateTriggers = [...manifest.tests, ...manifest.triggers];
 
-/** A pattern where `**` matches any number of folders, `*` any part of one name and `?` one character. */
+/**
+ * A pattern where `**` matches any number of folders, `*` any part of one name and `?` one character. A name can hold
+ * any character, also a line break, so the expression uses the `s` flag.
+ */
 export function globToRegExp(pattern) {
 	let source = "";
 	for (let index = 0; index < pattern.length; index++) {
@@ -32,7 +36,7 @@ export function globToRegExp(pattern) {
 			source += character.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 		}
 	}
-	return new RegExp(`^${source}$`);
+	return new RegExp(`^${source}$`, "s");
 }
 
 /** The first trigger pattern that matches `path`, or undefined. */
@@ -42,16 +46,17 @@ export function matchingTrigger(path, triggers = releaseGateTriggers) {
 
 /**
  * Every run except a pull request run includes the release gate tests. A pull request run includes them when its head
- * branch is a release branch, when its changed paths are unknown, or when a changed path matches a trigger.
+ * branch is a release branch, when its changed paths are unknown, or when a changed path matches a trigger. The reason
+ * holds no path, branch or pattern: the runner reads workflow commands anywhere in a log line, and these come from the
+ * pull request.
  */
 export function decide({ event, headRef, changedPaths, triggers = releaseGateTriggers }) {
-	if (event !== "pull_request") return { run: true, reason: `the run is a ${event} run, not a pull request run` };
+	if (event !== "pull_request") return { run: true, reason: "the run is not a pull request run" };
 	if (/^(?:release|prerelease)\//.test(headRef ?? ""))
-		return { run: true, reason: `the head branch ${headRef} is a release branch` };
+		return { run: true, reason: "the head branch is a release branch" };
 	if (changedPaths.length === 0) return { run: true, reason: "the changed paths of the pull request are unknown" };
-	for (const path of changedPaths) {
-		const trigger = matchingTrigger(path, triggers);
-		if (trigger !== undefined) return { run: true, reason: `${path} matches the trigger ${trigger}` };
+	if (changedPaths.some((path) => matchingTrigger(path, triggers) !== undefined)) {
+		return { run: true, reason: "a changed path matches a trigger" };
 	}
 	return { run: false, reason: `none of the ${changedPaths.length} changed paths matches a trigger` };
 }
@@ -69,10 +74,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		);
 		process.exit(2);
 	}
-	const changedPaths = readFileSync(0, "utf8")
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter((line) => line !== "");
+	const input = readFileSync(0, "utf8");
+	const changedPaths = (
+		args.includes("-z") ? input.split("\0") : input.split(/\r?\n/).map((line) => line.trim())
+	).filter((path) => path !== "");
 	const decision = decide({ event: option(args, "--event"), headRef: option(args, "--head-ref"), changedPaths });
 	console.error(`Release gate tests ${decision.run ? "run" : "skipped"}: ${decision.reason}.`);
 	console.log(decision.run ? "run" : "skip");

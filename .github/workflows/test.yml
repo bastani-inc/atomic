@@ -84,7 +84,8 @@ jobs:
       # The release gate tests build, pack, install and update Atomic (test/helpers/release-gate-tests.json). A pull
       # request run includes them only when it changes one of their trigger paths or comes from a release branch. All
       # other runs include them. If the changed paths are unknown, the run includes them. A renamed file counts at its
-      # old path and at its new path (--no-renames). See docs/ci.md ("Release gate tests").
+      # old path and at its new path (--no-renames). The paths are separated by NUL bytes (-z), so git does not quote a
+      # path with unusual characters. See docs/ci.md ("Release gate tests").
       - name: Decide whether the release gate tests run
         id: release-gates
         shell: bash
@@ -93,11 +94,12 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
-          changed=""
+          changed="$RUNNER_TEMP/release-gate-changed-paths"
+          : > "$changed"
           if [ "$EVENT_NAME" = pull_request ]; then
-            changed="$(git diff --name-only --no-renames HEAD^1 HEAD)" || changed=""
+            git diff --name-only --no-renames -z HEAD^1 HEAD > "$changed" || : > "$changed"
           fi
-          decision="$(printf '%s\n' "$changed" | node scripts/release-gate-tests.mjs decide --event "$EVENT_NAME" --head-ref "$HEAD_REF")"
+          decision="$(node scripts/release-gate-tests.mjs decide -z --event "$EVENT_NAME" --head-ref "$HEAD_REF" < "$changed")"
           echo "release_gates=$decision" >> "$GITHUB_OUTPUT"
       - name: Restore model data from main
         id: model-data
