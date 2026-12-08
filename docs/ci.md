@@ -68,6 +68,25 @@ Confirm that the pull request shows **Merged** once its group passes. If a commi
 
 Administrators can merge outside the queue, pinned to the head they read, with `gh pr merge PR_NUMBER --squash --admin --match-head-commit HEAD_SHA`. Use it only to repair a broken `main` when the queue can't.
 
+### Release gate tests
+
+The release gate tests build, pack, install and update Atomic. [`test/helpers/release-gate-tests.json`](../test/helpers/release-gate-tests.json) lists them in `tests`. It also lists the paths that make a pull request run them in `triggers`.
+
+The `model-data` job decides whether a run includes the release gate tests:
+
+- A merge queue entry includes them, so the queue merges no commit that they did not check. A push to `main` includes them too. Thus they also check a commit that an administrator merges outside the queue, after the merge.
+- A pull request run includes them when its head branch starts with `release/` or `prerelease/`.
+- A pull request run includes them when one of its changed files is a release gate test or matches a path in `triggers`. A renamed file counts at its old path and at its new path.
+- If the job cannot read the changed files, the run includes them.
+
+Other pull request runs exclude them. In these runs, the `unit-tests`, `integration-tests` and `agent-suite` jobs set `ATOMIC_TEST_SKIP_RELEASE_GATES=1`, and the Vitest configurations exclude the listed files. Only a `pull_request` run can set this variable. A run on your computer includes them. To run one release gate test on your computer, give its path:
+
+```sh
+npx vitest --run test/integration/package-split-build.test.ts
+```
+
+If you add a test that builds, packs, installs or updates Atomic, add its path to `tests`. If a release gate test reads a new helper or fixture, add its path to `triggers`. [`scripts/release-gate-tests.test.mjs`](../scripts/release-gate-tests.test.mjs) checks that each listed path exists, and that each helper or fixture that a release gate test imports or names is in `triggers`.
+
 ### Test suites and durations
 
 Each suite runs on one runner per covered OS, plus the [Node.js floor jobs](#nodejs-version). The machines are the same size, but each PR uses fewer of them. That leaves capacity for other PRs and releases. Vitest runs files in parallel: eight workers on Linux and Windows, six on macOS.

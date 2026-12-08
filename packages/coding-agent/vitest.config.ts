@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import { DurationSequencer } from "../../test/helpers/duration-sequencer.js";
+import { skippedReleaseGateTests } from "../../test/helpers/release-gate-tests.js";
 import { sharedAliases } from "../../vitest.base.js";
 
 /**
@@ -84,7 +85,7 @@ const project = (name: string, include: string[], exclude: string[]) => ({
 		testTimeout: defaultTestTimeoutMs,
 		hookTimeout: defaultHookTimeoutMs,
 		include,
-		exclude: ["**/node_modules/**", ...scratchSuites, ...exclude],
+		exclude: ["**/node_modules/**", ...scratchSuites, ...exclude, ...skippedReleaseGateTests("packages/coding-agent")],
 		server: { deps: { external: [/@silvia-odwyer\/photon-node/] } },
 	},
 });

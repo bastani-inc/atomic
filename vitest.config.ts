@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { sharedAliases } from "./vitest.base.js";
 import { DurationSequencer } from "./test/helpers/duration-sequencer.js";
+import { skippedReleaseGateTests } from "./test/helpers/release-gate-tests.js";
 import { TEST_TIMEOUT_MS } from "./test/helpers/test-timeout.js";
 
 export { TEST_TIMEOUT_MS };
@@ -66,7 +67,7 @@ const project = (
 		// them for the rest of the file, so files that spy on busy code grew by megabytes a test (#5552).
 		clearMocks: true,
 		include: typeof include === "string" ? [include] : [...include],
-		exclude: ["**/node_modules/**", ...(options.exclude ?? [])],
+		exclude: ["**/node_modules/**", ...(options.exclude ?? []), ...skippedReleaseGateTests()],
 		sequence: { groupOrder: options.groupOrder ?? 0 },
 		setupFiles,
 		globalSetup: [
