@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -456,6 +456,33 @@ console.log(JSON.stringify({ resolvedExact, rejectedExact, activeFailure, succes
 			writeFileSync(join(srcDir, "outside.ts"), "export const secret = 1;\n");
 			writeFileSync(join(nestedPkg, "escape.ts"), 'import "../outside.js";\n');
 			expect(() => collectLocalImportClosure(nestedPkg, "escape.ts", new Set())).toThrow(/escapes package root/);
+
+			// Extension-specific mapping: .mjs -> .mts and .cjs -> .cts even when a same-stem .ts exists.
+			writeFileSync(join(nestedPkg, "ext-entry.ts"), 'import "./mod.mjs";\nimport "./legacy.cjs";\n');
+			writeFileSync(join(nestedPkg, "mod.ts"), "export const wrong = true;\n");
+			writeFileSync(join(nestedPkg, "mod.mts"), "export const rightMts = true;\n");
+			writeFileSync(join(nestedPkg, "legacy.ts"), "export const wrongCts = true;\n");
+			writeFileSync(join(nestedPkg, "legacy.cts"), "export const rightCts = true;\n");
+			expect(collectLocalImportClosure(nestedPkg, "ext-entry.ts", new Set())).toEqual([
+				"ext-entry.ts",
+				"legacy.cts",
+				"mod.mts",
+			]);
+
+			// A symlink inside packageDir targeting a file outside packageDir must fail closed.
+			let symlinkCreated = false;
+			try {
+				symlinkSync(join(srcDir, "outside.ts"), join(nestedPkg, "linked-outside.ts"), "file");
+				symlinkCreated = true;
+			} catch (error) {
+				if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+			}
+			if (symlinkCreated) {
+				writeFileSync(join(nestedPkg, "via-symlink.ts"), 'import "./linked-outside.js";\n');
+				expect(() => collectLocalImportClosure(nestedPkg, "via-symlink.ts", new Set())).toThrow(
+					/escapes package root/,
+				);
+			}
 		} finally {
 			rmSync(srcDir, { recursive: true, force: true });
 			rmSync(dstDir, { recursive: true, force: true });

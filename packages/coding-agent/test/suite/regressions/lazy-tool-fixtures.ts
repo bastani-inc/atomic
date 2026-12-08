@@ -1,5 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse } from "acorn";
@@ -36,28 +45,47 @@ export function createRepositoryFixtureDir(name: string): string {
 
 const closureCache = new Map<string, readonly string[]>();
 
-function resolveLocalModule(packageDir: string, fromRel: string, specifier: string): string | undefined {
+function isWithinRoot(rootDir: string, targetPath: string): { ok: boolean; rel: string } {
+	const rel = relative(rootDir, targetPath).replace(/\\/g, "/");
+	return { ok: !isAbsolute(rel) && rel !== ".." && !rel.startsWith("../"), rel };
+}
+
+function moduleCandidates(candidateBase: string, specifier: string): string[] {
+	if (specifier.endsWith(".mjs")) return [candidateBase, `${candidateBase.slice(0, -4)}.mts`];
+	if (specifier.endsWith(".cjs")) return [candidateBase, `${candidateBase.slice(0, -4)}.cts`];
+	if (specifier.endsWith(".js")) return [candidateBase, `${candidateBase.slice(0, -3)}.ts`];
+	if (/\.[cm]?ts$/.test(specifier)) return [candidateBase];
+	return [
+		candidateBase,
+		`${candidateBase}.ts`,
+		`${candidateBase}.mts`,
+		`${candidateBase}.cts`,
+		`${candidateBase}.js`,
+		`${candidateBase}.mjs`,
+		`${candidateBase}.cjs`,
+		resolve(candidateBase, "index.ts"),
+		resolve(candidateBase, "index.mts"),
+		resolve(candidateBase, "index.js"),
+		resolve(candidateBase, "index.mjs"),
+	];
+}
+
+function resolveLocalModule(
+	packageDir: string,
+	canonicalPackageDir: string,
+	fromRel: string,
+	specifier: string,
+): string | undefined {
 	if (!specifier.startsWith("./") && !specifier.startsWith("../")) return undefined;
 	const candidateBase = resolve(packageDir, dirname(fromRel), specifier);
-	const stem = candidateBase.replace(/\.(?:[cm]?js|[cm]?ts)$/, "");
-	const candidates = [
-		candidateBase,
-		`${stem}.ts`,
-		`${stem}.mts`,
-		`${stem}.cts`,
-		`${stem}.js`,
-		`${stem}.mjs`,
-		`${stem}.cjs`,
-		resolve(stem, "index.ts"),
-		resolve(stem, "index.js"),
-	];
-	for (const candidate of candidates) {
+	for (const candidate of moduleCandidates(candidateBase, specifier)) {
 		if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
-		const rel = relative(packageDir, candidate).replace(/\\/g, "/");
-		if (isAbsolute(rel) || rel === ".." || rel.startsWith("../")) {
+		const lexical = isWithinRoot(packageDir, candidate);
+		const canonical = isWithinRoot(canonicalPackageDir, realpathSync(candidate));
+		if (!lexical.ok || !canonical.ok) {
 			throw new Error(`lazy-tool fixture import escapes package root: "${specifier}" from ${fromRel}`);
 		}
-		return rel;
+		return lexical.rel;
 	}
 	throw new Error(`lazy-tool fixture could not resolve local import "${specifier}" from ${fromRel}`);
 }
@@ -96,8 +124,10 @@ export function collectLocalImportClosure(
 	entryRel: string,
 	stubFiles: ReadonlySet<string>,
 ): readonly string[] {
-	const cacheable = resolve(packageDir).startsWith(resolve(repoRoot, "packages"));
-	const key = `${packageDir}\0${entryRel}\0${[...stubFiles].sort().join("\0")}`;
+	const resolvedPkgDir = resolve(packageDir);
+	const canonicalPkgDir = realpathSync(resolvedPkgDir);
+	const cacheable = isWithinRoot(resolve(repoRoot, "packages"), resolvedPkgDir).ok;
+	const key = `${resolvedPkgDir}\0${entryRel}\0${[...stubFiles].sort().join("\0")}`;
 	if (cacheable) {
 		const cached = closureCache.get(key);
 		if (cached) return cached;
@@ -107,10 +137,14 @@ export function collectLocalImportClosure(
 	while (queue.length > 0) {
 		const rel = queue.shift()!;
 		if (visited.has(rel) || stubFiles.has(rel)) continue;
+		const entryFull = resolve(resolvedPkgDir, rel);
+		if (!isWithinRoot(canonicalPkgDir, realpathSync(entryFull)).ok) {
+			throw new Error(`lazy-tool fixture entry escapes package root: "${rel}"`);
+		}
 		visited.add(rel);
-		const source = readFileSync(resolve(packageDir, rel), "utf-8");
+		const source = readFileSync(entryFull, "utf-8");
 		for (const specifier of scanRuntimeLocalSpecifiers(source, rel)) {
-			const target = resolveLocalModule(packageDir, rel, specifier);
+			const target = resolveLocalModule(resolvedPkgDir, canonicalPkgDir, rel, specifier);
 			if (target !== undefined && !visited.has(target) && !stubFiles.has(target)) queue.push(target);
 		}
 	}
