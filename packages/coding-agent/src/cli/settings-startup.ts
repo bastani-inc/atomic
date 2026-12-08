@@ -103,7 +103,7 @@ let redactionLoading: Promise<void> | undefined;
  * for it before it prints (#8016).
  */
 export function loadStartupFailureRedaction(): Promise<void> {
-	redactionLoading ??= import("../utils/credential-redaction.ts").then(({ redactCredentialShapes }) => {
+	redactionLoading ??= import("../utils/credential-redaction.js").then(({ redactCredentialShapes }) => {
 		redactReport = redactCredentialShapes;
 	});
 	return redactionLoading;

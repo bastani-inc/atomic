@@ -5,7 +5,7 @@ import { findExtensionStackMatches } from "../../core/crash-log.ts";
 import { markEventLoopShutdown } from "../../core/event-loop-monitor.ts";
 import { quitAsInteractiveApp } from "../../core/interactive-quit.js";
 import { killSupervisedProcessTrees } from "../../core/tasks/supervisor.js";
-import { redactCredentialShapes } from "../../utils/credential-redaction.ts";
+import { redactCredentialShapes } from "../../utils/credential-redaction.js";
 import { exitWithStatus } from "../../utils/process-exit-status.js";
 import { suspendCurrentProcessGroup } from "../../utils/process-group-signal.js";
 import { hasUnhandledRejectionOwner, shouldThrowUnhandledRejection } from "../../utils/unhandled-rejections.ts";
