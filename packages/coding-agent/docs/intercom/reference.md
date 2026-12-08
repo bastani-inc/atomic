@@ -4,7 +4,14 @@ sidebarTitle: "Intercom"
 description: "Complete specification of the intercom tool, targeting rules, groups, delivery limits, config.json, and exported SDK errors."
 ---
 
-This reference specifies the `intercom` tool parameters and actions, targeting and group rules, wake queues, `config.json`, codemode access, reach policies, and SDK error classes exported from `@bastani/atomic`. For daily usage and `contact_supervisor`, see [Coordinate sessions with Intercom](/intercom). For multi-machine setup, broker upgrades, and troubleshooting, see [Operate Intercom](/intercom/operations). For programmatic group and reach setup, see [Intercom group and reach in the SDK](/sdk#intercom-group-and-reach).
+This reference specifies these items:
+
+- The `intercom` tool parameters and actions.
+- Targeting and group rules, and wake queues.
+- `config.json`, codemode access, and reach policies.
+- SDK error classes exported from `@bastani/atomic`.
+
+For daily usage and `contact_supervisor`, see [Coordinate sessions with Intercom](/intercom). For multi-machine setup, broker upgrades, and troubleshooting, see [Operate Intercom](/intercom/operations). For programmatic group and reach setup, see [Intercom group and reach in the SDK](/sdk#intercom-group-and-reach).
 
 ## The `intercom` tool {#the-intercom-tool}
 
@@ -21,7 +28,7 @@ The following table lists every parameter accepted by the `intercom` tool:
 | `wait` | object | Optional. For `ask`, the wait policy controlling how long to wait for an inline reply before yielding, matching `bash`'s `wait` parameter. Intercom has no `action: "wait"`, and top-level `budgetMs` or `timeout` on `ask` is rejected. Omit for the owner wait policy (default 10-second yield, or wait until reply when an SDK host sets `tasks.wait.kind: "until-settled"`), pass `{ kind: "foreground", budgetMs }` to wait up to a budget, or pass `{ kind: "background" }` to return at delivery. |
 | `askId` | string | Optional. For `cancel`, a unique case-sensitive prefix or full ID of one of your pending outbound asks. If both `askId` and `replyTo` are passed to `cancel`, `askId` wins and `replyTo` is ignored. |
 | `replyTo` | string | Optional. The exact message ID or exact 8-hex UUID prefix of an unresolved inbound ask. With `reply`, overrides current-turn and pending-ask fallback. With `send`, skips `confirmSend` confirmation and marks that inbound ask replied. With `cancel`, closes that inbound ask without notifying its sender. |
-| `group` | string | Optional. The group name for `join` or targeted `leave`, or a read-only group filter for `list` and `status`. Passing `group` on `send` or `ask` fails if the session isn't a member of that group, and is ignored if it is (`send` and `ask` always route within your memberships or reach policy). |
+| `group` | string | Optional. The group name for `join` or targeted `leave`, or a read-only group filter for `list` and `status`. Passing `group` on `send` or `ask` fails if the session is not a member of that group, and is ignored if it is (`send` and `ask` always route within your memberships or reach policy). |
 
 ### Actions
 
@@ -33,7 +40,7 @@ The following table describes each `intercom` action:
 | `leave` | Removes `group` from your memberships while keeping all others, or resets all memberships to your resolved startup home group (such as `project:<path>` under multi-node routing, or `"default"` locally) when `group` is omitted or was your only remaining group. Reports the resulting membership set. |
 | `groups` | Lists every group with at least one connected session, its session count, and whether this session belongs to it. |
 | `list` | Lists the current session and active sessions visible through your memberships. Pass `group` for a read-only view of one group. |
-| `send` | Sends a fire-and-forget message through ordinary Intercom. Requires `to` and `message`; can't message the current session. |
+| `send` | Sends a fire-and-forget message through ordinary Intercom. Requires `to` and `message`; cannot message the current session. |
 | `ask` | Sends a question to a live recipient and returns at delivery with `askId`, `delivered`, and `recipient` (`name`, `state`, and `currentAction` when known). A reply within `wait` returns inline; otherwise the ask stays pending with no expiry and its reply arrives later as a message (see [Compare `send`, `ask`, and `reply`](#send-vs-ask-vs-reply)). |
 | `reply` | Answers the Intercom message that triggered the current turn, or falls back to the sole unresolved inbound ask. With multiple pending asks, pass `to` or inspect with `pending` and pass `replyTo`. |
 | `pending` | Lists unresolved inbound asks (sender, message ID, elapsed time, and preview) and your pending outbound asks (ask ID, target, elapsed time, and question). |
@@ -56,20 +63,22 @@ Live session lookup checks targets in this order:
 
 1. **Exact full Intercom session ID** (case-sensitive).
 2. **Exact session name** (case-insensitive). If multiple local sessions share the name, lookup fails with `Multiple sessions named "<target>" are connected. Use the session ID instead.`
-3. **Unique 8-character hexadecimal prefix** (`^[0-9a-f]{8}$/i`) of a standard UUID-format (`8-4-4-4-12`) session ID. Prefixes of 6, 7, or 9+ characters don't match.
-4. **Atomic session ID** (case-sensitive; the ID passed to `atomic --session`), checked only when the preceding rules match nothing and exactly one visible session registered it.
+3. **Unique 8-character hexadecimal prefix** (`^[0-9a-f]{8}$/i`) of a standard UUID-format (`8-4-4-4-12`) session ID. Prefixes of 6, 7, or 9+ characters do not match.
+4. **Atomic session ID** (case-sensitive; the ID given to `atomic --session`). Atomic checks it only when the preceding rules match nothing, and exactly one visible session registered it.
 
 Ambiguous prefixes list only authorized candidates and require the full UUID. Isolated subagents can target their authorized supervisor by a unique 8-hex UUID prefix without gaining access to unrelated groups.
 
-Reopened sessions and restored background subagents reclaim their previous Intercom session ID (persisted as a custom session entry; see [Session file format](/session-format#customentry)) so peers can keep using the ID from `intercom list`. While a live session holds an ID, another registration receives a fresh ID; after release, only that same Atomic session can reclaim it while the broker remembers its previous holder.
+Reopened sessions and restored background subagents get their previous Intercom session ID back. Atomic saves it as a custom session entry. See [Session file format](/session-format#customentry). As a result, peers can continue to use the ID from `intercom list`.
 
-With [multi-node routing](/intercom/operations#running-intercom-across-machines), session ID reclaim works across machines after the shared database has the current schema (on [PostgreSQL](/storage/postgres), run `atomic storage migrate` as the schema owner role):
+While a live session holds an ID, a different registration gets a new ID. After release, only that same Atomic session can get it back, while the broker remembers its previous holder.
+
+With [multi-node routing](/intercom/operations#running-intercom-across-machines), session ID reclaim works across machines after the shared database has the current schema. On [PostgreSQL](/storage/postgres), run `atomic storage migrate` as the schema owner role:
 
 - A session that disconnects cleanly reclaims its ID immediately on any machine.
-- A session whose broker crashed reclaims its ID immediately on the same machine, or on another machine after the crashed broker's 30-second lease expires (until then it receives a fresh ID and automatically rebinds after the lease lapses).
+- A session whose broker crashed gets its ID back immediately on the same machine. On a different machine, it gets the ID back after the 30-second lease of the crashed broker expires. Until then, it gets a new ID, and automatically binds again after the lease expires.
 - Messages addressed to either the reclaimed ID or the temporary fresh ID reach the session, and replies keep the ID the asker used.
 - If a paused or disconnected broker reconnects after another host already reclaimed the session's ID, the stale registration disconnects and reconnects with a fresh ID.
-- While a newly started or disconnected broker hasn't enabled multi-node routing yet, it grants a returning session its requested ID locally. After routing connects, if shared storage binds that ID to another Atomic session, the registration disconnects and reconnects with a fresh ID. Until that check completes, same-broker messages to that ID go to the locally registered session, while replies and failed-ask notices for the other session's asks still route only to that other session. Atomic sessions request only IDs they previously registered under.
+- While a newly started or disconnected broker has not enabled multi-node routing yet, it grants a returning session its requested ID locally. After routing connects, shared storage can bind that ID to a different Atomic session. Then the registration disconnects, and reconnects with a new ID. Until that check completes, same-broker messages to that ID go to the locally registered session. But replies and failed-ask notices for the asks of the other session still go only to that other session. Atomic sessions request only IDs they previously registered under.
 
 #### Send to several sessions at once {#sending-to-several-sessions-at-once}
 
@@ -79,7 +88,7 @@ The following table lists the multi-recipient targets supported by `send`:
 | --- | --- |
 | `subagent-worker-*`, `subagent-*`, `*` | Every visible live session in your groups whose name (or session ID if unnamed) matches, excluding yourself. Only `*` is a wildcard (case-insensitive); `?` and `[...]` match literally. |
 | `subagents:*` | Every running, released, or paused subagent launched by this session across all runs. Excludes `quit` subagents. |
-| `subagents:<runId>/*` | Every running, released, or paused subagent in one `subagent` run (`subagents:` prefix is case-sensitive; `<runId>` can't contain `/` or `*`). Excludes `quit` subagents. |
+| `subagents:<runId>/*` | Every running, released, or paused subagent in one `subagent` run (`subagents:` prefix is case-sensitive; `<runId>` cannot contain `/` or `*`). Excludes `quit` subagents. |
 
 Each recipient receives its own direct send (dispatched up to 16 concurrently) with standard receipts, refusals, and reconnect retries. Pattern sends never [resume a finished subagent](#messages-that-resume-a-finished-subagent): a copy targeting an ended subagent returns the refusal in [Subagents with no live session](#subagents-with-no-live-session). The result lists every recipient's outcome (`delivered`, `queued`, `not delivered` with reason, or `outcome unknown`) and errors only if zero recipients were reached. A glob matching no visible session returns an error listing up to five closest visible names.
 
@@ -106,8 +115,11 @@ Every session belongs to a non-empty set of Intercom groups. Sessions with no ex
 
 - **Case sensitivity.** Group names are case-sensitive (`"Team"` and `"team"` are separate groups). The reserved names `"true"` and `"auto"` are rejected case-insensitively by `join` and `leave`.
 - **Leaving your last group.** Calling `leave` with `group` naming your only group returns you to your resolved startup home group (`project:<path>` under multi-node routing, or `"default"` locally). Calling `leave` with no `group` resets all memberships to your startup home group.
-- **Persistence.** Joined and left memberships persist across restarts of the same session under the same home group, and aren't inherited by forked sessions.
-- **Commands.** `list` returns the union of sessions visible through your memberships (or a read-only peek of one `group`), `groups` lists all active groups, and `status` reports your complete membership set.
+- **Persistence.** Joined and left memberships persist across restarts of the same session under the same home group, and are not inherited by forked sessions.
+- **Commands.**
+  - `list` returns the union of sessions visible through your memberships, or a read-only peek of one `group`.
+  - `groups` lists all active groups.
+  - `status` reports your complete membership set.
 
 Home group resolution follows this precedence (highest first):
 
@@ -123,11 +135,11 @@ Supervisor authorization is granted by the launching parent and lets `contact_su
 
 ### Answer a sender outside your groups {#answering-a-sender-outside-your-groups}
 
-When a session receives a message from outside its groups (for example, from a session with a [reach policy](#reach-policies) or through supervisor escalation), it can answer that sender directly using `send` or `ask` without joining a new group, subject to strict return-path limits:
+A session can get a message from outside its groups, for example from a session with a [reach policy](#reach-policies), or through supervisor escalation. Then it can answer that sender directly with `send` or `ask`, without a join of a new group. Strict return-path limits apply:
 
-- **Single-session scope.** The return path reaches only that specific sender by explicit `send` or `ask`—never by pattern send (`*`, `subagents:*`)—and doesn't add the sender to `intercom list`.
-- **Session-bound.** Both sessions must have a stable session identity (return address) to open or use a return path. When the sender quits permanently, the path closes; another session taking the same name or ID later can't be reached through it.
-- **Count, window, and broker cap.** Up to **3 messages** within **30 minutes** of the sender's latest message to you. Each new message from that sender resets the count and 30-minute window; retried deliveries don't reopen it, and retried answers count once. Each broker keeps up to **10,000** active return paths, dropping and closing the oldest when full.
+- **Single-session scope.** The return path reaches only that specific sender by explicit `send` or `ask`—never by pattern send (`*`, `subagents:*`)—and does not add the sender to `intercom list`.
+- **Session-bound.** Both sessions must have a stable session identity (return address) to open or use a return path. When the sender quits permanently, the path closes; another session taking the same name or ID later cannot be reached through it.
+- **Count, window, and broker cap.** Up to **3 messages** within **30 minutes** of the sender's latest message to you. Each new message from that sender resets the count and 30-minute window; retried deliveries do not reopen it, and retried answers count once. Each broker keeps up to **10,000** active return paths, dropping and closing the oldest when full.
 - **Multi-node support.** Return paths work identically across machines, including offline-session queueing if the sender disconnects.
 - **Reach-policy exclusion.** A session with its own [reach policy](#reach-policies) never uses return paths; recipients without a reach policy can still answer it through a return path.
 
@@ -135,7 +147,7 @@ After a return path closes, sends to that sender fail with `<sender> is outside 
 
 ### Compare `send`, `ask`, and `reply` {#send-vs-ask-vs-reply}
 
-- **`send`** returns immediately after delivery (or queueing). It sends without prompting by default; set `confirmSend: true` in `config.json` to prompt once before single or broadcast non-reply sends in interactive sessions (replies carrying `replyTo` skip confirmation).
+- **`send`** returns immediately after delivery (or queueing). By default, it sends without a prompt. To prompt one time before single or broadcast non-reply sends in interactive sessions, set `confirmSend: true` in `config.json`. Replies with `replyTo` skip confirmation.
 - **`ask`** never blocks the caller indefinitely. It returns after delivery with `askId`, recipient state (`idle` or `busy`), and `currentAction` when known. Wait behavior matches `bash`, as shown in the following table:
 
 | `wait` | Behavior |
@@ -150,22 +162,34 @@ Pending asks follow these persistence and capacity rules:
 
 - Use `pending` to view waiting asks and `cancel` (`askId`) to cancel one. Replies arriving after cancellation still appear once, marked late.
 - Restarting either session preserves open asks and delivers each reply once (holding replies for closed askers with `Reply delivered (held for <asker> until it is back)`).
-- Asks waiting on a session that stays away for more than seven days, or ends permanently, are dropped. Forked sessions don't inherit their parent's asks.
+- Asks waiting on a session that stays away for more than seven days, or ends permanently, are dropped. Forked sessions do not inherit their parent's asks.
 - Each closed recipient holds at most 1,000 waiting asks; asks beyond that fail immediately with `Session "<name>" went away and its queue of asks waiting for its return is full (limit 1000); this ask was not kept`. Existing asks and held replies are never evicted.
 - Only the asked recipient can answer an ask; messages naming the ask from another session arrive as ordinary messages.
 - Up to `maxPendingAsks` asks (default `6`, shared with `contact_supervisor` blocking waits) can wait inline concurrently; further asks still send and deliver their replies as messages.
 
-An inbound ask stays in `pending` until you reply to it or close it with `intercom({ action: "cancel", replyTo })`. It also closes automatically when no reply can reach the asker (for example, if the asker was one of your subagents and ended, or if the broker rejects the route).
+An inbound ask stays in `pending` until you reply to it or close it with `intercom({ action: "cancel", replyTo })`. It also closes automatically when no reply can reach the asker. For example, the asker was one of your subagents and ended, or the broker rejects the route.
 
-**Subagents and terminal children.** Single-target `send` and `ask` calls from `intercom` to completed or failed subagents queue immediately and resume the subagent through its launching session. Calls to paused or quit subagents queue without resuming until the launching session continues them. Only permanently cancelled (`killed`) subagents, pattern sends, calls past the wake chain limit, or a live non-interactive child whose host marks it terminal (`replyCapability: "terminal"` in session metadata) reject asks immediately. The terminal refusal names the subagent, when it finished if the broker saw it end, where its result goes, and the call its launching session can make to continue it, with the subagent's Intercom name as `id`, for example `Subagent "subagent-scout-ab12cd34-2" finished at 2026-12-06T12:00:00.000Z and can't reply in this mode. Its result reaches the session that launched it as its completion notice; to ask it more, call subagent({ action: "resume", id: "subagent-scout-ab12cd34-2", message: "<your message>" }) from that session.` In-flight pending asks fail explicitly if the recipient stops permanently before replying. Live interactive idle sessions remain askable.
+**Subagents and terminal children.** Single-target `send` and `ask` calls from `intercom` to completed or failed subagents queue immediately and resume the subagent through its launching session. Calls to paused or quit subagents queue without resuming until the launching session continues them. Only these cases reject asks immediately:
 
-**`contact_supervisor`** allows one blocking `need_decision` or `interview_request` wait per subagent at a time (coexisting with ordinary peer asks and sharing the `maxPendingAsks` capacity). Only `progress_update` unconditionally requires `message`; `need_decision` allows omitting `message` (sending an empty question, so always supply a clear question), and `interview_request` requires `interview` with an optional `message`. A second concurrent blocking supervisor wait fails with `Already waiting for a supervisor reply`. Blocking waits time out after 10 minutes. Only a direct single-child launch in an embedded SDK session without background task management uses the terminal `[TASK_CONTEXT]` fresh-child handoff when a blocking request is claimed.
+- Permanently cancelled (`killed`) subagents.
+- Pattern sends, and calls after the wake chain limit.
+- A live non-interactive child whose host marks it terminal (`replyCapability: "terminal"` in session metadata).
+
+The terminal refusal names the subagent, and when it finished, if the broker saw it end. It tells where its result goes. It gives the call that its launching session can make to continue it, with the Intercom name of the subagent as `id`. For example: `Subagent "subagent-scout-ab12cd34-2" finished at 2026-12-06T12:00:00.000Z and can't reply in this mode. Its result reaches the session that launched it as its completion notice; to ask it more, call subagent({ action: "resume", id: "subagent-scout-ab12cd34-2", message: "<your message>" }) from that session.` In-flight pending asks fail explicitly if the recipient stops permanently before replying. Live interactive idle sessions remain askable.
+
+**`contact_supervisor`** allows one blocking `need_decision` or `interview_request` wait for each subagent at a time. It can exist with ordinary peer asks, and shares the `maxPendingAsks` capacity. These rules apply to `message`:
+
+- Only `progress_update` always needs `message`.
+- `need_decision` allows you to omit `message`. Then it sends an empty question. For this reason, always give a clear question.
+- `interview_request` needs `interview`, with an optional `message`.
+
+A second concurrent blocking supervisor wait fails with `Already waiting for a supervisor reply`. Blocking waits time out after 10 minutes. When a blocking request is claimed, only one case uses the terminal `[TASK_CONTEXT]` fresh-child handoff. This is a direct single-child launch in an embedded SDK session without background task management.
 
 **`reply`** targets the incoming Intercom message that triggered the current turn, or falls back to the single unresolved inbound ask. When multiple asks are pending, pass `to` or the exact `replyTo` message ID (required when one sender has multiple open asks). Each ask's card names that ID as `Pending ask ID`, and `pending` lists them all. Explicit `to` and `replyTo` selectors override the active turn, must match each other if both are provided, and fail without fallback when unknown or stale.
 
 ### Attachments
 
-`send`, `ask`, and `reply` accept `attachments`: an array of `{ type, name, content, language? }` objects where `type` is `"file"`, `"snippet"`, or `"context"`. Attachment content appears inside the recipient's model-visible message body. In an embedded SDK session without background task management, a claimed direct single-child handoff preserves the same ordered attachments verbatim. Attachments aren't exposed in the `Alt+M` compose overlay.
+`send`, `ask`, and `reply` accept `attachments`: an array of `{ type, name, content, language? }` objects where `type` is `"file"`, `"snippet"`, or `"context"`. Attachment content appears inside the recipient's model-visible message body. In an embedded SDK session without background task management, a claimed direct single-child handoff preserves the same ordered attachments verbatim. Attachments are not exposed in the `Alt+M` compose overlay.
 
 ### Message size limits
 
@@ -176,7 +200,7 @@ Message text is capped at **1 MiB** (UTF-8 bytes), and text plus all attachment 
 
 For larger payloads, write a file and send its path.
 
-Any received message whose text and attachments exceed **50 KiB** (51,200 UTF-8 bytes) is saved to a file in the recipient's session directory (or a temporary directory when unsaved) instead of entering context whole. The chat card displays a preview and the file path, matching oversized tool output.
+A received message can have text and attachments larger than **50 KiB** (51,200 UTF-8 bytes). Then Atomic saves it to a file in the session directory of the recipient, or in a temporary directory when the session is not saved. The full message does not go into context. The chat card displays a preview and the file path, matching oversized tool output.
 
 ## Configuration {#configuration}
 
@@ -207,7 +231,7 @@ The following table lists all nine recognized settings in `config.json`:
 | `status` | None | Optional custom string suffix appended after automatic lifecycle status (for example `thinking · researching`). |
 | `group` | `"default"`, or project group with multi-node routing | Default home Intercom group (see [Groups](#groups)). An empty string `""` falls through to the project group or `"default"`. Overridden by `ATOMIC_INTERCOM_GROUP` / `PI_INTERCOM_GROUP`, SDK host `intercom` policy, and subagent group injection. |
 | `joinAtStartup` | `true` | If true, interactive sessions join Intercom three seconds after startup. If false, they join on first Intercom use. Overridden by `ATOMIC_INTERCOM_JOIN_AT_STARTUP` (`0`/`false` disables, `1`/`true` enables; legacy `PI_INTERCOM_JOIN_AT_STARTUP`). |
-| `brokerCommand` | Bundled runtime | Optional non-empty trimmed command overriding the runtime used to spawn the local broker. Leave unset to use Atomic's bundled runtime (`npx` and `tsx` aren't required on `PATH`). |
+| `brokerCommand` | Bundled runtime | Optional non-empty trimmed command overriding the runtime used to spawn the local broker. Leave unset to use Atomic's bundled runtime (`npx` and `tsx` are not required on `PATH`). |
 | `brokerArgs` | Bundled runtime | Optional string array of arguments passed to `brokerCommand` before the broker script path. Set together with `brokerCommand` when using a custom runtime. |
 
 For example, to run the local broker with Bun from `PATH` instead of Atomic's bundled runtime, add the following keys to `config.json`:
@@ -219,9 +243,9 @@ For example, to run the local broker with Bun from `PATH` instead of Atomic's bu
 }
 ```
 
-Config validation is strict for the nine recognized keys (unknown extra keys are ignored): if `config.json` is invalid JSON or any recognized key has an invalid type or range, the entire file is rejected, an error is logged, and all defaults apply.
+Config validation is strict for the nine recognized keys. Atomic ignores unknown extra keys. If `config.json` is invalid JSON, or a recognized key has an invalid type or range, Atomic rejects the full file. It logs an error, and all defaults apply.
 
-Intercom publishes live session status automatically: sessions register as `idle`, switch to `thinking` while running, show `tool:<name>` during tool calls, and return to `idle` on completion. Any configured `status` string is appended rather than replacing lifecycle status. Session rows might also include host-supplied `replyCapability` (`"live"` or `"terminal"`) showing whether a live non-interactive child can answer interactive asks.
+Intercom publishes live session status automatically. Sessions register as `idle`. They change to `thinking` while they run, show `tool:<name>` during tool calls, and go back to `idle` on completion. Any configured `status` string is appended rather than replacing lifecycle status. Session rows might also include host-supplied `replyCapability` (`"live"` or `"terminal"`) showing whether a live non-interactive child can answer interactive asks.
 
 ## Subagent delivery and wake queues
 
@@ -229,49 +253,57 @@ Intercom tracks released, disconnected, completed, failed, and paused subagents 
 
 ### Released subagents {#released-subagents}
 
-A [released subagent](/subagents#released-subagents) stays addressable through its launching session. That session asks the broker to hold sends targeting the subagent's name and IDs and wakes the subagent when a message arrives. Only the launching session owns that hold; if its connection closes, sends wait up to 20 seconds and fail with `recipient_owner_suspended` until the same Atomic session reconnects and takes the hold back.
+A [released subagent](/subagents#released-subagents) stays addressable through its launching session. That session asks the broker to hold sends targeting the subagent's name and IDs and wakes the subagent when a message arrives. Only the launching session owns that hold. If its connection closes, sends wait a maximum of 20 seconds. They fail with `recipient_owner_suspended` until the same Atomic session reconnects and gets the hold back.
 
-A background subagent waiting on an `ask` or on `contact_supervisor` (`need_decision` or `interview_request`) can be released while its question stays open, under both local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead. A subagent is released on a question only after the question was delivered, or, for `contact_supervisor`, queued for a supervisor that is away; don't send it again just because the subagent was released. An `ask` to a recipient that is away returns at once with the question queued, so its subagent isn't released on it. Released-subagent delivery follows these rules:
+A background subagent can wait on an `ask`, or on `contact_supervisor` (`need_decision` or `interview_request`). Atomic can release it while its question stays open, under local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead. Atomic releases a subagent on a question only after the question was delivered. For `contact_supervisor`, it can also be queued for a supervisor that is away. Do not send the question again only because the subagent was released. An `ask` to a recipient that is away returns at once with the question queued, so its subagent is not released on it. Released-subagent delivery follows these rules:
 
 - **Reply delivery.** Reply normally using `reply` or `send` with `replyTo`. The reply routes to the launching session, which wakes the subagent with the answer as its tool result.
 - **Exactly-once replies.** Each question accepts one reply across all nodes. Later replies to the same question are refused and never queued as ordinary messages. Retries with the same message ID return the first attempt's outcome.
-- **When a reply is refused.** A reply fails without reaching the subagent if the launching session disconnected, dropped the hold, or ended, or if the subagent ended or was stopped. If the subagent's `ask` already yielded before release, the reply (or refusal) is held like an ordinary send and wakes the subagent as a `Reply to your ask` message.
-- **Authorized receiver only.** Only the relaunched subagent presenting the launching session's supervisor capability receives held sends. Unrelated sessions registering the same name receive nothing and don't end the hold.
-- **Save confirmation.** The launching session confirms the reply after saving it. If it doesn't confirm within about eight seconds, the replier gets an [uncertain-outcome failure](/intercom/operations#delivery-receipts-and-crash-recovery) and can retry. Reusing a message ID already awaiting confirmation for another reply fails with `message_id_conflict`.
-- **How long a question stays open.** A reply route backed by a live launching session stays open until answered or until the question's original deadline expires. A reply route whose launching session disconnected or never reserved the subagent is dropped after the launching session has been away for seven days, matching away-session ask retention.
-- **Multi-node and restarts.** Without multi-node routing, the replier and launching session must share a local broker, and a broker restart drops local reply routes (delivering a timeout to the subagent). With multi-node routing on, questions asked of remote peers live in the shared database and survive both session reopens and broker restarts.
-- **Capacity limits.** Each local broker keeps up to **10,000** local released-asker reply routes (shared-database routes don't count toward this cap; past 10,000, new routes are refused and the subagent wakes with a failed-ask message). Restoring and released holds accept up to **256** held sends per child and remember up to **4,096** orphaned reservations for disconnected launching sessions (evicting the oldest when full).
+- **When a reply is refused.** A reply fails without reaching the subagent if the launching session disconnected, dropped the hold, or ended, or if the subagent ended or was stopped. If the `ask` of the subagent already yielded before release, Atomic holds the reply or refusal as it holds an ordinary send. It wakes the subagent as a `Reply to your ask` message.
+- **Authorized receiver only.** Only the relaunched subagent presenting the launching session's supervisor capability receives held sends. Unrelated sessions registering the same name receive nothing and do not end the hold.
+- **Save confirmation.** The launching session confirms the reply after saving it. If it does not confirm within about eight seconds, the replier gets an [uncertain-outcome failure](/intercom/operations#delivery-receipts-and-crash-recovery) and can retry. Reusing a message ID already awaiting confirmation for another reply fails with `message_id_conflict`.
+- **How long a question stays open.** A reply route backed by a live launching session stays open until answered or until the question's original deadline expires. A launching session can disconnect, or never reserve the subagent. Then Atomic drops the reply route after the launching session was away for seven days. This is the same as the away-session ask retention.
+- **Multi-node and restarts.** Without multi-node routing, the replier and launching session must share a local broker. A broker restart drops local reply routes, and delivers a timeout to the subagent. With multi-node routing on, questions asked of remote peers live in the shared database and survive both session reopens and broker restarts.
+- **Capacity limits.**
+  - Each local broker keeps a maximum of **10,000** local released-asker reply routes. Shared-database routes do not count. After 10,000, Atomic refuses new routes, and the subagent wakes with a failed-ask message.
+  - Restoring and released holds accept a maximum of **256** held sends for each child.
+  - They remember a maximum of **4,096** orphaned reservations for disconnected launching sessions. When full, they remove the oldest.
 
 The following table lists the reply and hold refusal `reasonCode` values:
 
 | `reasonCode` | Retryable | When | What to do |
 | --- | --- | --- | --- |
-| `released_reply_answered` | No | The launching session already accepted another reply to this question, or refused a duplicate handoff after a lost confirmation. | Don't resend this reply. Send a new ordinary message if the subagent needs follow-up. |
+| `released_reply_answered` | No | The launching session already accepted another reply to this question, or refused a duplicate handoff after a lost confirmation. | Do not resend this reply. Send a new ordinary message if the subagent needs follow-up. |
 | `released_reply_in_flight` | Yes | Another reply to this question is being handed to the launching session. | Wait briefly, then reply again if the question is still unanswered. |
 | `route_unavailable` | Yes | The ask's reply route is still being restored or its broker is temporarily unreachable (`details.retryLater: true`). | Try replying again shortly. |
 | `message_id_conflict` | No | The message ID is already awaiting confirmation for another reply or was already delivered with a different target or payload. | Send a new reply with a fresh message ID. |
-| `recipient_not_restored` | Yes | A send or ask was held while the subagent was restoring or waking, and the hold ended first. | Retry shortly if the subagent is still restoring, or launch a fresh subagent if it didn't survive. |
-| `recipient_parked` | No | The launching session keeps the subagent parked (paused or quit) and doesn't wake it automatically for sends. | Ask the launching session to resume the subagent. |
+| `recipient_not_restored` | Yes | A send or ask was held while the subagent was restoring or waking, and the hold ended first. | Retry shortly if the subagent is still restoring, or launch a fresh subagent if it did not survive. |
+| `recipient_parked` | No | The launching session keeps the subagent parked (paused or quit) and does not wake it automatically for sends. | Ask the launching session to resume the subagent. |
 | `recipient_owner_suspended` | Yes | The subagent is released, but its launching session is disconnected or suspended. | Retry after the launching session reconnects. |
 
 ### Subagents with no live session {#subagents-with-no-live-session}
 
-When a non-released subagent disconnects or ends, the broker holds sends and asks targeting its name, Atomic session ID, or Intercom session ID for up to 20 seconds. If it reconnects under its launching session's authorization, held messages deliver once in order.
+When a non-released subagent disconnects or ends, the broker holds sends and asks to its name, Atomic session ID, or Intercom session ID. It holds them for a maximum of 20 seconds. If it reconnects under its launching session's authorization, held messages deliver once in order.
 
-After the launching session reports how the run ended, senders in the subagent's group (and the launching session) receive either automatic resume queueing (see [Messages that resume a finished subagent](#messages-that-resume-a-finished-subagent)) or a delivery refusal explaining why the subagent is gone. Senders in other groups receive `Session not found`. If no owner report arrives within 20 seconds, senders receive a retryable `recipient_disconnected` refusal.
+The launching session reports how the run ended. After that, senders in the group of the subagent, and the launching session, get one of these results:
+
+- Automatic resume queueing. See [Messages that resume a finished subagent](#messages-that-resume-a-finished-subagent).
+- A delivery refusal that explains why the subagent is gone.
+
+Senders in other groups get `Session not found`. If no owner report arrives in 20 seconds, senders receive a retryable `recipient_disconnected` refusal.
 
 When a delivery is refused, the tool result reports the human-readable reason and guidance. The following table lists the underlying broker `reasonCode` values:
 
 | `reasonCode` | Retryable | When | What to do |
 | --- | --- | --- | --- |
-| `recipient_completed` | No | The subagent completed and the send didn't trigger automatic resume (for example, a pattern send or a wake-chain refusal). | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
-| `recipient_failed` | No | The subagent failed and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
-| `recipient_stopped` | No | The subagent was paused, quit, or interrupted and wasn't queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
+| `recipient_completed` | No | The subagent completed and the send did not trigger automatic resume (for example, a pattern send or a wake-chain refusal). | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
+| `recipient_failed` | No | The subagent failed and was not queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
+| `recipient_stopped` | No | The subagent was paused, quit, or interrupted and was not queued for resume. | Ask the launching session to run `subagent({ action: "resume", id: "<childId>", message })`. |
 | `recipient_cancelled` | No | The subagent was permanently cancelled. | Launch a fresh subagent if its work is still needed. |
-| `recipient_disconnected` | Yes | The subagent disconnected, didn't reconnect within 20 seconds, and no owner report arrived. | Check `subagent({ action: "status" })` in the launching session, or retry shortly. |
+| `recipient_disconnected` | Yes | The subagent disconnected, did not reconnect within 20 seconds, and no owner report arrived. | Check `subagent({ action: "status" })` in the launching session, or retry shortly. |
 | `recipient_owner_suspended` | Yes | The subagent is released, but its launching session is disconnected or suspended. | Retry after the launching session reconnects. |
-| `recipient_not_restored` | Yes | The hold ended while the subagent was being restored or woken. | Retry shortly, or launch a fresh subagent if it didn't survive. |
-| `recipient_parked` | No | The launching session parked the subagent (paused or quit) and doesn't auto-wake it. | Ask the launching session to resume the subagent. |
+| `recipient_not_restored` | Yes | The hold ended while the subagent was being restored or woken. | Retry shortly, or launch a fresh subagent if it did not survive. |
+| `recipient_parked` | No | The launching session parked the subagent (paused or quit) and does not auto-wake it. | Ask the launching session to resume the subagent. |
 
 ### Messages that resume a finished subagent {#messages-that-resume-a-finished-subagent}
 
@@ -284,31 +316,39 @@ A single-target `send` or `ask` from the `intercom` tool to a subagent by name o
 | Stopped/paused or quit (or interrupted with its parent) | Returns at once with `queued: true` and `target: "paused subagent"`. | Held by the broker without auto-resuming. Delivered after the continuation prompt when the launching session resumes it. |
 | Permanently cancelled or gone | Refused immediately (`recipient_cancelled`). | Nothing is queued. |
 
-The launching session keeps ownership of the resumed subagent: its completion notice, `/tasks` entry, budget, and `pause`/`quit` controls stay in that session, and its transcript records who woke it. An `ask` stays open and delivers its answer later as `Reply to your ask <id> from <name>`.
+The launching session keeps ownership of the resumed subagent. Its completion notice, `/tasks` entry, budget, and `pause`/`quit` controls stay in that session. Its transcript records who woke it. An `ask` stays open and delivers its answer later as `Reply to your ask <id> from <name>`.
 
-If a queued message can no longer be delivered, the sender receives one delivery failure (a failed ask or `Intercom delivery failed`). Common causes are the subagent being cancelled, the launching session declining or missing the 20-second wake reply window, the resumed subagent failing to start within one hour, or the launching session ending or staying away for seven consecutive days.
+If a queued message can no longer be delivered, the sender receives one delivery failure (a failed ask or `Intercom delivery failed`). These are common causes:
+
+- The subagent was cancelled.
+- The launching session declined or missed the 20-second wake reply window.
+- The resumed subagent failed to start in one hour.
+- The launching session ended, or was away for seven consecutive days.
 
 Messages for paused subagents have no wait limit while the launching session stays connected. Senders outside the subagent's group still receive `Session not found`.
 
 #### Across restarts {#across-restarts}
 
-Queued messages for finished or paused subagents are persisted before the broker reports `queued`: locally in `ended-child-queue.sqlite` (owner-only, inside the Intercom directory), or in the [shared database](/storage#sharing-storage-across-hosts) under the configured `prefix` when [multi-node routing](/intercom/operations#running-intercom-across-machines) is on.
+Atomic saves queued messages for finished or paused subagents before the broker reports `queued`. Locally, it saves them in `ended-child-queue.sqlite` (owner-only, in the Intercom directory). When [multi-node routing](/intercom/operations#running-intercom-across-machines) is on, it saves them in the [shared database](/storage#sharing-storage-across-hosts) under the configured `prefix`.
 
 After a broker restart, crash, or reboot, the next broker restores queued messages in order:
 
-- When the launching session reconnects and reports the subagent, completed or failed subagents resume once for their queued messages, while paused or quit subagents keep waiting until continued.
-- A restored message without recorded wake-chain evidence (for example, queued by an older broker before an upgrade) stays queued and delivers when the subagent registers after an owner-authorized resume, without triggering an automatic wake on its own.
-- The broker waits up to seven consecutive days while the launching session is away; reconnecting resets that 7-day counter, and connected launching sessions have no wait limit.
-- A message already handed to the subagent just before a broker crash redelivers on reconnect without triggering a duplicate resume, and an already-saved copy is ignored.
+- When the launching session reconnects and reports the subagent, completed or failed subagents resume one time for their queued messages. Paused or quit subagents continue to wait until you continue them.
+- A restored message can have no recorded wake-chain evidence, for example when an older broker queued it before an upgrade. It stays queued, and delivers when the subagent registers after an owner-authorized resume. It does not cause an automatic wake by itself.
+- The broker waits a maximum of seven consecutive days while the launching session is away. A reconnect resets that 7-day counter. Connected launching sessions have no wait limit.
+- A message that the broker gave to the subagent immediately before a broker crash is delivered again on reconnect. It does not cause a duplicate resume. Atomic ignores a copy that is already saved.
 - A sender retrying the same message ID after a disconnect receives `queued` again without duplicating the stored message.
 
-If the queue store can't open at startup (after two seconds locally, or up to five seconds while waiting for a shared database), the broker falls back to memory and notifies senders after a restart if any queued message was lost. Switching `storage` between local and shared also discards old unconsumed queues rather than redelivering messages already reported lost.
+The queue store can fail to open at startup. Locally, this occurs after two seconds. With a shared database, it occurs after a maximum of five seconds of wait. Then the broker falls back to memory. If a queued message was lost, it tells senders after a restart. Switching `storage` between local and shared also discards old unconsumed queues rather than redelivering messages already reported lost.
 
 A write blocked by another process's lock for five seconds fails immediately. Local disk space is reclaimed automatically after the queue empties; shared databases reclaim deleted rows through their own maintenance, such as PostgreSQL autovacuum.
 
 Wake, deduplication, and queue limits:
 
-- **Wake pacing and chain limits.** Message-triggered resumes per subagent are paced at **2** immediate wakes per **1 minute** and **6** per **10 minutes** (remembered for up to **4,096** children per broker). When a subagent already has a wake pending or reaches either rolling window, arriving messages within queue capacity aren't refused for wake rate: they stay queued in arrival order and join the next coalesced wake once the window opens. A wake chain still refuses past depth **4** (returning the subagent's ended refusal with the reason) so subagents can't wake each other indefinitely.
+- **Wake pacing and chain limits.**
+  - Resumes that messages cause have a rate limit for each subagent: **2** immediate wakes each **1 minute**, and **6** each **10 minutes**. The broker remembers a maximum of **4,096** children.
+  - A subagent can already have a wake pending, or reach one of the rolling windows. Then arriving messages in queue capacity are not refused for the wake rate. They stay queued in arrival order, and join the next combined wake when the window opens.
+  - A wake chain still refuses after depth **4**, and returns the ended refusal of the subagent with the reason. As a result, subagents cannot wake each other indefinitely.
 - **Queue capacity.** Up to **256 messages** and **32 MiB** per subagent, **256 MiB** across one broker, and a **1,088 MiB** local-file cap. Queued messages are never dropped to make room; new messages past a cap are refused until space frees up.
 - **Delivered-message cache.** `delivered-messages.sqlite` tracks up to **10,000** entries and **64 MiB** for cross-restart deduplication.
 - **Scope.** Pattern sends (`subagents:*`, `name-*`), replies, and older clients never wake an ended subagent. Under [multi-node routing](/intercom/operations#running-intercom-across-machines), only senders on the launching session's broker trigger this wake queue; senders on other hosts use the [offline-session queue](/intercom/operations#offline-sessions).
@@ -328,7 +368,7 @@ Call Intercom from codemode scripts, enforce reach policies in embedded SDK sess
 | `pending` | `{ action, inbound: [{ messageId, from, fromSessionId, receivedAt, text }], outbound: [{ askId, to, askedAt }] }` |
 | `send` | `{ action, target, outcome, messageId?, reason? }` |
 
-Each session object is `{ sessionId, name?, cwd, state, activity?, groups, replyCapability?, self }` (`state` is `"idle"`, `"busy"`, or `"unknown"`). A `send` outcome is `"delivered"`, `"queued"`, `"refused"` (with `reason`), `"unknown"` (don't automatically resend), or `"cancelled"`; refused sends resolve with their outcome rather than throwing.
+Each session object is `{ sessionId, name?, cwd, state, activity?, groups, replyCapability?, self }` (`state` is `"idle"`, `"busy"`, or `"unknown"`). A `send` outcome is `"delivered"`, `"queued"`, `"refused"` (with `reason`), `"unknown"` (do not automatically resend), or `"cancelled"`; refused sends resolve with their outcome rather than throwing.
 
 Script `send` requires an exact target (session name, full session ID, or unique 8-hex prefix) and rejects globs, `*`, `subagents:`, and `replyTo`. Actions `ask`, `reply`, `cancel`, `join`, `leave`, and `groups` are model-only and fail if called from a script.
 
@@ -378,14 +418,22 @@ const isolated = await createAgentSession({
 
 Reach policies enforce these rules:
 
-- **Allowed targets.** The session can list, send to, and ask only sessions in its home group, its `reachable` groups, or subgroups under its home group (`<group>/...`, where its subagents run). Out-of-policy targets fail with `Target session is outside this session's Intercom reach (...)` (or `Session not found` for unseen names) and are never queued or held.
-- **Validation limits.** `reachable` accepts at most **1,000** groups (`MAX_INTERCOM_REACHABLE_GROUPS`, exported from `@bastani/atomic`). Group names must be non-empty trimmed strings up to **1,024** characters and can't be the reserved names `"true"` or `"auto"` (case-insensitively).
-- **One-way reach.** Reaching group B doesn't let group B initiate messages back unless B's own memberships or policy allow it. Replies to asks received by B are always allowed.
-- **Group actions.** `groups` lists only home and reachable groups (including empty ones), `join` accepts only those groups, `leave` can't remove the home group, and `list`/`status` peeks stay within reach.
-- **Dynamic narrowing.** Narrowing `reachable` automatically leaves removed groups from the next call onward. In-flight sends already accepted by the broker keep their original reach. A send that group reach allowed is checked again as it's forwarded: a recipient whose current groups are now outside that reach doesn't get it. Replies to asks and supervisor sends don't depend on group reach, so this check doesn't apply to them. Separately, no send reaches a recipient whose registration ended or was replaced while the send was being recorded. Sends with unknown outcomes after a disconnect are never retried under a changed reach.
-- **Subagent confinement.** Subagents of a policy-constrained session inherit a reach policy with their own group as home (placed under the parent's home group if custom) and no additional reachable groups. Launching a subagent in a group equal to or parenting one of the parent's `reachable` groups throws `IntercomPolicyError`. `contact_supervisor` keeps its authorized route.
+- **Allowed targets.** The session can list, send to, and ask only sessions in these groups:
+  - Its home group, and its `reachable` groups.
+  - Subgroups under its home group (`<group>/...`), where its subagents run.
 
-The broker enforces reach policies server-side. Sessions with a reach policy require a current broker; if an older broker can't be replaced automatically, connection fails with a reach-policy unsupported error (`code: "reach_policy_unsupported"`) until you run `atomic intercom restart`.
+  Out-of-policy targets fail with `Target session is outside this session's Intercom reach (...)`, or with `Session not found` for unseen names. Atomic never queues or holds them.
+- **Validation limits.** `reachable` accepts at most **1,000** groups (`MAX_INTERCOM_REACHABLE_GROUPS`, exported from `@bastani/atomic`). Group names must be non-empty trimmed strings up to **1,024** characters and cannot be the reserved names `"true"` or `"auto"` (case-insensitively).
+- **One-way reach.** Reaching group B does not let group B initiate messages back unless B's own memberships or policy allow it. Replies to asks received by B are always allowed.
+- **Group actions.**
+  - `groups` lists only home and reachable groups, also empty ones.
+  - `join` accepts only those groups.
+  - `leave` cannot remove the home group.
+  - `list`/`status` peeks stay in reach.
+- **Dynamic narrowing.** Narrowing `reachable` automatically leaves removed groups from the next call onward. In-flight sends already accepted by the broker keep their original reach. Atomic checks a send that group reach allowed again when it forwards it. A recipient whose current groups are now outside that reach does not get it. Replies to asks and supervisor sends do not depend on group reach, so this check does not apply to them. Separately, no send reaches a recipient whose registration ended or was replaced while the send was being recorded. Sends with unknown outcomes after a disconnect are never retried under a changed reach.
+- **Subagent confinement.** Subagents of a policy-constrained session get a reach policy with their own group as home, and no additional reachable groups. A custom group goes under the home group of the parent. Launching a subagent in a group equal to or parenting one of the parent's `reachable` groups throws `IntercomPolicyError`. `contact_supervisor` keeps its authorized route.
+
+The broker enforces reach policies server-side. Sessions with a reach policy need a current broker. If Atomic cannot replace an older broker automatically, the connection fails with a reach-policy unsupported error (`code: "reach_policy_unsupported"`). It fails until you run `atomic intercom restart`.
 
 ### Broker errors {#broker-errors}
 
@@ -395,9 +443,9 @@ The following table lists every broker error class:
 
 | Class | `code` | When it happens | Fields | What to do |
 | --- | --- | --- | --- | --- |
-| `IntercomBrokerProtocolError` | `broker-protocol-unsupported` | The connected older broker doesn't support the requested feature (such as released-subagent holds or reach policies). | `feature`, `brokerProtocolMin`, `brokerProtocolMax`, `requiredProtocol`, `hint`, `retryable: false` | Run `atomic intercom restart` to replace the broker, then retry. |
+| `IntercomBrokerProtocolError` | `broker-protocol-unsupported` | The connected older broker does not support the requested feature (such as released-subagent holds or reach policies). | `feature`, `brokerProtocolMin`, `brokerProtocolMax`, `requiredProtocol`, `hint`, `retryable: false` | Run `atomic intercom restart` to replace the broker, then retry. |
 | `IntercomBrokerUpgradeError` | `broker-upgrade-failed` | Replacing an older broker failed while stopping it (`phase: "stop"`) or starting its successor (`phase: "start"`). `atomic intercom upgrade` exits with status `1`; active sessions retry on reconnect backoff after the previous broker exits. | `phase`, `previousPid`, `previousProtocolMax`, `hint`, `retryable: true`, `cause` | For `"stop"`, run `atomic intercom restart`. For `"start"`, wait for reconnect or run `atomic intercom restart`. |
-| `IntercomBrokerStopTimeoutError` | `broker-stop-timeout` | A broker asked to shut down didn't exit before the timeout (1 minute for upgrades, 10 seconds for `atomic intercom restart`). | `phase: "stop"`, `pid`, `timeoutMs`, `elapsedMs`, `hint`, `retryable: true` | Wait for the broker process to exit, or stop it manually, then retry. |
+| `IntercomBrokerStopTimeoutError` | `broker-stop-timeout` | A broker asked to shut down did not exit before the timeout (1 minute for upgrades, 10 seconds for `atomic intercom restart`). | `phase: "stop"`, `pid`, `timeoutMs`, `elapsedMs`, `hint`, `retryable: true` | Wait for the broker process to exit, or stop it manually, then retry. |
 | `IntercomBrokerSuccessorTimeoutError` | `broker-successor-timeout` | The broker retired during session registration and no replacement broker accepted registration before `timeoutMs`. | `phase: "registration"`, `timeoutMs`, `elapsedMs`, `attempts`, `hint`, `retryable: true`, `cause` | Wait for automatic retry or retry registration; inspect `broker.log` if it persists. |
 
 ### Routing and project-group errors {#routing-and-project-group-errors}
@@ -410,6 +458,6 @@ The following table lists every routing and project-group error class:
 | --- | --- | --- | --- | --- |
 | `ProjectGroupError` | `git-unavailable` or `git-failed` | Multi-node routing tried to derive `project:<path>` inside a Git repository, but `git` is missing or failed. Not retried in the background. | `cwd`, `detail`, `hint` | Install Git, fix the repository error, or set `ATOMIC_INTERCOM_GROUP` to skip the lookup. |
 | `IntercomRoutingMismatchError` | `broker-routing-mismatch` | The broker routes across machines while the session joined implicitly as `default` (`reason: "implicit-default-on-remote-broker"`), or the session selected shared storage (`storage`) while the running broker started without it (`reason: "shared-storage-not-on-broker"`). Terminal until session restart. | `reason`, `group`, `hint`, `retryable: false` | Run `atomic intercom restart` (if the broker lacks shared storage), then restart the session or set `ATOMIC_INTERCOM_GROUP`. |
-| `IntercomRoutingUnavailableError` | `broker-routing-unavailable` | The broker closed status without answering (`reason: "unsupported"`), sent an unreadable report (`"malformed"`), or is an older broker that couldn't be replaced while multi-node storage is active. | `reason`, `phase`, `hint`, `retryable: true`, optional `cause` | Run `atomic intercom restart` to replace the broker. |
-| `IntercomRoutingTimeoutError` | `broker-routing-timeout` | The broker accepted the routing status check but didn't answer within `brokerStartupTimeoutMs` (at least 5 seconds). | `timeoutMs`, `elapsedMs`, `phase`, `hint`, `retryable: true` | Wait for reconnect backoff, or run `atomic intercom restart` if it persists. |
+| `IntercomRoutingUnavailableError` | `broker-routing-unavailable` | The broker closed status without answering (`reason: "unsupported"`), sent an unreadable report (`"malformed"`), or is an older broker that could not be replaced while multi-node storage is active. | `reason`, `phase`, `hint`, `retryable: true`, optional `cause` | Run `atomic intercom restart` to replace the broker. |
+| `IntercomRoutingTimeoutError` | `broker-routing-timeout` | The broker accepted the routing status check but did not answer within `brokerStartupTimeoutMs` (at least 5 seconds). | `timeoutMs`, `elapsedMs`, `phase`, `hint`, `retryable: true` | Wait for reconnect backoff, or run `atomic intercom restart` if it persists. |
 | `IntercomRoutingChangedError` | `broker-routing-changed` | The broker's routing mode changed between the session's status check and registration, so registration was refused. | `expectedAcrossMachines`, `hint`, `retryable: true` | Wait for automatic retry, or run `atomic intercom restart` if it persists. |

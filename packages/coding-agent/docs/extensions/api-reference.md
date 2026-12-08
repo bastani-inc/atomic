@@ -4,7 +4,7 @@ sidebarTitle: "Extension API"
 description: "Reference for ExtensionContext, ExtensionToolContext, ExtensionCommandContext, ExtensionAPI methods, and typed errors."
 ---
 
-This reference is for extension authors. Use it to look up `ExtensionContext`, `ExtensionToolContext`, `ExtensionCommandContext`, `ExtensionAPI` methods, and typed error classes exported from `@bastani/atomic`.
+This reference is for extension authors. Use it to find `ExtensionContext`, `ExtensionToolContext`, `ExtensionCommandContext`, `ExtensionAPI` methods, and typed error classes exported from `@bastani/atomic`.
 
 For setup and discovery locations, see [Build extensions](/extensions). For extension structure and custom tools, see [Write an extension](/extensions/authoring). For embedding Atomic in Node.js, see [TypeScript SDK](/sdk), [SDK extensions](/sdk/reference#extensions), and [Structured decisions](/sdk/structured-decisions).
 
@@ -22,21 +22,21 @@ Gets the active run mode: `"tui" | "rpc" | "json" | "print"`. Check `ctx.mode ==
 
 ### ctx.hasUI
 
-`true` in interactive and Remote Procedure Call (RPC) modes; `false` in print (`-p`) and JSON modes. In RPC mode, dialog methods (`select`, `confirm`, `input`, and `editor`) run through the extension UI sub-protocol and fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, and `setEditorText`) send requests to the client. See [RPC extension UI](/rpc/extension-ui#extension-ui-protocol).
+`true` in interactive and Remote Procedure Call (RPC) modes; `false` in print (`-p`) and JSON modes. In RPC mode, dialog methods (`select`, `confirm`, `input`, and `editor`) run through the extension UI sub-protocol. Fire-and-forget methods (`notify`, `setStatus`, `setWidget`, `setTitle`, and `setEditorText`) send requests to the client. See [RPC extension UI](/rpc/extension-ui#extension-ui-protocol).
 
 ### ctx.hasHumanInput
 
-`true` if a host input adapter is bound to answer interactive prompts (`confirm`, `select`, `input`, `editor`, and `questionnaire`) even when no terminal UI is present—for example when an SDK host supplies `extensionBindings.humanInput` in a headless run; `false` otherwise. When both `ctx.hasUI` and `ctx.hasHumanInput` are `false` (default print and JSON modes), dialog methods and `ctx.ui.custom()` reject with `HumanInputUnavailable`.
+`true` if a host input adapter is bound to answer interactive prompts (`confirm`, `select`, `input`, `editor`, and `questionnaire`), also when there is no terminal UI. An example is an SDK host that gives `extensionBindings.humanInput` in a headless run. If not, `false`. When both `ctx.hasUI` and `ctx.hasHumanInput` are `false` (default print and JSON modes), dialog methods and `ctx.ui.custom()` reject with `HumanInputUnavailable`.
 
 ### ctx.isPresentationOnly
 
-`true` if Atomic loads the extension in the terminal UI process while running session execution in a separate worker process; `false` or `undefined` in normal SDK, print, RPC, and worker contexts. When `true`, keep UI registration active and skip background work and recovery hooks so both processes don't start the same work.
+`true` if Atomic loads the extension in the terminal UI process, and runs session execution in a separate worker process. `false` or `undefined` in normal SDK, print, RPC, and worker contexts. When `true`, keep UI registration active, and skip background work and recovery hooks. As a result, both processes do not start the same work.
 
 ### ctx.cwd
 
 Gets the session's working directory.
 
-Built-in cwd-sensitive tools (`read`, `write`, `edit`, `search`, `find`, `ls`, `bash`, and `powershell`) resolve relative paths against `ctx.cwd` when an extension invokes them, falling back to the directory captured when the tool was created.
+When an extension invokes built-in cwd-sensitive tools (`read`, `write`, `edit`, `search`, `find`, `ls`, `bash`, and `powershell`), they resolve relative paths against `ctx.cwd`. If there is no `ctx.cwd`, they use the directory captured when the tool was created.
 
 Use `CONFIG_DIR_NAME` instead of hardcoding `.atomic` (or legacy `.pi`) when building project config paths:
 
@@ -76,7 +76,7 @@ atomic.registerCommand("project-status", {
 
 Provides read-only access to session state. See [Session format](/session-format) for the full `SessionManager` API and entry types.
 
-For `tool_call`, Atomic synchronizes `ctx.sessionManager` through the current assistant tool-calling message; in parallel tool mode it might not include sibling tool results from the same assistant message.
+For `tool_call`, Atomic synchronizes `ctx.sessionManager` through the current assistant tool-calling message. In parallel tool mode, it can fail to include sibling tool results from the same assistant message.
 
 Read the active window, branch, or leaf ID directly:
 
@@ -125,7 +125,7 @@ const response = await ctx.modelRegistry.complete(
 );
 ```
 
-For image generation (including OpenAI GPT Image 2.6 formats such as GIF and SVG, edit roles, and `imageGenerationErrorFromData()`), look up an image model with `getModelOfType("image", ...)` and call `generateImages()` (see [Image generation](/libraries/ai#image-generation) and [Providers reference](/providers/reference)):
+For image generation, find an image model with `getModelOfType("image", ...)`, and call `generateImages()`. This includes OpenAI GPT Image 2.6 formats such as GIF and SVG, edit roles, and `imageGenerationErrorFromData()`. See [Image generation](/libraries/ai#image-generation) and [Providers reference](/providers/reference):
 
 ```typescript
 const flare = ctx.modelRegistry.getModelOfType(
@@ -164,7 +164,7 @@ Current `ThinkingLevel` (`"off" | "minimal" | "low" | "medium" | "high" | "xhigh
 
 ### ctx.getDecisionModel()
 
-Gets the session's configured classifier `decisionModel` (`"provider/model"`, or `""` when unset). Atomic uses this for `decide()` and `structured_output` calls that omit `model`, throwing `DecisionModelUnavailableError` (`reason: "not-configured"`) if unset, without changing the chat model (see [Structured decisions](/sdk/structured-decisions)). Throws `DecisionModelUnavailableError` (`reason: "host-unsupported"`) if the host doesn't support decision models.
+Gets the session's configured classifier `decisionModel` (`"provider/model"`, or `""` when unset). Atomic uses this for `decide()` and `structured_output` calls that omit `model`, throwing `DecisionModelUnavailableError` (`reason: "not-configured"`) if unset, without changing the chat model (see [Structured decisions](/sdk/structured-decisions)). Throws `DecisionModelUnavailableError` (`reason: "host-unsupported"`) if the host does not support decision models.
 
 ### ctx.signal
 
@@ -236,7 +236,7 @@ Each account has `availability` (`"available"` or `"unavailable"`), `status` (`"
 
 ### ctx.compact()
 
-Triggers compaction without awaiting completion. By default it clears the active context window so the agent recovers details from session history; when a compactor model is configured, the compactor's output replaces the context.
+Triggers compaction without awaiting completion. By default, it clears the active context window, so that the agent recovers details from session history. When a compactor model is configured, the output of the compactor replaces the context.
 
 Accepted options are `query` (passed to the boundary message and compactor), `compactionModel` (`"auto"` or an exact model ID for this run only), `onComplete`, and `onError`:
 
@@ -260,11 +260,11 @@ See [Compaction](/compaction).
 
 ### ctx.getSystemPrompt()
 
-Gets Atomic's current system prompt string. Inside `before_agent_start`, it reflects changes made by earlier handlers; it doesn't include `context` or `before_provider_request` payload rewrites.
+Gets Atomic's current system prompt string. Inside `before_agent_start`, it reflects changes made by earlier handlers; it does not include `context` or `before_provider_request` payload rewrites.
 
 ### ctx.getSkillCatalog()
 
-Optional method, absent when the host doesn't expose a catalog; call it as `ctx.getSkillCatalog?.()`. When present, the returned `SkillCatalog` exposes:
+Optional method, absent when the host does not expose a catalog; call it as `ctx.getSkillCatalog?.()`. When present, the returned `SkillCatalog` exposes:
 
 - `candidates`: All discovered `SkillCandidate` entries (`{ id, skill, selector }`).
 - `commands`: All invocable `/skill:...` command entries (`{ name, description, sourceInfo, candidateId, skill }`).
@@ -283,7 +283,7 @@ atomic.on("session_start", (_event, ctx) => {
 });
 ```
 
-`atomic.getCommands()` returns the same advertised `/skill:NAME` and `/skill:NAME@SOURCE` names, where `NAME` is the skill's name and `SOURCE` is the qualifier Atomic adds when two skills share that name, such as `builtin`. See [Skill commands](/skills#skill-commands).
+`atomic.getCommands()` returns the same advertised `/skill:NAME` and `/skill:NAME@SOURCE` names. `NAME` is the name of the skill. `SOURCE` is the qualifier that Atomic adds when two skills share that name, such as `builtin`. See [Skill commands](/skills#skill-commands).
 
 ### Additional optional context properties
 
@@ -412,7 +412,7 @@ atomic.registerCommand("switch", {
 
 Runs the same reload sequence as `/reload` (emits `session_shutdown`, reloads resources, and emits `session_start` and `resources_discover` with `reason: "reload"`). Code after `await ctx.reload()` still runs in the pre-reload function frame, so return immediately (`await ctx.reload(); return;`).
 
-Tools receive `ExtensionContext` and can't call `ctx.reload()` directly; register a command and have a tool queue it with `atomic.sendUserMessage("/reload-runtime", { deliverAs: "followUp" })`.
+Tools receive `ExtensionContext` and cannot call `ctx.reload()` directly; register a command and have a tool queue it with `atomic.sendUserMessage("/reload-runtime", { deliverAs: "followUp" })`.
 
 ## ExtensionAPI methods
 
@@ -439,13 +439,13 @@ Registers a custom tool callable by the model. Works both during extension load 
 Tool name collisions follow two rules:
 
 - Within one extension, registering the same tool name twice keeps the last registration and shows a warning under `[Extension issues]`.
-- Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool can't be shadowed.
+- Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool cannot be shadowed.
 
-Stop promptly when `signal` aborts. If a tool call doesn't settle within 10 seconds after abort (`ATOMIC_TOOL_ABORT_GRACE_MS`), Atomic returns an `Operation aborted` error result and discards any late return value.
+Stop promptly when `signal` aborts. If a tool call does not settle within 10 seconds after abort (`ATOMIC_TOOL_ABORT_GRACE_MS`), Atomic returns an `Operation aborted` error result and discards any late return value.
 
 #### Built-in tool prompt contributions
 
-Atomic exports immutable `{ snippet, guidelines }` constants for seven built-in coding tools (`bashToolSystemPromptContribution`, `editToolSystemPromptContribution`, `findToolSystemPromptContribution`, `lsToolSystemPromptContribution`, `readToolSystemPromptContribution`, `searchToolSystemPromptContribution`, and `writeToolSystemPromptContribution`) so overrides can reuse built-in prompt text without duplicating it.
+Atomic exports immutable `{ snippet, guidelines }` constants for seven built-in coding tools. As a result, overrides can use built-in prompt text again without a copy. The constants are `bashToolSystemPromptContribution`, `editToolSystemPromptContribution`, `findToolSystemPromptContribution`, `lsToolSystemPromptContribution`, `readToolSystemPromptContribution`, `searchToolSystemPromptContribution`, and `writeToolSystemPromptContribution`.
 
 ### atomic.sendMessage(message, options?)
 
@@ -469,11 +469,15 @@ await Promise.resolve(
 
 `SendMessageOptions` supports the following fields:
 
-- `deliverAs`: The delivery mode: `"steer"` (default; queues after the current turn's tool calls), `"followUp"` (waits until all tool calls finish), `"nextTurn"` (attaches to the next user prompt without triggering a turn), or `"interrupt"` (with `triggerTurn: true`, aborts the active turn and starts a new turn immediately).
+- `deliverAs`: The delivery mode:
+  - `"steer"` (default): queues after the tool calls of the current turn.
+  - `"followUp"`: waits until all tool calls finish.
+  - `"nextTurn"`: attaches to the next user prompt, and does not start a turn.
+  - `"interrupt"`: with `triggerTurn: true`, aborts the active turn, and starts a new turn immediately.
 - `triggerTurn`: If `true`, starts a model turn immediately while idle (required for `"interrupt"`, ignored for `"nextTurn"`). If `false` or omitted, records the message without starting a turn.
 - `excludeFromContext`: If `true`, renders and persists the message without adding it to model context. If `false` or omitted, includes the message in model context.
 - `interruptAbortMessage`: The custom abort text shown when `deliverAs: "interrupt"` stops an active turn.
-- `persistWhenStreaming`: If `true`, commits one visible display-only card immediately while a turn is streaming, then delivers a separate hidden model-facing reconciliation message at the next safe turn boundary. If `false` or omitted, queues the single message normally. The hidden reconciliation survives queue clearing without interrupting the active response.
+- `persistWhenStreaming`: If `true`, while a turn streams, Atomic immediately commits one visible display-only card. Then it delivers a separate hidden model-facing reconciliation message at the next safe turn boundary. If `false` or omitted, queues the single message normally. The hidden reconciliation survives queue clearing without interrupting the active response.
 - `stageAdmissionKey`: A stable deduplication key so deliveries retried or replayed during restart recovery (see [`session_recovery_replay`](/extensions/events#session_recovery_restore)) are admitted at most once.
 
 In print (`-p`) and JSON modes, Atomic waits for messages queued before a command handler returns (and the turns they trigger) before exiting.
@@ -515,7 +519,7 @@ While the session is compacting, the message waits in the queue and sends after 
 
 Persists durable extension state without adding it to model context. `customType` must be a string (otherwise rejects with `TypeError`). Await the returned promise before reading the entry; appending emits `entry_appended`.
 
-During `session_start` on `/reload`, `appendEntry()`, `appendEntries()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so don't read staged writes back inside that `session_start` handler:
+During `session_start` on `/reload`, `appendEntry()`, `appendEntries()`, `setSessionName()`, and `setLabel()` stage writes until the reload is successful. A failed reload discards them. For this reason, do not read staged writes back in that `session_start` handler:
 
 ```typescript
 await atomic.appendEntry("my-state", { count: 42 });
@@ -523,15 +527,15 @@ await atomic.appendEntry("my-state", { count: 42 });
 
 ### atomic.appendEntries(entries)
 
-Saves several custom entries in one write. The entries are saved in array order, each after the one before it on the branch, and `customType` and `data` mean what they mean for `appendEntry()`. The session keeps all of them or none:
+Saves several custom entries in one write. Atomic saves the entries in array order, each after the one before it on the branch. `customType` and `data` have the same meaning as for `appendEntry()`. The session keeps all of them or none:
 
 - If the write fails, the promise rejects and no entry is saved.
-- If an entry's `customType` isn't a string, the call rejects with `TypeError` and saves none.
+- If an entry's `customType` is not a string, the call rejects with `TypeError` and saves none.
 - An empty array saves nothing.
 
-The returned promise resolves once the entries are saved, and appending emits one `entry_appended` per entry, in order. During `session_start` on `/reload`, the batch is staged instead, as with `appendEntry()`: the promise resolves once the batch is staged, and the entries are saved only if the reload succeeds.
+The returned promise resolves once the entries are saved, and appending emits one `entry_appended` per entry, in order. During `session_start` on `/reload`, Atomic stages the batch, as with `appendEntry()`. The promise resolves when the batch is staged. Atomic saves the entries only if the reload is successful.
 
-Use `appendEntries()` instead of calling `appendEntry()` in a loop when an extension saves many small entries at once: a busy session pays one write for the batch instead of one per entry. Intercom uses it to save the messages that arrive during a slow write together.
+When an extension saves many small entries at the same time, use `appendEntries()`, not `appendEntry()` in a loop. A busy session then pays one write for the batch, not one write for each entry. Intercom uses it to save the messages that arrive during a slow write together.
 
 The following call saves two entries in one write:
 
@@ -566,7 +570,7 @@ Sets a string bookmark label on an entry (shown in `/tree`), or clears it when p
 
 ### atomic.registerCommand(name, options)
 
-Registers a slash command. If multiple extensions register the same command name, **all** colliding commands receive numeric suffixes in load order (`/review:1`, `/review:2`), skipping any suffixed name already taken by another registration, and no bare `/review` command remains.
+Registers a slash command. If many extensions register the same command name, **all** colliding commands get numeric suffixes in load order (`/review:1`, `/review:2`). Atomic skips suffixed names that a different registration already uses. No bare `/review` command remains.
 
 `getArgumentCompletions(prefix)` returns `AutocompleteItem[] | null` or `Promise<AutocompleteItem[] | null>`:
 
@@ -616,12 +620,12 @@ Registers a TUI renderer for custom messages with `customType`. Options include 
 
 ### atomic.registerToolRenderer(resolver) {#atomic-registertoolrenderer-resolver}
 
-Registers a resolver `(toolName, next) => renderers` supplying `renderCall`, `renderResult`, and optional `renderShell` and `label` overrides for any tool (including MCP tools in resumed sessions before their server connects). Resolvers run in extension load order; `next()` returns the remaining resolvers' choice and then the tool's own renderers. See [Custom rendering](/extensions/authoring#custom-rendering).
+Registers a resolver `(toolName, next) => renderers`. It supplies `renderCall`, `renderResult`, and optional `renderShell` and `label` overrides for all tools. This includes MCP tools in resumed sessions before their server connects. Resolvers run in extension load order; `next()` returns the remaining resolvers' choice and then the tool's own renderers. See [Custom rendering](/extensions/authoring#custom-rendering).
 
 ### atomic.registerMarkdownTransformer(transformer, options?)
 
 <Warning>
-Display Markdown transformers don't run in default interactive CLI mode because extensions run in an isolated worker process. They run only in embedded in-process TUI sessions.
+Display Markdown transformers do not run in default interactive CLI mode because extensions run in an isolated worker process. They run only in embedded in-process TUI sessions.
 </Warning>
 
 Registers a synchronous, display-only Markdown transformer for interactive rendering. Transformers run in load order (one per extension; a second call replaces the first).
@@ -657,7 +661,7 @@ atomic.registerShortcut("ctrl+shift+p", {
 
 Shortcut conflicts follow these rules:
 
-- **17 reserved built-in actions can't be overridden:** `app.interrupt`, `app.clear`, `app.exit`, `app.suspend`, `app.thinking.cycle`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.model.select`, `app.tools.expand`, `app.thinking.toggle`, `app.editor.external`, `app.message.followUp`, `tui.input.submit`, `tui.select.confirm`, `tui.select.cancel`, `tui.input.copy`, and `tui.editor.deleteToLineEnd`. Registering a literal key bound to one of these skips with a warning; using `keybinding` silently strips reserved keys without warning.
+- **17 reserved built-in actions cannot be overridden:** `app.interrupt`, `app.clear`, `app.exit`, `app.suspend`, `app.thinking.cycle`, `app.model.cycleForward`, `app.model.cycleBackward`, `app.model.select`, `app.tools.expand`, `app.thinking.toggle`, `app.editor.external`, `app.message.followUp`, `tui.input.submit`, `tui.select.confirm`, `tui.select.cancel`, `tui.input.copy`, and `tui.editor.deleteToLineEnd`. Registering a literal key bound to one of these skips with a warning; using `keybinding` silently strips reserved keys without warning.
 - **Non-reserved built-in shortcuts** are overridden by extensions (with a warning) unless `preferEditor: true` is set, which yields to the editor binding.
 - **Between two extensions**, the **last** registered shortcut wins (with a warning).
 - Optional `keybinding` selects keys from an existing named action in `keybindings.json` instead of a hardcoded key; an empty action binding disables the shortcut.
@@ -772,11 +776,12 @@ Command execution follows these rules:
 - On Windows, bare command names (like `git`) resolve only from absolute directories on `PATH`, never from `cwd` or Atomic's own directory.
 - Options accept `signal`, `timeout`, `cwd`, and `maxBuffer` (default 256 MiB combined stdout and stderr). Exceeding `maxBuffer` stops the process and sets `truncated: true`, `killed: true`, and a nonzero `code`. Signal terminations report `128 + signal`.
 - On timeout, abort, or `maxBuffer`, Atomic terminates the process tree (`SIGTERM`, then `SIGKILL` after five seconds on Unix; immediate descendant termination on Windows).
-- On interactive quit, Atomic stops running commands after one second (`SIGTERM`, then `SIGKILL` on Unix; immediate on Windows) before `session_shutdown` runs; commands started inside `session_shutdown` aren't stopped this way. When Atomic receives `SIGKILL`, running commands and processes in their process group receive `SIGKILL` on Linux and macOS (including in an in-process session); a program a command started detached keeps running.
+- On interactive quit, before `session_shutdown` runs, Atomic stops running commands after one second. On Unix, it sends `SIGTERM`, then `SIGKILL`. On Windows, the stop is immediate. Atomic does not stop commands started in `session_shutdown` this way.
+- When Atomic gets `SIGKILL` on Linux and macOS, running commands and processes in their process group also get `SIGKILL`. This includes an in-process session. A program that a command started detached continues to run.
 
 ### atomic.getActiveTools() / atomic.getAllTools() / atomic.setActiveTools(names)
 
-Inspects or updates the active tool list (including dynamically registered tools and Intercom; tools excluded by a session allowlist or exclusions can't be activated):
+Inspects or updates the active tool list (including dynamically registered tools and Intercom; tools excluded by a session allowlist or exclusions cannot be activated):
 
 ```typescript
 const active = atomic.getActiveTools();
@@ -784,13 +789,13 @@ const all = atomic.getAllTools();
 atomic.setActiveTools([...new Set([...active, "my_custom_tool"])]);
 ```
 
-`setActiveTools()` can name a tool that hasn't registered yet, such as an MCP tool whose server is still connecting: the tool activates when it registers, even when the session turned it off before a resume. For an opt-in tool (`defaultActive: false`), this holds until the next prompt starts. Leaving out a tool that hasn't registered doesn't turn it off.
+`setActiveTools()` can name a tool that did not register yet, such as an MCP tool whose server still connects. The tool activates when it registers, also when the session disabled it before a resume. For an opt-in tool (`defaultActive: false`), this is true until the next prompt starts. If you leave out a tool that did not register, this does not disable it.
 
 Each entry from `atomic.getAllTools()` includes `name`, `description`, `parameters`, `promptGuidelines`, `exposure`, `namespace`, `annotations`, `constrainedSampling`, `explicitDefaultOptOut`, and `sourceInfo` (`source: "builtin" | "sdk" | ...`). Respect `explicitDefaultOptOut: true` before re-enabling a tool automatically. See [Tool exposure](/extensions/authoring#tool-exposure).
 
 ### atomic.setModel(model)
 
-Sets the active model for the current session (recorded in session history; doesn't modify `defaultProvider` or `defaultModel` in settings). Returns `false` if the provider lacks credentials.
+Sets the active model for the current session (recorded in session history; does not modify `defaultProvider` or `defaultModel` in settings). Returns `false` if the provider lacks credentials.
 
 ### atomic.getThinkingLevel() / atomic.setThinkingLevel(level)
 
@@ -806,7 +811,7 @@ atomic.events.emit("my:event", { ok: true });
 unsubscribe();
 ```
 
-Don't retain `atomic.events` across `/reload` (calling `on()` or `emit()` on a retired handle throws; during retired `session_shutdown` cleanup, `emit()` is silently ignored). Pass `atomic.events` to [`sessionScopedExtensionState`](/extensions/authoring#session-scoped-in-memory-state) to preserve in-memory state across reloads.
+Do not retain `atomic.events` across `/reload` (calling `on()` or `emit()` on a retired handle throws; during retired `session_shutdown` cleanup, `emit()` is silently ignored). Pass `atomic.events` to [`sessionScopedExtensionState`](/extensions/authoring#session-scoped-in-memory-state) to preserve in-memory state across reloads.
 
 ### Native providers
 
@@ -914,7 +919,7 @@ await atomic.registerProvider("corporate-ai", {
 - `streamSimple`: Custom streaming implementation for non-standard APIs.
 - `oauth`: OAuth configuration with `name`, optional `loginLabel`, optional `usesCallbackServer`, `login(callbacks, signal)`, `refreshToken(credentials, signal)`, `getApiKey(credentials)`, and optional `modifyModels(models, credentials)`.
 
-**OAuth refresh contract:** Atomic doesn't abort the `refreshToken` `signal` on timeout because a provider might already have rotated the refresh token after receiving the request. Callers stop waiting after 60 seconds while the exchange keeps running and saves rotated credentials when done (on normal exit, Atomic waits up to three seconds). Don't add your own timeout or retry a rotated refresh token. If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError` (exported from `@bastani/atomic`) so Atomic prompts for `/login PROVIDER`, where `PROVIDER` is your provider's name.
+**OAuth refresh contract:** Atomic does not abort the `refreshToken` `signal` on timeout, because a provider can already have rotated the refresh token after it got the request. Callers stop to wait after 60 seconds. The exchange continues, and saves rotated credentials when it is done. On normal exit, Atomic waits a maximum of three seconds. Do not add your own timeout or retry a rotated refresh token. If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError`, which `@bastani/atomic` exports. Then Atomic prompts for `/login PROVIDER`. `PROVIDER` is the name of your provider.
 
 See [Custom providers](/custom-provider) for full details.
 
@@ -938,7 +943,7 @@ Removes a previously registered provider and its models, restoring any built-in 
 
 ### atomic.registerMcpServer(name, config) {#atomic-registermcpserver-name-config}
 
-Contributes a Model Context Protocol (MCP) server whose configuration is computed at runtime (for example, a dynamically bound local port). `name` must be a non-empty string matching `^[A-Za-z0-9_-]+$`, and `config` must be a plain object following the [`mcp.json`](/mcp-servers#configure-servers) schema (`url`, `command`, `args`, `env`, `cwd`, `headers`, OAuth settings, `exposure`, positive `timeout` in seconds, and `${VAR}` or `$env:VAR` URL interpolation). Atomic rejects `type: "sse"` (use streamable HTTP):
+Contributes a Model Context Protocol (MCP) server whose configuration is computed at runtime (for example, a dynamically bound local port). `name` must be a non-empty string that matches `^[A-Za-z0-9_-]+$`. `config` must be a plain object that follows the [`mcp.json`](/mcp-servers#configure-servers) schema: `url`, `command`, `args`, `env`, `cwd`, `headers`, OAuth settings, `exposure`, positive `timeout` in seconds, and `${VAR}` or `$env:VAR` URL interpolation. Atomic rejects `type: "sse"` (use streamable HTTP):
 
 ```typescript
 export default function (atomic: ExtensionAPI) {
@@ -954,21 +959,24 @@ export default function (atomic: ExtensionAPI) {
 
 MCP server registration follows these rules:
 
-- Call from the extension factory or `session_start`. Servers connect immediately without `/reload`, and re-registering the exact same name replaces the previous registration. The replaced server's tools are hidden until the new server lists them, and each tool it lists again keeps the activation it had, even in the middle of a run.
+- Call from the extension factory or `session_start`. Servers connect immediately without `/reload`, and re-registering the exact same name replaces the previous registration. The tools of the replaced server are hidden until the new server lists them. Each tool that it lists again keeps the activation that it had, also during a run.
 - To rotate a credential in `headers`, such as `Authorization: "Bearer ${DOCS_TOKEN}"`, update the variable (`process.env.DOCS_TOKEN = token`) instead of registering the server again: each request reads the header again. Child processes, including the `bash` tool's commands, inherit the variable; a `!command` header keeps the token out of them. See [Rotate a header credential](/mcp-servers#rotate-a-header-credential).
-- `registerMcpServer()` throws if `name` is empty or whitespace, if `config` isn't a plain object, or if `name` collides with a different registered server after normalizing `-` to `_` (for example `my-api` and `my_api`).
-- If no loaded extension consumes MCP servers (for example under `--no-mcp` or when built-in MCP support was replaced), Atomic emits an extension error naming the unhandled server.
+- `registerMcpServer()` throws in these cases:
+  - `name` is empty or whitespace.
+  - `config` is not a plain object.
+  - `name` collides with a different registered server after Atomic normalizes `-` to `_`, for example `my-api` and `my_api`.
+- If no loaded extension consumes MCP servers, Atomic emits an extension error that names the unhandled server. Examples are with `--no-mcp`, or when built-in MCP support was replaced.
 - Extension-registered servers override package-manifest servers while user and trusted-project `mcp.json` entries take precedence over both (set `"enabled": false` on a file-configured entry to disable it).
-- `auth.provider` is allowed on extension-registered servers (requiring HTTPS or a loopback URL) and global `mcp.json`, not project config or package manifests. Shell `atomic mcp` commands don't load extensions.
+- `auth.provider` is allowed on extension-registered servers (requiring HTTPS or a loopback URL) and global `mcp.json`, not project config or package manifests. Shell `atomic mcp` commands do not load extensions.
 
 Two optional helpers expose contributed MCP servers:
 
-- `atomic.getMcpServerContributions?.()` gets copies of all package and extension server contributions for the current session; changing them doesn't change the session's servers.
+- `atomic.getMcpServerContributions?.()` gets copies of all package and extension server contributions for the current session; changing them does not change the session's servers.
 - `atomic.onMcpServerContributionsChanged?.(listener)` subscribes to post-startup `registerMcpServer()` changes and returns an unsubscribe function.
 
 ### atomic.callMcpTool(server, tool, args?, options?) {#atomic-callmcptool-server-tool-args-options}
 
-Calls a tool of an MCP server that your extension registered with `registerMcpServer()`, or that your package declares in its manifest's `mcpServers`. The call goes through the session's own connection to the server, so it sends the headers or the OAuth sign-in configured for that server. Your extension never sees them.
+Calls a tool of an MCP server that your extension registered with `registerMcpServer()`, or that your package declares in its manifest's `mcpServers`. The call uses the own connection of the session to the server. As a result, it sends the headers or the OAuth sign-in configured for that server. Your extension never sees them.
 
 The following package declares a `docs` server and its extension:
 
@@ -1003,11 +1011,17 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. From a streamable HTTP server's result marked `isError`, Atomic removes the credentials it sent from each text block and from `structuredContent` (keys and values at any depth), as it does from that server's JSON-RPC errors. It replaces every other content block with the text `[content omitted from an error result]`, drops `_meta`, and drops `structuredContent` when it's no longer valid JSON after the credentials are removed. The call follows these rules:
+The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. A streamable HTTP server can return a result marked `isError`. From it, Atomic removes the credentials that it sent, from each text block and from `structuredContent` (keys and values at all depths). It does the same for the JSON-RPC errors of that server. These rules also apply:
 
-- Your extension can call only the servers it registers or its package declares. Names that differ only in `-` and `_` are the same name, and the session's server of that name must be your own: another package that declared one first keeps it.
-- When a user or trusted-project `mcp.json` entry with the same normalized name takes the server's place, the call is refused, even when the entry points at the same endpoint. That entry holds your own configuration and credentials, which no package or extension receives. The model's calls still go to the entry. You can let a package installed in your user settings call a server in your global `mcp.json` with that file's `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
-- The tool's `exposure` and `toolExposure` don't apply: they decide what the model sees, not what your extension calls.
+- Atomic replaces all other content blocks with the text `[content omitted from an error result]`.
+- It drops `_meta`.
+- It drops `structuredContent` when it is no longer valid JSON after it removes the credentials.
+
+The call follows these rules:
+
+- Your extension can call only the servers it registers or its package declares. Names that differ only in `-` and `_` are the same name. The server of that name in the session must be your own. A different package that declared one first keeps it.
+- A user or trusted-project `mcp.json` entry with the same normalized name can replace the server. Then Atomic refuses the call, also when the entry points at the same endpoint. That entry holds your own configuration and credentials, which no package or extension receives. The model's calls still go to the entry. To let a package installed in your user settings call a server in your global `mcp.json`, use the `extensionAccess` of that file. See [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured).
+- The tool's `exposure` and `toolExposure` do not apply: they decide what the model sees, not what your extension calls.
 - The call waits for the server's connection attempt, then fails as the model's call of the same tool would.
 - `signal` cancels the call, including the wait for the connection. The call then rejects with an error named `AbortError` and the message `MCP request aborted`, whatever the signal's reason.
 
@@ -1015,27 +1029,36 @@ Each refusal Atomic raises has a `code`. Branch on the code, not the message:
 
 | `code` | When | Message |
 | --- | --- | --- |
-| `McpServerNotCallable` | The server isn't one your extension registers or your package declares. Nothing is sent. | `MCP server "NAME" can't be called by extension "PATH": an extension can call only the MCP servers it registers or its package declares.` |
-| `McpServerNotGranted` | The session's server of that name comes from an `mcp.json` file, and the global `mcp.json` doesn't grant your package access to it. Nothing is sent. | `MCP server "NAME" comes from your global mcp.json, so extension "PATH" can't call it. To let the package your user settings install as "SOURCE" call it, add "extensionAccess": { "SOURCE": ["NAME"] } to your global mcp.json.` |
-| `McpNotStarted` | Atomic's MCP support isn't running, for example under `--no-mcp`. | `MCP server "NAME" is not connected: MCP has not started in this session.` |
+| `McpServerNotCallable` | The server is not one your extension registers or your package declares. Nothing is sent. | `MCP server "NAME" can't be called by extension "PATH": an extension can call only the MCP servers it registers or its package declares.` |
+| `McpServerNotGranted` | The session's server of that name comes from an `mcp.json` file, and the global `mcp.json` does not grant your package access to it. Nothing is sent. | `MCP server "NAME" comes from your global mcp.json, so extension "PATH" can't call it. To let the package your user settings install as "SOURCE" call it, add "extensionAccess": { "SOURCE": ["NAME"] } to your global mcp.json.` |
+| `McpNotStarted` | Atomic's MCP support is not running, for example under `--no-mcp`. | `MCP server "NAME" is not connected: MCP has not started in this session.` |
 | `McpServerNotConfigured` | The session has no server of that name. | `MCP server "NAME" is not configured in this session.` |
 | `McpServerDisabled` | The server is turned off. | `MCP server "NAME" is disabled.` |
-| `McpServerStarting` | The server was registered after the session started and hasn't begun connecting. | `MCP server "NAME" is still starting.` |
-| `McpSignInRequired` | The server needs a sign-in that Atomic doesn't hold. | `MCP server "NAME" requires sign-in. Run /mcp to sign in.`, or `Run /login PROVIDER to sign in.` for a server that uses a provider's credentials with `auth.provider`. When Atomic removed the saved OAuth sign-in without sending it, the message says why instead: ``Sign in to MCP server "NAME" again: REASON. Run `/mcp login NAME` ``, for example ``Sign in to MCP server "NAME" again: Atomic now remembers which authorization server issued each sign-in, and this one was saved by an older version. Run `/mcp login NAME` `` |
-| `McpRequestTimedOut` | The server didn't answer within its `timeout`. | `MCP request timed out after DURATION`, for example `MCP request timed out after 1 minute` |
+| `McpServerStarting` | The server was registered after the session started and has not begun connecting. | `MCP server "NAME" is still starting.` |
+| `McpSignInRequired` | The server needs a sign-in that Atomic does not hold. | `MCP server "NAME" requires sign-in. Run /mcp to sign in.`, or `Run /login PROVIDER to sign in.` for a server that uses a provider's credentials with `auth.provider`. When Atomic removed the saved OAuth sign-in without sending it, the message says why instead: ``Sign in to MCP server "NAME" again: REASON. Run `/mcp login NAME` ``, for example ``Sign in to MCP server "NAME" again: Atomic now remembers which authorization server issued each sign-in, and this one was saved by an older version. Run `/mcp login NAME` `` |
+| `McpRequestTimedOut` | The server did not answer within its `timeout`. | `MCP request timed out after DURATION`, for example `MCP request timed out after 1 minute` |
 
-In these messages, `NAME` is the server's name, `PATH` is your extension's path, `SOURCE` is your package's entry in `packages` of your user settings, `PROVIDER` is the provider that `auth.provider` names, `REASON` says why Atomic removed the saved sign-in, and `DURATION` is the server's timeout in words, such as `30 seconds` or `1m 30s`. When no grant can help, the second sentence of the `McpServerNotGranted` message says why instead: the server comes from the project's `mcp.json`, or your extension doesn't come from a package installed in your user settings.
+In these messages, the placeholders have these meanings:
+
+- `NAME`: the name of the server.
+- `PATH`: the path of your extension.
+- `SOURCE`: the entry of your package in `packages` of your user settings.
+- `PROVIDER`: the provider that `auth.provider` names.
+- `REASON`: why Atomic removed the saved sign-in.
+- `DURATION`: the timeout of the server in words, such as `30 seconds` or `1m 30s`.
+
+When no grant can help, the second sentence of the `McpServerNotGranted` message tells why. The server comes from the `mcp.json` of the project, or your extension does not come from a package installed in your user settings.
 
 A JSON-RPC error from the server carries the server's message, its numeric JSON-RPC `code`, and its `data`, with the credentials Atomic sent removed from each. A network failure carries the network's message and no `code`.
 
-This scope stops an extension from reaching another extension's or package's servers through `callMcpTool()`. It isn't a sandbox: an extension runs in Atomic's process with your permissions, so install only extensions you trust.
+This scope stops an extension from reaching another extension's or package's servers through `callMcpTool()`. It is not a sandbox: an extension runs in Atomic's process with your permissions, so install only extensions you trust.
 
 ## Error handling
 
 Uncaught extension errors behave as follows:
 
 - Atomic logs uncaught errors in most event handlers and keeps the session open.
-- In interactive mode, an error thrown in `session_start` or `resources_discover` appears once with the extension's path and error while keeping the session open and the extension loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
+- In interactive mode, an error thrown in `session_start` or `resources_discover` appears one time, with the path of the extension and the error. The session stays open, and the extension stays loaded. In print mode (`-p`), standalone RPC mode (`--mode rpc`), and SDK sessions, startup fails with `ExtensionStartupError` naming each failing extension.
 - If a `tool_call` handler throws an error, Atomic blocks the tool call and reports the error to the model instead of running the tool.
 - If a `user_bash` handler throws an error (or returns an invalid result shape), Atomic re-throws the error and stops the `!` command.
 - Atomic collects uncaught errors from `session_shutdown` handlers into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it.
