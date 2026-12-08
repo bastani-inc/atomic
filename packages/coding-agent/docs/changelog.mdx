@@ -10,9 +10,9 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="December 8, 2026" description="0.12.0-alpha.1">
+<Update label="December 8, 2026" description="0.12.0">
 
-Atomic 0.12.0-alpha.1 is the prerelease for 0.12.0. It starts interactive sessions without a wait for PostgreSQL, fixes xAI and Claude tool schemas, and removes deprecated CLI, SDK, and RPC interfaces.
+Atomic 0.12.0 starts interactive sessions without a wait for PostgreSQL, fixes xAI and Claude tool schemas, and removes deprecated CLI, SDK, and RPC interfaces.
 
 **Breaking changes:** Before you upgrade, review these removals. See [CHANGELOG.md](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/CHANGELOG.md) under Breaking Changes for before and after examples:
 
@@ -22,12 +22,12 @@ Atomic 0.12.0-alpha.1 is the prerelease for 0.12.0. It starts interactive sessio
 - **Removed snapshot CLI flag hints.** `--snapshots-storage`, `--snapshots-credential-file`, `--snapshots-base-storage`, `--snapshots-base-credential-file`, and `--snapshots-chain` now stop with `Unknown option`. Set the `ATOMIC_SNAPSHOTS_*` environment variables instead ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
 - **Removed subagent tool parameters and configuration.** The subagent tool no longer accepts `runId`, `sessionDir`, `share`, `taskNeeds`, or `modelConstraints`. Pass `id` instead of `runId`. Remove the other parameters and `defaultSessionDir` from subagent `config.json`. Atomic also rejects `fallbackThinkingLevels` in agent files and `subagents.agentOverrides`. Write each fallback level on its `fallbackModels` entry instead ([#8040](https://github.com/bastani-inc/atomic/pull/8040), [#8054](https://github.com/bastani-inc/atomic/pull/8054))
 
-**Improvements and fixes:** Atomic 0.12.0-alpha.1 also includes these updates:
+**Improvements and fixes:** Atomic 0.12.0 also includes these updates:
 
 - **Interactive sessions start without a wait for PostgreSQL.** An interactive session on a storage adapter shows the prompt immediately and saves entries in order when the database connects. On a PostgreSQL server with a 20 ms round trip, the prompt is ready in about 375 ms, not 760 ms. If the database is not available, the session continues and the footer shows **Session not saved**. `/resume` and `/new` try the connection again. Resumed sessions and runs with `--print`, `--mode json`, or `--mode rpc` connect before they start ([#8046](https://github.com/bastani-inc/atomic/pull/8046))
 - **Fixed xAI requests for MCP tools with union schemas.** For a non-strict xAI request with a root object schema, Atomic can add `"type": "object"` to untyped root `anyOf` or `oneOf` branches. It adds that type when the rewritten schema accepts the same arguments, which avoids `invalid_client_tool_schema` errors ([#8041](https://github.com/bastani-inc/atomic/issues/8041), [#8047](https://github.com/bastani-inc/atomic/pull/8047))
 - **Fixed Claude requests for tools with union schemas.** Claude models on Amazon Bedrock no longer reject a tool schema with a root `anyOf`, `oneOf`, or `allOf`. The Anthropic API and Bedrock also handle strict tools and schemas that contain a `$ref` to such a union. Atomic omits those unions and removes constraints that cause broken references in the request. Local validation still uses the complete tool schema ([#8041](https://github.com/bastani-inc/atomic/issues/8041), [#8056](https://github.com/bastani-inc/atomic/pull/8056))
-- **Hardened Intercom message order.** Multi-node Intercom keeps message order between each sender and target when a shared outbox reply follows local sends ([#8055](https://github.com/bastani-inc/atomic/pull/8055))
+- **Hardened Intercom message order and lock cleanup.** Multi-node Intercom keeps message order between each sender and target when a shared outbox reply follows local sends. Before an Intercom broker writes or removes SQLite lock and queue files, it checks its held directory identity. If the broker detects a replacement, it skips the operation ([#8055](https://github.com/bastani-inc/atomic/pull/8055), [#8057](https://github.com/bastani-inc/atomic/pull/8057))
 - **Analytics and attribution headers default to off.** The first-run analytics step selects **Don't share** by default, and the version-adoption ping and provider attribution headers follow that choice. With no saved analytics choice, Atomic sends no provider attribution headers. Set `enableAnalytics` or `enableInstallTelemetry` in global settings to send them. Atomic ignores both settings in a project `settings.json` and shows a warning. `ATOMIC_TELEMETRY` still overrides this choice ([#8050](https://github.com/bastani-inc/atomic/pull/8050))
 
 </Update>

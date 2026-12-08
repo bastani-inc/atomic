@@ -2,8 +2,119 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-08
+
+Atomic 0.12.0 starts interactive sessions without a wait for PostgreSQL, fixes xAI and Claude tool schemas, and removes deprecated CLI, SDK, and RPC interfaces.
+
+**Breaking changes:** Before you upgrade, review these removals. See [CHANGELOG.md](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/CHANGELOG.md) under Breaking Changes for before and after examples:
+
+- **Removed SDK and RPC names.** `@bastani/atomic` no longer exports the nine path-mapping names, `listSnapshotGenerations`, `ListSnapshotGenerationsOptions`, or `RpcClient.listSnapshotGenerations`. It also removes the libSQL stubs, compactor cap constants, `AiGatewayBindingGateway`, `AiGatewayUniversalRequestLike`, and search `operations.readFile`. The RPC commands `set_background_compaction` and `set_background_compaction_threshold` return `Unknown command`. `@bastani/atomic-ai` removes `PI_ATTRIBUTION`, `hasToolRedefinitions()`, `utils/sleep`, and the `azure-openai-responses` modules. `@bastani/atomic-ai/compat` stays ([#8019](https://github.com/bastani-inc/atomic/pull/8019), [#8036](https://github.com/bastani-inc/atomic/pull/8036))
+- **Removed settings names and notices.** Atomic ignores `queueMode`, `websockets`, the `skills` object, `retry.maxDelayMs`, and `routerModel`. Use `steeringMode`, `transport`, the `skills` list with `enableSkillCommands`, `retry.provider.maxRetryDelayMs`, and `decisionModel`. Atomic no longer shows notices or rewrites files for `modelRouting`, `snapshots.enabled`, `resume.setupCommand`, or the `snapshots.*` keys that 0.11.0 removed. The SDK removes `SnapshotStatusReport.removedSettings` and `SnapshotRemovedSettingNotice` ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
+- **Removed startup layout migrations.** Startup no longer migrates files from older directories or rewrites legacy configuration files. Keep prompt templates in `prompts/` and extensions in `extensions/`. Keep credentials with `$` prefixes in `auth.json` and current action names in `keybindings.json`. The SDK removes `InteractiveModeOptions.migratedProviders` ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
+- **Removed snapshot CLI flag hints.** `--snapshots-storage`, `--snapshots-credential-file`, `--snapshots-base-storage`, `--snapshots-base-credential-file`, and `--snapshots-chain` now stop with `Unknown option`. Set the `ATOMIC_SNAPSHOTS_*` environment variables instead ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
+- **Removed subagent tool parameters and configuration.** The subagent tool no longer accepts `runId`, `sessionDir`, `share`, `taskNeeds`, or `modelConstraints`. Pass `id` instead of `runId`. Remove the other parameters and `defaultSessionDir` from subagent `config.json`. Atomic also rejects `fallbackThinkingLevels` in agent files and `subagents.agentOverrides`. Write each fallback level on its `fallbackModels` entry instead ([#8040](https://github.com/bastani-inc/atomic/pull/8040), [#8054](https://github.com/bastani-inc/atomic/pull/8054))
+
+**Improvements and fixes:** Atomic 0.12.0 also includes these updates:
+
+- **Interactive sessions start without a wait for PostgreSQL.** An interactive session on a storage adapter shows the prompt immediately and saves entries in order when the database connects. On a PostgreSQL server with a 20 ms round trip, the prompt is ready in about 375 ms, not 760 ms. If the database is not available, the session continues and the footer shows **Session not saved**. `/resume` and `/new` try the connection again. Resumed sessions and runs with `--print`, `--mode json`, or `--mode rpc` connect before they start ([#8046](https://github.com/bastani-inc/atomic/pull/8046))
+- **Fixed xAI requests for MCP tools with union schemas.** For a non-strict xAI request with a root object schema, Atomic can add `"type": "object"` to untyped root `anyOf` or `oneOf` branches. It adds that type when the rewritten schema accepts the same arguments, which avoids `invalid_client_tool_schema` errors ([#8041](https://github.com/bastani-inc/atomic/issues/8041), [#8047](https://github.com/bastani-inc/atomic/pull/8047))
+- **Fixed Claude requests for tools with union schemas.** Claude models on Amazon Bedrock no longer reject a tool schema with a root `anyOf`, `oneOf`, or `allOf`. The Anthropic API and Bedrock also handle strict tools and schemas that contain a `$ref` to such a union. Atomic omits those unions and removes constraints that cause broken references in the request. Local validation still uses the complete tool schema ([#8041](https://github.com/bastani-inc/atomic/issues/8041), [#8056](https://github.com/bastani-inc/atomic/pull/8056))
+- **Hardened Intercom message order and lock cleanup.** Multi-node Intercom keeps message order between each sender and target when a shared outbox reply follows local sends. Before an Intercom broker writes or removes SQLite lock and queue files, it checks its held directory identity. If the broker detects a replacement, it skips the operation ([#8055](https://github.com/bastani-inc/atomic/pull/8055), [#8057](https://github.com/bastani-inc/atomic/pull/8057))
+- **Analytics and attribution headers default to off.** The first-run analytics step selects **Don't share** by default, and the version-adoption ping and provider attribution headers follow that choice. With no saved analytics choice, Atomic sends no provider attribution headers. Set `enableAnalytics` or `enableInstallTelemetry` in global settings to send them. Atomic ignores both settings in a project `settings.json` and shows a warning. `ATOMIC_TELEMETRY` still overrides this choice ([#8050](https://github.com/bastani-inc/atomic/pull/8050))
+
+### Breaking Changes
+
+- Atomic no longer reads five old settings names. If a file keeps an old name, Atomic ignores that key, as it ignores any unknown key. Use the current names: `steeringMode` replaces `queueMode`, and `transport` replaces the `websockets` boolean. `retry.provider.maxRetryDelayMs` replaces `retry.maxDelayMs`, and `decisionModel` replaces `routerModel`. The `skills` list and the top-level `enableSkillCommands` replace the `skills` object ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```json
+  {
+    "steeringMode": "one-at-a-time",
+    "transport": "websocket",
+    "skills": ["~/my-skills"],
+    "enableSkillCommands": true,
+    "retry": { "provider": { "maxRetryDelayMs": 30000 } },
+    "decisionModel": "openai/gpt-6.1-sol"
+  }
+  ```
+- Atomic no longer shows a notice for settings that earlier releases removed. Startup also no longer deletes these settings from the settings files. This applies to `modelRouting`, and to `taskNeeds` and `modelConstraints` in `subagents.agentOverrides`. It also applies to the 0.10 `snapshots.enabled` key, to `resume.setupCommand`, and to the `snapshots.*` keys that 0.11.0 removed. To enable worktree snapshots, run `atomic snapshots on` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```bash
+  atomic snapshots on --storage s3://my-bucket/snapshots
+  ```
+- The text and `--json` output of `atomic snapshots status` no longer list the removed settings. `atomic snapshots on` and `atomic snapshots off` keep a `snapshots.enabled` key in the file. The SDK no longer has `SnapshotStatusReport.removedSettings` or the `SnapshotRemovedSettingNotice` type. If your code reads `removedSettings`, remove that code ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```typescript
+  const report = await snapshotStatus({ cwd });
+  console.log(report.on, report.active); // report.removedSettings is gone
+  ```
+- Startup no longer migrates files from older layouts. Use the current action names in `keybindings.json`. Keep prompt templates in `prompts/`, not in `commands/`. Keep extensions in `extensions/`, because Atomic no longer shows a startup screen about `hooks/` and `tools/` folders. Atomic also no longer moves fd and rg from `tools/` to `bin/` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```json
+  { "tui.editor.cursorUp": ["up", "alt+k"] }
+  ```
+- Keep credentials in `auth.json`, because Atomic does not read `oauth.json` or `apiKeys` in `settings.json`. In `auth.json` and `models.json`, write an environment variable name with the `$` prefix. Atomic no longer moves sessions from the agent directory into `sessions/`. The SDK no longer has `InteractiveModeOptions.migratedProviders` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```json
+  { "anthropic": { "type": "api_key", "key": "$ANTHROPIC_API_KEY" } }
+  ```
+- `atomic` no longer names the replacement when you use one of the removed flags `--snapshots-storage`, `--snapshots-credential-file`, `--snapshots-base-storage`, `--snapshots-base-credential-file`, and `--snapshots-chain`. The run stops with `Unknown option` before Atomic opens a store or reads an `@file`. To set these values for one run, use the `ATOMIC_SNAPSHOTS_*` environment variables ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```bash
+  ATOMIC_SNAPSHOTS_STORAGE=s3://my-bucket/snapshots ATOMIC_SNAPSHOTS_CHAIN=main atomic
+  ```
+- The subagent tool no longer accepts `runId`, `sessionDir`, `share`, `taskNeeds`, or `modelConstraints`. If a call sends one of these parameters at the top level, the tool refuses the call. In a `tasks` entry, the tool ignores `taskNeeds` and `modelConstraints`, as it ignores any unknown field. Use `id` instead of `runId`. Remove the other parameters ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```typescript
+  subagent({ action: "status", id: "a1b2c3d4:0" }); // was { action: "status", runId: "a1b2c3d4:0" }
+  ```
+- Subagent `config.json` no longer reads `defaultSessionDir`. Atomic no longer shows a notice for `taskNeeds` or `modelConstraints` in agent files and saved overrides. A subagent keeps its session in the storage of the session that started it, as before. Remove `defaultSessionDir` from `config.json` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+  ```json
+  { "parallel": { "concurrency": 4 } }
+  ```
+- `@bastani/atomic` and `@bastani/atomic/storage` no longer export the libSQL stubs from 0.10.11. The removed names are `LIBSQL_ADAPTER_PACKAGE`, `TEAM_PROFILE_ENV`, `TEAM_URL_ENV`, `TEAM_TOKEN_ENV`, `TEAM_TOKEN_FILE_ENV`, `TEAM_PREFIX_ENV`, `TEAM_PROFILE_SOURCE`, `TEAM_JOIN_COMMAND` and `SHARED_STORAGE_JOIN_HINT`. The removed functions are `teamProfileSelection()`, `joinTeam()`, `joinTeamWith()`, `leaveTeam()`, `leaveTeamWith()`, `assertTeamAdapterInstalled()` and `storageFingerprint()`. Most of these functions threw `libsql-removed`; `assertTeamAdapterInstalled()` threw only for libSQL, and `storageFingerprint()` returned an unused hash. Atomic continues to refuse `ATOMIC_PROFILE=ci` and `libsql://` URLs with `libsql-removed` before it opens a store. To share sessions, use a PostgreSQL database with `atomic storage join postgres://…` or a `createAgentSession({ storage })` selection ([#8036](https://github.com/bastani-inc/atomic/pull/8036)):
+  ```typescript
+  import { POSTGRES_ADAPTER_PACKAGE } from "@bastani/atomic/storage"; // was LIBSQL_ADAPTER_PACKAGE
+  ```
+- `@bastani/atomic` no longer exports `COMPACTOR_COMPRESSION_RATIO`, `COMPACTED_OUTPUT_MAX_TOKENS`, `COMPACTED_OUTPUT_MAX_TRIGGER_SHARE`, `COMPACTOR_LINE_WIDTH` and `compactedOutputTokenCap()`. Atomic did not use these values after 0.10.x. Atomic does not send an output limit to a compactor endpoint. To get shorter output from the endpoint, set the parameter of the endpoint in `compactionParams`. To refuse long output, set `maxTokens` on the compactor model. When the output is longer than `maxTokens`, Atomic uses memory compaction ([#8036](https://github.com/bastani-inc/atomic/pull/8036)).
+- The RPC commands `set_background_compaction` and `set_background_compaction_threshold` are removed. These commands did nothing after Atomic removed background compaction, and they returned `success: true`. Now they return the `Unknown command` error. If your RPC client sends these commands, remove them from the client ([#8036](https://github.com/bastani-inc/atomic/pull/8036)):
+  ```json
+  {"type": "response", "command": "set_background_compaction", "success": false, "error": "Unknown command: set_background_compaction"}
+  ```
+- `@bastani/atomic` no longer exports `AiGatewayBindingGateway` and `AiGatewayUniversalRequestLike`. These types described the Workers AI universal endpoint, and `createGatewayBindingFetch()` does not use that endpoint. Use `AiGatewayBinding` as the type of the binding ([#8036](https://github.com/bastani-inc/atomic/pull/8036)).
+- The custom `operations` of the search tool no longer accept `readFile`. The search tool did not use this function, because the local search supplies the context lines. Remove `readFile` from your `operations`. To search a remote system, override the `execute()` function of the tool ([#8036](https://github.com/bastani-inc/atomic/pull/8036)):
+  ```typescript
+  createSearchTool(cwd, { operations: { isDirectory: (path) => myBackend.isDirectory(path) } }); // no readFile
+  ```
+- `@bastani/atomic-ai` also removes its deprecated names. Use `ATOMIC_ATTRIBUTION` instead of `PI_ATTRIBUTION`. `hasToolRedefinitions()` has no replacement. Use `sleepFor(ms, { signal })` from `@bastani/atomic-timers` instead of the `@bastani/atomic-ai/utils/sleep` module. Use `azureProvider` from `providers/azure` and the `AZURE_*` catalogs from `providers/azure.models` instead of the `providers/azure-openai-responses` modules. The pi-ai names in `@bastani/atomic-ai/compat` stay, so pi extensions continue to load: `getModel`, `getModels`, `getProviders`, `getImageModel` and the stream functions for each API ([#8036](https://github.com/bastani-inc/atomic/pull/8036)).
+- `@bastani/atomic` no longer exports the path-mapping names. These are the six helpers that 0.11.0 deprecated: `withWorktreeRootMappings`, `mapPathForCwd`, `mapPathForCwdAsync`, `mapRestoredPath`, `currentWorktreeRestoreNotices` and `withWorktreeRestoreNotices`. They also include `currentWorktreeRootMappings`, `mapRestoredPathAsync` and `WorktreeRootMapping`. Without the six helpers, no code can add the restores that `currentWorktreeRootMappings()` showed, so it has no replacement. If your host moves checkouts, map the paths in your host. For example, use `relative` and `resolve` from `node:path` ([#8019](https://github.com/bastani-inc/atomic/pull/8019), [#8036](https://github.com/bastani-inc/atomic/pull/8036)):
+  ```typescript
+  import { isAbsolute, relative, resolve, sep } from "node:path";
+  function moveUnder(path: string, from: string, to: string): string {
+    const rest = relative(from, path);
+    return rest === ".." || rest.startsWith(`..${sep}`) || isAbsolute(rest) ? path : resolve(to, rest);
+  }
+  moveUnder("/old/repo/src/a.ts", "/old/repo", "/work/repo"); // "/work/repo/src/a.ts"
+  ```
+- `listSnapshotGenerations`, `ListSnapshotGenerationsOptions` and `RpcClient.listSnapshotGenerations`, the 0.11.0-alpha.1 names deprecated in 0.11.0, are removed. Use `listSnapshots`, `ListSnapshotsOptions` and `RpcClient.listSnapshots`: the same function, options type and RPC request (`list_snapshots`) ([#8019](https://github.com/bastani-inc/atomic/pull/8019)):
+  ```typescript
+  const { generations } = await listSnapshots({ cwd, chain: "main" }); // was listSnapshotGenerations({ cwd, chain: "main" })
+  const reply = await client.listSnapshots({ chain: "main" }); // was client.listSnapshotGenerations({ chain: "main" })
+  ```
+- Atomic no longer reads `fallbackThinkingLevels` in agent files or in `subagents.agentOverrides`. If an agent file still has the field, Atomic does not load that agent and records a diagnostic. If a settings override still has the field, the settings fail to load with an error. Both messages name the replacement. Write the level of each fallback on its `fallbackModels` entry. An entry that already has a level keeps it ([#8054](https://github.com/bastani-inc/atomic/pull/8054)):
+  ```diff
+  -fallbackModels: openai/gpt-5, anthropic/claude-haiku-4-5
+  -fallbackThinkingLevels: high, low
+  +fallbackModels: openai/gpt-5:high, anthropic/claude-haiku-4-5:low
+  ```
+
+### Changed
+
+- The first-run analytics step now selects **Don't share** by default. To share usage data, choose it in the setup screen or set `enableAnalytics: true` in `settings.json` ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- The version-adoption ping and the provider attribution headers now follow your first-run analytics choice. If you share, Atomic sends them. If you do not share, or you did not make a choice, Atomic does not send them. The `enableInstallTelemetry` setting and `ATOMIC_TELEMETRY` still override this choice ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- With no saved analytics choice, Atomic sends no provider attribution headers. This also applies to SDK apps. Set `enableAnalytics` or `enableInstallTelemetry` to send them ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- `enableAnalytics` and `enableInstallTelemetry` are now global settings only. Atomic ignores them in a project `settings.json` and shows a warning ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- An interactive session on a storage adapter, such as PostgreSQL, starts without a wait for the database. Atomic shows the prompt immediately and saves the session to the database when the connection is ready. The save keeps all entries in their order. On a PostgreSQL server with a 20 ms round trip, the prompt is ready in about 375 ms, not 760 ms. Resumed sessions and runs with `--print`, `--mode json` or `--mode rpc` connect before they start ([#8046](https://github.com/bastani-inc/atomic/pull/8046))
+- Startup does less work. It no longer runs the old layout and settings migrations that 0.12.0 removes. It also no longer reads or writes `shown-notices.json` in the agent directory. That file recorded the removed-setting notices that Atomic already showed ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
+- The `thinking` field of agent files and overrides is no longer marked as deprecated. It sets the level when an agent has no `model`, or when `model` is `auto`. A model string cannot express these cases ([#8054](https://github.com/bastani-inc/atomic/pull/8054)).
+
 ### Fixed
 
+- The analytics step of the first-time setup screen now tells you how Atomic stores your choice. Atomic stores a tracking ID only when you share analytics. To change your choice later, edit `enableAnalytics` in the settings file that the screen names. Before this fix, the screen said that Atomic always stored a tracking ID and that you could change the setting anytime. No command or screen changes it ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- Multi-node Intercom delivery now preserves per-`(sender, target)` FIFO order when a shared-route outbox reply follows local sends. Outbox deliveries wait until earlier local sends finish their batched sync and reach the recipient socket ([#8055](https://github.com/bastani-inc/atomic/pull/8055)).
+- If the database is not available when an interactive session starts, the session continues and tells you that Atomic did not save it. The footer shows **Session not saved** and the reason. The chat shows the full error and its fix. `/resume` and `/new` try the connection again. If you quit an unsaved session, Atomic shows **This session was not saved** and the reason. Atomic does not save the session to a different store ([#8046](https://github.com/bastani-inc/atomic/pull/8046))
 - An Intercom broker checks its held `intercom/` directory identity off-thread right before SQLite lock and side-file writes or cleanup. This prevents stray lock files and stops pathname cleanup after directory replacement during `ended-child-queue.sqlite` operations ([#8057](https://github.com/bastani-inc/atomic/pull/8057)).
 
 ## [0.12.0-alpha.1] - 2026-12-08
