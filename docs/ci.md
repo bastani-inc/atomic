@@ -38,23 +38,24 @@ Draft PRs skip the work jobs and do not report `test (all platforms)`. Keep the 
 
 The `main` ruleset requires the merge queue. The queue squash merges pull requests in groups of up to five. For each pull request it builds a commit on a `gh-readonly-queue/main/*` branch that holds `main`, the pull requests ahead of it and this pull request: the exact tree `main` gets if they merge. A group merges only when every one of its commits passes the required `test (all platforms)` check: `approvals (exact head)` followed by every work job of `test.yml`, run on the queue commit with the same runners as a pull request.
 
-The `approvals (exact head)` job in [Tests](../.github/workflows/test.yml) runs only on `merge_group`, never on pull requests, so a pull request awaiting review never shows a failing approvals check. When a pull request enters the queue, `approvals (exact head)` runs before `model-data` and the test suites; if the pull request isn't approved at its exact head commit, the work jobs are skipped, `test (all platforms)` fails immediately, and the merge queue ejects the entry. It counts a review only from an account in the `REVIEWERS` list of `scripts/exact-head-approvals.mjs`, and only when the review's first line names the full head commit:
+The `approvals (exact head)` job in [Tests](../.github/workflows/test.yml) runs only on `merge_group`, never on pull requests, so a pull request awaiting review never shows a failing approvals check. When a pull request enters the queue, `approvals (exact head)` runs before `model-data` and the test suites; if the pull request isn't approved at its exact head commit, the work jobs are skipped, `test (all platforms)` fails immediately, and the merge queue ejects the entry. Once all work jobs succeed on `merge_group`, `test (all platforms)` re-checks `scripts/exact-head-approvals.mjs` from `merge_group.base_sha` before passing, so a review dismissed or replaced with `Changes requested` while the suites ran also ejects the entry. It counts a review only from an account in the `REVIEWERS` list of `scripts/exact-head-approvals.mjs`, and only when the review's first line names the full head commit:
 
 - A code review verdict starts with `**Code review: APPROVE**` or `**Code review: Changes requested**`, for example ``**Code review: APPROVE** at `HEAD_SHA`.``, where `HEAD_SHA` is the full head commit. The latest one must be an approval. The earlier headings `**APPROVE**` and `**Changes requested**` still count.
 - A security review verdict starts with `**Security review: Clean**` or `**Security review: Changes requested**`, for example ``**Security review: Clean** at `HEAD_SHA`.``. The earlier heading form `Security review: **Clean**` still counts. A pull request is in security review scope when it has the `security` label, has any security verdict, or changes a file under `.github/` or `scripts/exact-head-approvals.mjs`, because those files control what CI checks run. It is also in scope when GitHub's comparison of its base and head doesn't list all its changed files (it lists at most 300), because a change to those files can't be ruled out then. In scope, the latest security verdict must be Clean.
 - An approval of an earlier commit doesn't count after a push or a rebase. The reviewer posts a new verdict on the new head.
 
-The `approvals (exact head)` job checks out `scripts/exact-head-approvals.mjs` from `merge_group.base_sha` with read-only permissions, never from the queued commit, so a pull request can't weaken how its own approval is checked without editing `.github/workflows/test.yml`, which is in security review scope. The queue removes an entry whose pull request gets a new commit.
+The `approvals (exact head)` job checks out `scripts/exact-head-approvals.mjs` from `merge_group.base_sha` with read-only permissions, never from the queued commit, so a pull request can't weaken how its own approval is checked without editing `.github/workflows/test.yml`. Because the `main` ruleset has no native required approving reviewers and enforces the GitHub Actions `test (all platforms)` check by name only, the automatic `merge_group` check is not an independent gate for workflow-changing pull requests: manual pre-queue verification of reviews on GitHub is mandatory for any pull request that changes `.github/` or `scripts/exact-head-approvals.mjs`. The queue removes an entry whose pull request gets a new commit.
 
 To land an approved pull request, add it to the queue:
 
-1. Check that the pull request's head passed `test (all platforms)`, and verify its exact-head reviews locally before queueing:
+1. Check that the pull request's head passed `test (all platforms)`, and verify its exact-head reviews before queueing. Always run `scripts/exact-head-approvals.mjs` from an up-to-date trusted `main` checkout, never from the pull request's branch or worktree, so you never execute untrusted candidate code with `GH_TOKEN`:
 
    ```sh
+   git checkout main && git pull --ff-only
    GH_TOKEN="$(gh auth token)" node scripts/exact-head-approvals.mjs --pr PR_NUMBER
    ```
 
-   Replace `PR_NUMBER` with the pull request number. For pull requests that change `.github/` or `scripts/exact-head-approvals.mjs`, read the reviews on GitHub yourself too, because the pull request controls workflow files in its own diff.
+   Replace `PR_NUMBER` with the pull request number. For any pull request that changes `.github/` or `scripts/exact-head-approvals.mjs`, you must also read its exact-head code and security reviews directly on GitHub before queueing, because the automatic check isn't independent when a pull request changes the workflow that runs it.
 2. Add the pull request to the queue:
 
    ```sh

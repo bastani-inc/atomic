@@ -574,7 +574,10 @@ function evaluateWorkflowValue(
 		if (!match) return part;
 		const source = match[1]
 			.replace(/'((?:[^']|'')*)'/gu, (_all, text: string) => JSON.stringify(text.replaceAll("''", "'")))
-			.replace(/\b(?:github|matrix|needs)(?:\.[A-Za-z_][\w-]*)+/gu, (path) => path.replaceAll(".", "?."))
+			.replace(/\b(?:github|matrix|needs)(?:\.[A-Za-z_][\w-]*)+/gu, (path) => {
+				const [rootName, ...segments] = path.split(".");
+				return `${rootName}${segments.map((seg) => `?.[${JSON.stringify(seg)}]`).join("")}`;
+			})
 			.replace(/!=/gu, "!==")
 			.replace(/([^!=])==(?!=)/gu, "$1===");
 		const format = (template: string, ...args: unknown[]) =>
@@ -662,10 +665,27 @@ test("a merge queue run runs exact-head approvals plus every work job and report
 			.map(([id]) => id)
 			.sort();
 	assert.deepEqual(
-		runs(queue, { approvals: { result: "success" } }),
-		["approvals", ...runs(ready, { approvals: { result: "skipped" } })].sort(),
+		runs(queue, { approvals: { result: "success" }, "model-data": { result: "success" } }),
+		["approvals", ...runs(ready, { approvals: { result: "skipped" }, "model-data": { result: "success" } })].sort(),
 		"a queue entry runs approvals plus every work job of a ready pull request",
 	);
+	for (const [id, job] of Object.entries(workflow.jobs)) {
+		const needs = Array.isArray(job.needs) ? job.needs : job.needs ? [job.needs] : [];
+		if (!needs.includes("model-data") || id === "test") continue;
+		// GitHub Actions' implicit success() checks transitive ancestors (approvals), so downstream jobs must check
+		// !cancelled() && needs.model-data.result == 'success' to run on pull_request/push when approvals is skipped.
+		assert.match(job.if ?? "", /!cancelled\(\)/u, `${id}: must opt out of transitive skipped-ancestor suppression`);
+		assert.equal(
+			evaluateWorkflowValue(job.if, ready, { "model-data": { result: "success" } }),
+			true,
+			`${id}: runs on pull_request when model-data succeeds`,
+		);
+		assert.equal(
+			evaluateWorkflowValue(job.if, queue, { "model-data": { result: "skipped" } }),
+			false,
+			`${id}: skips on merge_group when model-data was skipped after unapproved failure`,
+		);
+	}
 	assert.equal(
 		evaluateWorkflowValue(workflow.jobs["model-data"].if, queue, { approvals: { result: "failure" } }),
 		false,
@@ -736,6 +756,38 @@ test("exact-head approvals runs only on merge_group inside test.yml with base_sh
 		runGate("pull_request", "skipped", "success,skipped,success,success,success,success,success,success,success"),
 		0,
 		"skipped work job still fails pull_request",
+	);
+	assert.deepEqual(gate.permissions, { contents: "read", "pull-requests": "read" });
+	const recheckCheckout = gate.steps?.find((step) => step.uses?.startsWith("actions/checkout@"));
+	assert.equal(
+		recheckCheckout?.with?.ref,
+		["$", "{{ github.event.merge_group.base_sha }}"].join(""),
+		"final gate re-check reads scripts/exact-head-approvals.mjs from merge_group.base_sha",
+	);
+	assert.deepEqual(
+		(recheckCheckout?.with?.["sparse-checkout"] ?? "")
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean),
+		["package.json", "scripts/exact-head-approvals.mjs"],
+	);
+	assert.equal(
+		evaluateWorkflowValue((recheckCheckout as { if?: string })?.if, event.mergeGroup(7001, "c".repeat(40))),
+		true,
+	);
+	assert.equal(
+		evaluateWorkflowValue((recheckCheckout as { if?: string })?.if, event.pullRequest(7001, "e".repeat(40))),
+		false,
+	);
+	const recheckRun = gate.steps?.at(-1);
+	assert.match(recheckRun?.run ?? "", /^node scripts\/exact-head-approvals\.mjs$/u);
+	assert.equal(
+		evaluateWorkflowValue((recheckRun as { if?: string })?.if, event.mergeGroup(7001, "c".repeat(40))),
+		true,
+	);
+	assert.equal(
+		evaluateWorkflowValue((recheckRun as { if?: string })?.if, event.pullRequest(7001, "e".repeat(40))),
+		false,
 	);
 });
 

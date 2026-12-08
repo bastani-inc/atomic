@@ -119,7 +119,7 @@ jobs:
   unit-tests:
     name: unit-tests (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -390,7 +390,7 @@ jobs:
   integration-tests:
     name: integration-tests (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -523,7 +523,7 @@ jobs:
   storage-conformance:
     name: storage-conformance (linux-x64)
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.storage-conformance.linux-amd64
     # The existing cap covers the combined suite and cold service setup.
     timeout-minutes: 30
@@ -719,7 +719,7 @@ jobs:
   agent-suite:
     name: agent-suite (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -926,7 +926,7 @@ jobs:
   packages-suite:
     name: packages-suite (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -981,7 +981,7 @@ jobs:
   release-archive:
     name: release-archive (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -1236,7 +1236,7 @@ jobs:
   static-checks:
     name: static-checks (linux-x64)
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     # Platform-independent checks run once on Linux. The CI project's native
     # global setup still builds a missing binding, so a cold job needs Rust.
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.static-checks.linux-amd64
@@ -1379,7 +1379,7 @@ jobs:
   blockdiff-xfs:
     name: blockdiff-xfs (linux-x64)
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1487,7 +1487,10 @@ jobs:
     needs: [approvals, model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks, blockdiff-xfs]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.result-gate.linux-amd64
-    timeout-minutes: 1
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 5
     steps:
       - name: Require every work job to have succeeded
         env:
@@ -1522,3 +1525,26 @@ jobs:
               exit 1
               ;;
           esac
+      # Re-check exact-head approvals right before reporting `test (all platforms)` on merge_group so a review
+      # dismissed or replaced with Changes requested while the test suites ran still ejects the entry.
+      - name: Check out exact-head approval rule from base commit
+        if: ${{ github.event_name == 'merge_group' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            package.json
+            scripts/exact-head-approvals.mjs
+          sparse-checkout-cone-mode: false
+      - name: Set up Node.js for approval re-check
+        if: ${{ github.event_name == 'merge_group' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Re-check exact-head approvals before merge
+        if: ${{ github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/exact-head-approvals.mjs
