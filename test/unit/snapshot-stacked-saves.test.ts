@@ -53,7 +53,7 @@ import {
 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	linuxLoopDeviceLetGo,
-	mountVerifiedLinuxLoop,
+	verifyMountedLinuxLoopIdentity,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
@@ -960,12 +960,15 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		writeFileSync(join(wt, "a.txt"), "a\n");
 		const first = await t.a.save(wt, "release-late-happy");
 		writeFileSync(join(wt, "keep.txt"), "keep-on-remount\n");
+		let failUpload = true;
 		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
 			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
 			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			const origPutIfAbsent = store.putIfAbsent.bind(store);
 			return Object.assign(store, {
-				putIfAbsent: async () => {
-					throw new Error("simulated transient upload failure");
+				putIfAbsent: async (...args: Parameters<typeof origPutIfAbsent>) => {
+					if (failUpload) throw new Error("simulated transient upload failure");
+					return await origPutIfAbsent(...args);
 				},
 			});
 		});
@@ -985,101 +988,104 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal(readFileSync(join(wt, "keep.txt"), "utf8"), "keep-on-remount\n");
 			writeFileSync(join(wt, "after-remount.txt"), "writable\n");
 			assert.equal((await t.store.getHead("release-late-happy"))?.head.snapshotId, first.snapshotId);
+			// Verify autoclear is armed on the recovered mount: a follow-up release save must detach cleanly and succeed.
+			failUpload = false;
+			const followUp = await t.a.save(wt, "release-late-happy", "release");
+			assert.equal(followUp.saved, true);
+			const afterFollowUp = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				afterFollowUp.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"recovered mount has autoclear so the next release save detaches cleanly",
+			);
 		} finally {
 			unregister();
 		}
 	}, 180_000);
 
-	test("mountVerifiedLinuxLoop refuses a mismatched file at loop-verification time without mounting or leaking a loop device", async () => {
-		const loopDir = realpathSync(mkdtempSync(join(xfsRoot!, "atomic-stack-verified-remount-")));
+	test("a release save of an already-detached Linux worktree skips unmount, onDetached, and recovery remount", async () => {
+		const t = await setUp("atomic-stack-already-detached-skip-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "already-detached-skip");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "already-detached-skip");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		// Externally unmount the worktree so the release takes the already-detached Linux path.
+		const unmounted = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), wt], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		assert.equal(unmounted.status, 0, `umount: ${unmounted.stderr?.toString()}`);
+		let onDetachedCalls = 0;
+		const saved = await saveSnapshotInternal({
+			cwd: wt,
+			chain: "already-detached-skip",
+			reason: "release",
+			onDetached: () => {
+				onDetachedCalls += 1;
+			},
+			...t.a.common,
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.equal(onDetachedCalls, 0, "already-detached branch skips unmount and onDetached");
+		const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+		assert.equal(
+			mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+			false,
+			"worktree stays detached",
+		);
+	}, 180_000);
+
+	test("verifyMountedLinuxLoopIdentity accepts an exact whole-image RW mount and rejects mismatched backing inode", async () => {
+		const loopDir = realpathSync(mkdtempSync(join(xfsRoot!, "atomic-stack-verify-mounted-")));
 		const imgA = join(loopDir, "a.img");
 		const imgB = join(loopDir, "b.img");
 		const mnt = join(loopDir, "mnt");
 		mkdirSync(mnt);
+		let mounted = false;
 		let safeToDelete = false;
 		try {
-			writeFileSync(imgA, Buffer.alloc(1024 * 1024));
-			writeFileSync(imgB, Buffer.alloc(1024 * 1024));
+			writeFileSync(imgA, "");
+			writeFileSync(imgB, "");
+			const mkfsA = spawnSync(systemProgram("mkfs.xfs"), ["-q", "-d", "file,size=320m", imgA], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert.equal(mkfsA.status, 0, `mkfs.xfs A: ${mkfsA.stderr?.toString()}`);
+			const mkfsB = spawnSync(systemProgram("mkfs.xfs"), ["-q", "-d", "file,size=320m", imgB], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert.equal(mkfsB.status, 0, `mkfs.xfs B: ${mkfsB.stderr?.toString()}`);
 			const stA = statSync(imgA, { bigint: true });
 			const stB = statSync(imgB, { bigint: true });
-			const imgBIdentity = `${((stB.dev >> 8n) & 0xfffn) | ((stB.dev >> 32n) & ~0xfffn)}:${(stB.dev & 0xffn) | ((stB.dev >> 12n) & ~0xffn)} ${stB.ino}`;
-			// Modeling a replacement that lands right before `losetup` allocates a loop device: `mountVerifiedLinuxLoop`
-			// must detect the kernel `(BACK-MAJ:MIN, BACK-INO)` mismatch while holding the loop fd, release the
-			// autoclear loop device cleanly, never call `mount`, and throw an io identity error.
-			await assert.rejects(
-				() => mountVerifiedLinuxLoop(imgB, mnt, { dev: stA.dev, ino: stA.ino }),
-				(error: unknown) =>
-					isSnapshotError(error) && error.code === "io" && /changed while detaching/u.test(error.message),
-			);
-			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
-			assert.equal(
-				mountInfo.split("\n").some((line) => line.split(" ")[4] === mnt),
-				false,
-				"mismatched file was never mounted",
-			);
-			const listed = spawnSync(
+			const m = spawnSync(
 				systemProgram("sudo"),
-				["-n", systemProgram("losetup"), "--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO"],
+				["-n", systemProgram("mount"), "-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imgA, mnt],
 				{ stdio: ["ignore", "pipe", "pipe"] },
 			);
-			assert.equal(listed.status, 0, listed.stderr?.toString());
-			const stillAttached = listed.stdout
-				.toString()
-				.split("\n")
-				.some((line) => line.trim().replace(/[ \t]+/gu, " ") === imgBIdentity);
-			assert.equal(stillAttached, false, "autoclear freed the rejected loop device without leaking");
-
-			// Also verify that an existing RW loop holding the same inode with a non-zero offset is refused with `busy`
-			// (never mounted and never overlapped by a fresh whole-file loop).
-			const offsetHolder = spawn(
-				systemProgram("sudo"),
-				[
-					"-n",
-					systemProgram("sh"),
-					"-c",
-					'dev=$("$0" --offset 4096 --find --show -- "$1") || exit 1; command exec 4<"$dev" || exit 1; "$0" --detach "$dev" || { exec 4<&-; exit 1; }; echo "$dev"; read line; exec 4<&-',
-					systemProgram("losetup"),
-					imgA,
-				],
-				{ stdio: ["pipe", "pipe", "pipe"] },
+			assert.equal(m.status, 0, `mount A: ${m.stderr?.toString()}`);
+			mounted = true;
+			assert.equal(
+				await verifyMountedLinuxLoopIdentity(mnt, { dev: stA.dev, ino: stA.ino }),
+				true,
+				"accepts exact whole-image RW mount matching (dev, ino)",
 			);
-			const offsetClosed = new Promise<number | null>((resolve) =>
-				offsetHolder.once("close", (code) => resolve(code)),
+			assert.equal(
+				await verifyMountedLinuxLoopIdentity(mnt, { dev: stB.dev, ino: stB.ino }),
+				false,
+				"rejects mismatched expected (dev, ino)",
 			);
-			try {
-				await new Promise<void>((resolve, reject) => {
-					let out = "";
-					let err = "";
-					offsetHolder.stdout.on("data", (d: Buffer) => {
-						out += d.toString();
-						if (out.includes("\n")) resolve();
-					});
-					offsetHolder.stderr.on("data", (d: Buffer) => {
-						err += d.toString();
-					});
-					offsetHolder.once("close", (code) => {
-						if (!out.includes("\n")) reject(new Error(`offset holder exited ${code}: ${err}`));
-					});
-				});
-				await assert.rejects(
-					() => mountVerifiedLinuxLoop(imgA, mnt, { dev: stA.dev, ino: stA.ino }),
-					(error: unknown) =>
-						isSnapshotError(error) &&
-						error.code === "busy" &&
-						/different offset, size limit, or read-only mode/u.test(error.message),
-				);
-				const mountInfoAfterOffset = readFileSync("/proc/self/mountinfo", "utf8");
-				assert.equal(
-					mountInfoAfterOffset.split("\n").some((line) => line.split(" ")[4] === mnt),
-					false,
-					"wrong-offset loop was never mounted",
-				);
-			} finally {
-				offsetHolder.stdin?.end();
-				assert.equal(await offsetClosed, 0, "offset loop holder released cleanly via autoclear");
-			}
+			const u = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mnt], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert.equal(u.status, 0, `umount A: ${u.stderr?.toString()}`);
+			mounted = false;
 			safeToDelete = true;
 		} finally {
+			if (mounted) {
+				const u = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mnt], {
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				if (u.status === 0) safeToDelete = true;
+			}
 			if (safeToDelete) rmSync(loopDir, { recursive: true, force: true });
 		}
 	}, 180_000);

@@ -3937,17 +3937,25 @@ function createLinuxMountController(): SnapshotMountController {
 			// `expectedIdentity` is pinned, match kernel RO loop devices directly against `(dev, ino)`.
 			await assertNoReadOnlyCheckMounted(imagePath, signal, expectedIdentity);
 			await mkdir(mountPoint, { recursive: true });
+			// Read-write or not at all: `mount -o loop` arms autoclear and reuses an existing whole-image loop device.
+			await runLinuxPrivileged(
+				"mount",
+				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+				`mount "${imagePath}" at "${mountPoint}"`,
+				signal,
+			);
 			if (expectedIdentity !== undefined) {
-				await mountVerifiedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
-			} else {
-				// Read-write or not at all: `mount -o loop` would otherwise mount the worktree read-only on a read-only loop
-				// device of the image that is still there.
-				await runLinuxPrivileged(
-					"mount",
-					["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
-					`mount "${imagePath}" at "${mountPoint}"`,
-					signal,
-				);
+				const verified = await verifyMountedLinuxLoopIdentity(mountPoint, expectedIdentity, signal);
+				if (!verified) {
+					await runLinuxPrivileged(
+						"umount",
+						[mountPoint],
+						`unmount unverified "${mountPoint}"`,
+						undefined,
+						"/",
+					).catch(() => {});
+					throw imageIdentityChangedError(imagePath, mountPoint);
+				}
 			}
 			await stopXfsOnFullDisk(mountPoint, signal);
 			await clearWorktreeWriteErrors(imagePath);
@@ -5952,194 +5960,60 @@ async function runLinuxSystemTool(
 	);
 }
 
-/** Exit status from `LINUX_VERIFIED_REMOUNT_PY` when `imagePath` no longer matches `expectedIdentity` (or is a symlink/FIFO/missing). */
-const LINUX_VERIFIED_REMOUNT_MISMATCH = 3;
-
-/** Exit status from `LINUX_VERIFIED_REMOUNT_PY` when an incompatible or overlapping loop device already holds `expectedIdentity`. */
-const LINUX_VERIFIED_REMOUNT_CONFLICT = 4;
-
 /**
- * Privileged Python helper that atomically verifies and mounts a Linux worktree image onto `mountPoint` without
- * pathname-reopening `mount -o loop` or unpinned `losetup --find --show` / `losetup --detach` races:
- * - Scans every `/sys/block/loop*` device directly via `LOOP_GET_STATUS64` (retrying up to 5×50 ms on transient
- *   teardown/configure states; checking both `loop/backing_file` ENOENT and `size` ENOENT/`"0"` on `ENXIO`/`ENOENT`).
- *   Any persistent unreadable/undescribed device fails closed (`exit 1`); any matching `(dev, ino)` with `RO`,
- *   `OFFSET != 0`, `SIZELIMIT != 0`, or multiple matches fails with `exit 4` (never allocating an overlapping loop).
- * - If one exact whole-image RW loop (`RO=0, OFFSET=0, SIZELIMIT=0`) already holds `expectedIdentity`, opens and pins
- *   that block device (`O_RDWR | O_NOFOLLOW`), re-verifies `LOOP_GET_STATUS64` under the pin (failing closed on any
- *   mismatch without falling through), and runs `mount -t xfs -w` directly on `/dev/loopN` while holding `lfd` open.
- * - Otherwise opens `imagePath` with `O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies `S_ISREG` and
- *   `(dev, ino) == expectedIdentity` (`exit 3` on mismatch), allocates via `LOOP_CTL_GET_FREE`, pins `/dev/loop<minor>`
- *   (`S_ISBLK` + `rdev` verified), calls `LOOP_CONFIGURE` directly on `img_fd` with `LO_FLAGS_AUTOCLEAR` (`offset=0`,
- *   `sizelimit=0`, `RO=0`), verifies `LOOP_GET_STATUS64`, runs a post-configure overlap scan against all other loops,
- *   and mounts `/dev/loop<minor>` directly while `lfd` stays open. On any error after `LOOP_CONFIGURE`, closing `lfd`
- *   releases strictly our own attachment via `LO_FLAGS_AUTOCLEAR` with zero `losetup --detach` call.
+ * Verifies in the kernel right after `mount -o loop` that `mountPoint` is mounted on a whole-image RW Linux loop
+ * device (`BACK-MAJ:MIN, BACK-INO, RO=0, OFFSET=0, SIZELIMIT=0`) matching `expectedIdentity`, using `fstat` on the
+ * opened mount root (`st_dev`) and `verifiedLinuxLoopDevPath` (never assuming minor equals `loopN` suffix).
  */
-const LINUX_VERIFIED_REMOUNT_PY = [
-	"import errno, fcntl, os, signal, stat, struct, subprocess, sys, time",
-	"for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM): signal.signal(s, signal.SIG_IGN)",
-	"LOOP_CTL_GET_FREE, LOOP_CONFIGURE, LOOP_GET_STATUS64 = 0x4C82, 0x4C0A, 0x4C05",
-	"LO_FLAGS_READ_ONLY, LO_FLAGS_AUTOCLEAR = 1, 4",
-	'INFO_FMT, CFG_FMT = "<5Q4I64s64s32s2Q", "<II232s8Q"',
-	"img_path, mnt_path, exp_maj, exp_min, exp_ino = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])",
-	"exp = (exp_maj, exp_min, exp_ino)",
-	'mount_bin = next((os.path.join(d, "mount") for d in ("/usr/sbin", "/sbin", "/usr/bin", "/bin") if os.path.isfile(os.path.join(d, "mount")) and os.access(os.path.join(d, "mount"), os.X_OK)), None)',
-	"if mount_bin is None: sys.exit(1)",
-	"def read_status(fd):",
-	"  buf = bytearray(232)",
-	"  fcntl.ioctl(fd, LOOP_GET_STATUS64, buf, True)",
-	"  dev, ino, _rdev, off, lim, _num, _enc, _ks, flags, *_ = struct.unpack(INFO_FMT, buf)",
-	"  return (os.major(dev), os.minor(dev), ino, flags, off, lim)",
-	"def sysfs_unbound(name):",
-	'  base = f"/sys/block/{name}"',
-	"  try:",
-	'    open(f"{base}/loop/backing_file", "r").close()',
-	"    return False",
-	"  except OSError as e:",
-	"    if e.errno != errno.ENOENT: return False",
-	"  try:",
-	'    with open(f"{base}/size", "r") as f: return f.read().strip() == "0"',
-	"  except OSError as e:",
-	"    return e.errno == errno.ENOENT",
-	"def scan_loops(exclude_minor=None):",
-	"  existing, conflict = None, False",
-	'  for name in os.listdir("/sys/block"):',
-	'    if not name.startswith("loop") or not name[4:].isdigit(): continue',
-	"    minor = int(name[4:])",
-	"    if exclude_minor is not None and minor == exclude_minor: continue",
-	'    dev_path = f"/dev/{name}"',
-	"    try: st = os.lstat(dev_path)",
-	"    except OSError as e:",
-	"      if e.errno == errno.ENOENT and sysfs_unbound(name): continue",
-	'      return ("error", None)',
-	"    if not stat.S_ISBLK(st.st_mode) or (os.major(st.st_rdev), os.minor(st.st_rdev)) != (7, minor):",
-	'      return ("error", None)',
-	"    try: fd = os.open(dev_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)",
-	'    except OSError: return ("error", None)',
-	"    try:",
-	"      try: maj, min_, ino, flags, off, lim = read_status(fd)",
-	"      except OSError as e:",
-	"        if e.errno == errno.ENXIO:",
-	'          if not sysfs_unbound(name): return ("error", None)',
-	"          continue",
-	'        return ("error", None)',
-	"    finally: os.close(fd)",
-	"    if (maj, min_, ino) == exp:",
-	"      if (flags & LO_FLAGS_READ_ONLY) == 0 and off == 0 and lim == 0 and existing is None:",
-	"        existing = (dev_path, minor)",
-	"      else: conflict = True",
-	'  return ("conflict", None) if conflict else ("ok", existing)',
-	"def scan_loops_bounded(exclude_minor=None):",
-	"  for attempt in range(5):",
-	"    st, ex = scan_loops(exclude_minor)",
-	'    if st != "error": return (st, ex)',
-	"    if attempt < 4: time.sleep(0.05)",
-	'  return ("error", None)',
-	"status, existing = scan_loops_bounded()",
-	'if status == "conflict": sys.exit(4)',
-	'if status != "ok": sys.exit(1)',
-	"if existing is not None:",
-	"  dev_path, minor = existing",
-	"  try:",
-	"    st = os.lstat(dev_path)",
-	"    if not stat.S_ISBLK(st.st_mode) or (os.major(st.st_rdev), os.minor(st.st_rdev)) != (7, minor): sys.exit(1)",
-	"    lfd = os.open(dev_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)",
-	"  except OSError: sys.exit(1)",
-	"  try:",
-	"    maj, min_, ino, flags, off, lim = read_status(lfd)",
-	"    if (maj, min_, ino) != exp or (flags & LO_FLAGS_READ_ONLY) != 0 or off != 0 or lim != 0: sys.exit(1)",
-	'    r = subprocess.run([mount_bin, "-t", "xfs", "-w", "-o", "nouuid,nosuid,nodev,noatime", dev_path, mnt_path], close_fds=True)',
-	"    sys.exit(r.returncode)",
-	"  finally: os.close(lfd)",
-	"try: img_fd = os.open(img_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)",
-	"except OSError as e:",
-	"  sys.exit(3 if e.errno in (errno.ELOOP, errno.ENOENT, errno.EISDIR, errno.ENXIO, errno.EACCES, errno.EPERM) else 1)",
-	"try:",
-	"  ist = os.fstat(img_fd)",
-	"  if not stat.S_ISREG(ist.st_mode) or (os.major(ist.st_dev), os.minor(ist.st_dev), ist.st_ino) != exp: sys.exit(3)",
-	'  ctrl_fd = os.open("/dev/loop-control", os.O_RDWR | os.O_CLOEXEC)',
-	"  try:",
-	"    fname = os.fsencode(img_path)[:63]",
-	'    info = struct.pack(INFO_FMT, 0, 0, 0, 0, 0, 0, 0, 0, LO_FLAGS_AUTOCLEAR, fname, b"", b"", 0, 0)',
-	"    cfg = struct.pack(CFG_FMT, img_fd, 0, info, 0, 0, 0, 0, 0, 0, 0, 0)",
-	"    for _ in range(16):",
-	"      minor = fcntl.ioctl(ctrl_fd, LOOP_CTL_GET_FREE)",
-	'      dev_path = f"/dev/loop{minor}"',
-	"      try:",
-	"        st = os.lstat(dev_path)",
-	"        if not stat.S_ISBLK(st.st_mode) or (os.major(st.st_rdev), os.minor(st.st_rdev)) != (7, minor): sys.exit(1)",
-	"        lfd = os.open(dev_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)",
-	"      except OSError: sys.exit(1)",
-	"      try:",
-	"        try: fcntl.ioctl(lfd, LOOP_CONFIGURE, cfg)",
-	"        except OSError as e:",
-	"          if e.errno == errno.EBUSY: continue",
-	"          sys.exit(1)",
-	"        maj, min_, ino, flags, off, lim = read_status(lfd)",
-	"        if (maj, min_, ino) != exp or (flags & LO_FLAGS_READ_ONLY) != 0 or off != 0 or lim != 0 or (flags & LO_FLAGS_AUTOCLEAR) == 0: sys.exit(1)",
-	"        pst, pex = scan_loops_bounded(exclude_minor=minor)",
-	'        if pst != "ok" or pex is not None: sys.exit(4 if (pst == "conflict" or pex is not None) else 1)',
-	'        r = subprocess.run([mount_bin, "-t", "xfs", "-w", "-o", "nouuid,nosuid,nodev,noatime", dev_path, mnt_path], close_fds=True)',
-	"        sys.exit(r.returncode)",
-	"      finally: os.close(lfd)",
-	"    sys.exit(1)",
-	"  finally: os.close(ctrl_fd)",
-	"finally: os.close(img_fd)",
-].join("\n");
-
-/**
- * Mounts `imagePath` at `mountPoint` via a kernel-verified whole-image RW loop block device matching `expectedIdentity`,
- * allocating fresh loops atomically with `LOOP_CONFIGURE` + `LO_FLAGS_AUTOCLEAR` on the verified image descriptor and
- * holding the block-device fd open from before verification through direct `/dev/loopN` mount.
- */
-export async function mountVerifiedLinuxLoop(
-	imagePath: string,
+export async function verifyMountedLinuxLoopIdentity(
 	mountPoint: string,
 	expectedIdentity: FileIdentity,
 	signal?: AbortSignal,
-): Promise<void> {
-	const python3 = await findPrivilegedProgram("python3");
-	if (python3 === undefined) {
-		throw new SnapshotError({
-			code: "io",
-			message: `Atomic couldn't verify loop-device ownership to remount "${mountPoint}" without system python3; the worktree was left detached.`,
-			retryable: false,
-		});
+): Promise<boolean> {
+	const root = await open(mountPoint, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK).catch(() => undefined);
+	if (root === undefined) return false;
+	let shownDev: bigint;
+	try {
+		const st = await root.stat({ bigint: true });
+		if (!st.isDirectory()) return false;
+		shownDev = st.dev;
+	} catch {
+		return false;
+	} finally {
+		await root.close().catch(() => {});
 	}
-	const { major, minor } = deviceNumbers(expectedIdentity.dev);
-	const res = await runLinuxPrivilegedCommand(
-		python3,
-		[
-			"-c",
-			LINUX_VERIFIED_REMOUNT_PY,
-			imagePath,
-			mountPoint,
-			major.toString(),
-			minor.toString(),
-			expectedIdentity.ino.toString(),
-		],
-		`mount "${imagePath}" at "${mountPoint}"`,
+	const devPath = await verifiedLinuxLoopDevPath(shownDev);
+	if (devPath === undefined) return false;
+	const listed = await runLinuxSystemTool(
+		"losetup",
+		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO,RO,OFFSET,SIZELIMIT", devPath],
+		`verify mounted loop backing of "${devPath}"`,
 		signal,
-		"/",
+	).catch(() => undefined);
+	if (listed === undefined) return false;
+	const line = listed.stdout.endsWith("\r\n")
+		? listed.stdout.slice(0, -2)
+		: listed.stdout.endsWith("\n")
+			? listed.stdout.slice(0, -1)
+			: listed.stdout;
+	const match = /^(\d+):(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)$/u.exec(line);
+	if (match === null) return false;
+	const backMajor = BigInt(match[1]!);
+	const backMinor = BigInt(match[2]!);
+	const backIno = BigInt(match[3]!);
+	const ro = match[4]!;
+	const offset = BigInt(match[5]!);
+	const sizelimit = BigInt(match[6]!);
+	if ((backMajor === 0n && backMinor === 0n) || backIno === 0n) return false;
+	const expectedNums = deviceNumbers(expectedIdentity.dev);
+	return (
+		backMajor === expectedNums.major &&
+		backMinor === expectedNums.minor &&
+		backIno === expectedIdentity.ino &&
+		ro === "0" &&
+		offset === 0n &&
+		sizelimit === 0n
 	);
-	if (res.exitCode === LINUX_VERIFIED_REMOUNT_MISMATCH) {
-		throw imageIdentityChangedError(imagePath, mountPoint);
-	}
-	if (res.exitCode === LINUX_VERIFIED_REMOUNT_CONFLICT) {
-		throw new SnapshotError({
-			code: "busy",
-			message:
-				`Another loop device already holds "${imagePath}" with a different offset, size limit, or read-only mode, ` +
-				`so Atomic won't mount "${mountPoint}". Check with \`sudo losetup -j ${quoteShellWord(imagePath)}\`, then run the command again.`,
-			retryable: true,
-		});
-	}
-	if (res.exitCode !== 0) {
-		throw await linuxCommandFailure(
-			`mount "${imagePath}" at "${mountPoint}"`,
-			res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`,
-		);
-	}
 }
 
 /** The exit status of the check's root shell when it set up a loop device and couldn't free it; it prints the device. */
@@ -10321,19 +10195,19 @@ async function detachForDiff(
 	// without them. So the worktree's file system (one, whatever namespaces hold it) is flushed and frozen first, which
 	// puts every write made before the save in the image. Any failure refuses the save with the worktree still mounted.
 	let flushed: FlushedLinuxWorktree | undefined;
-	let alreadyDetachedLinux: { readonly image: FileIdentity; readonly imageHandle: FileHandle } | undefined;
 	if (process.platform === "linux" && builtInLinuxControllers.has(controller)) {
 		if (await linuxWorktreeMountedForDetach(context.mountPoint)) {
 			flushed = await flushLinuxWorktreeBeforeDetach(controller, context);
 		} else {
-			// Not mounted here (a shell's `umount`, or an earlier release whose mount failed): pin one regular, nonblocking,
-			// nofollow handle BEFORE checking kernel loop attachment, and carry that verified fd through sync/stamp/diff.
+			// Already unmounted here: pin one regular, nonblocking, nofollow handle BEFORE checking kernel loop
+			// absence, skip unmount/onDetached/recovery entirely, and refuse if a mount appears on recheck.
 			const handle = await open(
 				context.imagePath,
 				fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
 			).catch((error: unknown) => {
 				throw toQuiesceError(error);
 			});
+			let keepDetachedHandle = false;
 			try {
 				const st = await handle.stat({ bigint: true });
 				if (!st.isFile()) {
@@ -10356,10 +10230,27 @@ async function detachForDiff(
 						retryable: true,
 					});
 				}
-				alreadyDetachedLinux = { image, imageHandle: handle };
-			} catch (error) {
-				await handle.close().catch(() => {});
-				throw error;
+				if (await linuxWorktreeMountedForDetach(context.mountPoint)) {
+					throw new SnapshotError({
+						code: "busy",
+						message: `The worktree at "${context.mountPoint}" was mounted while the save was checking its detached image. Nothing was saved. Run the command again.`,
+						retryable: true,
+					});
+				}
+				await handle.datasync();
+				const statForTimes = await handle.stat();
+				await handle.utimes(statForTimes.atime, new Date(statForTimes.mtimeMs - CLEAN_MTIME_OFFSET_MS));
+				const cleanImageStamp = await readFdStatStamp(handle.fd);
+				keepDetachedHandle = true;
+				return {
+					cleanImageStamp,
+					verifiedHandle: handle,
+					verifiedIdentity: image,
+					detached: false,
+					bareFolder: false,
+				};
+			} finally {
+				if (!keepDetachedHandle) await handle.close().catch(() => {});
 			}
 		}
 	}
@@ -10422,19 +10313,16 @@ async function detachForDiff(
 		// From here on the worktree is detached: verify `imagePath` was not replaced right after unmount (including with
 		// a FIFO or symlink), then act strictly through the pinned handle.
 		let cleanImageStamp: BackingFileStatStamp;
-		const pinned = flushed ?? alreadyDetachedLinux;
-		if (pinned !== undefined) {
-			if (flushed !== undefined) {
-				const postDetachCheck = await openVerifiedLinuxImage(context.imagePath, flushed.image, context.mountPoint);
-				await postDetachCheck.close().catch(() => {});
-			}
+		if (flushed !== undefined) {
+			const postDetachCheck = await openVerifiedLinuxImage(context.imagePath, flushed.image, context.mountPoint);
+			await postDetachCheck.close().catch(() => {});
 			try {
-				await pinned.imageHandle.datasync();
-				const st = await pinned.imageHandle.stat();
-				await pinned.imageHandle.utimes(st.atime, new Date(st.mtimeMs - CLEAN_MTIME_OFFSET_MS));
-				cleanImageStamp = await readFdStatStamp(pinned.imageHandle.fd);
+				await flushed.imageHandle.datasync();
+				const st = await flushed.imageHandle.stat();
+				await flushed.imageHandle.utimes(st.atime, new Date(st.mtimeMs - CLEAN_MTIME_OFFSET_MS));
+				cleanImageStamp = await readFdStatStamp(flushed.imageHandle.fd);
 			} catch (error) {
-				if (!wasMounted || flushed === undefined) throw toQuiesceError(error);
+				if (!wasMounted) throw toQuiesceError(error);
 				throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
 					bareFolder,
 					...(afterMount ? { afterMount } : {}),
@@ -10454,18 +10342,17 @@ async function detachForDiff(
 			}
 		}
 		const forcedWhileInUse = detached?.forcedWhileInUse;
-		keepPinnedHandle = pinned !== undefined;
+		keepPinnedHandle = flushed !== undefined;
 		return {
 			cleanImageStamp,
-			...(pinned !== undefined ? { verifiedHandle: pinned.imageHandle, verifiedIdentity: pinned.image } : {}),
+			...(flushed !== undefined ? { verifiedHandle: flushed.imageHandle, verifiedIdentity: flushed.image } : {}),
 			...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
-			detached: alreadyDetachedLinux !== undefined ? false : wasMounted,
+			detached: wasMounted,
 			bareFolder,
 		};
 	} finally {
 		if (!keepPinnedHandle) {
 			await flushed?.imageHandle.close().catch(() => {});
-			await alreadyDetachedLinux?.imageHandle.close().catch(() => {});
 		}
 	}
 }
