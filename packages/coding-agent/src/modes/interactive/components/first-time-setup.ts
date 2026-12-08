@@ -62,7 +62,8 @@ export class FirstTimeSetupComponent extends Container {
 						[
 							`Atomic stores this choice in ${singleLineDisplayText(shortenHomePath(getSettingsPath()))}.`,
 							"If you share, Atomic also stores a random tracking ID in that file.",
-							"If you share, Atomic also sends one anonymous version ping after an install or an update.",
+							"If you share, Atomic also sends one anonymous version ping on the first interactive launch after an install or an update.",
+							"If you share, Atomic also tells model providers such as OpenRouter that requests come from Atomic.",
 							"Atomic sends no other analytics data in this release.",
 							"To change your choice later, edit enableAnalytics in that file.",
 						].join("\n"),

@@ -12,6 +12,7 @@ import { renameReplacingAsync } from "./rename-retry.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { settingsInternals } from "./settings-manager-internals.ts";
 import { globalSettingsDirectoryOf } from "./settings-storage.ts";
+import type { Settings } from "./settings-types.ts";
 import { type BoundDirectory, bindDirectory, isSameDirectory } from "./snapshot-storage/bound-directory.js";
 import { assertPrivateStateFolder, ensurePrivateStateFolder, isPrivateRegularFile } from "./snapshots/private-state.js";
 
@@ -79,8 +80,6 @@ type PersistedStateReadResult =
 	| { readonly status: "missing" }
 	| { readonly status: "corrupt-regular" }
 	| { readonly status: "untrusted" };
-
-type DiskConsentState = "opt-in" | "opt-out" | "unset";
 
 const managerStates = new WeakMap<object, ManagerTelemetryState>();
 const agentDirAttemptedVersions = new Map<string, Set<string>>();
@@ -622,19 +621,21 @@ async function writePersistedState(trusted: TrustedCacheDirectory, state: Persis
 	}
 }
 
-async function readTrustedSettingsOptOut(trusted: TrustedCacheDirectory): Promise<DiskConsentState> {
+/** Whether the global settings file on disk, with the manager's runtime overrides, still allows install telemetry. */
+async function readTrustedSettingsConsent(
+	trusted: TrustedCacheDirectory,
+	settingsManager: SettingsManager,
+): Promise<boolean> {
 	const settingsPath = join(trusted.agentDirPath, "settings.json");
 	const raw = await readBoundRegularFile(trusted, settingsPath, MAX_SETTINGS_READ_BYTES);
-	if (raw.status === "missing") return "unset";
-	if (raw.status !== "ok") return "opt-out";
+	if (raw.status === "missing") return settingsInternals(settingsManager).installTelemetryWithGlobalFile({});
+	if (raw.status !== "ok") return false;
 	try {
-		const parsed = parseJsonFileContent(raw.text) as Record<string, unknown>;
-		if (typeof parsed.enableInstallTelemetry === "boolean") {
-			return parsed.enableInstallTelemetry ? "opt-in" : "opt-out";
-		}
-		return "unset";
+		const parsed = parseJsonFileContent(raw.text);
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+		return settingsInternals(settingsManager).installTelemetryWithGlobalFile(parsed as Settings);
 	} catch {
-		return "opt-out";
+		return false;
 	}
 }
 
@@ -654,8 +655,7 @@ async function resolveFileBackedConsent(
 	if (!settingsManager.getEnableInstallTelemetry()) {
 		return { allowed: false, settingAllowed: false, diskVerified: false };
 	}
-	const diskConsent = await readTrustedSettingsOptOut(trusted);
-	if (diskConsent === "opt-out") {
+	if (!(await readTrustedSettingsConsent(trusted, settingsManager))) {
 		return { allowed: false, settingAllowed: false, diskVerified: false };
 	}
 	if (isOfflineModeEnabled()) {

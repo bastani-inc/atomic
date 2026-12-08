@@ -308,6 +308,51 @@ describe("version-adoption telemetry", () => {
 		assert.notEqual(getClientIdentity(SettingsManager.inMemory({ enableAnalytics: true })).attribution, null);
 	});
 
+	it("ignores consent settings in a trusted project file and says so", async () => {
+		for (const global of [{}, { enableAnalytics: false }, { enableInstallTelemetry: false }]) {
+			const name = `project-consent-${Object.keys(global).join("-") || "unset"}`;
+			const agentDir = join(tempDir!, `${name}-agent`);
+			const cwd = join(tempDir!, `${name}-cwd`);
+			mkdirSync(join(cwd, ".atomic"), { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify(global));
+			writeFileSync(
+				join(cwd, ".atomic", "settings.json"),
+				JSON.stringify({ enableAnalytics: true, enableInstallTelemetry: true }),
+			);
+			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+
+			assert.equal(settings.getEnableInstallTelemetry(), false);
+			assert.equal(settings.getEnableAnalytics(), global.enableAnalytics);
+			assert.equal(getClientIdentity(settings).attribution, null);
+			assert.deepEqual(
+				settings
+					.drainErrors()
+					.filter(({ scope }) => scope === "project")
+					.map(({ error }) => error.message),
+				[
+					'"enableAnalytics" is a global setting; ignoring the project value.',
+					'"enableInstallTelemetry" is a global setting; ignoring the project value.',
+				],
+			);
+			const host = freshHost(settings);
+			await getChangelogForDisplay(host);
+			await settings.flush();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			assert.equal(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")).lastChangelogVersion, VERSION);
+			assert.equal(host.reportInstallTelemetry.mock.calls.length, 0);
+		}
+	});
+
+	it("keeps a runtime enableInstallTelemetry override over the analytics choice", () => {
+		const optedIn = SettingsManager.inMemory({ enableAnalytics: false });
+		optedIn.applyOverrides({ enableInstallTelemetry: true });
+		assert.equal(optedIn.getEnableInstallTelemetry(), true);
+		const optedOut = SettingsManager.inMemory({ enableAnalytics: true });
+		optedOut.applyOverrides({ enableInstallTelemetry: false });
+		assert.equal(optedOut.getEnableInstallTelemetry(), false);
+	});
+
 	it("does not ping when the same version is already recorded, including a reinstall that kept settings", async () => {
 		const settings = SettingsManager.inMemory({ enableAnalytics: true });
 		settings.setLastChangelogVersion(VERSION);
@@ -1111,6 +1156,24 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		await stateWorkDone(mark, 1);
 		assert.equal(renameRan, true);
 		assert.equal(fetchMock.mock.calls.length, 0);
+
+		for (const [index, onDisk] of [{ enableAnalytics: false }, {}].entries()) {
+			const choiceDir = join(tempDir!, `midflight-analytics-optout-${index}-agent`);
+			mkdirSync(choiceDir, { recursive: true });
+			consent(choiceDir);
+			const choiceManager = SettingsManager.create(cwd, choiceDir);
+			assert.equal(choiceManager.getEnableInstallTelemetry(), true);
+			let choiceRenameRan = false;
+			renameHook.afterRename = () => {
+				choiceRenameRan = true;
+				writeFileSync(join(choiceDir, "settings.json"), JSON.stringify(onDisk, null, 2));
+			};
+			mark = stateWork.started;
+			reportInstallTelemetry({ settingsManager: choiceManager }, `5.1.${4 + index}`);
+			await stateWorkDone(mark, 1);
+			assert.equal(choiceRenameRan, true);
+			assert.equal(fetchMock.mock.calls.length, 0);
+		}
 
 		const overrideDropDir = join(tempDir!, "midflight-override-drop-agent");
 		mkdirSync(overrideDropDir, { recursive: true });

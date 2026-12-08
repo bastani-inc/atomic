@@ -1,5 +1,5 @@
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
-import { installTelemetryFollowsAnalytics, SettingsManager } from "./settings-manager-core.ts";
+import { SettingsManager } from "./settings-manager-core.ts";
 import { settingsInternals, stringEntries } from "./settings-manager-internals.ts";
 import type {
 	DefaultProjectTrust,
@@ -218,7 +218,7 @@ const resourceAccessors: SettingsManagerResourceAccessors = {
 
 	getEnableInstallTelemetry() {
 		const state = settingsInternals(this);
-		return state.settings.enableInstallTelemetry ?? installTelemetryFollowsAnalytics(state.globalSettings);
+		return state.installTelemetryFrom(state.globalSettings);
 	},
 
 	setEnableInstallTelemetry(enabled) {

@@ -389,7 +389,7 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 	},
 
 	getEnableAnalytics() {
-		return settingsInternals(this).settings.enableAnalytics;
+		return settingsInternals(this).globalSettings.enableAnalytics;
 	},
 
 	setEnableAnalytics(enabled) {

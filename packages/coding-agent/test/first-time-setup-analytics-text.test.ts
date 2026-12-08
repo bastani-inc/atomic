@@ -27,7 +27,11 @@ test("the analytics step names the settings file and the key that changes the ch
 	assert.ok(text.includes(join(agentDir, "settings.json")), text);
 	assert.match(text, /edit enableAnalytics in that file/);
 	assert.match(text, /If you share, Atomic also stores a random tracking ID/);
-	assert.match(text, /If you share, Atomic also sends one anonymous version ping/);
+	assert.match(text, /If you share, Atomic also sends one anonymous version ping on the first interactive launch/);
+	assert.match(
+		text,
+		/If you share, Atomic also tells model providers such as OpenRouter that requests come from Atomic/,
+	);
 });
 
 test("pressing Enter through the setup declines analytics", () => {

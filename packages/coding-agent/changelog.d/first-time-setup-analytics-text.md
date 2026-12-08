@@ -1,7 +1,9 @@
 ### Changed
 
-- The first-run analytics step now selects **Don't share** by default. To share usage data, choose it in the setup screen or set `enableAnalytics: true` in settings.json ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- The first-run analytics step now selects **Don't share** by default. To share usage data, choose it in the setup screen or set `enableAnalytics: true` in `settings.json` ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
 - The version-adoption ping and the provider attribution headers now follow your first-run analytics choice. If you share, Atomic sends them. If you do not share, or you did not make a choice, Atomic does not send them. The `enableInstallTelemetry` setting and `ATOMIC_TELEMETRY` still override this choice ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- With no saved analytics choice, Atomic sends no provider attribution headers. This also applies to SDK apps. Set `enableAnalytics` or `enableInstallTelemetry` to send them ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
+- `enableAnalytics` and `enableInstallTelemetry` are now global settings only. Atomic ignores them in a project `settings.json` and shows a warning ([#8050](https://github.com/bastani-inc/atomic/pull/8050)).
 
 ### Fixed
 

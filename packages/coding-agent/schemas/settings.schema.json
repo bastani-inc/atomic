@@ -132,7 +132,7 @@
     },
     "enableAnalytics": {
       "type": "boolean",
-      "description": "Opt in to analytics data sharing. Storage only; Atomic does not transmit analytics."
+      "description": "Opt in to analytics data sharing. When enableInstallTelemetry is unset, also turns on the version-adoption ping and provider attribution headers. Global setting only."
     },
     "trackingId": {
       "type": "string",
@@ -676,7 +676,7 @@
     },
     "enableInstallTelemetry": {
       "type": "boolean",
-      "description": "Send an anonymous version-adoption ping on eligible interactive launches, and provider attribution headers. When unset, follows enableAnalytics."
+      "description": "Send an anonymous version-adoption ping on eligible interactive launches, and provider attribution headers. When unset, follows enableAnalytics. Global setting only."
     },
     "packages": {
       "type": "array",
