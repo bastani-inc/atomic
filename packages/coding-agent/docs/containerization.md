@@ -4,7 +4,7 @@ sidebarTitle: "Run in containers"
 description: "Isolate Atomic or its built-in tools using Gondolin micro-VMs, Docker containers, or NVIDIA OpenShell sandboxes."
 ---
 
-Use this guide to isolate Atomic, or its built-in file and shell tools, in a Gondolin micro virtual machine (micro-VM), a Docker container, or an NVIDIA OpenShell sandbox. Containerization is your outer isolation boundary. It is not the only safeguard. Also read [Manage security and project trust](/security). It tells you how project trust controls project extensions, skills, and settings before work starts.
+Use this guide to isolate Atomic, or its built-in file and shell tools. You can run them in a Gondolin micro virtual machine (micro-VM), a Docker container, or an NVIDIA OpenShell sandbox. Containerization is your outer isolation boundary. It is not the only safeguard. Also read [Manage security and project trust](/security). It tells you how project trust controls project extensions, skills, and settings before work starts.
 
 By default, Atomic runs with all of your local user permissions. Select one of two isolation models:
 
@@ -125,7 +125,15 @@ Before you build the Docker image, make sure that you have these items:
     ENTRYPOINT ["atomic"]
     ```
 
-    The archive installer unpacks a self-contained bundle. It does not need a JavaScript runtime. If you change this Dockerfile to use a minimal base image, keep these tools: the standard POSIX core utilities, `curl` (or `wget`), `tar` and `gzip`, `sha256sum` (or `shasum` or `openssl`), and, on Linux that is not Alpine, `ldd`. `debian:bookworm-slim` already includes them.
+    The archive installer unpacks a self-contained bundle. It does not need a JavaScript runtime. If you change this Dockerfile to use a minimal base image, keep these tools:
+
+    - The standard POSIX core utilities.
+    - `curl` (or `wget`).
+    - `tar` and `gzip`.
+    - `sha256sum` (or `shasum` or `openssl`).
+    - On Linux that is not Alpine, `ldd`.
+
+    `debian:bookworm-slim` already includes them.
 
     For Alpine Linux (`musl`), `install.sh` finds `/etc/alpine-release`, and it downloads the musl release archive (`atomic-linux-x64-musl.tar.gz` or `atomic-linux-arm64-musl.tar.gz`). Those archives include `libgcc` and `libstdc++`. As a result, standard Alpine needs no extra C++ runtime libraries. For the installer and the built-in tools, install `bash`, `ca-certificates`, `curl`, `git`, and `ripgrep`. See [Alpine and musl Linux archives](/getting-started/installation#alpine-and-musl-linux-archives).
   </Step>
@@ -176,7 +184,7 @@ If you mount only `/root/.atomic/agent`, you lose the session history when the c
 - Set [`ATOMIC_CODING_AGENT_DIR`](/environment-variables) to a subdirectory that is not the default, such as `/root/.atomic/agent/state`.
 
 <Warning>
-Do not bind-mount your host `~/.atomic` or `~/.atomic/agent` into a running container. This makes host credentials, settings, and sessions available to the container. Also, OS file locks on `settings.json`, `auth.json`, `trust.json`, and session claims do not work safely across a host path and a container mount of the same directory. See [Locks in the agent directory](/storage#locks-in-the-agent-directory). Give each container its own agent directory, and share session storage through a remote database. See [Sharing storage across hosts](/storage#sharing-storage-across-hosts) and [SDK session storage](/sdk/storage).
+Do not bind-mount your host `~/.atomic` or `~/.atomic/agent` into a running container. This makes host credentials, settings, and sessions available to the container. OS file locks on `settings.json`, `auth.json`, `trust.json`, and session claims also fail across host and container mounts of the same directory. See [Locks in the agent directory](/storage#locks-in-the-agent-directory). Give each container its own agent directory, and share session storage through a remote database. See [Sharing storage across hosts](/storage#sharing-storage-across-hosts) and [SDK session storage](/sdk/storage).
 </Warning>
 
 ### Container runtime, network, and continuous integration (CI) options

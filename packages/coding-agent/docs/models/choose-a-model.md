@@ -168,7 +168,7 @@ When Atomic starts, it selects the initial chat model in this order:
     A saved default can be unavailable, for example on the first run, or when the saved model has no credentials. Then Atomic uses its built-in preferred provider order. It selects the preferred default model of the first authenticated provider.
 
     - If none of those preferred IDs are available, Atomic selects the first available authenticated model.
-    - Atomic does not select a built-in GitHub Copilot model if its last attempt to get the model list of your account failed, and no earlier list is saved. See [Troubleshooting](#troubleshooting).
+    - Atomic does not select a built-in GitHub Copilot model if no earlier list is saved and the last read of your list failed. See [Troubleshooting](#troubleshooting).
   </Step>
 </Steps>
 
@@ -204,7 +204,7 @@ Use these checks when a model is missing or blocked, or when it does not respond
   - On `llama.cpp` that started with `--no-models-autoload`, load the model in `/llama` before you open `/model`.
 - **A provider continues to use fallbacks after a long rate limit is already reset:** Select the model explicitly with `/model` or `Ctrl+P`. This clears its stored cooldown, and the next request goes to the provider again.
 - **A turn stops with "Atomic couldn't save the model list of your GitHub Copilot account":** Atomic got the list of models that your GitHub Copilot account offers, but it could not save the list on your machine. Also, no list from an earlier read is saved. Atomic does not run a built-in model that your account possibly does not have. For this reason, it offers none of the built-in models of the provider until it saves the list. The message names the file or folder and the operating system error:
-  1. For `EPERM` or `EACCES`, give the access that the message names to the account that runs Atomic. This is the permission to read attributes on a folder above the state folder of Atomic (on Windows, the **Read attributes** permission), or write access to the folder that holds the file. You can also set `ATOMIC_CODING_AGENT_DIR` to a folder that the account can read and write. For a different error, such as `ENOSPC`, correct that error on the named path.
+  1. For `EPERM` or `EACCES`, give the access that the message names to the account that runs Atomic. One option is permission to read attributes on a folder above the state folder of Atomic. On Windows, this is the **Read attributes** permission. The other option is write access to the folder that holds the file. You can also set `ATOMIC_CODING_AGENT_DIR` to a folder that the account can read and write. For a different error, such as `ENOSPC`, correct that error on the named path.
   2. Send your message again. Atomic reads the list again on each message until a read is successful. You do not have to restart.
 - **A turn stops with "Atomic couldn't read your GitHub Copilot model list":**
   - The model list of Copilot did not answer, for example with `HTTP 503` or no network. No list from an earlier read is saved, and the session has no selected model. Atomic keeps the built-in models available. It does not automatically select a model that your account possibly does not offer.

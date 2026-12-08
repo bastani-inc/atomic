@@ -78,7 +78,10 @@ Project trust applies in the same way to folders, Git worktrees, subagents, exte
 - **Subagents in other folders.** The trust of a subagent comes from the folder that it works in, and a subagent never shows a prompt:
   - In the folder of the session that started it, and in its subfolders, a subagent keeps the trust of the session. The exception is a subfolder that is saved as **Do not trust**.
   - A session can be trusted only because its folder had no trust-gated inputs, also with `--approve` in such a folder. Then a subfolder with trust-gated inputs is trusted only with a saved **Trust** or `defaultProjectTrust: "always"`.
-  - In all other folders, a subagent is trusted only when one of these conditions is true: the folder has a saved **Trust**, the folder has no trust-gated inputs, or `defaultProjectTrust` is `"always"`.
+  - In all other folders, a subagent is trusted only when one of these conditions is true:
+    - The folder has a saved **Trust**.
+    - The folder has no trust-gated inputs.
+    - `defaultProjectTrust` is `"always"`.
   - A subagent can work in a worktree that its start created (`worktree: true` or a named worktree). Then the subagent gets the trust of the folder that the worktree came from. The location of the worktree on disk does not change this.
   - The result of a subagent tells you when Atomic skipped the project resources of a folder. A subagent of an untrusted session is never trusted.
 - **Extension `project_trust` hooks.** Global extensions and explicit CLI `-e` extensions can decide project trust through the [`project_trust`](/extensions/events#project_trust) hook. The hook runs before Atomic examines `trust.json` or shows the prompt.
@@ -118,7 +121,7 @@ On native Windows, Atomic enables the [`powershell` tool](/windows#powershell-to
 atomic --exclude-tools bash,powershell
 ```
 
-When you need a command allowlist or file system isolation, use a container, a VM, a remote sandbox, a restricted OS account, or a custom extension gate. Extensions can examine and block tool calls in [`tool_call` hooks](/extensions/events#tool_call). See `permission-gate.ts` and `protected-paths.ts` in [Extension examples](/extensions/examples#events-and-gates).
+If you need a command allowlist or file system isolation, use a container, VM, remote sandbox, restricted OS account, or extension gate. Extensions can examine and block tool calls in [`tool_call` hooks](/extensions/events#tool_call). See `permission-gate.ts` and `protected-paths.ts` in [Extension examples](/extensions/examples#events-and-gates).
 
 ## Choose which variables shell commands get {#shell-environment}
 
@@ -131,7 +134,7 @@ Whatever the policy says, a command never gets the credentials that Atomic keeps
 - **MCP sign-in:** all variables that the `oauth.clientSecret` of an MCP server reads.
 - **Anthropic workload identity:** `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, and `ANTHROPIC_SERVICE_ACCOUNT_ID`.
 
-All other programs that Atomic starts also do not get these credentials. Examples are tools such as `git`, `rg`, and `fd`, MCP servers that Atomic starts as local processes, your editor, and commands that an extension runs through Atomic.
+All other programs that Atomic starts also do not get these credentials. Examples are `git`, `rg`, `fd`, local MCP servers, your editor, and commands that extensions run through Atomic.
 
 - A value that the own `env` of an MCP server sets still goes to that server. The `environmentPolicy` in `mcp.json` can limit what local servers get. See [Choose which variables local servers get](/mcp-servers#choose-which-variables-local-servers-get).
 - The processes of Atomic, such as its interactive engine, keep the credentials, because they open the same session storage.
@@ -210,10 +213,19 @@ By default, Atomic applies these local guardrails:
 - **Worktree snapshot boundaries and credentials.** [Worktree snapshots](/worktree-snapshots) are off by default. When you turn them on with external storage, they capture the full disk image of the mounted worktree:
   - **Secret hygiene:** Keep secrets and cloud credentials outside the mounted worktree directory. Never put credentials or Shared Access Signature (SAS) tokens in `settings.json` or in storage URLs. On hosted machines, set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` to ignore project and user `settings.json` files.
   - **Storage write trust:** Write access to a snapshot storage location gives full control of its snapshots. For example, it can roll a new machine back to an earlier generation. Give write access only to the machines that save there. Use read-only credentials for `snapshots.baseStorage`.
-  - **Client-side AES-256-GCM encryption:** When encryption is on, Atomic encrypts data chunks, manifests, and base descriptors in snapshot storage. It refuses plaintext base descriptors, with no fallback. Chain heads stay plaintext. As a result, storage readers can see the head metadata (`generation`, an opaque `writerId` with no hostname or username, IDs, hashes, and timestamps), object keys, sizes, timestamps, and the chain structure. Encryption applies only to stored objects. It does not apply to the local worktree, mounted images, the prepared-base cache, or the local read-through cache. For this reason, also protect local disk storage. See [What is saved and what is left out](/worktree-snapshots#what-is-left-out), [Trust model for storage write access](/worktree-snapshots/cloud-storage#trust-model-for-storage-write-access), and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
+  - **Client-side AES-256-GCM encryption:** When encryption is on, Atomic encrypts data chunks, manifests, and base descriptors in snapshot storage. It refuses plaintext base descriptors, with no fallback. Chain heads stay plaintext. As a result, storage readers can see these items:
+    - The head metadata: `generation`, an opaque `writerId` with no hostname or username, IDs, hashes, and timestamps.
+    - Object keys, sizes, timestamps, and the chain structure.
+
+    Encryption applies only to stored objects. It does not apply to the local worktree, mounted images, the prepared-base cache, or the local read-through cache. For this reason, also protect local disk storage. See [What is saved and what is left out](/worktree-snapshots#what-is-left-out), [Trust model for storage write access](/worktree-snapshots/cloud-storage#trust-model-for-storage-write-access), and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
 - **Session storage credentials and process overrides.** Shared session storage refuses credentials in URLs. It saves static tokens in mode-`600` files. Storage overrides for a process (`--storage`, `--storage-file`, `ATOMIC_STORAGE`, `ATOMIC_SESSIONS_STORAGE`) come from the host that starts Atomic, and project trust does not apply to them. See [Selecting storage per process](/storage#selecting-storage-per-process).
 - **Credentials in provider errors.**
-  - When a model request fails, Atomic removes credentials from the error before it shows, saves, or sends the error to RPC clients, SDK listeners, and extension events. It removes the API key and the credential headers of the request, the `user:password@` of a base URL, and strings that look like credentials, such as `Bearer` tokens. Extensions that listen to `provider_stream_event` still get each raw stream chunk as the provider sent it.
+  - When a model request fails, Atomic removes credentials from the error. It does this before it shows or saves the error, or sends it to RPC clients, SDK listeners, and extension events. It removes these items:
+    - The API key and the credential headers of the request.
+    - The `user:password@` of a base URL.
+    - Strings that look like credentials, such as `Bearer` tokens.
+
+    Extensions that listen to `provider_stream_event` still get each raw stream chunk as the provider sent it.
   - Atomic removes credentials of 4 to 7 characters only where they are separate words, not in longer words such as `claude-latest`. It does not remove values shorter than 4 characters, so that it does not hide unrelated text. Sessions that earlier versions saved keep their stored error text. A session that runs during an in-place update keeps the earlier behavior until it restarts.
 - **Session sharing and debug dumps.** `/share` uploads a private GitHub gist. It removes worktree snapshots and large tool-output blobs, and it keeps the remainder of the transcript. See [Exporting and sharing sessions](/usage#exporting-and-sharing-sessions). `/debug` writes all current session messages to `~/.atomic/agent/atomic-debug.log`, with no redaction. See [Diagnostics and debugging](/development#debugging).
 
@@ -256,7 +268,7 @@ After a credential goes to stdout, it is usual text in your shell or pipeline.
 Know these security guarantees when you add credential export to automation:
 
 - **Stdout has secrets only on an explicit export.** Warnings, refresh notices, and help text go to stderr. When a raw export fails, stdout stays empty. The exception is exit code `9`, for a partial stream write.
-- **Specify `--provider` to prevent ambiguity.** `print-api-key` and `print-bearer-token` need `--model`. Without `--provider`, Atomic uses fuzzy matching. It can examine many configured candidates, and refresh an OAuth token that is near its expiry on them, before it fails as ambiguous (exit code `3`). `auth check --credentials` needs `--provider` or an exact `--model`.
+- **Specify `--provider` to prevent ambiguity.** `print-api-key` and `print-bearer-token` need `--model`. Without `--provider`, Atomic uses fuzzy matching. Before it fails as ambiguous (exit code `3`), it can examine many configured candidates and refresh OAuth tokens that are near their expiry. `auth check --credentials` needs `--provider` or an exact `--model`.
 - **No file output and no log leaks.** There is no `--output` flag or clipboard flag. Atomic never writes exported credentials to debug logs, session transcripts, error messages, or RPC responses.
 - **Read-only checks.** For a read-only check that never changes `auth.json`, add `--no-refresh` to `atomic auth check`.
 
@@ -278,7 +290,14 @@ The following table shows frequent trust and credential-export problems, and how
 
 To report a security issue, obey the repository [Security Policy](https://github.com/bastani-inc/atomic/blob/main/SECURITY.md). Do not open a public GitHub issue for a report about a security problem.
 
-These items are outside the security boundary: expected local-agent behavior, the lack of a built-in sandbox, prompt injection from untrusted content, and the behavior of extensions or skills that a user installed. The exception is a report that shows a bypass of a privilege boundary, or shows how Atomic gives access that the local user did not already have.
+These items are outside the security boundary:
+
+- Expected local-agent behavior.
+- The lack of a built-in sandbox.
+- Prompt injection from untrusted content.
+- The behavior of extensions or skills that a user installed.
+
+The exception is a report that shows a bypass of a privilege boundary. Another exception is a report that shows how Atomic gives the local user new access.
 
 ## Next steps
 

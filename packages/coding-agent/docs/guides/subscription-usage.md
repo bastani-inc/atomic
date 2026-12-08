@@ -102,7 +102,7 @@ If a Claude login cannot read usage, for example a setup token, its row shows **
 
 ## When a ChatGPT plan reaches its limit
 
-When you sign in to OpenAI with **Sign in with ChatGPT** (`/login openai`), OpenAI manages your plan allowance and the limits for each app in [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage). It does not use a live percentage meter.
+You can sign in to OpenAI with **Sign in with ChatGPT** (`/login openai`). Then OpenAI manages your plan allowance and the limits for each app in [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage). It does not use a live percentage meter.
 
 Atomic does these actions for each ChatGPT limit state:
 
