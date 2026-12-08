@@ -32,6 +32,7 @@ import {
 	type PendingTerminalOutputGuard,
 } from "../../core/terminal-output-guard.ts";
 import { applyEarlyInputChunk, type EarlyInputState, linkStartupShell } from "../../main-early-input.ts";
+import { hasUnhandledRejectionOwner, shouldThrowUnhandledRejection } from "../../utils/unhandled-rejections.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { isPhysicalCtrlC } from "./interactive-key-identity.ts";
 import { createFullscreenTui, createProcessTerminal } from "./interactive-tui.ts";
@@ -316,7 +317,15 @@ class StartupShell {
 			return stdoutWrite.apply(process.stdout, args);
 		}) as typeof process.stdout.write;
 		process.stdout.write = stdoutWrapper;
-		process.on("uncaughtExceptionMonitor", abort);
+		// A failure nothing catches ends Atomic while startup's handlers of failures are installed: the early editor ends
+		// as for that, without the startup input capture, whose own handler would throw the failure again before
+		// Atomic has reported it.
+		const abortForFailure = () => {
+			if (guarded === undefined || (guarded.state !== "painting" && guarded.state !== "holding")) return;
+			if (releaseStartupFailures !== undefined) endStartupShellForExit();
+			else abortStartupShell();
+		};
+		process.on("uncaughtExceptionMonitor", abortForFailure);
 		const signals: NodeJS.Signals[] =
 			process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
 		// Until the session's own handlers take signals over (`releaseStartupShellSignals`): the terminal is given back,
@@ -340,13 +349,44 @@ class StartupShell {
 				if (console[name] === wrappers[index]) console[name] = originals[index]!;
 			if (process.stderr.write === stderrWrapper) process.stderr.write = stderrWrite;
 			if (process.stdout.write === stdoutWrapper) process.stdout.write = stdoutWrite;
-			process.off("uncaughtExceptionMonitor", abort);
+			process.off("uncaughtExceptionMonitor", abortForFailure);
 		};
 	}
 }
 
 let shell: StartupShell | undefined;
 let outputGuard: PendingTerminalOutputGuard | undefined;
+/** Removes the handlers of failures nothing else handles while Atomic starts (see `handleStartupFailures`). */
+let releaseStartupFailures: (() => void) | undefined;
+
+/**
+ * From the moment the early editor shows until the session's interface takes over, an exception nothing catches or a
+ * rejected promise nothing handles ends Atomic as a failed startup does: the early editor gives the terminal back,
+ * then the error is printed, redacted, on the screen the user returns to, and Atomic exits with status 1. Left to the runtime,
+ * the error is written while the early editor holds the terminal's alternate screen, and Bun writes a rejection there
+ * without telling any listener, so leaving that screen erases it (#8016). A rejection another listener handles, or
+ * one the runtime's `--unhandled-rejections` mode keeps alive, is left as it is.
+ */
+function handleStartupFailures(exitOnFailure: (error: unknown) => Promise<never>): () => void {
+	let failing = false;
+	const fail = (error: unknown) => {
+		// The first failure is the one reported; this handler stays to keep the process running until it is printed.
+		if (failing) return;
+		failing = true;
+		endStartupShellForExit();
+		void exitOnFailure(error);
+	};
+	const onRejection = (reason: unknown, rejected: Promise<unknown>) => {
+		if (hasUnhandledRejectionOwner(onRejection, rejected, reason) || !shouldThrowUnhandledRejection(reason)) return;
+		fail(reason);
+	};
+	process.on("uncaughtException", fail);
+	process.on("unhandledRejection", onRejection);
+	return () => {
+		process.off("uncaughtException", fail);
+		process.off("unhandledRejection", onRejection);
+	};
+}
 
 /** The output guard the early editor installed for the session's interface to start, once; undefined without one. */
 export function takeStartupOutputGuard(): PendingTerminalOutputGuard | undefined {
@@ -355,8 +395,11 @@ export function takeStartupOutputGuard(): PendingTerminalOutputGuard | undefined
 	return guard;
 }
 
-/** Shows the early editor for the session this process starts. */
-export function startStartupShell(plan: StartupShellPlan): void {
+/**
+ * Shows the early editor for the session this process starts. Until the session's interface takes over, a failure
+ * nothing else handles ends Atomic through `exitOnFailure` once the early editor has given the terminal back.
+ */
+export function startStartupShell(plan: StartupShellPlan, exitOnFailure: (error: unknown) => Promise<never>): void {
 	if (shell !== undefined) return;
 	try {
 		shell = new StartupShell(plan);
@@ -365,6 +408,7 @@ export function startStartupShell(plan: StartupShellPlan): void {
 		return;
 	}
 	const started = shell;
+	releaseStartupFailures ??= handleStartupFailures(exitOnFailure);
 	linkStartupShell({
 		get active() {
 			return started.state === "painting" || started.state === "holding";
@@ -402,9 +446,11 @@ export async function whenStartupShellCanHandOver(): Promise<void> {
 	clearTimeout(timer);
 }
 
-/** The session's interface handles signals from here on, while the early editor may still draw. */
+/** The session's interface handles signals and failures from here on, while the early editor may still draw. */
 export function releaseStartupShellSignals(): void {
 	shell?.releaseSignals();
+	releaseStartupFailures?.();
+	releaseStartupFailures = undefined;
 }
 
 /** Ends the early editor for the session's interface, which takes the terminal and the prompt (see `handOver`). */
@@ -412,6 +458,18 @@ export function handOverStartupShell(): StartupShellHandover | undefined {
 	const handover = shell?.handOver();
 	if (handover !== undefined) shell = undefined;
 	return handover;
+}
+
+/**
+ * Ends the early editor for a failure that ends Atomic: the terminal is given back as for `abort`, and what was typed
+ * goes nowhere, so no startup input capture starts, with its own handler of the failure.
+ */
+function endStartupShellForExit(): void {
+	const ended = shell;
+	if (ended === undefined || (ended.state !== "painting" && ended.state !== "holding")) return;
+	shell = undefined;
+	ended.abort();
+	linkStartupShell(undefined);
 }
 
 /** Ends the early editor and gives what was typed to the startup input capture (see `abort`). */

@@ -8,7 +8,7 @@ import { removeTempRootReleasingBroker } from "../helpers/detached-broker.js";
 import { prepareAgentDir, prepareInstalledPackage } from "../helpers/event-loop-guard-fixture.js";
 import { type PtyExit, type PtyProgram, startPtyProgram } from "../helpers/pty-program.js";
 import { recordProcess, signalRecordedProcess } from "../helpers/recorded-process.js";
-import { makeTempDirectory, moduleDir, sleep } from "../helpers/runtime.js";
+import { bunExecutable, makeTempDirectory, moduleDir, sleep } from "../helpers/runtime.js";
 
 const PACKAGE = join(moduleDir(import.meta.url), "../../packages/coding-agent");
 const CLI_TIMEOUT_MS = 90_000;
@@ -41,6 +41,10 @@ function startCli(
 	args: readonly string[],
 	env: Record<string, string> = {},
 	prepare?: (agentDir: string) => void,
+	runtime: { readonly executable: string; readonly args: readonly string[] } = {
+		executable: process.execPath,
+		args: [],
+	},
 ): PtyProgram {
 	const root = makeTempDirectory("atomic-early-editor-");
 	roots.push(root);
@@ -52,8 +56,8 @@ function startCli(
 	prepareInstalledPackage(PACKAGE, installed);
 	prepare?.(agentDir);
 	const program = startPtyProgram({
-		executable: process.execPath,
-		args: [join(PACKAGE, "dist/cli.js"), "--offline", ...args],
+		executable: runtime.executable,
+		args: [...runtime.args, join(PACKAGE, "dist/cli.js"), "--offline", ...args],
 		cwd: project,
 		env: {
 			...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
@@ -358,6 +362,328 @@ test(
 	},
 	REAL_CLI_TEST_TIMEOUT_MS,
 );
+
+const RUNTIMES = [
+	["Node.js", () => process.execPath],
+	["Bun", bunExecutable],
+] as const;
+const FAILURES = ["a promise nothing handles is rejected", "an exception nothing catches is thrown"] as const;
+
+interface FailingCliOptions {
+	/** A JavaScript expression for the error. */
+	readonly error?: string;
+	/** Fail as soon as Atomic writes `shown`, in the same turn, instead of in the next one. */
+	readonly immediately?: boolean;
+	/** One of Atomic's built files, by its path under the package, that fails to load with this message: Node.js only. */
+	readonly failingFile?: { readonly path: string; readonly message: string };
+}
+
+/**
+ * Starts Atomic on `runtime` with a module that fails as `failure` says, outside anything that handles its failure, once
+ * Atomic writes `shown` to the terminal. Only in the process that shows the interface: an engine child fails nothing.
+ */
+function startFailingCli(
+	runtime: (typeof RUNTIMES)[number],
+	failure: (typeof FAILURES)[number] | undefined,
+	shown: string,
+	options: FailingCliOptions = {},
+): PtyProgram {
+	const dir = makeTempDirectory("atomic-early-editor-failure-");
+	roots.push(dir);
+	const preload = join(dir, "startup-failure.cjs");
+	const [name, executable] = runtime;
+	const failingFile = options.failingFile;
+	const failingPath = failingFile === undefined ? "" : join(PACKAGE, failingFile.path);
+	const failingSource = failingFile === undefined ? "" : `throw new Error(${JSON.stringify(failingFile.message)});`;
+	const loadFailure =
+		failingFile === undefined
+			? ""
+			: `require("node:module").registerHooks({
+		load(url, context, next) {
+			if (url.startsWith("file:") && require("node:url").fileURLToPath(url) === ${JSON.stringify(failingPath)})
+				return { format: "module", source: ${JSON.stringify(failingSource)}, shortCircuit: true };
+			return next(url, context);
+		},
+	});`;
+	const fail =
+		failure === undefined
+			? ""
+			: `const write = process.stdout.write;
+	let failed = false;
+	process.stdout.write = function (chunk, ...rest) {
+		const result = write.call(this, chunk, ...rest);
+		if (!failed && String(chunk).includes(${JSON.stringify(shown)})) {
+			failed = true;
+			const fail = () => {
+				const error = ${options.error ?? 'new Error("THE FAILURE")'};
+				if (${JSON.stringify(failure === FAILURES[0])}) Promise.reject(error);
+				else throw error;
+			};
+			if (${JSON.stringify(options.immediately === true)}) fail();
+			else setImmediate(fail);
+		}
+		return result;
+	};`;
+	writeFileSync(
+		preload,
+		`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	${loadFailure}
+	${fail}
+}
+`,
+	);
+	return startCli(["--approve"], {}, undefined, {
+		executable: executable(),
+		args: [name === "Bun" ? "--preload" : "--require", preload],
+	});
+}
+
+/** The lines of `lines` that are the runtime's own report of a failure, which Atomic prints instead. */
+function runtimeReport(lines: readonly string[]): string[] {
+	return lines.filter((line) => /missing sourcemaps|^(Bun|Node\.js) v\d/.test(line));
+}
+
+// The release runs on Bun, whose own handler of a rejected promise nothing handles prints past every listener of the
+// process, onto the alternate screen, which leaving it erases (#8016).
+for (const runtime of RUNTIMES)
+	for (const failure of FAILURES) {
+		test(
+			`on ${runtime[0]}, when ${failure} after the prompt showed, the error is printed where the user sees it and Atomic exits with 1`,
+			async () => {
+				const program = startFailingCli(runtime, failure, "❯");
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				assert.ok(output.includes("❯"), "the early editor showed");
+				// As a failed startup: the screen the user returns to shows the error, once, and no line of the prompt.
+				const lines = await normalScreenLines(output, 100, 30);
+				assert.deepEqual(
+					lines.filter((line) => /[❯─]/u.test(line)),
+					[],
+					`the prompt's lines are gone:\n${lines.join("\n")}`,
+				);
+				assert.equal(
+					lines.filter((line) => line.includes("Error: THE FAILURE")).length,
+					1,
+					`the error is shown once:\n${lines.join("\n")}`,
+				);
+				assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
+
+		test(
+			`on ${runtime[0]}, when ${failure} while the session runs, the error is printed where the user sees it and Atomic exits with 1`,
+			async () => {
+				const program = startFailingCli(runtime, failure, SESSION_HEADER);
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				assert.ok(output.includes(SESSION_HEADER), "the session showed");
+				// As the session's crash: the screen the user returns to says Atomic stopped and shows the error, once.
+				const lines = await normalScreenLines(output, 100, 30);
+				assert.ok(
+					lines.some((line) => line.includes("exiting due to uncaughtException")),
+					`the session says it stopped:\n${lines.join("\n")}`,
+				);
+				assert.equal(
+					lines.filter((line) => /error: THE FAILURE/i.test(line)).length,
+					1,
+					`the error is shown once:\n${lines.join("\n")}`,
+				);
+				assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
+	}
+
+/** What a failed startup prints when the redaction of its report could not load. */
+const WITHHELD_REPORT = [
+	"Error: Atomic failed to start.",
+	"Its details are not shown: they could not be checked for credentials. Start Atomic again to see them; if it fails the same way, install it again.",
+];
+
+/** A database URL with a password in it, as a startup error can quote one. */
+const urlWith = (password: string) => `postgres://atomic:${password}@db.example.com/atomic`;
+const CREDENTIAL_ERRORS = [
+	[
+		"in the hint of a storage configuration error",
+		`Object.assign(new Error("Invalid storage configuration: privileges (missing-privilege). Could not reach ${urlWith("HINT-PASSWORD")}: run atomic storage migrate."), { name: "StorageConfigError", hint: "Could not reach ${urlWith("HINT-PASSWORD")}: run atomic storage migrate." })`,
+		"Could not reach postgres://db.example.com/atomic",
+	],
+	[
+		"or a token in its message, in an error it wraps and in a line of its stack",
+		`(() => {
+					const error = new Error("THE FAILURE password=MESSAGE-PASSWORD", { cause: new Error("the pool closed: token: " + ["ghp", "0123456789abcdefghijCAUSEPASSWORD"].join("_")) });
+					error.stack = "Error: THE FAILURE password=MESSAGE-PASSWORD\\n    at connect (dbPassword=STACK-PASSWORD)";
+					return error;
+				})()`,
+		"Caused by: Error: the pool closed: token:",
+	],
+] as const;
+
+for (const runtime of RUNTIMES)
+	for (const [where, error, shown] of CREDENTIAL_ERRORS)
+		test(
+			`on ${runtime[0]}, a password ${where} that fails Atomic's startup at once is not printed`,
+			async () => {
+				const program = startFailingCli(runtime, FAILURES[0], "❯", { error, immediately: true });
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				const lines = await normalScreenLines(output, 100, 30);
+				// Rows joined back into the lines the terminal wrapped.
+				assert.ok(lines.join("").includes(shown), `the error is shown without its password:\n${lines.join("\n")}`);
+				assert.doesNotMatch(output, /PASSWORD/, "no password is written to the terminal");
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
+
+// These fail one of Atomic's built files through Node.js's module hooks. A Bun runtime plugin in a preload did not apply
+// to those files, so Bun has no equivalent here; what they cover does not depend on the runtime.
+{
+	const runtime = RUNTIMES[0];
+	test(
+		`on ${runtime[0]}, a module of Atomic that fails to load at startup is reported with its password redacted`,
+		async () => {
+			const program = startFailingCli(runtime, undefined, "", {
+				failingFile: { path: "dist/main.js", message: "main failed: password=MAIN-PASSWORD" },
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			const lines = await normalScreenLines(output, 100, 30);
+			assert.ok(
+				lines.some((line) => line.includes("Error: main failed: password=")),
+				`the error is shown:\n${lines.join("\n")}`,
+			);
+			assert.doesNotMatch(output, /MAIN-PASSWORD/, "no password is written to the terminal");
+			assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
+
+	test(
+		`on ${runtime[0]}, when the redaction cannot load, a startup failure shows fixed words only`,
+		async () => {
+			const program = startFailingCli(runtime, FAILURES[0], "❯", {
+				error: CREDENTIAL_ERRORS[1][1],
+				immediately: true,
+				failingFile: { path: "dist/utils/credential-redaction.js", message: "the redaction did not load" },
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			const lines = await normalScreenLines(output, 100, 30);
+			// Rows joined back into the lines the terminal wrapped.
+			assert.ok(lines.join("").includes(WITHHELD_REPORT.join("")), `the report is shown:\n${lines.join("\n")}`);
+			assert.doesNotMatch(
+				output,
+				/PASSWORD|THE FAILURE|pool closed/,
+				"nothing of the error is written to the terminal",
+			);
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
+}
+
+for (const runtime of RUNTIMES)
+	test(
+		`on ${runtime[0]}, a token in a rejected promise nothing handles while the session runs is not printed`,
+		async () => {
+			const program = startFailingCli(runtime, FAILURES[0], SESSION_HEADER, {
+				error: `new Error("THE FAILURE token=" + ["ghp", "0123456789abcdefghijPASSWORD"].join("_"))`,
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			const lines = await normalScreenLines(output, 100, 30);
+			assert.ok(
+				lines.some((line) => /error: THE FAILURE token=/i.test(line)),
+				`the error is shown:\n${lines.join("\n")}`,
+			);
+			assert.doesNotMatch(output, /PASSWORD/, "no token is written to the terminal");
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
+
+// Bun has no module hooks that run when Atomic's own files load, which this needs: it runs on Node.js only.
+for (const [capture, ordinaryOutputFirst] of [
+	["waits behind the early editor", false],
+	["took over the terminal after ordinary output ended the early editor", true],
+] as const)
+	test(
+		`on Node.js, an exception nothing catches while the startup input capture ${capture} ends Atomic with its report and status 1`,
+		async () => {
+			const dir = makeTempDirectory("atomic-early-editor-capture-");
+			roots.push(dir);
+			// When the session asks for its interface module, the startup input capture already waits behind the early
+			// editor, which still shows, or has the terminal once a line of output ended the early editor: the exception is
+			// thrown then. The redaction does not load, so the report is printed only after a turn of the event loop, once
+			// every other handler of the exception has run.
+			const preload = join(dir, "fail-while-capture-waits.cjs");
+			writeFileSync(
+				preload,
+				`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	if (${JSON.stringify(ordinaryOutputFirst)}) {
+		const write = process.stdout.write;
+		let written = false;
+		process.stdout.write = function (chunk, ...rest) {
+			const result = write.call(this, chunk, ...rest);
+			if (!written && String(chunk).includes("❯")) {
+				written = true;
+				setImmediate(() => console.log("AN ORDINARY LINE"));
+			}
+			return result;
+		};
+	}
+	const { fileURLToPath } = require("node:url");
+	const { join } = require("node:path");
+	const dist = ${JSON.stringify(join(PACKAGE, "dist"))};
+	let thrown = false;
+	require("node:module").registerHooks({
+		load(url, context, next) {
+			const path = url.startsWith("file:") ? fileURLToPath(url) : "";
+			if (path === join(dist, "utils", "credential-redaction.js"))
+				return { format: "module", source: 'throw new Error("the redaction did not load");', shortCircuit: true };
+			if (path === join(dist, "modes", "interactive", "interactive-mode.js") && !thrown) {
+				thrown = true;
+				// Before the module, and the session that needs it, run.
+				queueMicrotask(() => {
+					throw new Error("THE FAILURE token=" + ["ghp", "0123456789abcdefghijPASSWORD"].join("_"));
+				});
+			}
+			return next(url, context);
+		},
+	});
+}
+`,
+			);
+			const program = startCli(["--approve"], {}, undefined, {
+				executable: process.execPath,
+				args: ["--require", preload],
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			assert.ok(output.includes("❯"), "the early editor showed");
+			const lines = await normalScreenLines(output, 100, 30);
+			// Rows joined back into the lines the terminal wrapped.
+			assert.ok(lines.join("").endsWith(WITHHELD_REPORT.join("")), `the report is shown:\n${lines.join("\n")}`);
+			assert.doesNotMatch(output, /PASSWORD|THE FAILURE/, "nothing of the error is written to the terminal");
+			assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			if (ordinaryOutputFirst)
+				assert.ok(lines.includes("AN ORDINARY LINE"), `the line is shown:\n${lines.join("\n")}`);
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
 
 test(
 	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",

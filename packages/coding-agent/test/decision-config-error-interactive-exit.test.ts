@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, beforeAll, test, vi } from "vitest";
+import { loadStartupFailureRedaction } from "../src/cli/settings-startup.ts";
 import { DecisionConfigError } from "../src/core/decision/errors.js";
 import { WorkingRunMeter } from "../src/modes/interactive/components/working-run-meter.js";
 import { InteractiveModeBase } from "../src/modes/interactive/interactive-mode-base.js";
@@ -28,6 +29,9 @@ function exitSpies() {
 afterEach(() => {
 	vi.restoreAllMocks();
 });
+
+// As in a session, which loads the redaction of its reports as it starts: without it, a report shows fixed words.
+beforeAll(() => loadStartupFailureRedaction());
 
 test("a refused decision setting found after startup stops the TUI, prints its message once and exits 1 (#4358)", () => {
 	const { exit, stderr } = exitSpies();

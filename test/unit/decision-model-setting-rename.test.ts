@@ -2,11 +2,17 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, test, vi } from "vitest";
-import { exitOnDecisionConfigError } from "../../packages/coding-agent/src/cli/settings-startup.js";
+import { afterEach, beforeAll, test, vi } from "vitest";
+import {
+	exitOnDecisionConfigError,
+	loadStartupFailureRedaction,
+} from "../../packages/coding-agent/src/cli/settings-startup.js";
 import { DecisionConfigError } from "../../packages/coding-agent/src/core/decision/errors.js";
 import { InMemorySettingsStorage, SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import { clearDeprecationWarningsForTests } from "../../packages/coding-agent/src/utils/deprecation.js";
+
+// As in a session, which loads the redaction of startup reports as it starts: without it, a report shows fixed words.
+beforeAll(() => loadStartupFailureRedaction());
 
 const directories: string[] = [];
 

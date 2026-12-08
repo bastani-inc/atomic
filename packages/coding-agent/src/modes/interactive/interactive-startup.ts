@@ -1,4 +1,5 @@
 import { ProcessTerminal, replaceControlCharacters, ScrollView, TuiAltScreen, VStack } from "@bastani/atomic-tui";
+import { loadStartupFailureRedaction } from "../../cli/settings-startup.ts";
 import { reportDebugAsync } from "../../core/debug.ts";
 import { markEventLoopStartupComplete } from "../../core/event-loop-monitor.ts";
 import { rememberKeptOutput } from "../../core/kept-terminal-output.ts";
@@ -317,6 +318,9 @@ async function initialize(this: InteractiveModeBase): Promise<void> {
 	if (this.options.holdTuiForStartupTrust) await holdTuiForStartupTrust(this);
 	releaseStartupShellSignals();
 	this.registerSignalHandlers();
+	// A decision-model setting refused later ends Atomic through the startup report, which prints only once this is
+	// loaded; it is loaded already when the early editor showed (#8016).
+	void loadStartupFailureRedaction().catch(() => {});
 
 	// Keep the transcript in its own viewport and reserve the bottom chrome in a
 	// fixed dock for the fullscreen renderer. The same components also feed the

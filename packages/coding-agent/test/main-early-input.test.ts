@@ -41,7 +41,7 @@ class FakeStdin {
 	}
 }
 
-type FakeProcessEvent = "exit" | "SIGINT" | "SIGTERM" | "SIGHUP" | "uncaughtException";
+type FakeProcessEvent = "exit" | "SIGINT" | "SIGTERM" | "SIGHUP" | "uncaughtExceptionMonitor";
 type FakeProcessListener = (error?: Error) => void;
 
 class FakeProcess {

@@ -165,7 +165,7 @@ interface EarlyInputStream {
 	removeListener(event: "data", listener: (chunk: Buffer | string) => void): void;
 }
 
-type EarlyInputProcessEvent = "exit" | "SIGINT" | "SIGTERM" | "SIGHUP" | "uncaughtException";
+type EarlyInputProcessEvent = "exit" | "SIGINT" | "SIGTERM" | "SIGHUP" | "uncaughtExceptionMonitor";
 type EarlyInputProcessListener = (error?: Error) => void;
 
 interface EarlyInputProcess {
@@ -418,10 +418,9 @@ function startRawEarlyInputCapture(options: StartEarlyInputCaptureOptions): Earl
 	if (processLike.platform !== "win32") {
 		registerProcessListener("SIGHUP", () => forwardSignal("SIGHUP"));
 	}
-	registerProcessListener("uncaughtException", (error) => {
-		cleanup();
-		throw error ?? new Error("Uncaught exception during startup input capture");
-	});
+	// Gives the terminal back before an uncaught exception ends the process, and leaves the exception to whatever
+	// handles it, such as the report of a failed startup: a handler of its own would have to throw it again (#8016).
+	registerProcessListener("uncaughtExceptionMonitor", () => cleanup());
 	activeCapture = control;
 	stdin.resume();
 	// Start the OS read now rather than on the next tick: keys typed while startup runs without yielding must already
