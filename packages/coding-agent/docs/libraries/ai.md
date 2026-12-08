@@ -1838,7 +1838,7 @@ Models with `supportsMidConvoSystemMessages` receive updates in place; others re
 
 ## Serialize contexts and models
 
-`Context` and `Model` are plain JSON-serializable objects with no attached methods. As a result, you can save conversations in databases, files, or browser storage, and resume them with a different model:
+`Context` and `Model` are plain JSON-serializable objects with no attached methods. As a result, you can save conversations in databases, files, or browser storage, and resume them with any model:
 
 ```typescript
 const context: Context = {
