@@ -1,3 +1,3 @@
 ### Fixed
 
-- xAI models no longer fail every request with `invalid_client_tool_schema` when a tool, such as an MCP tool, has a root `type: "object"` schema whose `anyOf` or `oneOf` branches only list `required` fields. Atomic now sends each such branch with `type: "object"`, which accepts the same arguments.
+- Requests to xAI no longer fail with `invalid_client_tool_schema` when a tool schema has `"type": "object"` and a root `anyOf` or `oneOf` whose branches have no `type`. Some MCP servers send this schema. One such tool made every request fail. Atomic adds `"type": "object"` to each such branch in the request. The schema in the request accepts the same arguments as the tool schema ([#8041](https://github.com/bastani-inc/atomic/issues/8041) by [@sina85](https://github.com/sina85))

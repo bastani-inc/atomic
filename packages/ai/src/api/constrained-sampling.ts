@@ -207,8 +207,10 @@ export function getJsonSchemaToolParameters(
 	strict: boolean | undefined,
 	profile?: StrictJsonSchemaProfile,
 ): Tool["parameters"] {
-	const parameters = strict === true ? makeStrictJsonSchema(tool.parameters, profile) : tool.parameters;
-	return typeRootObjectUnionBranches(parameters as JsonSchemaObject) as Tool["parameters"];
+	// The strict conversion already refuses a root union branch without a type, unless it has an `enum` or `anyOf`.
+	// A type added to such a branch would make an object without the strict object rules, so strict stays as it is.
+	if (strict === true) return makeStrictJsonSchema(tool.parameters, profile) as Tool["parameters"];
+	return typeRootObjectUnionBranches(tool.parameters as JsonSchemaObject) as Tool["parameters"];
 }
 
 const ROOT_UNION_KEYS = ["anyOf", "oneOf"] as const;
