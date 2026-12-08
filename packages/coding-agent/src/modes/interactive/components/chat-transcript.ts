@@ -113,6 +113,8 @@ interface MeasuredRowWindow {
 	readonly rowCount: number;
 	readonly segments?: readonly RowWindowSegment[];
 	renderRows(start: number, end: number): string[];
+	/** Read rows `[start, end)` without publishing a painted hit-map or notifying visible entries. */
+	peekRows?(start: number, end: number): string[];
 	findUserPromptRow?(start: number): number | undefined;
 }
 
@@ -131,6 +133,7 @@ interface RowWindowComponent extends Component {
 interface WindowedComponentRows {
 	readonly kind: "windowed";
 	readonly renderRows: MeasuredRowWindow["renderRows"];
+	readonly peekRows: MeasuredRowWindow["peekRows"];
 	readonly findUserPromptRow: MeasuredRowWindow["findUserPromptRow"];
 	readonly rowCount: number;
 	readonly segments: readonly RowWindowSegment[] | undefined;
@@ -269,29 +272,33 @@ export class ChatTranscriptComponent<TEntry extends ChatTranscriptEntryLike> imp
 		const { starts, prompts, segments, rowCount } = this.layout;
 		const blocks = this.blockCache;
 		let painted: CachedTranscriptPaint<TEntry> | undefined;
-		this.measuredRows = {
-			rowCount,
-			segments,
-			findUserPromptRow: (start) => prompts[indexAtOrBefore(prompts, start)],
-			renderRows: (start, end) => {
+		const sliceRows = (start: number, end: number, publish: boolean): string[] => {
+			if (publish) {
 				// Drawing these rows is what the reader sees; a click resolves against this layout until the next draw,
 				// though a search or prompt jump may measure the transcript again before then.
 				painted ??= { width, blocks: [...blocks], starts: [...starts] };
 				this.paintedLayout = painted;
-				const lines: string[] = [];
-				for (let index = Math.max(0, indexAtOrBefore(starts, start)); index < blocks.length; index++) {
-					const block = blocks[index];
-					const blockStart = starts[index] ?? 0;
-					if (blockStart >= end) break;
-					if (block === undefined) continue;
-					const localEnd = Math.min(block.lines.length, end - blockStart);
-					if (localEnd > Math.max(0, start - blockStart)) this.onVisibleEntry?.(block.entry);
-					for (let row = Math.max(0, start - blockStart); row < localEnd; row++) {
-						lines.push(block.lines[row] ?? "");
-					}
+			}
+			const lines: string[] = [];
+			for (let index = Math.max(0, indexAtOrBefore(starts, start)); index < blocks.length; index++) {
+				const block = blocks[index];
+				const blockStart = starts[index] ?? 0;
+				if (blockStart >= end) break;
+				if (block === undefined) continue;
+				const localEnd = Math.min(block.lines.length, end - blockStart);
+				if (publish && localEnd > Math.max(0, start - blockStart)) this.onVisibleEntry?.(block.entry);
+				for (let row = Math.max(0, start - blockStart); row < localEnd; row++) {
+					lines.push(block.lines[row] ?? "");
 				}
-				return lines;
-			},
+			}
+			return lines;
+		};
+		this.measuredRows = {
+			rowCount,
+			segments,
+			findUserPromptRow: (start) => prompts[indexAtOrBefore(prompts, start)],
+			renderRows: (start, end) => sliceRows(start, end, true),
+			peekRows: (start, end) => sliceRows(start, end, false),
 		};
 		return this.measuredRows;
 	}
@@ -1105,7 +1112,7 @@ export class ScrollableComponentViewport implements Component {
 			start > 0 &&
 			rows - indicatorRows > 2 &&
 			this.options.pinnedPrompt !== undefined &&
-			this.pinnedPromptRow(this.measureComponentRows(this.lastWidth), start) !== undefined;
+			this.pinnedPromptRow(this.measureComponentRows(this.lastWidth), start, true) !== undefined;
 		return Math.max(1, rows - indicatorRows - (hasPin ? 1 : 0));
 	}
 
@@ -1399,6 +1406,7 @@ export class ScrollableComponentViewport implements Component {
 				return {
 					kind: "windowed",
 					renderRows: measured?.renderRows ?? ((start, end) => component.renderRows(width, start, end)),
+					peekRows: measured?.peekRows,
 					findUserPromptRow: measured?.findUserPromptRow,
 					rowCount: measured?.rowCount ?? component.rowCount(width),
 					segments: measured?.segments ?? component.rowSegments?.(width),
@@ -1418,7 +1426,12 @@ export class ScrollableComponentViewport implements Component {
 		});
 	}
 
-	private renderVisibleRows(componentRows: readonly ComponentRows[], startRow: number, endRow: number): string[] {
+	private renderVisibleRows(
+		componentRows: readonly ComponentRows[],
+		startRow: number,
+		endRow: number,
+		peek = false,
+	): string[] {
 		const lines: string[] = [];
 		let cursor = 0;
 		for (const rows of componentRows) {
@@ -1429,7 +1442,9 @@ export class ScrollableComponentViewport implements Component {
 				const localEnd = Math.min(rows.rowCount, endRow - componentStart);
 				const selected =
 					rows.kind === "windowed"
-						? rows.renderRows(localStart, localEnd)
+						? peek && rows.peekRows
+							? rows.peekRows(localStart, localEnd)
+							: rows.renderRows(localStart, localEnd)
 						: rows.lines.slice(localStart, localEnd);
 				for (const line of selected) lines.push(line);
 			}
@@ -1516,16 +1531,16 @@ export class ScrollableComponentViewport implements Component {
 		return { thumb: thumbStyle(SCROLLBAR_THUMB), track: trackStyle(SCROLLBAR_TRACK) };
 	}
 
-	private pinnedPromptRow(componentRows: ComponentRows[], start: number): string | undefined {
+	private pinnedPromptRow(componentRows: ComponentRows[], start: number, peek = false): string | undefined {
 		const style = this.options.pinnedPrompt;
 		if (!style) return undefined;
-		const prompt = this.findUserPromptRow(componentRows, start);
+		const prompt = this.findUserPromptRow(componentRows, start, peek);
 		if (prompt === undefined) return undefined;
 		let cursor = prompt;
 		let windowRows = 1;
 		while (cursor < start) {
 			const end = Math.min(start, cursor + windowRows);
-			const text = firstPromptTextRow(this.renderVisibleRows(componentRows, cursor, end));
+			const text = firstPromptTextRow(this.renderVisibleRows(componentRows, cursor, end, peek));
 			if (text !== undefined) return style(text);
 			cursor = end;
 			windowRows = PINNED_PROMPT_SCAN_ROWS;
@@ -1533,7 +1548,7 @@ export class ScrollableComponentViewport implements Component {
 		return undefined;
 	}
 
-	private findUserPromptRow(componentRows: readonly ComponentRows[], start: number): number | undefined {
+	private findUserPromptRow(componentRows: readonly ComponentRows[], start: number, peek = false): number | undefined {
 		let componentEnd = componentRows.reduce((total, rows) => total + rows.rowCount, 0);
 		for (let index = componentRows.length - 1; index >= 0; index--) {
 			const rows = componentRows[index];
@@ -1556,7 +1571,7 @@ export class ScrollableComponentViewport implements Component {
 			let windowRows = PINNED_PROMPT_SCAN_ROWS;
 			for (let end = last + 1; end > 0; ) {
 				const begin = Math.max(0, end - windowRows);
-				const lines = rows.renderRows(begin, end);
+				const lines = peek && rows.peekRows ? rows.peekRows(begin, end) : rows.renderRows(begin, end);
 				for (let row = lines.length - 1; row >= 0; row--) {
 					if (isUserPromptRow(lines[row] ?? "")) return componentStart + begin + row;
 				}

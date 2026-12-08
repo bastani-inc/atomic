@@ -1550,4 +1550,61 @@ describe("ChatMessageEntry & LiveChatEntriesController notice grouping", () => {
 			}
 		}
 	});
+
+	test("embedded ChatSessionHost pin prediction does not overwrite the painted click hit-map before repaint", () => {
+		const host = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+		});
+		const width = 100;
+		const height = 9;
+		const render = () => host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+		const clickAt = (y: number) =>
+			host.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 4,
+				y,
+				screenX: 4,
+				screenY: y,
+				width,
+				height,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+		try {
+			for (let i = 1; i <= 12; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `History prompt ${i}`, timestamp: i },
+				});
+			}
+			for (let i = 1; i <= 4; i += 1) {
+				host.applyAgentEvent({ type: "message_start", message: doneMsg(i, `hitmap-member-${i}`) });
+			}
+			host.applyAgentEvent({
+				type: "message_start",
+				message: fauxAssistantMessage([fauxText("Subsequent answer")]),
+			});
+			const before = render();
+			const groupY = before.findIndex((row) => row.includes("▸ 4 finished"));
+			const answerY = before.findIndex((row) => row.includes("Subsequent answer"));
+			assert.equal(groupY, height - 3, before.join("\n"));
+			assert.equal(answerY, height - 1, before.join("\n"));
+			assert.equal(clickAt(answerY), undefined, "assistant row is not clickable before expand");
+
+			const expand = clickAt(groupY);
+			assert.ok(expand?.handled && expand.whenSingleClick);
+			expand.whenSingleClick();
+
+			// Before the next frame paints, the painted hit-map still reflects the frame on screen:
+			// clicking the old assistant row must NOT target an unpainted group member.
+			assert.equal(clickAt(answerY), undefined, "painted hit-map stays intact until repaint");
+		} finally {
+			host.dispose();
+		}
+	});
 });
