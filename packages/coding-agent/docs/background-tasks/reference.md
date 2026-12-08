@@ -106,7 +106,10 @@ The panel and inspector apply these column, row, and preview rules:
 - **Row caps.** A maximum of **4** rows appear while the prompt has focus. `+N more` counts omitted rows, also nested shells. The subagent that you see, and its running shells, stay visible. Focusing the panel displays up to **8** rows at a time. The `main` row never counts toward either cap.
 - **Stopped-row dimming.** Finished subagents leave the panel immediately unless viewed (a viewed finished row stays until you switch away or dismiss it with `x`). Stopped, paused, or interrupted subagents stay while other work runs, dim after **30 seconds**, and leave after nothing else is running.
 - **Selection memory.** The panel remembers your last selected row (`main`, subagent, or a subagent opened from `/tasks` with `Enter` or click) and scroll position across visits. Leaving `/tasks` with `Esc` does not change the remembered row.
-- **Shell output previews and large saved entries.** `/tasks` shell output pages show the last **8 KiB** of retained output, from a valid UTF-8 character boundary. Atomic trims trailing blank lines. Narrower than **24 columns**, the output has no frame. Shell detail pages display up to 10 wrapped lines from that 8 KiB tail. Database-backed subagent transcripts load pages when you scroll. A single saved entry larger than **1 MiB** shows its position and byte count. As a result, you can read it through `history://` or an export.
+- **Shell output previews and large saved entries.**
+  - `/tasks` shell output pages show the last **8 KiB** of retained output, from a valid UTF-8 character boundary. Atomic trims trailing blank lines. Narrower than **24 columns**, the output has no frame.
+  - Shell detail pages display up to 10 wrapped lines from that 8 KiB tail.
+  - Database-backed subagent transcripts load pages when you scroll. A single saved entry larger than **1 MiB** shows its position and byte count. As a result, you can read it through `history://` or an export.
 - **Keybinding IDs.** Customize task shortcuts in `keybindings.json` (see [Keybindings](/keybindings)), including `app.list.stop` (`x`), `app.tasks.openWaited` (`Alt+W`), `app.session.resume`, and `app.session.new` / `tree` / `fork`.
 
 ### Extension panel sources
@@ -126,7 +129,11 @@ Task heartbeats follow these eligibility, sampling, batching, and routing rules:
   - Active model. After a fallback, also the fallback mismatch `model <ran>, not the requested <requested>`.
   - Attention states (`input-needed` or `no recent activity`).
 - **Batching and caps.** Tasks for the same launching chat that come due in `min(1 minute, cadence / 4)` share one heartbeat. For example, this is 15 seconds on a 1-minute cadence. Tasks from different chats are never combined in one batch. One heartbeat describes a maximum of **8** tasks in full. It lists a maximum of **20** more by name, and summarizes the tasks after 28 as `; and N more`. In chat, a collapsed heartbeat card lists up to 5 tasks and counts the rest.
-- **Backpressure and idle wake.** Each launching chat tracks unread-heartbeat backpressure and 30-second rechecks independently. It holds a maximum of **1** unread heartbeat for each chat, and does not block other chats. While an unread heartbeat waits in a chat, that chat's due tasks recheck every **30 seconds**; missed intervals never stack or replay. Heartbeats queue, and do not interrupt streaming text. They wake an idle main chat, also after an `Esc` interrupt. The exceptions are when `tasks.heartbeatWakesIdleSession` is `false`, or when you queued a draft and interrupted with `Ctrl+C`. Heartbeats also yield an active `action: "wait"` call in the receiving chat while the task continues.
+- **Backpressure and idle wake.**
+  - Each launching chat tracks unread-heartbeat backpressure and 30-second rechecks independently. It holds a maximum of **1** unread heartbeat for each chat, and does not block other chats.
+  - While an unread heartbeat waits in a chat, the due tasks of that chat check again every **30 seconds**. Missed intervals never stack or replay.
+  - Heartbeats queue, and do not interrupt streaming text. They wake an idle main chat, also after an `Esc` interrupt. The exceptions are when `tasks.heartbeatWakesIdleSession` is `false`, or when you queued a draft and interrupted with `Ctrl+C`.
+  - Heartbeats also yield an active `action: "wait"` call in the receiving chat while the task continues.
 - **Routing.** The heartbeats of each task go to its launching chat:
   - Main-session shells and subagents send heartbeats to the main chat.
   - Shells that a subagent started send heartbeats only to the chat of that subagent. This is true although the main session supervises their process lifecycle.
@@ -167,7 +174,7 @@ Process-tree containment and cleanup vary by platform and teardown state:
 - **Apps and browsers across calls.** This teardown also ends apps and browsers that a call opened and left running. Examples are apps that `agent-desktop launch` opens on Windows and Linux, and the `agent-browser` daemon on Windows.
 
   To keep an app or browser running across calls, start it in a background call that stays open, with `wait: { kind: "background" }`. Use `agent-desktop launch notepad; sleep infinity` in `bash`, or `agent-desktop launch notepad; Start-Sleep -Seconds 86400` in `powershell`. It runs until you stop that task with `kill` or the session ends.
-- **Ended-process note.** A `bash` or `powershell` command can exit by itself while teardown ends leftover processes. Then Atomic appends one line, such as `Ended 1 process this call started (notepad.exe).` After it, Atomic shows the background-call pattern. On macOS, it suggests `sleep 86400`, because `/bin/sleep` rejects `infinity`.
+- **Ended-process note.** A `bash` or `powershell` command can exit by itself, and teardown then ends leftover processes. In this case, Atomic appends one line, such as `Ended 1 process this call started (notepad.exe).` After it, Atomic shows the background-call pattern. On macOS, it suggests `sleep 86400`, because `/bin/sleep` rejects `infinity`.
 
   The line appears on the own result of the call, or on a later `action: "wait"` result (`this command started`). Atomic does not add it for commands that `timeout`, `Esc`, `kill`, or session close stopped.
 - **Which ended processes appear.** The note lists a maximum of three running processes in the Job object (Windows) or session (Linux and macOS) of the call. It counts the remaining processes (`and 2 more`). It never lists the shell itself, exited processes or zombies, `conhost.exe`, or `setsid` processes. On Windows, a native program launched with `&` in Git Bash keeps a `bash.exe` running beside it until exit, so the note names both.
