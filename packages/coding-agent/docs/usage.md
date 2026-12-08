@@ -113,7 +113,7 @@ Know these editor behaviors:
 - **Interactive shell commands (`!` and `!!`):** Only one `!` or `!!` command can run at a time. If you send a second command, Atomic shows a warning and puts your draft back in the editor.
   - Native Windows uses PowerShell: first `pwsh.exe`, then `powershell.exe`. For more information, see [Windows](/windows). Linux, macOS, and WSL use Bash.
   - Each command gets the aliases, functions, and `PATH` from the startup files of your shell, as in your terminal. For more information, see [Use your shell aliases, functions, and PATH](/shell-aliases).
-  - Atomic also adds [`shellCommandPrefix`](/settings#shell) before each command. Thus the prefix must use the syntax of your active shell.
+  - Atomic also adds [`shellCommandPrefix`](/settings#shell) before each command. As a result, the prefix must use the syntax of your active shell.
   - To cancel a running command, press `Esc` or `Ctrl+C`.
   - When you view a subagent, `!` and `!!` are disabled. To go to `main`, press `←` on an empty prompt.
 - **Double-Escape (`doubleEscapeAction`):** By default, two presses of `Esc` in 500 ms on an empty, idle editor open `/tree`. To change this action, set it to `"tree"`, `"fork"`, or `"none"` in [Settings](/settings#interface-and-display).
@@ -182,7 +182,7 @@ For all commands and their exact parsing rules, see [Slash commands](/slash-comm
 
 ## Queue and interrupt messages {#message-queue}
 
-Your terminal stays responsive while the session runs ([How Atomic works](/how-atomic-works)). Thus you can continue to type, steer a turn, queue follow-ups, or cancel work during a stream.
+Your terminal stays responsive while the session runs ([How Atomic works](/how-atomic-works)). As a result, you can continue to type, steer a turn, queue follow-ups, or cancel work during a stream.
 
 The same shortcuts work on `main` and when you view a subagent. The only difference is `Esc`: it pauses a subagent that you view, and it interrupts `main`.
 
@@ -194,9 +194,9 @@ The same shortcuts work on `main` and when you view a subagent. The only differe
 | Clear, interrupt, or exit | `Ctrl+C` | `Ctrl+C` | First clears the editor text. On an empty editor, aborts work and keeps queued messages in order. Two presses in 0.8 s while idle exit Atomic. |
 | Get queued messages back | `Alt+Up` | `Alt+Q` | Puts queued messages back in the editor. Active work continues, and a pause stays. |
 
-All steering messages that you queue before the current tool calls are complete go into the next request of the agent. They go in the order that you sent them. To send them one request at a time, set `steeringMode` to `"one-at-a-time"`. Steering messages always run before follow-ups, in the order that you sent them. Both run before queued background notices, such as task completions or Intercom messages. Thus a large backlog of notices never delays what you typed.
+All steering messages that you queue before the current tool calls are complete go into the next request of the agent. They go in the order that you sent them. To send them one request at a time, set `steeringMode` to `"one-at-a-time"`. Steering messages always run before follow-ups, in the order that you sent them. Both run before queued background notices, such as task completions or Intercom messages. As a result, a large backlog of notices never delays what you typed.
 
-The agent reads a maximum of 25 notices from a backlog in each turn. Thus a message that you send while the agent reads a backlog waits for that one turn only. During compaction or a retry wait, Atomic queues messages, templates, and skills in order until the compaction is complete or cancelled. Commands that are not prompts, such as `/settings`, `/tasks`, and `/model`, run immediately.
+The agent reads a maximum of 25 notices from a backlog in each turn. As a result, a message that you send while the agent reads a backlog waits for that one turn only. During compaction or a retry wait, Atomic queues messages, templates, and skills in order until the compaction is complete or cancelled. Commands that are not prompts, such as `/settings`, `/tasks`, and `/model`, run immediately.
 
 An interrupt keeps only the messages that still wait in the queue. A message that the agent started stays in the transcript. If an interrupt cancels its reply before output arrives, Atomic closes the message correctly, so it does not stay incomplete.
 
@@ -210,7 +210,7 @@ A usual interrupt asks the active work to stop correctly. Pending tool calls can
 **Recover a dialog or a session that does not respond:** If a custom extension dialog stops responding, `Ctrl+C` closes it. If the session process stops responding, `Ctrl+C` restarts the session process. This also applies when a cancel or a queue clear waits for more than one second. Recovery never starts automatically. Before you do an interrupted action again, check `/tasks` and the transcript.
 </Note>
 
-If a send fails, Atomic puts your unsent text, also pasted content, back in the editor. The restored text comes before the text that you typed after the failure. Later queued messages stay in order. For more information, see [Application keybindings](/keybindings#application).
+If a send fails, Atomic puts your unsent text, also pasted content, back in the editor. The restored text comes before the text that you typed while Atomic tried to send it. Later queued messages stay in order. For more information, see [Application keybindings](/keybindings#application).
 
 ## Sessions and project instructions
 

@@ -11,7 +11,7 @@ This guide is for all persons who work in Atomic sessions. It tells you how to d
 - Recall earlier project history with `history://`.
 - Select where Atomic stores sessions.
 
-Atomic saves each conversation as an append-only tree. By default, the tree is in a local SQLite database, `~/.atomic/workflows/journal.sqlite`. Thus you can return to an earlier turn, and you keep the earlier work.
+Atomic saves each conversation as an append-only tree. By default, the tree is in a local SQLite database, `~/.atomic/workflows/journal.sqlite`. As a result, you can return to an earlier turn, and you keep the earlier work.
 
 <Columns cols={2}>
   <Card title="Worktree snapshots" href="/worktree-snapshots">
@@ -75,7 +75,7 @@ To continue your most recent conversation in the current folder, run `atomic -c`
 
 To select a specific session, run `/resume` or `atomic -r`, or use `atomic --session SESSION_ID`. If you change sessions before you quit, the resume command that Atomic shows at exit points to the session that you changed to.
 
-Each session stays bound to its original working directory. Thus tools, `@path` references, and project settings use that directory. The following table shows the working directory for each way to open a session:
+Each session stays bound to its original working directory. As a result, tools, `@path` references, and project settings use that directory. The following table shows the working directory for each way to open a session:
 
 | How you open it | Working directory |
 | --- | --- |
@@ -117,12 +117,13 @@ Know these resume rules:
 Atomic can exit unexpectedly, or you can change sessions while work runs. When you open the interactive session again (`--session`, `-c`, `-r`, or `/resume`), Atomic first shows the transcript. Then it recovers pending work, and you can see what it recovers:
 
 - **Running background subagents:** They start again and connect to Intercom again.
-  - The crash-loop guard can stop this. The guard trips when an earlier recovery ended uncleanly in the last 2 minutes. It also trips immediately when Atomic cannot save the marker for the start of the recovery.
+  - The crash-loop guard can stop this. The guard trips when an earlier recovery ended uncleanly less than 2 minutes after it started. It also trips immediately when Atomic cannot save the marker for the start of the recovery.
   - When the guard trips, Atomic marks the subagents `paused · awaiting resume`. It does not start them again automatically. Instead, it shows the explicit `subagent({ action: "resume", id: "CHILD_ID", message: "..." })` calls, with the child ID of each subagent.
   - Queued subagents that did not start also stay paused and wait for a resume.
   - Paused, quit, completed, and failed children do not change.
   - Forked sessions never start the original children again. For more information, see [Automatic restore and session storage](/subagents#automatic-restore-and-session-storage).
-- **Interrupted background shells and detached subagent tool calls:** They never run again automatically on resume. This does not apply to questions. Instead, they report an "interrupted by restart" result. Then you or the agent can decide what to start again. Outstanding Intercom questions time out locally, or continue to wait on multi-node databases.
+- **Interrupted background shells and detached subagent tool calls:** They never run again automatically on resume. Instead, they report that they were interrupted by a restart. Then you or the agent can decide what to start again.
+- **Outstanding Intercom questions:** They also do not run again. They time out locally, or continue to wait on multi-node databases.
 - **Undelivered messages from users or peers:** They replay in a turn (`Replaying N interrupted deliveries`). Messages from peers that no longer exist post one notice and do not start a turn. Messages that cannot be delivered yet wait until the next resume.
 - **Unseen completions of background tasks:** They appear for this session without a turn.
   - One recent completion appears normally.
@@ -271,7 +272,7 @@ When you select an entry in `/tree`, Atomic does one of these actions:
 - **A user or extension message:** Atomic moves your active position to its parent, and loads its text into the editor. Then you can edit it and branch. If you select the first user message, the conversation becomes empty, and that prompt is in the editor.
 - **An assistant, tool, or compaction entry:** Atomic moves your active position to that entry, and the editor is empty. Then you can continue from there.
 
-Atomic saves the navigation immediately. Thus your selected branch stays after you quit and resume. If you press `Esc` while Atomic makes a branch summary, Atomic cancels the summary and opens `/tree` again.
+Atomic saves the navigation immediately. As a result, your selected branch stays after you quit and resume. If you press `Esc` while Atomic makes a branch summary, Atomic cancels the summary and opens `/tree` again.
 
 ## Compare `/tree`, `/fork`, and `/clone` {#tree-fork-and-clone}
 
@@ -288,7 +289,7 @@ The following table compares the three branching commands of Atomic:
 
 ### Shared-history forks {#forks-share-history}
 
-In SQLite and PostgreSQL stores, a fork shares the earlier history with the original session. It does not copy each row. Thus a fork of a long session is as fast as a fork of a short session.
+In SQLite and PostgreSQL stores, a fork shares the earlier history with the original session. It does not copy each row. As a result, a fork of a long session is as fast as a fork of a short session.
 
 The fork still behaves as an independent copy. Later edits do not change the fork, and a delete of the original does not change it. Exports always write complete copies. JSONL and in-memory stores always copy. For more information, see [Shared-history forks](/storage#shared-history-forks).
 
@@ -320,7 +321,7 @@ Know these `history://` rules:
   - Multi-line regex patterns match across a maximum of 16,384 characters or 256 entries.
   - When a call reaches a limit, it stops and gives a `continue with` URL. Continuations of lists across sessions expire after 60 seconds.
   - Searches of one session also report which entries they searched, for example `searched entries 1-480 of 9000`, `searched entries 1-479 of 9000 and part of entry 480`, or `searched no entries from entry 1 of 9000`.
-- **Responsive matching:** History reads yield to other work, so the terminal stays responsive. On SQLite or PostgreSQL, searches with single-line patterns run the pattern matching in background worker threads. Thus the UI stays smooth.
+- **Responsive matching:** History reads yield to other work, so the terminal stays responsive. On SQLite or PostgreSQL, searches with single-line patterns run the pattern matching in background worker threads. As a result, the UI stays smooth.
   - If a worker cannot load the native search engine, Atomic matches on the main thread. It shows a warning one time. For more information, see [Fix history searches that match on the engine's thread](#history-searches-on-the-engine-thread).
   - For the internal details of thread slicing and worker routing, see [`docs/history-search-design.md`](https://github.com/bastani-inc/atomic/blob/main/docs/history-search-design.md).
 
@@ -370,17 +371,17 @@ If the path exists and the warning appears again after a restart, report the pro
 
 ### The history search index {#history-search-index}
 
-On SQLite and PostgreSQL storage, Atomic keeps a search index of your session history. Thus `history://` searches read only entries that can match, for sessions of all lengths. JSONL and in-memory storage keep no index, and scan entries directly.
+On SQLite and PostgreSQL storage, Atomic keeps a search index of your session history. As a result, `history://` searches read only entries that can match, for sessions of all lengths. JSONL and in-memory storage keep no index, and scan entries directly.
 
-A search still scans each entry that the index does not cover yet. Thus incomplete coverage only makes searches slower. It never misses matches. Output limits, time limits, and `continue with` URLs work the same in both cases.
+A search still scans each entry that the index does not cover yet. As a result, incomplete coverage only makes searches slower. It never misses matches. Output limits, time limits, and `continue with` URLs work the same in both cases.
 
 #### How the index stays current {#how-the-index-stays-current}
 
-- **New entries:** Interactive sessions automatically index newly saved entries. On quiet stores, this takes less than a second. During large bursts of writes, for example large batches of subagents, Atomic paces the index writes. Thus saves and searches stay responsive.
+- **New entries:** Interactive sessions automatically index newly saved entries. On quiet stores, this takes less than a second. During large bursts of writes, for example large batches of subagents, Atomic paces the index writes. As a result, saves and searches stay responsive.
   - Scripted sessions (`atomic -p`, RPC, or SDK) do not index entries immediately. The background catch-up indexes them later. You can also run `atomic storage index` immediately after a scripted batch.
 - **Older sessions:** One interactive session at a time holds a store lease to catch up on unindexed sessions, newest modified first. After a restart, it continues where it stopped. It checks again every 10 minutes for newly imported or scripted sessions.
 - **Prioritized sessions:** Some actions move a session to the front of the catch-up. These actions are a resume, a continue, a fork, or a scan of 256 or more unindexed entries.
-  - On PostgreSQL, this request is shared for 1 hour. Thus the lease holder on a different machine finds it too.
+  - On PostgreSQL, this request is shared for 1 hour. As a result, the lease holder on a different machine finds it too.
   - Sessions that are far behind get indexed in batches together with active saves. They do not wait for older sessions in the backlog.
 - **PostgreSQL roles and failures:** On PostgreSQL, the owner role creates the lease table on open, or through `atomic storage migrate`. Until then, sessions of the runtime role index only the entries that they save.
   - If indexing fails, your session continues normally. Searches scan the unindexed entries.
@@ -388,7 +389,7 @@ A search still scans each entry that the index does not cover yet. Thus incomple
 
 #### How searches across sessions use the index {#searches-across-sessions}
 
-On SQLite and PostgreSQL, `history://sessions` searches query the index first. Thus Atomic does not read the sessions that the index rules out, and they do not count toward the page of 25 sessions:
+On SQLite and PostgreSQL, `history://sessions` searches query the index first. As a result, Atomic does not read the sessions that the index rules out. These sessions do not count toward the page of 25 sessions:
 
 - **Up to 2,048 sessions:** Atomic reads the order, newest first, from the index of the sessions table. It keeps that order across `&o=` continuation URLs.
 - **More than 2,048 sessions:** Atomic pages directly through the index. It does not list the full project. If the modification time of a session changes between pages, Atomic can skip the session or see it again. It searches unchanged sessions one time.

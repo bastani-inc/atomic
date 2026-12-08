@@ -52,7 +52,7 @@ Print mode obeys these rules:
 
 - **Automatic print mode on pipes and redirects:** Standard input or standard output can be something other than an interactive terminal (TTY). Examples are a pipe into `atomic`, or a redirect such as `atomic > out.txt`. In this case, Atomic uses print mode automatically, also without `-p`.
 - **Piped stdin and timeouts:** Atomic removes the leading and trailing white space from piped stdin. If necessary, it puts a blank line between stdin and the CLI prompt text or the `@file` blocks.
-  - When you give a prompt argument or an `@file`, Atomic waits a maximum of **2 seconds** for the first piped byte. Then it starts without stdin. Thus an open, idle pipe from a harness never makes Atomic wait forever.
+  - When you give a prompt argument or an `@file`, Atomic waits a maximum of **2 seconds** for the first piped byte. Then it starts without stdin. As a result, an open, idle pipe from a harness never makes Atomic wait forever.
   - To change this time, set [`ATOMIC_STDIN_TIMEOUT_MS`](/environment-variables#diagnostics-and-performance). To wait until the end of the file (EOF), set it to `0`.
 - **Multiple prompts:** When you give more than one positional prompt, Atomic runs them one after the other in the same session. Plain-text print mode writes only the answer to the last prompt to stdout. `--mode json` sends events for each turn.
 - **No interactive prompts or trust dialogs:** Print mode and `--mode json` disable `ask_user_question`. They never ask about project trust.
@@ -61,7 +61,7 @@ Print mode obeys these rules:
 - **Truncated answers exit with a non-zero code:** A reply can reach the output token limit of the model. Print mode then keeps the partial text on stdout, writes a truncation warning to stderr, and exits with `1`. Always check the exit code before you use redirected output as complete output.
 - **Extension slash commands:** You can run extension slash commands in print mode, for example `atomic --session SESSION_ID -p "/curator off"`. If the command starts a turn, print mode waits for the reply and shows it before it exits.
 - **Messages from subagents and other sessions:**
-  - While a print run works, it reads an arriving [Intercom](/intercom) message at the next step, for example a question from a subagent. Thus the run can answer the message before it exits. If the message arrives while the run answers, the run can do one more turn and show the reply of that turn.
+  - While a print run works, it reads an arriving [Intercom](/intercom) message at the next step, for example a question from a subagent. As a result, the run can answer the message before it exits. If the message arrives while the run answers, the run can do one more turn and show the reply of that turn.
   - After the run completes its prompts, arriving messages and task notices do not start new turns. Saved sessions record them and do not reply to asks. Runs with `--no-session` fail incoming asks. Subagents stop when Atomic exits.
   - Plain-text print mode never shows a turn that only a notice or a message started. `--mode json` streams that turn. If the last streamed message is a model error, Atomic exits with `1`.
   - To isolate a run from the messages of other sessions, give the run its own Intercom group, for example `ATOMIC_INTERCOM_GROUP=nightly-check atomic -p "PROMPT"`.
@@ -83,7 +83,7 @@ Atomic exits with these status codes:
 If you send a second termination signal during a graceful shutdown, Atomic exits immediately.
 
 <Tip>
-**Continue to run after the terminal disconnects (`SIGHUP`):** On Linux and macOS, the standalone native Atomic binary keeps an ignored `SIGHUP`, for example under `nohup atomic -p ...`. Thus it continues to run after the terminal closes. An npm install runs on Node.js, and Node.js resets an ignored `SIGHUP`. To keep an npm install running after a disconnect, start it with `setsid`.
+**Continue to run after the terminal disconnects (`SIGHUP`):** On Linux and macOS, the standalone native Atomic binary keeps an ignored `SIGHUP`, for example under `nohup atomic -p ...`. As a result, it continues to run after the terminal closes. An npm install runs on Node.js, and Node.js resets an ignored `SIGHUP`. To keep an npm install running after a disconnect, start it with `setsid`.
 </Tip>
 
 ## Stream JSON events
