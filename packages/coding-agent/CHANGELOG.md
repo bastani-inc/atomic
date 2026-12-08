@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- An Intercom broker checks its held `intercom/` directory identity off-thread right before SQLite lock and side-file writes or cleanup. This prevents stray lock files and stops pathname cleanup after directory replacement during `ended-child-queue.sqlite` operations ([#8057](https://github.com/bastani-inc/atomic/pull/8057)).
+
 ## [0.12.0-alpha.1] - 2026-12-08
 
 Atomic 0.12.0-alpha.1 is the prerelease for 0.12.0. It starts interactive sessions without a wait for PostgreSQL, fixes xAI and Claude tool schemas, and removes deprecated CLI, SDK, and RPC interfaces.
