@@ -11,7 +11,6 @@ import {
 	defaultInheritProjectContext,
 	defaultInheritSkills,
 	defaultSystemPromptMode,
-	REMOVED_FALLBACK_THINKING_LEVELS_FIX,
 } from "./agent-types.js";
 import { type FrontmatterValue, parseFrontmatter } from "./frontmatter.js";
 import { buildRuntimeName, packageAgentNamespace, parsePackageName } from "./identity.js";
@@ -101,15 +100,16 @@ function parseAgentFile(
 	source: AgentSource,
 	packageNamespace?: string,
 ): AgentFileParse {
-	const { frontmatter, body, parseError } = parseFrontmatter(content);
+	const { frontmatter, keys, body, parseError } = parseFrontmatter(content);
 	if (parseError !== undefined) {
 		return { diagnostic: { path: filePath, message: parseError } };
 	}
-	if (frontmatter.fallbackThinkingLevels !== undefined) {
+	if (keys.includes("fallbackThinkingLevels")) {
 		return {
 			diagnostic: {
 				path: filePath,
-				message: `'fallbackThinkingLevels' was removed in Atomic 0.12.0. ${REMOVED_FALLBACK_THINKING_LEVELS_FIX}`,
+				message:
+					"'fallbackThinkingLevels' was removed in Atomic 0.12.0. Write each level on its fallback model instead, for example 'fallbackModels: openai/gpt-5:high, anthropic/claude-haiku-4-5:low'. An entry that already has a level keeps it.",
 			},
 		};
 	}

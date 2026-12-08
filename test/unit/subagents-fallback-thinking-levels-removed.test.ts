@@ -40,7 +40,29 @@ describe("the removed fallbackThinkingLevels field", () => {
 		assert.equal(diagnostics.length, 1);
 		assert.equal(diagnostics[0]!.path, file);
 		assert.match(diagnostics[0]!.message, /'fallbackThinkingLevels' was removed in Atomic 0\.12\.0/);
-		assert.match(diagnostics[0]!.message, /fallbackModels: openai\/gpt-5:high/);
+		assert.match(diagnostics[0]!.message, /'fallbackModels: openai\/gpt-5:high, anthropic\/claude-haiku-4-5:low'/);
+		assert.match(diagnostics[0]!.message, /An entry that already has a level keeps it\./);
+	});
+
+	test("an agent file whose fallbackThinkingLevels is a YAML mapping fails to load the same way", async () => {
+		const dir = tempDir();
+		writeFileSync(
+			join(dir, "reviewer.md"),
+			[
+				"---",
+				"name: reviewer",
+				"description: Reviews diffs",
+				"fallbackModels: openai/gpt-5",
+				"fallbackThinkingLevels:",
+				"  openai/gpt-5: high",
+				"---",
+				"Review the diff.",
+			].join("\n"),
+		);
+		const { agents, diagnostics } = await loadAgentsFromDirWithDiagnostics(dir, "user");
+		assert.deepEqual(agents, []);
+		assert.equal(diagnostics.length, 1);
+		assert.match(diagnostics[0]!.message, /'fallbackThinkingLevels' was removed in Atomic 0\.12\.0/);
 	});
 
 	test("the same agent with the level on its fallback model loads and keeps that level", async () => {
@@ -75,7 +97,10 @@ describe("the removed fallbackThinkingLevels field", () => {
 		await assert.rejects(readMergedSubagentSettings([file]), (error: Error) => {
 			assert.match(error.message, /Builtin override 'worker' in '.*settings\.json' has 'fallbackThinkingLevels'/);
 			assert.match(error.message, /Atomic 0\.12\.0 removed/);
-			assert.match(error.message, /fallbackModels: openai\/gpt-5:high/);
+			const example = /for example (.*)\. An entry that already has a level keeps it\.$/.exec(error.message)?.[1];
+			assert.deepEqual(JSON.parse(`{${example}}`), {
+				fallbackModels: ["openai/gpt-5:high", "anthropic/claude-haiku-4-5:low"],
+			});
 			return true;
 		});
 	});

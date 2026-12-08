@@ -109,7 +109,7 @@ Atomic parses frontmatter with a strict YAML parser:
 
 - **Quote colons followed by a space.** Write `description: "Deploy: verify staging first"` instead of `description: Deploy: verify staging first`. Invalid YAML (unquoted `: `, duplicate keys, unclosed brackets, or tab-indented lists) skips the entire agent file and records a load diagnostic.
 - **Lists or comma-separated strings.** `tools`, `fallbackModels`, `skills`/`skill`, `defaultReads`, and `extensions` accept comma-separated strings (`read, search, bash`), YAML flow lists (`[read, search, bash]`), and YAML block lists.
-- **Extra and legacy keys.** Nested YAML objects are ignored. Unknown scalar or string-array fields survive tool-based updates, while removed legacy fields (`completionGuard`, `maxSubagentDepth`, `modelConstraints`, and `taskNeeds`) are stripped automatically on update. An agent file that still has `fallbackThinkingLevels` does not load. Its diagnostic names the fix: write each level on its `fallbackModels` entry, such as `fallbackModels: openai/gpt-5:high`.
+- **Extra and legacy keys.** Nested YAML objects are ignored. Unknown scalar or string-array fields survive tool-based updates, while removed legacy fields (`completionGuard`, `maxSubagentDepth`, `modelConstraints`, and `taskNeeds`) are stripped automatically on update. An agent file that still has `fallbackThinkingLevels` does not load. Its diagnostic names the fix: write each level on its `fallbackModels` entry, such as `fallbackModels: openai/gpt-5:high`. Keep a level that an entry already has.
 
 ## Tool and MCP allowlists {#tool-and-mcp-allowlists}
 

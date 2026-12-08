@@ -34,6 +34,8 @@ function toFrontmatterValue(value: RawFrontmatterValue): FrontmatterValue | unde
 
 export interface ParsedAgentFrontmatter {
 	frontmatter: Frontmatter;
+	/** Every top-level key, including a key whose nested-map value `frontmatter` drops. */
+	keys: string[];
 	body: string;
 	/**
 	 * The YAML parser's error message when the document does not parse.
@@ -61,14 +63,15 @@ export function parseFrontmatter(content: string): ParsedAgentFrontmatter {
 		parsed = parseYamlFrontmatter<Record<string, RawFrontmatterValue>>(content);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		return { frontmatter: {}, body: content, parseError: message };
+		return { frontmatter: {}, keys: [], body: content, parseError: message };
 	}
 	const frontmatter: Frontmatter = {};
 	const raw = parsed.frontmatter;
-	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return { frontmatter, body: parsed.body };
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+		return { frontmatter, keys: [], body: parsed.body };
 	for (const [key, value] of Object.entries(raw)) {
 		const narrowed = toFrontmatterValue(value);
 		if (narrowed !== undefined) frontmatter[key] = narrowed;
 	}
-	return { frontmatter, body: parsed.body };
+	return { frontmatter, keys: Object.keys(raw), body: parsed.body };
 }

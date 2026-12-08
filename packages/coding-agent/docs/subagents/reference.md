@@ -111,7 +111,7 @@ Reasoning level resolution follows these rules:
 - **Fallback inheritance.** Fallback entries use their own `:effort` suffix if present, or inherit the launch effort without drifting silently. Attempt metadata records the resolved model and effective effort.
 - **Explicit `:off`.** Explicit `model: provider/id:off` keeps `:off`. The `thinking: "off"` field does not add `:off` to a model string.
 
-The `thinking:` field applies only when a model candidate has no `:effort` suffix. Use it when the agent has no `model`, or when `model` is `auto`. For a named model, write the level on the model string. Write the level of each fallback on its `fallbackModels` entry:
+The `thinking:` field applies only when a model candidate has no `:effort` suffix. Use it when the agent has no `model`, or when `model` is `auto`. For a named model, write the level on the model string. Write the level of each fallback on its `fallbackModels` entry, and keep a level that an entry already has:
 
 ```diff
 -model: openai/gpt-5.4

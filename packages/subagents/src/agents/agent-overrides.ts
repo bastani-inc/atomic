@@ -8,7 +8,6 @@ import {
 	type BuiltinAgentOverrideBase,
 	type BuiltinAgentOverrideConfig,
 	EMPTY_SUBAGENT_SETTINGS,
-	REMOVED_FALLBACK_THINKING_LEVELS_FIX,
 	type SubagentSettings,
 } from "./agent-types.js";
 
@@ -222,9 +221,9 @@ function parseBuiltinOverrideEntry(
 	});
 	if (fallbackModels !== undefined) override.fallbackModels = fallbackModels;
 
-	if (input.fallbackThinkingLevels !== undefined) {
+	if ("fallbackThinkingLevels" in input) {
 		throw new Error(
-			`Builtin override '${name}' in '${filePath}' has 'fallbackThinkingLevels', which Atomic 0.12.0 removed. ${REMOVED_FALLBACK_THINKING_LEVELS_FIX}`,
+			`Builtin override '${name}' in '${filePath}' has 'fallbackThinkingLevels', which Atomic 0.12.0 removed. Write each level on its fallback model instead, for example "fallbackModels": ["openai/gpt-5:high", "anthropic/claude-haiku-4-5:low"]. An entry that already has a level keeps it.`,
 		);
 	}
 

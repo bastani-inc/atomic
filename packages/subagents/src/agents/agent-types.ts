@@ -26,10 +26,6 @@ export function defaultInheritSkills(): boolean {
 	return false;
 }
 
-/** How to replace the removed `fallbackThinkingLevels`, for the error that refuses a file that still has it. */
-export const REMOVED_FALLBACK_THINKING_LEVELS_FIX =
-	"Write each level on its fallback model instead, for example 'fallbackModels: openai/gpt-5:high, anthropic/claude-haiku-4-5:low'.";
-
 export interface BuiltinAgentOverrideBase {
 	model?: string;
 	fallbackModels?: string[];
