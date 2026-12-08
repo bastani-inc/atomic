@@ -4,7 +4,7 @@ import { emitSessionCompactFailed } from "./agent-session-compaction.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { rethrowUnlessReportedPersistenceFailure } from "./agent-session-persistence-failures.ts";
 import { estimateContextTokens, shouldCompact, type VerbatimCompactionResult } from "./compaction/index.ts";
-import { scrubPreCompactionAssistantUsageForSession } from "./provider-context-usage.ts";
+import { scrubPreCompactionAssistantUsage } from "./provider-context-usage.ts";
 import { getLatestCompactionBoundaryEntry } from "./session-manager.ts";
 
 function postToolFailureMessage(error: unknown): string {
@@ -142,7 +142,7 @@ export function _finishPostToolCompactionPreflight(this: AgentSession, messages:
 	if (!pending) return messages;
 	this._pendingPostToolCompactionGuard = undefined;
 
-	const providerBoundMessages = scrubPreCompactionAssistantUsageForSession(messages, this.sessionManager);
+	const providerBoundMessages = scrubPreCompactionAssistantUsage(messages, this.sessionManager.getBranch());
 	// Mid-turn 0.86 system patches are appended after compaction and before this
 	// gate. Pre-compaction assistant usage would otherwise keep the old prompt
 	// size and reject a compacted follow-up that actually fits.

@@ -15,12 +15,7 @@ import type { AgentSessionInternalSurface as AgentSession } from "./agent-sessio
 import { rethrowUnlessReportedPersistenceFailure } from "./agent-session-persistence-failures.ts";
 import { joinTurnEndAdmissions, openTurnEndAdmissions } from "./agent-session-persistent-custom-messages.ts";
 import { withoutResumeUpdate } from "./agent-session-state.ts";
-import {
-	assertToolPairingInvariant,
-	DuplicateToolCallIdCheck,
-	isTrustedContextTransform,
-} from "./context-tool-pairing.js";
-import { perMessageContextTransform } from "./messages.ts";
+import { assertToolPairingInvariant } from "./context-tool-pairing.js";
 import {
 	awaitBlueprintReady,
 	type BlueprintBuildSubject,
@@ -361,27 +356,12 @@ export function _installAgentNextTurnRefresh(this: AgentSession): void {
 	};
 
 	const previousTransformContext = this.agent.transformContext;
-	const duplicateToolCallCheck = new DuplicateToolCallIdCheck();
-	const isReusableProjectionTransform = (
-		transform: ((messages: AgentMessage[]) => AgentMessage[]) | undefined,
-	): boolean => transform === undefined || perMessageContextTransform(transform) !== undefined;
-	const canReuseToolPairingCheck = (): boolean =>
-		(previousTransformContext === undefined || isTrustedContextTransform(previousTransformContext)) &&
-		!this._extensionRunner?.hasHandlers("context") &&
-		!this._extensionRunner?.hasHandlers("context_with_system") &&
-		isReusableProjectionTransform(this._requestContextProjectionTransform) &&
-		isReusableProjectionTransform(this._contextProjectionTransform);
 	this.agent.transformContext = async (messages, signal) => {
 		const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
 		const guarded = this._finishPostToolCompactionPreflight(transformed);
 		// Last checkpoint before provider conversion: a structurally invalid context
 		// here becomes an unrecoverable provider 400, so surface it as an Atomic error.
-		if (canReuseToolPairingCheck()) {
-			duplicateToolCallCheck.assert(guarded);
-		} else {
-			duplicateToolCallCheck.clear();
-			assertToolPairingInvariant(guarded);
-		}
+		assertToolPairingInvariant(guarded);
 		const forced = this._runSystemPromptOptions?.forceSystemPrompt ?? this._baseSystemPromptOptions.forceSystemPrompt;
 		if (forced === undefined) return projectToolLoadout(this, guarded);
 		// The session's own transformed prompt leads with the text it first sent; a prompt a handler forced replaces it.
