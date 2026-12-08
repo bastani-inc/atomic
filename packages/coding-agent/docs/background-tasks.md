@@ -45,7 +45,7 @@ Replace the following:
 
 - `TASK_ID`: The task ID returned by the launch.
 
-If the wait budget expires, you press `Esc`, or a user message or [Intercom](/intercom) message yields the wait, the subagent keeps running under the same task ID. Wait again or let its completion notice arrive. To hold, stop, or continue a subagent, use `pause`, `quit`, and `resume` (see [Run control](/subagents#run-control)).
+The wait can end before the subagent is complete. For example, the wait budget expires, you press `Esc`, or a user or [Intercom](/intercom) message yields the wait. Then the subagent continues to run with the same task ID. Wait again, or let its completion notice arrive. To hold, stop, or continue a subagent, use `pause`, `quit`, and `resume` (see [Run control](/subagents#run-control)).
 
 ### Completion notices
 
@@ -64,18 +64,30 @@ When a background task finishes or stops, Atomic adds one notice line to the lau
 Keep these completion rules in mind:
 
 - **Delivery.**
-  - Notices go only to the launching session. Multiple tasks finishing together arrive in one batch and start one turn in an idle chat; notices arriving while the model answers are read together in one follow-up request rather than one per notice.
-  - When more than 5 consecutive notices of the same kind (subagents or commands) arrive together in one batch for the same session, Atomic combines that run into one summary notice rather than individual cards (a notice of another kind in between splits the run). The chat card shows outcome counts and a short preview when expanded. The model receives up to 10 excerpts and an index of up to 50 tasks. Open `/tasks` for individual output.
+  - Notices go only to the session that started the task.
+  - When many tasks are complete at the same time, their notices arrive in one batch, and start one turn in an idle chat.
+  - Notices that arrive while the model answers are read together in one follow-up request, not one request for each notice.
+  - More than 5 consecutive notices of the same kind (subagents or commands) can arrive together in one batch for the same session. Then Atomic combines that sequence of notices into one summary notice, instead of individual cards. A notice of a different kind between them splits the sequence.
+  - The chat card shows outcome counts, and a short preview when you expand it. The model gets a maximum of 10 excerpts and an index of a maximum of 50 tasks. For individual output, open `/tasks`.
   - Another queued message arriving between two notices (such as an Intercom message) can split them into separate requests, and messages you send still go first. After an interrupt, notices wait for your next message.
-  - When `subagent wait` already returned a subagent's result, its notice joins the chat without starting another turn, and `atomic -p` prints the answer rather than replying to the notice. If saving a notice fails, Atomic retries after 1 second and doubles the delay after each failure, up to 30 seconds.
+  - When `subagent wait` already returned the result of a subagent, its notice joins the chat and does not start a new turn. `atomic -p` shows the answer, and does not reply to the notice.
+  - If the save of a notice fails, Atomic tries again after 1 second. It doubles the delay after each failure, to a maximum of 30 seconds.
 - **One notice per run.** Each run of a subagent, its first and every resume, sends its own notice, which shows only what that run wrote. A notice that waited while the subagent ran again still shows its own run's answer, not the later one. A run that wrote no text shows no result. Expanding the notice (`Ctrl+O`) shows the same run, its prompt, tool calls and answer, without what a later run wrote. If the session no longer holds the entry where the run ended, it shows the session through its end. Opening the subagent's chat shows the whole conversation.
-- **Late notices.** When a notice has waited 60 seconds without reaching its session, the footer shows one line about it, for example `A notice for worker-3 has waited 64 s`. With several late notices, the line counts them and names the one that has waited longest: `3 notices for 2 subagents have waited over 60 s; oldest: worker-3, 94 s`. The line changes at most every 30 seconds and clears after every late notice arrives. A notice for a subagent that isn't running waits for that subagent to run again and doesn't count as late. SDK and RPC hosts get the same information as `delivery_overdue` and `delivery_recovered` events (see [JSON event stream](/json#delivery-reports)).
-- **Two kinds of pause and stop.** Pressing `Esc` while viewing a subagent pauses only its active turn (`‖ paused` in yellow under **Working**; sending a message continues it). Calling `subagent({ action: "pause" | "quit", id })`, pressing `x` twice in `/tasks` or the agent panel, or pressing `Ctrl+X Ctrl+K` stops the subagent resumably (red `◯` stopped, showing **paused · awaiting resume** or **quit · awaiting resume**). Both stay resumable by messaging the subagent or calling `resume`.
+- **Late notices.** When a notice has waited 60 seconds without reaching its session, the footer shows one line about it, for example `A notice for worker-3 has waited 64 s`. With several late notices, the line counts them and names the one that has waited longest: `3 notices for 2 subagents have waited over 60 s; oldest: worker-3, 94 s`. The line changes at most every 30 seconds and clears after every late notice arrives. A notice for a subagent that is not running waits for that subagent to run again and does not count as late. SDK and RPC hosts get the same information as `delivery_overdue` and `delivery_recovered` events (see [JSON event stream](/json#delivery-reports)).
+- **Two kinds of pause and stop.**
+  - `Esc` while you see a subagent pauses only its active turn. It shows `‖ paused` in yellow below **Working**. A message continues it.
+  - `subagent({ action: "pause" | "quit", id })`, `x` two times in `/tasks` or the agent panel, or `Ctrl+X Ctrl+K` stops the subagent, and you can resume it. It shows a red `◯` stopped mark, with **paused · awaiting resume** or **quit · awaiting resume**.
+  - To resume in both cases, send a message to the subagent or call `resume`.
 - **Resume IDs.** Expanding a completed, failed, paused, or quit subagent notice (`Ctrl+O`) displays `resume id CHILD_ID`. Permanently cancelled subagents, released subagents, and shells have no resume ID.
 
 ## Background shells {#background-shells}
 
-When Atomic runs a [`bash`](/tools#bash) or [`powershell`](/tools#powershell) command, it watches the command for up to 10 seconds by default. If the command is still running when that window ends, Atomic returns a task ID (such as `task-1-0-3`) and leaves the command running in the background until it exits, you stop it, it hits a `timeout` or the 5 GiB disk output cap, or the session closes.
+When Atomic runs a [`bash`](/tools#bash) or [`powershell`](/tools#powershell) command, by default it watches the command for a maximum of 10 seconds. If the command still runs when that window ends, Atomic returns a task ID, such as `task-1-0-3`. The command continues to run in the background until one of these events occurs:
+
+- It exits.
+- You stop it.
+- It reaches a `timeout` or the 5 GiB disk output limit.
+- The session closes.
 
 The following examples show foreground observation, immediate backgrounding, waiting, and stopping a shell task:
 
@@ -108,43 +120,48 @@ Shell backgrounding follows three key rules:
 
 ### Run long-lived servers and watchers
 
-To start a dev server, file watcher, or tunnel without waiting, pass `wait: { kind: "background" }`. It runs with no time limit until you stop it with `kill` or `/tasks`, it exits on its own, or the session ends. Pass `heartbeatMs: 0` if you don't want periodic heartbeat check-ins. When the session closes or Atomic exits, background servers stop with their child processes and don't restart automatically on resume.
+To start a dev server, file watcher, or tunnel without waiting, pass `wait: { kind: "background" }`. It runs with no time limit until you stop it with `kill` or `/tasks`, it exits on its own, or the session ends. Pass `heartbeatMs: 0` if you do not want periodic heartbeat check-ins. When the session closes or Atomic exits, background servers stop with their child processes and do not restart automatically on resume.
 
 ### Shell command slots
 
-Atomic runs a limited number of shell commands at once, counting every session's and every subagent's shells together. A command you launch while all slots are taken waits in a queue and starts by itself when a running command ends. Atomic never stops a running command to make room, and commands that are stopping don't hold a slot.
+Atomic runs a limited number of shell commands at once, counting every session's and every subagent's shells together. A command you launch while all slots are taken waits in a queue and starts by itself when a running command ends. Atomic never stops a running command to make room, and commands that are stopping do not hold a slot.
 
 A queued command works like any other shell task:
 
 - It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself when one ends; kill stops it before it starts.`
 - `bash({ action: "wait", id })` waits for it to start and finish, and `kill({ id })` removes it from the queue without running it.
 - Its `timeout` counts from when it starts, not from when you launched it, and so does the run time its completion notice shows. A command stopped before it starts never ran, so its notice shows no run time.
-- `/tasks` marks it **queued**. Its detail says **Waiting for a command slot**, and under **Why it waits** it names the limit that holds the command and what set that limit, and says the command starts by itself when one ends. The limit is either the number of shell commands Atomic runs at once (`tasks.maxShellCommands`, or sized for this machine when unset) or this session's share of them (`tasks.maxShellCommandsPerSession`, or half of the total when unset).
+- `/tasks` marks it **queued**. Its detail says **Waiting for a command slot**. In **Why it waits**, it names the limit that holds the command and the source of that limit. It also says that the command starts automatically when one ends. The limit is one of these values:
+  - The number of shell commands that Atomic runs at the same time (`tasks.maxShellCommands`). When it is unset, Atomic calculates it for this machine.
+  - The share of this session (`tasks.maxShellCommandsPerSession`). When it is unset, it is half of the total.
 
 Slots are shared fairly:
 
 - **Limit.** By default Atomic runs four commands per CPU, at least 32, within the system's open-file and process limits. To set the limit yourself, set [`tasks.maxShellCommands`](/settings#tasks).
-- **Share per session.** One session, or one subagent, runs at most half of the limit at once by default, so dev servers and watchers that never end can't hold every slot. To change the share, set [`tasks.maxShellCommandsPerSession`](/settings#tasks).
+- **Share for each session.** By default, one session or one subagent runs a maximum of half of the limit at the same time. As a result, dev servers and watchers that never end cannot hold all slots. To change the share, set [`tasks.maxShellCommandsPerSession`](/settings#tasks).
 - **Order.** Freed slots go to waiting sessions in turn, and each session's commands start in the order it launched them.
 - **Queue size.** A session queues at most 1,024 commands. A launch past that fails with a message that says how to free room.
 
 ### Shells started by subagents
 
-Subagents can run background `bash` and `powershell` commands. Your main session supervises their lifecycle so they can outlive the subagent until the main session closes, while their completion notices and heartbeats go only to the subagent that started them (never to main chat). Subagent-launched shells work as follows:
+Subagents can run background `bash` and `powershell` commands. Your main session supervises their lifecycle. As a result, they can continue after the subagent stops, until the main session closes. Their completion notices and heartbeats go only to the subagent that started them, never to the main chat. Shells that subagents start work in these ways:
 
 - Running subagent shells nest directly beneath their subagent in the agent panel (`⧗ shell COMMAND`).
-- Press `Enter` on a nested shell to inspect its output in `/tasks` (`←` returns to the panel), or press `x` twice to stop only that shell.
+- To examine the output of a nested shell in `/tasks`, press `Enter` on it. `←` goes back to the panel. To stop only that shell, press `x` two times.
 - A subagent can wait on and `kill` only its own shells. Your main session can wait on or stop them by task ID, or stop all background subagents and shells with `Ctrl+X Ctrl+K`.
-- A shell that finishes after its subagent stopped reports to the subagent when it next runs, also across an Atomic restart. The notice is saved in the subagent's own session, in your main session's store or in the subagent's own session file, never in your main session. If the subagent's session was deleted, the notice goes nowhere and the shell stays listed in `/tasks`. Other subagents' notices don't wait for it.
+- A shell that is complete after its subagent stopped reports to the subagent when it runs next, also across an Atomic restart.
+  - Atomic saves the notice in the own session of the subagent. This is in the store of your main session, or in the own session file of the subagent. It is never in your main session.
+  - If the session of the subagent was deleted, the notice goes to no location, and the shell stays in `/tasks`.
+  - The notices of other subagents do not wait for it.
 
 ## Background history searches {#background-history-searches}
 
-A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the [shell command slots](#shell-command-slots)). Manage background history scans as follows:
+A `read` or `search` over `history://` uses the same default watch window of 10 seconds. Then it continues in the background as `history-N`, for a maximum of 2 minutes in total, across all `history://` URLs that the call names. Then it stops, with a `continue with` URL for each URL that it did not complete. Each session allows a maximum of **4** `history://` scans at the same time. This limit is separate from the [shell command slots](#shell-command-slots). Manage background history scans in these ways:
 
 - Wait for a scan with `read({ action: "wait", id: "TASK_ID" })` or the same call to `search`, where `TASK_ID` is the scan's `history-N` task ID.
 - Stop a scan with `kill({ id: "TASK_ID" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
-- A wait or `kill` that names a history task the session doesn't have is refused. The error lists the session's history task IDs (running ones first, then recently finished ones) and the call to make with the newest.
-- History tasks don't appear in `/tasks` or the agent panel and emit no heartbeats (see [Slow history searches](/sessions#slow-history-searches)).
+- A wait or `kill` that names a history task the session does not have is refused. The error lists the session's history task IDs (running ones first, then recently finished ones) and the call to make with the newest.
+- History tasks do not appear in `/tasks` or the agent panel and emit no heartbeats (see [Slow history searches](/sessions#slow-history-searches)).
 
 ## The agent panel {#the-agent-panel}
 
@@ -184,9 +201,20 @@ To navigate the agent panel, press `↓` on an empty prompt. The selected row sh
 Selecting a subagent swaps the shared chat screen to its live transcript and routes your prompt to that subagent while your main session continues uninterrupted:
 
 - **Switch back.** Press `←` on an empty prompt (or select `main` in the panel) to return to main chat. Each agent keeps its own unsent draft and prompt history (`↑`, `↓`, `Ctrl+R`).
-- **Steer, follow up, or pause.** Press `Enter` to send or steer (by default, every steer you send while the subagent works reaches its next request, in the order sent; see [`steeringMode`](/settings#message-delivery)), `Alt+Enter` (`Ctrl+Q` on Windows and Windows Subsystem for Linux (WSL)) to queue a follow-up, `Alt+Up` (`Alt+Q` on Windows and WSL) to pull queued messages back into the prompt, and `Esc` (or `Ctrl+C` on an empty prompt) to pause the subagent's active turn without affecting main chat. Sending a message to a finished, paused, or stopped subagent resumes it.
+- **Steer, follow up, or pause.**
+  - `Enter`: send or steer. By default, each steer that you send while the subagent works goes to its next request, in the order sent. See [`steeringMode`](/settings#message-delivery).
+  - `Alt+Enter` (`Ctrl+Q` on Windows and Windows Subsystem for Linux (WSL)): queue a follow-up.
+  - `Alt+Up` (`Alt+Q` on Windows and WSL): put queued messages back in the prompt.
+  - `Esc`, or `Ctrl+C` on an empty prompt: pause the active turn of the subagent. The main chat is not affected.
+
+  A message to a subagent that is complete, paused, or stopped resumes it.
 - **Questions and waited shells.** Questions (`ask_user_question` or approval dialogs) appear at the bottom of the subagent's transcript. While viewing a released subagent waiting on a shell, press `Alt+W` (or click `· alt+w opens it`) to inspect that shell in `/tasks`.
-- **Slash commands.** Built-in session commands run on `main` (asking confirmation before rewriting `main` and refusing `/model` or `/thinking`), `/copy` copies the viewed subagent's last answer, and `/skill:SKILL_NAME`, prompt templates, and user or project extension commands run in the viewed subagent (see [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent) and [Slash commands](/slash-commands)).
+- **Slash commands.**
+  - Built-in session commands run on `main`. They ask for confirmation before they change `main`, and they refuse `/model` or `/thinking`.
+  - `/copy` copies the last answer of the subagent that you see.
+  - `/skill:SKILL_NAME`, prompt templates, and user or project extension commands run in the subagent that you see.
+
+  See [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent) and [Slash commands](/slash-commands)).
 
 ## Open the task inspector {#open-the-task-inspector}
 
@@ -209,9 +237,9 @@ The following table lists the `/tasks` keyboard controls:
 
 ## Task heartbeats {#task-heartbeats}
 
-Running shells and subagents send a periodic heartbeat to their launching chat every 15 minutes by default. A heartbeat is a routine status check, never a failure signal or stop trigger. Press `Ctrl+O` on a heartbeat card to expand recent shell lines or subagent status (elapsed time, last activity, current or last tool, turns, tool calls, and model).
+By default, running shells and subagents send a heartbeat to the chat that started them every 15 minutes. A heartbeat is a routine status check. It is never a failure signal or a stop trigger. To expand recent shell lines or the subagent status, press `Ctrl+O` on a heartbeat card. The status shows the elapsed time, the last activity, the current or last tool, turns, tool calls, and the model.
 
-Subagent-launched shells send heartbeats only to their launching subagent chat, never to main chat. While a launching subagent is paused, quit, released, closed, or unavailable, transient heartbeats for its shells are dropped rather than queued or routed to main chat. If the subagent resumes while a shell is still running, heartbeats resume at its next interval (completion notices remain tracked separately).
+Shells that a subagent started send heartbeats only to the chat of that subagent, never to the main chat. The subagent can be paused, quit, released, closed, or not available. During that time, Atomic drops the temporary heartbeats of its shells. It does not queue them or send them to the main chat. If the subagent resumes while a shell still runs, heartbeats start again at the next interval. Atomic tracks completion notices separately.
 
 To override the interval per call, pass `heartbeatMs` (`0` disables; minimum `60000` ms / 1 minute):
 
@@ -232,23 +260,33 @@ To change the global default, set [`tasks.heartbeatMs`](/settings#tasks) in `set
 
 ## Lifetime and cleanup
 
-Background tasks belong to the session that launched them and don't cross between sessions:
+Background tasks belong to the session that launched them and do not cross between sessions:
 
-- **Closing a session.** Background shells stop with their process trees when the session closes and never restart automatically on resume. Running subagents stay resumable and relaunch automatically when you reopen the launching session unless the [crash-loop guard](/subagents#automatic-restore-and-session-storage) pauses them after a repeat crash (queued subagents that hadn't started also stay paused until you resume them).
+- **Closing a session.** When the session closes, background shells stop with their process trees. They never start again automatically on resume.
+  - You can resume running subagents. They start again automatically when you open the session that started them again.
+  - The exception is when the [crash-loop guard](/subagents#automatic-restore-and-session-storage) pauses them after a repeated crash. Queued subagents that did not start also stay paused until you resume them.
 - **When Atomic stops and you resume.**
-  - If Atomic stops while a background shell or a non-question detached subagent tool call runs (for example after a crash), Atomic never reruns it automatically on reopen. Background shells stop with Atomic and report an interruption by restart (sent to the launching subagent if a subagent started it), and interrupted non-question detached tool calls on released subagents receive a single interrupted-by-restart tool result so the subagent can decide what to restart.
-  - Completed foreground shells that already returned inline and results already returned by a `wait` call never replay on resume. If one unseen background completion from the past 24 hours is waiting for the resumed session, it renders as a single notice card without starting a turn; when multiple completions or items older than 24 hours are waiting, Atomic combines them into **one** summary message without starting a turn, listing up to the newest **10** completions within **24 hours** and folding earlier items into one omitted-count line pointing to `/tasks`.
-  - Child-launched shell notices stay scoped to their own child session (so a stalled child store doesn't block the parent's resume summary), and forked sessions (`--fork`, `/fork`) never replay pending task notices from the source session.
-  - On Linux and macOS, shell output files are readable only by your account; when an interrupted shell displays as a single notice card, expanding it with `Ctrl+O` shows the end of its output if that attempt's private output file is still present. Another Atomic process starting its first command cleans up output files from stopped processes, keeping the newest account-private files written within the past day up to 64 MiB total.
+  - Atomic can stop while a background shell, or a detached subagent tool call that is not a question, runs. An example is a crash. Atomic never runs them again automatically when you open the session again.
+  - Background shells stop with Atomic, and report an interruption by restart. If a subagent started the shell, the report goes to that subagent.
+  - Interrupted detached tool calls that are not questions, on released subagents, get one interrupted-by-restart tool result. As a result, the subagent can decide what to start again.
+  - On resume, Atomic never sends again completed foreground shells that already returned inline, or results that a `wait` call already returned.
+  - One unseen background completion from the past 24 hours can wait for the resumed session. Atomic shows it as one notice card, and does not start a turn.
+  - Many completions, or items older than 24 hours, can wait. Then Atomic combines them into **one** summary message, and does not start a turn. The message lists a maximum of the newest **10** completions in **24 hours**. It puts earlier items into one line with the count of omitted items, which points to `/tasks`.
+  - Notices of shells that a child started stay in the session of that child. As a result, a child store that does not respond does not block the resume summary of the parent.
+  - Forked sessions (`--fork`, `/fork`) never send again the pending task notices of the source session.
+  - On Linux and macOS, only your account can read shell output files. An interrupted shell can show as one notice card. If the private output file of that attempt is still present, `Ctrl+O` expands the card and shows the end of the output.
+  - When a different Atomic process starts its first command, it removes output files of stopped processes. It keeps the newest private files of the account that were written in the past day, to a maximum of 64 MiB in total.
 - **Reloading a session.** `/reload` reloads settings and extensions, not processes:
   - Background shells keep running. `wait` and `kill` take the task IDs they had before the reload, and their completion notices arrive after it.
   - A shell command still queued for a slot (`Command is queued`) is stopped before it starts. Its notice says `/reload` stopped it, so run it again if you still need its result.
   - Running subagents are quit, so they stay resumable. Each one's notice names its `subagent({ action: "resume", id: "..." })` call.
   - Background `history-N` reads and searches are cancelled.
-- **Retention.** `/tasks` lists all active tasks and normally the **256** most recently finished tasks. When a finished task leaves the list, Atomic deletes its shell output file, while its completion notice stays in the conversation and subagents remain resumable with `resume`:
+- **Retention.** `/tasks` lists all active tasks, and usually the **256** most recently completed tasks. When a completed task leaves the list, Atomic deletes its shell output file. Its completion notice stays in the conversation, and you can still resume subagents with `resume`:
   - Above 256 finished tasks, Atomic removes the oldest finished task whose completion notice was delivered (tasks with waiting notices stay longer).
   - Above **1,024** finished tasks, Atomic removes the oldest finished task even if its notice is still waiting.
-  - A waiting notice still includes the shell's command and last 8 KB of output, held in memory under fixed per-session and per-process limits. Past either limit, the newest finished shells keep only their command and read their task record while retained; if evicted too, the notice reports `Output not kept` and suggests rerunning the command. Notices replayed after a restart show only how the shell ended.
+  - A waiting notice still includes the command and the last 8 KB of output of the shell. Atomic keeps them in memory, with fixed limits for each session and each process.
+  - After either limit, the newest completed shells keep only their command, and read their task record while it is kept. If Atomic also removes that record, the notice reports `Output not kept`, and suggests that you run the command again.
+  - Notices that Atomic sends again after a restart show only how the shell ended.
   - After a session closes, it keeps its finished tasks only until another session closes.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
 
@@ -259,10 +297,10 @@ The following table lists common background task errors and how to fix them:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `kill stops only bash and PowerShell commands and history:// reads or searches; TASK_ID is a subagent. Stop it with subagent({ action: "quit", id: "TASK_ID" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "TASK_ID" })` or `subagent({ action: "pause", id: "TASK_ID" })` instead. |
-| A shell command says `Command is queued (task ...)` and doesn't start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To start it sooner, stop a shell you no longer need with `kill` or `/tasks`. A raised setting applies after `/reload` or a restart. `/reload` keeps running shells, but it stops this session's queued ones before they start, so run those again. |
+| A shell command says `Command is queued (task ...)` and does not start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To start it sooner, stop a shell you no longer need with `kill` or `/tasks`. A raised setting applies after `/reload` or a restart. `/reload` keeps running shells, but it stops this session's queued ones before they start, so run those again. |
 | `1024 commands from this session are already waiting for a free command slot` | This session queued 1,024 shell commands, the most one session queues. | Stop commands you no longer need with `kill` or `/tasks`, then run the command again. |
 | Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
-| The footer says a notice has waited over 60 s | The session or subagent the notice is for isn't taking messages yet. For example, it's waiting on a tool call's result, it's paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |
+| The footer says a notice has waited over 60 s | The session or subagent the notice is for is not taking messages yet. For example, it is waiting on a tool call's result, it is paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |
 | `TaskEvicted` when waiting on an older shell task | Atomic deleted the task's record and output file under the [retention rules](#lifetime-and-cleanup). | Read the original completion notice in chat, or rerun the command if you need fresh output. |
 | An app or browser opened by `bash`/`powershell` closes right away | Atomic tears down processes a finished shell call left behind (apps on Windows/Linux, `agent-browser` daemon on Windows). | Start it in a background call that stays open (`wait: { kind: "background" }`) and stop that task with `kill` when done. |
 

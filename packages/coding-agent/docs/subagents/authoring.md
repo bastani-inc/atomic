@@ -74,7 +74,7 @@ The following table lists every supported YAML frontmatter field:
 
 | Field | Required | Type or format | Default | Behavior |
 | --- | --- | --- | --- | --- |
-| `name` | Yes | Plain string | None | Agent identifier. Files missing `name` (or setting it to a YAML list) are skipped. Sanitized to `[a-z0-9-]` when created with the `subagent` tool. Package agent names can't contain `.`. |
+| `name` | Yes | Plain string | None | Agent identifier. Files missing `name` (or setting it to a YAML list) are skipped. Sanitized to `[a-z0-9-]` when created with the `subagent` tool. Package agent names cannot contain `.`. |
 | `description` | Yes | Plain string | None | Short summary shown in `/agents` and `subagent({ action: "list" })`. Files missing `description` (or setting it to a YAML list) are skipped. |
 | `package` | No | Namespace string (`a-z`, `0-9`, `-`, `.`) | None | Optional namespace for user or project agents. Runtime name becomes `PACKAGE.AGENT_NAME` to override an installed package agent. Invalid values silently skip the file with no diagnostic. Ignored inside installed packages where the manifest sets the namespace. |
 | `model` | No | `"auto"`, `PROVIDER/MODEL`, `PROVIDER/MODEL:EFFORT`, or bare `MODEL` | Inherit | Selects the primary model. `"auto"` uses your default model (`/model`) or the launching session's model. Omitting both `model` and `fallbackModels` inherits the launching session's model and thinking level. Effort suffixes are case-insensitive. |
@@ -118,11 +118,11 @@ Use the `tools` field to limit which built-in and Model Context Protocol (MCP) t
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
 - **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.
 - **Parent restrictions still apply.** An agent's `tools` list can narrow what the subagent can use, never re-enable tools or packages excluded by the launching session.
-- **Automatic Intercom tools.** By default (`intercomBridge.mode: "always"` in `config.json`), Atomic automatically adds `intercom` and `contact_supervisor` to every subagent whose launching session has Intercom active, even if the agent's `tools` list omits them.
+- **Automatic Intercom tools.** By default (`intercomBridge.mode: "always"` in `config.json`), Atomic automatically adds `intercom` and `contact_supervisor` to some subagents. These are the subagents whose launching session has Intercom active. This applies also when the `tools` list of the agent does not include them.
 
 ## Manage agents with the `subagent` tool
 
-You can inspect, create, update, and delete user and project agents without editing Markdown files by hand (`config` accepts either an object or a valid JSON string).
+You can examine, create, update, and delete user and project agents without manual edits of Markdown files. `config` accepts an object or a valid JSON string.
 
 The following examples show each management action:
 
@@ -169,8 +169,8 @@ subagent({
 
 Keep these management rules in mind:
 
-- **`action: "list"` versus `/agents`.** `action: "list"` deduplicates within user directories and within project directories and omits overridden package agents, while still listing separate entries when a project agent shadows a user or built-in agent. Interactive `/agents` deduplicates across all four scopes and hides every shadowed definition.
-- **`create` target directory.** `scope` defaults to `"user"`. When `scope: "user"` is used and `ATOMIC_CODING_AGENT_DIR` is unset, `create` writes into `~/.agents/` whenever `~/.agents` already exists (falling back to `~/.atomic/agent/agents/` only when `~/.agents` doesn't exist), even though `~/.atomic/agent/agents/` has higher discovery precedence. Pass `scope: "project"` to write into `.atomic/agents/`.
+- **`action: "list"` versus `/agents`.** `action: "list"` deduplicates in user directories and in project directories. It does not include overridden package agents. It still lists separate entries when a project agent shadows a user or built-in agent. Interactive `/agents` deduplicates across all four scopes, and hides all shadowed definitions.
+- **`create` target directory.** `scope` defaults to `"user"`. With `scope: "user"` and an unset `ATOMIC_CODING_AGENT_DIR`, `create` writes into `~/.agents/` when `~/.agents` already exists. It writes into `~/.atomic/agent/agents/` only when `~/.agents` does not exist. This applies although `~/.atomic/agent/agents/` has a higher discovery precedence. Pass `scope: "project"` to write into `.atomic/agents/`.
 - **Clearing fields versus disabling `extensions`.** On `update`, passing `false` or `""` clears most optional fields (`model`, `fallbackModels`, `tools`, `skills`, `thinking`, `defaultContext`, `output`, `reads`, `systemPrompt`). **`extensions` is different:** `extensions: false` clears the field to inherit parent extensions, while `extensions: ""` sets `extensions: []` (disabling all extensions).
 - **Comma-separated strings versus arrays.** In `config`, `tools`, `skills`, `reads` (mapped to `defaultReads`), and `extensions` accept only comma-separated strings (or `false`/`""`) and reject string arrays. Only `fallbackModels` accepts both comma-separated strings and string arrays. `progress` maps to `defaultProgress`.
 - **Disambiguation and package overrides.** If an agent exists in both user and project scopes, pass `agentScope: "user"` or `"project"` to `update` or `delete`. To override an installed package agent with `create`, pass `package` separately in `config` (for example `{ name: "reviewer", package: "acme.review-kit", ... }`); dots inside `config.name` are stripped during sanitization.
@@ -178,7 +178,7 @@ Keep these management rules in mind:
 
 ## Override or disable built-in agents {#overriding-or-disabling-built-in-agents}
 
-To change a bundled agent's model, fallbacks, tools, or default context—or disable bundled agents—without copying Markdown files, configure `subagents` in `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (trusted project).
+You can change the model, fallbacks, tools, or default context of a bundled agent, or disable bundled agents, without a copy of Markdown files. To do this, configure `subagents` in `~/.atomic/agent/settings.json` (user) or `.atomic/settings.json` (trusted project).
 
 The following configuration pins `worker` to a specific model with fresh context and disables `code-simplifier`:
 
@@ -203,7 +203,7 @@ The following configuration pins `worker` to a specific model with fresh context
 Precedence and validation work as follows:
 
 - **Project overrides replace user overrides.** Defining `subagents.agentOverrides.AGENT_NAME` in trusted project `.atomic/settings.json` replaces the entire user override object for that agent instead of merging individual fields.
-- **`disableBuiltins` precedence.** Setting `disableBuiltins: true` in user settings disables bundled agents except any agent that also has a user-level `agentOverrides.AGENT_NAME` entry (which re-enables that agent unless it sets `disabled: true`). Setting `disableBuiltins: true` in trusted project settings disables all bundled agents and suppresses all user-level `agentOverrides` unless overridden again in project `agentOverrides`.
+- **`disableBuiltins` precedence.** `disableBuiltins: true` in user settings disables bundled agents. The exception is an agent that also has a user-level `agentOverrides.AGENT_NAME` entry. That entry enables the agent again, unless it sets `disabled: true`. Setting `disableBuiltins: true` in trusted project settings disables all bundled agents and suppresses all user-level `agentOverrides` unless overridden again in project `agentOverrides`.
 - **Strict validation.** Unlike `config.json` (which drops invalid fields), invalid field types in `subagents.disableBuiltins` or `subagents.agentOverrides` throw an error when loading settings.
 
 `subagents.agentOverrides.AGENT_NAME` supports 11 fields:
@@ -235,11 +235,11 @@ The following table lists common authoring issues and how to resolve them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| New agent file doesn't appear in `/agents` | You haven't reloaded, the project is untrusted, or YAML frontmatter is invalid (such as an unquoted `: ` or missing `name`/`description`). | Run `/reload`, confirm [project trust](/security#project-trust), and quote strings containing `: `. |
+| New agent file does not appear in `/agents` | You have not reloaded, the project is untrusted, or YAML frontmatter is invalid (such as an unquoted `: ` or missing `name`/`description`). | Run `/reload`, confirm [project trust](/security#project-trust), and quote strings containing `: `. |
 | `subagent({ action: "update" })` disables all extensions unexpectedly | Passing `extensions: ""` sets `extensions: []`, disabling all extensions. | Pass `extensions: false` to clear the field and inherit parent extensions. |
 | `subagent({ action: "create" })` rejects `tools` or `skills` | `config.tools`, `config.skills`, `config.reads`, and `config.extensions` require comma-separated strings, not arrays. | Pass `"read, search, bash"` instead of `["read", "search", "bash"]`. |
 | Package override created with `create` has wrong name | Dots in `config.name` are stripped during sanitization. | Pass `{ name: "reviewer", package: "acme.review-kit" }` separately in `config`. |
-| `update` or `delete` fails on a built-in agent | Built-in and package agents can't be modified or deleted by the tool. | Override built-ins under `subagents.agentOverrides` in `settings.json`, or create a user or project file with the same name. |
+| `update` or `delete` fails on a built-in agent | Built-in and package agents cannot be modified or deleted by the tool. | Override built-ins under `subagents.agentOverrides` in `settings.json`, or create a user or project file with the same name. |
 
 ## Next steps
 
