@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, rmdir, unlink } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -108,6 +108,7 @@ import {
 	imageMayBeAttached,
 	isBuiltInWindowsController,
 	isMountHelperRefusal,
+	isUnidentifiableLinuxMountSentinel,
 	type MountHelperAttachedDisk,
 	type MountHelperDiskAttachments,
 	macImageAttached,
@@ -1044,7 +1045,7 @@ async function assertNoOtherImageMounted(
 	if (typeof controller.mountedImagePath !== "function") return;
 	const mounted = await controller.mountedImagePath(mountPoint);
 	if (mounted === undefined) return;
-	if (!isAbsolute(mounted)) {
+	if (isUnidentifiableLinuxMountSentinel(mounted)) {
 		throw new SnapshotError({
 			code: "chain-conflict",
 			message: `"${mountPoint}" already has a mounted filesystem whose backing image could not be identified ("${mounted}"); restoring here would hide or detach it. Unmount it first${into !== undefined ? `, or restore into another directory with ${into}` : ""}.`,
@@ -2635,7 +2636,7 @@ async function restoreSnapshotAttempt(
 			if (typeof controller.mountedImagePath === "function") {
 				const actualBacking = await controller.mountedImagePath(mountPoint);
 				if (actualBacking !== undefined) {
-					if (!isAbsolute(actualBacking)) {
+					if (isUnidentifiableLinuxMountSentinel(actualBacking)) {
 						throw new SnapshotError({
 							code: "chain-conflict",
 							message: `Mount point "${mountPoint}" is currently mounted from an unidentifiable backing device ("${actualBacking}") instead of "${targetImagePath}"; refusing to treat it as current or overwrite it.`,

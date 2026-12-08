@@ -1374,7 +1374,11 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		host.mountinfo = table("/dev/loop4", "/dev/sdb1");
 		assert.equal(await controller.mountedImagePath!(mountPoint), "/dev/sdb1", "the mount on top");
 		host.mountinfo = table("/dev/loop5");
-		assert.equal(await controller.mountedImagePath!(mountPoint), "/dev/loop5", "a loop device with no backing file");
+		assert.equal(
+			await controller.mountedImagePath!(mountPoint),
+			"loop-device:7:5",
+			"a loop device with no backing file returns the unknown loop sentinel rather than a device-node path",
+		);
 		host.mountinfo = table("/dev/loop4p1");
 		assert.equal(await controller.mountedImagePath!(mountPoint), "/dev/loop4p1", "a partition isn't the image");
 		host.mountinfo = table("/srv/images/dev/loop4");

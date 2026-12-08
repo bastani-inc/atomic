@@ -2490,15 +2490,31 @@ export async function thawLinuxMount(mountPoint: string): Promise<void> {
 	});
 }
 
+const UNIDENTIFIABLE_LINUX_MOUNT_SENTINEL = /^(?:loop-device:7:\d+|mounted-device:(?:\d+:\d+|unknown))$/u;
+
+/**
+ * Whether `value` is the built-in Linux controller's non-path sentinel for a mounted or unreadable target whose
+ * backing image could not be positively identified. Preserves relative image paths returned by custom SDK
+ * `SnapshotMountController.mountedImagePath` hooks.
+ */
+export function isUnidentifiableLinuxMountSentinel(value: string): boolean {
+	return UNIDENTIFIABLE_LINUX_MOUNT_SENTINEL.test(value);
+}
+
 async function getLinuxMountedBackingImage(mountPoint: string): Promise<string | undefined> {
-	let target: string;
+	// Open the live directory before reading `/proc/self/mountinfo` and keep it open through the
+	// matched mount-ID and sysfs backing lookup so the mount ID and loop device cannot be recycled
+	// while backing identity is being read.
+	const liveDir = await open(
+		mountPoint,
+		fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+	).catch(() => undefined);
 	try {
-		target = await realpath(mountPoint);
-	} catch {
-		target = resolve(mountPoint);
-	}
-	try {
-		const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+		const [{ target, resolved }, mountInfo, liveMntId] = await Promise.all([
+			resolvePosixMountLookupTarget(mountPoint),
+			readFile("/proc/self/mountinfo", "utf8"),
+			liveDir !== undefined ? readMountIdOfFd(liveDir.fd) : Promise.resolve(undefined),
+		]);
 		const rows: Array<{ readonly id: string; readonly device: string; readonly source: string }> = [];
 		for (const line of mountInfo.split("\n")) {
 			if (!line) continue;
@@ -2510,29 +2526,15 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 			const right = line.slice(sep + 3).split(" ");
 			rows.push({ id: left[0] ?? "", device: left[2] ?? "", source: right[1] ?? "" });
 		}
-		if (rows.length === 0) return undefined;
-
-		// Identify the live topmost mount strictly by kernel `mnt_id` from `/proc/self/fdinfo/<fd>`.
-		// Never fall back to an arbitrary target-path row on unreadable or mismatched `mnt_id`, because
-		// a row at `target` may describe a covered mount; report mounted-but-unknown instead.
-		let liveMntId: string | undefined;
-		const liveDir = await open(
-			mountPoint,
-			fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
-		).catch(() => undefined);
-		if (liveDir !== undefined) {
-			try {
-				liveMntId = await readMountIdOfFd(liveDir.fd);
-			} finally {
-				await liveDir.close().catch(() => {});
-			}
-		}
+		// Only a confirmed resolved target + readable mountinfo + zero matching rows confirms absent.
+		if (rows.length === 0) return resolved ? undefined : "mounted-device:unknown";
 		if (liveMntId === undefined) return "mounted-device:unknown";
 		const matched = rows.find((row) => row.id === liveMntId);
 		if (matched === undefined || matched.source === "") return "mounted-device:unknown";
 
-		// Treat the matched row's kernel `major:minor` as authoritative for loop devices (even when `source`
-		// is `/proc/self/fd/<N>` from a native fd-pinned mount or spells `/dev/loopN`).
+		// Treat the matched row's kernel `major:minor` as authoritative for loop devices, holding `liveDir`
+		// open throughout the sysfs lookup; unreadable or empty loop backing always yields the loop sentinel
+		// regardless of mount-source spelling.
 		if (/^7:\d+$/u.test(matched.device)) {
 			let backingRaw = await readFile(`/sys/dev/block/${matched.device}/loop/backing_file`, "utf8").catch(
 				() => undefined,
@@ -2550,24 +2552,21 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 					return await realpath(backing).catch(() => resolve(backing));
 				}
 			}
-			// Never return a process-relative `/proc/self/fd/...` string as an image path; distinguish
-			// mounted-but-unidentifiable backing from unmounted (`undefined`) via a non-path sentinel.
-			if (matched.source.startsWith("/proc/")) {
-				return `loop-device:${matched.device}`;
-			}
-			return matched.source;
+			return `loop-device:${matched.device}`;
 		}
 		if (matched.source.startsWith("/proc/")) {
 			return `mounted-device:${matched.device || "unknown"}`;
 		}
 		return matched.source;
 	} catch {
-		return undefined;
+		return "mounted-device:unknown";
+	} finally {
+		await liveDir?.close().catch(() => {});
 	}
 }
 
 async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
-	return (await getLinuxMountedBackingImage(mountPoint)) !== undefined;
+	return (await readLinuxWorktreeMountState(mountPoint)) === "mounted";
 }
 
 /** Tri-state mount status of a worktree folder for Atomic's built-in mount controllers: never conflates lookup failure with detached. */
@@ -4092,7 +4091,15 @@ function createLinuxMountController(): SnapshotMountController {
 		},
 
 		async unmount({ mountPoint, signal }) {
-			if (!(await isLinuxMountPointMounted(mountPoint))) return;
+			const mountState = await readLinuxWorktreeMountState(mountPoint);
+			if (mountState === "detached") return;
+			if (mountState === "unknown") {
+				throw new SnapshotError({
+					code: "io",
+					message: `Atomic couldn't confirm whether "${mountPoint}" is mounted, so it did not unmount it.`,
+					retryable: true,
+				});
+			}
 			// Escape our own process cwd before unmounting so CLI saves/restores invoked from inside
 			// the mounted worktree do not pin the mount with EBUSY.
 			let escapedFrom: string | undefined;

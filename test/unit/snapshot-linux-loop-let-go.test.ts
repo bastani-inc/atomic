@@ -83,6 +83,7 @@ const state = vi.hoisted(() => ({
 		  }
 		| undefined,
 	nativeMountOmitted: false,
+	ioEvents: [] as string[],
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
@@ -199,6 +200,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const readFile = (async (path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) => {
 		const key = String(path);
+		state.ioEvents.push(`read:${key}`);
 		const queued = state.readQueue.get(key);
 		if (queued !== undefined && queued.length > 0) {
 			const next = queued.shift()!;
@@ -255,7 +257,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 					dev: configured.dev,
 					ino: configured.ino,
 				}),
-				close: async () => {},
+				close: async () => {
+					state.ioEvents.push(`close:${key}`);
+				},
 			};
 		}
 		return await (actual.open as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
@@ -344,6 +348,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.nativeMountCalls = [];
 		state.nativeMountResult = undefined;
 		state.nativeMountOmitted = false;
+		state.ioEvents = [];
 		vi.spyOn(performance, "now").mockImplementation(() => state.nowMs);
 		setupValidLoopNode();
 	});
@@ -1145,10 +1150,19 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
 		state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t400\n");
 		state.readDefault.set("/sys/dev/block/7:3/loop/backing_file", `${IMAGE_FILE}\n`);
+		state.ioEvents = [];
 		assert.equal(await controller.mountedImagePath!(mnt), IMAGE_FILE);
+		// Verify live directory fd was kept open through both mountinfo AND sysfs backing_file reads.
+		const mountinfoIdx = state.ioEvents.indexOf("read:/proc/self/mountinfo");
+		const backingIdx = state.ioEvents.indexOf("read:/sys/dev/block/7:3/loop/backing_file");
+		const closeIdx = state.ioEvents.indexOf(`close:${mnt}`);
+		assert.ok(
+			mountinfoIdx >= 0 && backingIdx > mountinfoIdx && closeIdx > backingIdx,
+			JSON.stringify(state.ioEvents),
+		);
 
-		// 2. Native `/proc/self/fd/25` mount whose sysfs backing file is unreadable -> returns non-path sentinel
-		//    `loop-device:7:3` (distinguishes mounted-but-unidentifiable from unmounted `undefined`, never returns /proc/self/fd/25).
+		// 2. Native `/proc/self/fd/25` mount AND `/dev/loop3` mount whose sysfs backing file is unreadable ->
+		//    BOTH return non-path sentinel `loop-device:7:3` regardless of source spelling!
 		state.readDefault.set(
 			"/sys/dev/block/7:3/loop/backing_file",
 			errnoError("ENOENT", "/sys/dev/block/7:3/loop/backing_file"),
@@ -1159,6 +1173,11 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		);
 		assert.equal(await controller.mountedImagePath!(mnt), "loop-device:7:3");
 		assert.equal(await controller.isMounted!(mnt), true);
+		state.readDefault.set(
+			"/proc/self/mountinfo",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n400 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		);
+		assert.equal(await controller.mountedImagePath!(mnt), "loop-device:7:3");
 
 		// 3. Mismatched live mnt_id (999 not matching any row at mnt) -> must NOT fall back to a covered target-path row!
 		state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t999\n");
@@ -1168,8 +1187,32 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.readDefault.set("/proc/self/fdinfo/88", errnoError("EACCES", "/proc/self/fdinfo/88"));
 		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
 
-		// 5. Confirmed absent mount (no row matches mnt) -> returns undefined.
+		// 5. Unreadable /proc/self/mountinfo -> mountedImagePath returns unknown (NEVER undefined!),
+		//    isMounted returns false, AND unmount refuses WITHOUT invoking umount!
+		state.umountCalls = [];
+		state.readDefault.set("/proc/self/mountinfo", errnoError("EACCES", "/proc/self/mountinfo"));
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+		assert.equal(await controller.isMounted!(mnt), false);
+		await assert.rejects(
+			controller.unmount({ imagePath: IMAGE_FILE, mountPoint: mnt, format: "xfs-raw" }),
+			/couldn't confirm whether/u,
+		);
+		assert.equal(state.umountCalls.length, 0, "unreadable mountinfo must never authorize pathname umount");
+
+		// 6. Unresolvable mountPoint (EACCES on realpath) with zero matching rows -> unknown (NEVER undefined!),
+		//    and unmount refuses WITHOUT invoking umount!
 		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+		state.realpathMap.set(mnt, errnoError("EACCES", mnt));
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+		assert.equal(await controller.isMounted!(mnt), false);
+		await assert.rejects(
+			controller.unmount({ imagePath: IMAGE_FILE, mountPoint: mnt, format: "xfs-raw" }),
+			/couldn't confirm whether/u,
+		);
+		assert.equal(state.umountCalls.length, 0, "unresolvable mountPoint must never authorize pathname umount");
+
+		// 7. Confirmed resolved target + readable mountinfo + zero rows -> returns undefined.
+		state.realpathMap.set(mnt, mnt);
 		assert.equal(await controller.mountedImagePath!(mnt), undefined);
 		assert.equal(await controller.isMounted!(mnt), false);
 	});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { dirname, extname, join, relative } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { chainHeadObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import { quoteShellWord, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -193,6 +193,21 @@ describe("snapshot errors name the options of the surface that called", () => {
 			restoreSnapshot({ ...asked, snapshots: { ...env.snapshots, mountController: unknownController } }),
 		);
 		assert.match(unknownRefusal, /backing image could not be identified \("loop-device:7:3"\)/u);
+
+		// A custom SDK mount controller returning a valid relative path to the same image still resolves normally.
+		const currentImage = env.mock.mounted.get(env.mountA);
+		assert.ok(currentImage !== undefined);
+		const relativeController = {
+			...env.mock.controller,
+			mountedImagePath: async () => relative(process.cwd(), currentImage),
+		};
+		const restored = await restoreSnapshot({
+			cwd: env.mountA,
+			chain: CHAIN,
+			...env.common,
+			snapshots: { ...env.snapshots, mountController: relativeController },
+		});
+		assert.equal(restored.status, "current");
 	});
 
 	test("an RPC fork whose restore refuses names RPC's options, not the SDK's", async () => {
