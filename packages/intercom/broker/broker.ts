@@ -145,8 +145,9 @@ import {
 	type WakeSender,
 } from "./departed-children.js";
 import {
-	EndedChildQueueCommitUncertainError,
+	EndedChildQueueDeadlineError,
 	EndedChildQueueFullError,
+	EndedChildQueuePreWriteError,
 	EndedChildWakeBudget,
 	type EndedChildWakeFailure,
 	type EndedChildWakeRequest,
@@ -1990,6 +1991,7 @@ class IntercomBroker {
           this.endedQueueDeadlines.get(held.clientMessage as SendClientMessage),
         );
         this.refuseHeldSends(marked.refused);
+        for (const { held, reason } of marked.conflicts) this.failHeldSend(held, reason, "message_id_conflict");
         // #5999: sends that waited for this verdict and asked to wake their subagent are queued for it now.
         for (const { held, target, kept } of marked.queued) this.answerQueuedForWake(held, target, kept);
         for (const { held, target, kept } of marked.committing) {
@@ -2877,6 +2879,10 @@ class IntercomBroker {
       this.refuseHeldSends([{ held, error: admission.error, reason: admission.reason }]);
       return true;
     }
+    if (admission.kind === "conflict") {
+      this.failHeldSend(held, admission.reason, "message_id_conflict");
+      return true;
+    }
     if (admission.kind === "committing") {
       this.answerCommittingWake(held, admission.target, admission.kept, deadlineAt);
       return true;
@@ -3254,8 +3260,32 @@ class IntercomBroker {
     };
     void kept.then(
       (outcome) => {
+        const from = senderAtReceipt(held.clientMessage as SendClientMessage);
+        const prior = from === undefined ? "unknown" : this.queuedMessageKnown(held, from);
         if (outcome.status === "gone") {
           this.endedQueue.takeEarly(held.messageId);
+          // Honor matching prior accepted-delivery / uncertain evidence BEFORE reporting definitive `gone`
+          // (deleting this retry's freshly inserted queue row does not undo an earlier delivery).
+          if (prior === "delivered" || prior === "uncertain") {
+            clearDeadlineTimer();
+            this.endedQueue.settled([held.messageId]);
+            if (!answered) {
+              answered = true;
+              writeMessageIfOpen(
+                held.socket,
+                prior === "delivered"
+                  ? { type: "delivered", messageId: held.messageId, ...attempt }
+                  : {
+                      type: "delivery_failed",
+                      messageId: held.messageId,
+                      ...attempt,
+                      reason: DELIVERY_NOT_CONFIRMED_REASON,
+                      outcomeUnknown: true,
+                    },
+              );
+            }
+            return;
+          }
           // Delete the committed row before reporting definitive failure; report definitive `gone` ONLY on `"deleted"`
           // or `"absent"`. On `"retained"` (or if deadlineTimer fires first), report `outcomeUnknown: true`.
           void this.endedQueue.settledConfirmed(held.messageId).then((removal) => {
@@ -3285,8 +3315,7 @@ class IntercomBroker {
         crashPoint(ENDED_QUEUE_KEPT);
         this.endedQueue.takeEarly(held.messageId);
         // A retry of a message that already reached the subagent (its answer was lost with a broker) is answered so.
-        const from = senderAtReceipt(held.clientMessage as SendClientMessage);
-        if (from !== undefined && this.queuedMessageDelivered(held, from)) {
+        if (prior === "delivered") {
           this.departedChildren.unqueue(held);
           this.endedQueue.settled([held.messageId]);
           if (!answered) {
@@ -3314,25 +3343,31 @@ class IntercomBroker {
         this.endedQueue.takeEarly(held.messageId);
         if (answered) return;
         answered = true;
-        if (error instanceof EndedChildQueueCommitUncertainError) {
+        // Fail closed by default: only explicit proven-non-commit errors report a retryable or full-queue refusal.
+        // Any uncertain commit error or unexpected post-commit finalization exception reports `outcomeUnknown: true`.
+        if (
+          error instanceof EndedChildQueueDeadlineError ||
+          error instanceof EndedChildQueueFullError ||
+          error instanceof EndedChildQueuePreWriteError
+        ) {
+          const why = error.message;
           writeMessageIfOpen(held.socket, {
             type: "delivery_failed",
             messageId: held.messageId,
             ...attempt,
-            reason: DELIVERY_NOT_CONFIRMED_REASON,
-            outcomeUnknown: true,
+            reason:
+              error instanceof EndedChildQueueFullError && error.reason !== undefined
+                ? error.reason
+                : `Intercom could not keep this message for ${held.clientMessage.to.trim()} until it is continued (${why}); it was not queued. Send it again.`,
           });
           return;
         }
-        const why = error instanceof Error ? error.message : String(error);
         writeMessageIfOpen(held.socket, {
           type: "delivery_failed",
           messageId: held.messageId,
           ...attempt,
-          reason:
-            error instanceof EndedChildQueueFullError && error.reason !== undefined
-              ? error.reason
-              : `Intercom could not keep this message for ${held.clientMessage.to.trim()} until it is continued (${why}); it was not queued. Send it again.`,
+          reason: DELIVERY_NOT_CONFIRMED_REASON,
+          outcomeUnknown: true,
         });
       },
     );

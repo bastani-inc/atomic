@@ -60,6 +60,17 @@ export class EndedChildQueueDeadlineError extends Error {
 }
 
 /**
+ * Durable wake queue: a failure occurred strictly before any write for this send started (e.g. lock acquisition
+ * failed before `item.write(tx)` ran), proving non-commit so the sender may safely retry.
+ */
+export class EndedChildQueuePreWriteError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "EndedChildQueuePreWriteError";
+	}
+}
+
+/**
  * Durable wake queue: a write started (or committed) before a deadline or adapter failure occurred, so the broker
  * cannot prove no row was committed; its sender receives `outcomeUnknown: true` rather than a retryable "not queued".
  */

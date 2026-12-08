@@ -445,6 +445,54 @@ test("removeConfirmed returns tri-state deleted/absent/retained and catches hold
 	// Deleting under the actual holder removes the row -> "deleted", and a second check returns "absent".
 	assert.equal(await earlierHolder.removeConfirmed?.("m-owned-by-h1"), "deleted");
 	assert.equal(await earlierHolder.removeConfirmed?.("m-owned-by-h1"), "absent");
+
+	// A one-shot failure on RELEASE SAVEPOINT that rolls back the savepoint must NOT report "deleted" (must return "retained").
+	assert.equal(await earlierHolder.add(queueEntry("m-release-fail")), "added");
+	let failNextRelease = true;
+	const wrappedForReleaseFail: SqliteDatabase = {
+		descriptor: database.descriptor,
+		exec: (sql) => database.exec(sql),
+		run: (sql, ...params) => database.run(sql, ...params),
+		get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => database.get<T>(sql, ...params),
+		all: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => database.all<T>(sql, ...params),
+		transaction: (callback, options) =>
+			database.transaction(
+				(tx) =>
+					callback({
+						exec: async (sql) => {
+							if (failNextRelease && sql.startsWith("RELEASE SAVEPOINT")) {
+								failNextRelease = false;
+								throw new Error("simulated release savepoint failure");
+							}
+							return tx.exec(sql);
+						},
+						run: (sql, ...params) => tx.run(sql, ...params),
+						get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) =>
+							tx.get<T>(sql, ...params),
+						all: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) =>
+							tx.all<T>(sql, ...params),
+					}),
+				options,
+			),
+		close: () => database.close(),
+	};
+	const releaseFailHolder = await openSqlEndedChildQueueStore(
+		{ database: wrappedForReleaseFail, prefix: "" },
+		{ home: "local", holder: "holder-1", ownsDatabase: false },
+	);
+	cleanups.push(() => releaseFailHolder.close());
+	assert.equal(
+		await releaseFailHolder.removeConfirmed?.("m-release-fail"),
+		"retained",
+		"rolled-back RELEASE SAVEPOINT failure must return retained, never deleted",
+	);
+	assert.ok(
+		(await database.get(
+			"SELECT 1 AS found FROM intercom_ended_child_queue WHERE message_id = ?",
+			"m-release-fail",
+		)) !== undefined,
+		"row must remain present after savepoint rollback",
+	);
 });
 
 test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows invisible until commit, fails closed on storage-only duplicates, and binds post-commit live delivery to exact sessionId", async () => {
@@ -542,6 +590,61 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	const outcome = await adm4.kept;
 	assert.equal(outcome.status, "queued");
 	assert.ok(outcome.wake !== undefined, "owner wake emitted strictly after commit");
+
+	// 5. In-memory queuedIds duplicate check: exact same logical retry returns duplicate:true, while a different sender,
+	//    destination, or payload reusing the same messageId fails closed as "conflict".
+	assert.deepEqual(departed.admitWake("worker-1", wakeSender(), heldSend("m-commit-4")), {
+		kind: "queued",
+		target: "resuming subagent",
+		duplicate: true,
+	});
+	departed.mark("owner-1", [
+		{ childName: "worker-2", group: "default", aliases: [], outcome: "completed", messages: "wake" },
+	]);
+	const collidingDest = {
+		...heldSend("m-commit-4"),
+		clientMessage: { ...heldSend("m-commit-4").clientMessage, to: "worker-2" },
+	};
+	const conflictDest = departed.admitWake("worker-2", wakeSender(), collidingDest);
+	assert.equal(conflictDest.kind, "conflict", "different destination reusing queued messageId must conflict");
+	const collidingPayload = {
+		...heldSend("m-commit-4"),
+		clientMessage: {
+			...heldSend("m-commit-4").clientMessage,
+			message: { id: "m-commit-4", timestamp: 2, content: { text: "different payload" } },
+		},
+	};
+	const conflictPayload = departed.admitWake("worker-1", wakeSender(), collidingPayload);
+	assert.equal(conflictPayload.kind, "conflict", "different payload reusing queued messageId must conflict");
+
+	// 6. Synchronous exception during post-commit finalization (e.g. journal.wake throws after store.add committed)
+	//    must wrap in EndedChildQueueCommitUncertainError (fail closed as unknown, never retryable "not queued").
+	const throwingDeparted = new DepartedChildren(() => {}, undefined, undefined, undefined, {
+		failed: () => {},
+		ownerLive: () => true,
+		journal: {
+			queued: async () => "added",
+			wake: () => {
+				throw new Error("simulated post-commit journal.wake failure");
+			},
+			ownerAway: () => {},
+			rekeyOwner: () => {},
+		},
+	});
+	throwingDeparted.mark("owner-1", [
+		{ childName: "worker-1", group: "default", aliases: [], outcome: "completed", messages: "wake" },
+	]);
+	const admThrow = throwingDeparted.admitWake(
+		"worker-1",
+		wakeSender(),
+		heldSend("m-post-commit-throw"),
+		false,
+		false,
+		performance.now() + 5_000,
+	);
+	assert.equal(admThrow.kind, "committing");
+	await assert.rejects(() => admThrow.kept, EndedChildQueueCommitUncertainError);
+
 	assert.deepEqual(
 		departed.registered("worker-1", new Set(["default"]), "owner-1", "child-sess-99").map((h) => h.messageId),
 		["m-commit-4"],

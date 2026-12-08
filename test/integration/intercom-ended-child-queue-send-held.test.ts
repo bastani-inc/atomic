@@ -701,3 +701,73 @@ test(
 	},
 	DEADLINE_TEST_TIMEOUT_MS,
 );
+
+test(
+	"a retry of an already-delivered message whose departure disappears before commit ack returns delivered instead of definitive gone",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-prior-delivered-gone-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const insertGate = join(directory, "insert-gate");
+		const host = new Host(shared, undefined, undefined, { insertGate });
+
+		await host.start();
+		const childName = "worker-prior-delivered-1";
+		const ownerSession = await owner(host, "prior-delivered");
+		await endedChild(host, ownerSession, childName, "completed");
+		const sender = await connect(host, "prior-delivered-sender");
+
+		// First send is queued, resumed child receives and confirms it (accepted in deliveredMessages, queue row deleted).
+		const messageId = randomUUID();
+		const first = await sender.client.send(childName, {
+			text: "delivered earlier",
+			messageId,
+			wakeEndedRecipient: true,
+		});
+		assert.equal(first.queued, true, first.reason);
+		await vi.waitFor(() => assert.equal(ownerSession.wakes.length, 1), WAIT);
+		ownerSession.client.answerEndedChildWake(childName, ownerSession.wakes[0]!.wakeId, true);
+		const child = await resume(host, ownerSession, childName);
+		await vi.waitFor(() => assert.equal(child.received.length, 1), WAIT);
+		await vi.waitFor(async () => assert.equal(await countQueuedRows(shared, messageId), 0), WAIT);
+
+		// Child ends again; sender retries the exact same logical send (same messageId + text) while insertGate is closed,
+		// and owner disconnects permanently before commit ack so outcome is "gone" — prior accepted delivery MUST win!
+		const childId = child.client.sessionId;
+		await child.client.disconnect();
+		await untilGone(ownerSession.client, childId);
+		await markEnded(ownerSession, childName, "completed");
+
+		writeFileSync(insertGate, "closed");
+		try {
+			const retried = sender.client
+				.send(childName, {
+					text: "delivered earlier",
+					messageId,
+					wakeEndedRecipient: true,
+				})
+				.then(
+					(value) => ({ ok: true as const, value }),
+					(error: unknown) => ({ ok: false as const, error }),
+				);
+			await vi.waitFor(
+				() => assert.equal(existsSync(`${insertGate}.parked`), true, "retry store.add() parked"),
+				WAIT,
+			);
+			await ownerSession.client.disconnect();
+			await untilGone(sender.client, ownerSession.sessionId);
+			writeFileSync(insertGate, "open");
+
+			const outcome = await retried;
+			if (!outcome.ok) throw outcome.error;
+			assert.equal(
+				outcome.value.delivered,
+				true,
+				"prior accepted delivery must return delivered, never definitive gone",
+			);
+		} finally {
+			writeFileSync(insertGate, "open");
+		}
+	},
+	DEADLINE_TEST_TIMEOUT_MS,
+);

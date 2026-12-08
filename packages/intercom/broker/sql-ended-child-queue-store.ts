@@ -14,6 +14,7 @@ import {
 	EndedChildQueueCommitUncertainError,
 	EndedChildQueueDeadlineError,
 	EndedChildQueueFullError,
+	EndedChildQueuePreWriteError,
 } from "./ended-child-wakes.js";
 export { ENDED_QUEUE_LOCK_WAIT_MS };
 import type { IntercomBrokerStateOptions } from "./multinode-state-store.js";
@@ -363,7 +364,7 @@ class OrderedWrites {
 					continue;
 				}
 				if (this.now() < this.brokenUntil) {
-					item.reject(this.brokenBy);
+					item.reject(new EndedChildQueuePreWriteError(this.brokenBy));
 					continue;
 				}
 				const lockWaitMs = Math.min(this.lockWaitMs, Math.max(1, Math.floor(remainingMs)));
@@ -410,7 +411,7 @@ class OrderedWrites {
 					}
 					this.brokenUntil = this.now() + this.lockWaitMs;
 					this.brokenBy = error;
-					item.reject(refused);
+					item.reject(new EndedChildQueuePreWriteError(refused));
 				}
 				continue;
 			}
@@ -428,8 +429,9 @@ class OrderedWrites {
 					for (const [index, item] of batch.entries()) {
 						await tx.exec("SAVEPOINT ended_child_queue_write");
 						try {
-							outcomes.push({ ok: true, value: await item.write(tx) });
+							const value = await item.write(tx);
 							await tx.exec("RELEASE SAVEPOINT ended_child_queue_write");
+							outcomes.push({ ok: true, value });
 						} catch (error) {
 							try {
 								await tx.exec("ROLLBACK TO SAVEPOINT ended_child_queue_write");
