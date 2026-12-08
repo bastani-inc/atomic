@@ -20,8 +20,8 @@ JSONL stores use one of two directory layouts depending on `exactDirectory`:
 <dir>/--<encoded-cwd>--<cwd-hash>/<timestamp>_<sha256-of-id>.jsonl
 ```
 
-- **Flat layout (`exactDirectory: true`).** `sessions.storage.dir`, `--session-dir`, `ATOMIC_SESSIONS_STORAGE`, SDK `{ kind: "jsonl", dir }`, `SessionManager` string-directory overloads, and `JsonlSessionStore.open(dir, { exactDirectory: true })` write files directly inside `<dir>` and don't scan subdirectories.
-- **Nested layout (`exactDirectory: false`).** The legacy `~/.atomic/agent/sessions` folder and direct `JsonlSessionStore.open(dir)` calls (where `exactDirectory` defaults to `false`) keep each project's files in a subdirectory named `--<encoded-cwd>--<cwd-hash>`, such as `--work-a-b--812eaaeb954a` for `/work/a-b`. Both parts come from the resolved working directory, lowercased on Windows, so every spelling of one directory gets one folder:
+- **Flat layout (`exactDirectory: true`).** `sessions.storage.dir`, `--session-dir`, `ATOMIC_SESSIONS_STORAGE`, SDK `{ kind: "jsonl", dir }`, `SessionManager` string-directory overloads, and `JsonlSessionStore.open(dir, { exactDirectory: true })` write files directly inside `<dir>` and do not scan subdirectories.
+- **Nested layout (`exactDirectory: false`).** The legacy `~/.atomic/agent/sessions` folder, and direct `JsonlSessionStore.open(dir)` calls, keep the files of each project in a subdirectory named `--<encoded-cwd>--<cwd-hash>`. An example is `--work-a-b--812eaaeb954a` for `/work/a-b`. In these calls, `exactDirectory` is `false` by default. Both parts come from the resolved working directory, lowercased on Windows, so every spelling of one directory gets one folder:
   - `<encoded-cwd>` is that path without its leading separator, with `/`, `\`, and `:` replaced by `-` and cut to at most 160 UTF-8 bytes.
   - `<cwd-hash>` is the first 12 hex characters of the path's SHA-256, so `/work/a-b`, `/work/a/b`, and `/work/a:b` get separate folders.
 
@@ -30,12 +30,12 @@ JSONL stores use one of two directory layouts depending on `exactDirectory`:
   - A nested store reads every project folder and filters sessions by their recorded `cwd`.
   - `SessionManager.list(cwd, dir)`, `continueRecent(cwd, dir)`, and `findById(cwd, id, dir)` with `dir` set to `getDefaultSessionDirPath(cwd)` also read the earlier `--<encoded-cwd>--` folder. `SessionManager.list(cwd, dir)` lists only sessions recorded for `cwd`, from every folder it reads.
 
-Don't mix both layouts on the same directory. Files stored in project folders are invisible to `exactDirectory: true` stores. In both layouts, each filename combines the session creation timestamp and the 64-character hex SHA-256 hash of the session ID.
+Do not mix both layouts on the same directory. Files stored in project folders are invisible to `exactDirectory: true` stores. In both layouts, each filename combines the session creation timestamp and the 64-character hex SHA-256 hash of the session ID.
 
 Resume and fork selection match by session ID rather than file path. Local artifacts and tool-result files stay on the filesystem even when a session is stored in a database.
 
 <Note>
-**Deleting sessions.** To delete individual sessions safely across any store, use `/resume` (`Ctrl+D`) or call `sessionManager.deleteSession(sessionId)` on an open manager for another session (see [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions)). Never delete a shared SQLite database file to remove one session; deleting a `.jsonl` file manually in a JSONL store leaves its `<session>.jsonl.idx` index sidecar behind.
+**Deleting sessions.** To delete individual sessions safely in all stores, use `/resume` (`Ctrl+D`). Or call `sessionManager.deleteSession(sessionId)` on an open manager for a different session. See [Resuming and deleting sessions](/sessions#resuming-and-deleting-sessions). To remove one session, never delete a shared SQLite database file. If you delete a `.jsonl` file manually in a JSONL store, its `<session>.jsonl.idx` index sidecar stays.
 </Note>
 
 ## Session version
@@ -148,13 +148,13 @@ interface Usage {
 }
 ```
 
-The `StopReason` union in `@bastani/atomic-ai` is `"pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred"`. Terminal events replace `"pending"` before the assistant message is saved, so `"pending"` doesn't appear in session JSONL.
+The `StopReason` union in `@bastani/atomic-ai` is `"pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred"`. Terminal events replace `"pending"` before the assistant message is saved, so `"pending"` does not appear in session JSONL.
 
-System messages record prompt and tool changes in chronological order. Later `content` appends instructions, `sections` patches named sections (`null` deletes a section), and `toolsAdded` or `toolsRemoved` updates tool availability. Resume and branch selection replay that branch's state. Compaction entries can carry a `systemMessage` checkpoint replayed before the boundary message; system instructions are never sent to a compactor model. Older sessions record a declaration on their next request rather than on open, and forced per-run prompts aren't written to the transcript.
+System messages record prompt and tool changes in chronological order. Later `content` appends instructions, `sections` patches named sections (`null` deletes a section), and `toolsAdded` or `toolsRemoved` updates tool availability. Resume and branch selection replay that branch's state. Compaction entries can carry a `systemMessage` checkpoint replayed before the boundary message; system instructions are never sent to a compactor model. Older sessions record a declaration on their next request rather than on open, and forced per-run prompts are not written to the transcript.
 
 If a process stops after writing a `toolUse` assistant message but before appending every matching `toolResult`, Atomic leaves the append-only history unchanged. Reopening the session synthesizes an interrupted error result for each unanswered call in derived context before rendering, compaction, or the next provider request. That error states that execution was interrupted and its result is unavailable without claiming the tool had no side effects. Derived context also drops orphaned and duplicate tool results, while the original JSONL remains the persisted record.
 
-Nested tool calls are stored on their parent `toolResult` rather than as standalone messages. `nestedCalls` holds `{ calls, complete }`, where each call records its ID, name, status, optional arguments, duration, and error. Atomic keeps at most 256 calls and omits arguments over 8 KiB per call or 32 KiB across the parent. `complete: false` indicates an incomplete record; don't treat `nestedCalls` as a full audit log or assume omitted calls had no side effects. Nested outputs aren't stored there.
+Nested tool calls are stored on their parent `toolResult` rather than as standalone messages. `nestedCalls` holds `{ calls, complete }`, where each call records its ID, name, status, optional arguments, duration, and error. Atomic keeps at most 256 calls and omits arguments over 8 KiB per call or 32 KiB across the parent. `complete: false` indicates an incomplete record; do not treat `nestedCalls` as a full audit log or assume omitted calls had no side effects. Nested outputs are not stored there.
 
 ### Extended message types
 
@@ -206,7 +206,7 @@ type AgentMessage =
   | BranchSummaryMessage;
 ```
 
-`SystemMessage` objects are saved inside `SessionMessageEntry` entries to track prompt and tool changes on each branch, but they are replayed into the session's system prompt and tool set separately rather than appearing in `AgentMessage`.
+Atomic saves `SystemMessage` objects in `SessionMessageEntry` entries to track prompt and tool changes on each branch. But Atomic replays them into the system prompt and tool set of the session separately. They do not appear in `AgentMessage`.
 
 ## Entry base
 
@@ -221,7 +221,7 @@ interface SessionEntryBase {
 }
 ```
 
-Entries loaded in the active context window keep their exact `id` and `parentId` strings. Very large IDs count toward memory even when the message is short or referenced only by a compaction boundary. Atomic doesn't shorten IDs when copying or importing a session.
+Entries loaded in the active context window keep their exact `id` and `parentId` strings. Very large IDs count toward memory even when the message is short or referenced only by a compaction boundary. Atomic does not shorten IDs when copying or importing a session.
 
 ## Entry types
 
@@ -229,7 +229,7 @@ The following sections describe the session header and each tree entry type. JSO
 
 ### SessionHeader
 
-The first line of the file holds session metadata and isn't a tree entry. Its `id` identifies the session, and it has no `parentId`:
+The first line of the file holds session metadata and is not a tree entry. Its `id` identifies the session, and it has no `parentId`:
 
 ```json
 {
@@ -269,7 +269,7 @@ Any session with `internal: true` in its header is excluded from `/resume`, `ato
 }
 ```
 
-Atomic doesn't infer internal status from `parentSessionId`, so ordinary user forks remain listed.
+Atomic does not infer internal status from `parentSessionId`, so ordinary user forks remain listed.
 
 ### SessionMessageEntry
 
@@ -477,15 +477,21 @@ An entry is active only when `details.strategy` is `"verbatim-lines"`:
 
 Rebuilt context contains one visible `custom` message with `customType: "compaction"` holding `summary`. Messages appended after the boundary stay ordinary messages, and resuming requires no model request.
 
-Optional top-level fields on `CompactionEntry` include `usage` (compactor usage), `fromHook` (`true` when an extension supplied compacted text), `systemMessage` (replayed system prompt and tool checkpoint), `coveredThroughEntryId`, and `recallSessionId` (legacy fork history link source).
+`CompactionEntry` has these optional top-level fields:
 
-- **`coveredThroughEntryId`.** Actively written during resume-budget compaction on Claude models with fixed thinking budgets so added resume context (updated instructions, blueprint context, or recovery notices) replays after the boundary. Also present on boundaries written by earlier versions while a tool call waited for its result (Atomic doesn't write a boundary while a tool call waits).
+- `usage`: compactor usage.
+- `fromHook`: `true` when an extension supplied compacted text.
+- `systemMessage`: replayed system prompt and tool checkpoint.
+- `coveredThroughEntryId`.
+- `recallSessionId`: legacy fork history link source.
+
+- **`coveredThroughEntryId`.** Atomic writes it during resume-budget compaction on Claude models with fixed thinking budgets. As a result, added resume context replays after the boundary. This context is updated instructions, blueprint context, or recovery notices. It is also on boundaries that earlier versions wrote while a tool call waited for its result. Atomic does not write a boundary while a tool call waits.
 
 Key `details` fields include:
 
 - `form`: `"cleared"` or `"compacted"`.
 - `backend` and `model`: present on compacted entries (`"compactor"` or `"extension"`, plus `provider/model` for a compactor).
-- `fallbackReason`: present when a configured compactor wasn't used and Atomic cleared context instead.
+- `fallbackReason`: present when a configured compactor was not used and Atomic cleared context instead.
 - `history`: locates the boundary in `history://sessions/<sessionId>` with `rangeUnit: "entries"`, `entriesBefore`, `boundaryEntry`, and `totalEntries`.
 - `historyAccess`: `"read-search"` or `"session-history-tool"`.
 - `backupPath`: optional pre-compaction backup path (JSONL stores only).
@@ -507,7 +513,7 @@ Append-only edit of one earlier context-producing entry. It changes only future 
 }
 ```
 
-Targets can be user, assistant, tool-result, or custom-message entries. `replacement: null` omits the target from model context, while a non-null `replacement` replaces only its content (string replacements for assistant and tool-result entries normalize to one text block). When several edits target the same entry on a branch, the latest edit wins. Edits are branch-relative, so navigating before the edit restores the original contribution.
+Targets can be user, assistant, tool-result, or custom-message entries. `replacement: null` removes the target from model context. A non-null `replacement` replaces only its content. String replacements for assistant and tool-result entries normalize to one text block. When several edits target the same entry on a branch, the latest edit wins. Edits are branch-relative, so navigating before the edit restores the original contribution.
 
 Atomic writes `context_edit` entries when omitting failed attempts from model context, such as provider retries, model fallbacks, overflow or length recoveries, and interrupted empty replies. Extensions can append them from `turn_end` and `agent_before_settle`.
 
@@ -534,7 +540,7 @@ Optional fields:
 
 ### CustomEntry
 
-Extension state persistence that doesn't enter LLM context:
+Extension state persistence that does not enter LLM context:
 
 ```json
 {
@@ -580,7 +586,13 @@ Use a unique `customType` to identify your extension's entries on reload. Atomic
 
 - `atomic.snapshot`: small worktree snapshot pointer (fields `version`, `snapshotId`, `chain`, `generation`, `storageUrl`, `manifestKey`, `manifestSha256`, `baseId`, `baseRawSha256`, `savedAt`) referencing a disk-image snapshot stored in external [snapshot storage](/worktree-snapshots/cloud-storage). Snapshot data itself never goes into session history.
 - `atomic.snapshot.removed`: lightweight tombstone that lazily replaces pre-0.11.0 `worktree_snapshot` entries in place while preserving `id`, `parentId`, and `timestamp`.
-- `resume_timings`: records millisecond restore and blueprint durations for `/session snapshot`. `phases` holds only the phases that ran (`fetch`, `reconstruct`, `materialize`, `lfs`, `verify`, `publish`, `seed`), `mode` is `"fresh"`, `"claimed"`, `"seeded"`, `"in-place"`, or `"degraded"`, `fetch` is `"none"`, `"shallow"`, `"full"`, or `"bundle"`, and `exit` is `"ok"`, `"failed"`, or `"timed-out"`. Read it with `latestResumeTimings(sessionManager)` and format it with `formatResumeTimings()`:
+- `resume_timings`: records millisecond restore and blueprint durations for `/session snapshot`. It has these fields:
+  - `phases` holds only the phases that ran: `fetch`, `reconstruct`, `materialize`, `lfs`, `verify`, `publish`, and `seed`.
+  - `mode` is `"fresh"`, `"claimed"`, `"seeded"`, `"in-place"`, or `"degraded"`.
+  - `fetch` is `"none"`, `"shallow"`, `"full"`, or `"bundle"`.
+  - `exit` is `"ok"`, `"failed"`, or `"timed-out"`.
+
+  Read it with `latestResumeTimings(sessionManager)` and format it with `formatResumeTimings()`:
 
 ```json
 {
@@ -693,20 +705,20 @@ Generated one-line session summary written when the agent goes idle and shown in
 ```
 
 - `summary`: stored one-line text with collapsed whitespace and bounded length (up to 160 characters, truncated with `…`).
-- `summarizedThroughId`: entry ID of the latest user or assistant message covered by the summary. Tool results don't invalidate it, but any newer user or assistant message or a later `branch_summary` retires it.
+- `summarizedThroughId`: entry ID of the latest user or assistant message covered by the summary. Tool results do not invalidate it, but any newer user or assistant message or a later `branch_summary` retires it.
 - `usage`: optional token usage from the summary request, counted toward session totals.
 
 ### WorktreeSnapshotEntry (retired in 0.11.0) {#worktreesnapshotentry}
 
-Atomic 0.10.x and earlier wrote `type: "worktree_snapshot"` entries storing Git-patch worktree state inside session history. Atomic 0.11.0+ no longer writes `worktree_snapshot` entries; active disk-image snapshots store data in external `snapshots.storage` and record only small `custom` (`customType: "atomic.snapshot"`) pointers in session history. Existing pre-0.11.0 `worktree_snapshot` entries are lazily replaced in place with `custom` (`customType: "atomic.snapshot.removed"`) tombstones after your first prompt settles (and for unopened sessions after a 24-hour quiet window) while keeping conversations, branches, and forks intact. See [Save and restore worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
+Atomic 0.10.x and earlier wrote `type: "worktree_snapshot"` entries storing Git-patch worktree state inside session history. Atomic 0.11.0+ no longer writes `worktree_snapshot` entries; active disk-image snapshots store data in external `snapshots.storage` and record only small `custom` (`customType: "atomic.snapshot"`) pointers in session history. Atomic lazily replaces existing pre-0.11.0 `worktree_snapshot` entries in place with `custom` (`customType: "atomic.snapshot.removed"`) tombstones. It does this after your first prompt settles. For unopened sessions, it does this after a 24-hour quiet window. Conversations, branches, and forks stay unchanged. See [Save and restore worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Saved diagnostic notices
 
 Built-in stores save turn-ending diagnostic lines, such as cancelled retry errors, separately from session entries so reopening a session can display them in place. Each saved line is capped at 4,096 UTF-8 bytes and ends with ` … [diagnostic truncated]` if trimmed, while the live terminal error stays intact.
 
-These records aren't session entries. `/tree`, model requests, compaction, token totals, conversation exports, and continuation logic ignore them. Copying a JSONL file or importing a session doesn't transfer them.
+These records are not session entries. `/tree`, model requests, compaction, token totals, conversation exports, and continuation logic ignore them. Copying a JSONL file or importing a session does not transfer them.
 
-Cache-miss and dropped-thinking notices are derived from saved assistant replies. When a compacted session opens on its active context window, Atomic doesn't reload discarded history to reconstruct earlier notice counts.
+Cache-miss and dropped-thinking notices are derived from saved assistant replies. When a compacted session opens on its active context window, Atomic does not reload discarded history to reconstruct earlier notice counts.
 
 ## Tree structure
 
@@ -720,14 +732,19 @@ Entries form a tree rooted at the first entry (`parentId: null`). Each subsequen
 
 ## Context projection
 
-`buildSessionProjection()` walks the active branch from root to leaf, replays model and thinking-level changes, selects the latest `compaction` entry with `details.strategy === "verbatim-lines"`, and applies the latest `context_edit` for each target.
+`buildSessionProjection()` does these steps:
+
+1. It walks the active branch from root to leaf.
+2. It replays model and thinking-level changes.
+3. It selects the latest `compaction` entry with `details.strategy === "verbatim-lines"`.
+4. It applies the latest `context_edit` for each target.
 
 It returns model-visible messages paired with their source entries (`entries[].sourceEntry` and `entries[].messages`). Omitted targets emit no message, content replacements preserve the source entry's role and metadata, and raw entries stay untouched. `buildSessionContext()` returns only the messages, thinking level, and model used for provider requests.
 
 - Without an active boundary, message, custom-message, and branch-summary entries emit verbatim.
 - With `firstKeptEntryId: null`, Atomic emits the boundary message and post-boundary messages only.
-- With `coveredThroughEntryId`, entries between `coveredThroughEntryId` and the compaction boundary replay as ordinary messages after the boundary message (used both for resume-budget additions on Claude models with fixed thinking budgets and for older mid-tool-call boundaries).
-- With a legacy string `firstKeptEntryId`, Atomic emits one `customType: "compaction"` message combining the boundary text and the kept tail (with context edits applied and retained images kept), followed by post-boundary messages. If that entry ID is missing, Atomic omits pre-boundary entries rather than resurrecting older history.
+- With `coveredThroughEntryId`, entries between `coveredThroughEntryId` and the compaction boundary replay as ordinary messages after the boundary message. Atomic uses this for resume-budget additions on Claude models with fixed thinking budgets, and for older mid-tool-call boundaries.
+- With a legacy string `firstKeptEntryId`, Atomic emits one `customType: "compaction"` message that combines the boundary text and the kept tail. Context edits apply, and retained images stay. Post-boundary messages follow it. If that entry ID is missing, Atomic omits pre-boundary entries, and does not bring back older history.
 - Retired `context_compaction` entries and non-verbatim `compaction` entries are skipped as archival records.
 
 ## Legacy and retired entry types
@@ -736,7 +753,7 @@ Older session files might contain archival fields and entry types that Atomic pa
 
 - **`ContextCompactionEntry` (`type: "context_compaction"`).** Earlier versions stored logical entry and content-block deletions in `context_compaction` records (`deletedTargets`, `protectedEntryIds`, `stats`). Atomic never writes or applies them, so content they previously hid might reappear on resume until compaction writes an active boundary.
 - **Non-verbatim `compaction` entries and `compactionSummary` messages.** Older `compaction` entries without `details.strategy: "verbatim-lines"`, legacy `compactionSummary` messages, and `custom` entries with `customType: "atomic:background-compaction-result"` remain parseable but are inert in active context.
-- **Legacy `workflow` header metadata.** Older workflow-stage sessions carried `workflow` (`runId`, `stageId`, `stageName`) on `SessionHeader`. Atomic doesn't write `workflow` metadata and preserves existing fields read-only during export and import.
+- **Legacy `workflow` header metadata.** Older workflow-stage sessions carried `workflow` (`runId`, `stageId`, `stageName`) on `SessionHeader`. Atomic does not write `workflow` metadata and preserves existing fields read-only during export and import.
 
 ## Parse a session file
 
@@ -835,17 +852,22 @@ Await `create`, `open`, `continueRecent`, `forkFrom`, and every session mutation
 `inMemory()` selects memory storage explicitly without filesystem I/O. Factories without an explicit store or directory resolve configured storage, defaulting to the shared local SQLite database. Passing a directory selects JSONL explicitly. Store-open failures never fall back to memory. To open SQLite, PostgreSQL, JSONL, or memory stores, see [SDK session storage](/sdk/storage), [Storage](/storage), and [Session management](/sdk/reference#session-management).
 
 <Note>
-**Store ownership and closing.** `SessionManager` has no `close()` method. Calling `SessionManager.create(cwd)`, `SessionManager.continueRecent(cwd)`, or `SessionManager.open(filePath)` without passing a `SessionStore` opens an internal store that `createAgentSession({ sessionManager })` doesn't close during `session.dispose()`. Close `sessionManager.getSessionStore().close()` when finished, or open and close a `SessionStore` explicitly and pass it to `SessionManager.create(store, cwd)` or `SessionManager.open(store, sessionId)`. Calling `close()` twice on a direct `SqlSessionStore`, `JsonlSessionStore`, or `MemorySessionStore` throws `StoreClosedError`, and `SqlSessionStore.close()` leaves a caller-owned `database` open. See [SDK session storage](/sdk/storage).
+**Store ownership and closing.** `SessionManager` has no `close()` method. Calling `SessionManager.create(cwd)`, `SessionManager.continueRecent(cwd)`, or `SessionManager.open(filePath)` without passing a `SessionStore` opens an internal store that `createAgentSession({ sessionManager })` does not close during `session.dispose()`. Close `sessionManager.getSessionStore().close()` when finished, or open and close a `SessionStore` explicitly and pass it to `SessionManager.create(store, cwd)` or `SessionManager.open(store, sessionId)`. Calling `close()` twice on a direct `SqlSessionStore`, `JsonlSessionStore`, or `MemorySessionStore` throws `StoreClosedError`, and `SqlSessionStore.close()` leaves a caller-owned `database` open. See [SDK session storage](/sdk/storage).
 </Note>
 
-By default, opening an existing session loads only the active tail window (entries from the latest compaction boundary onward, plus required branch metadata) into memory rather than the entire history. The following sections note whether each method inspects only entries loaded in memory or reads older entries from storage on demand.
+By default, when you open an existing session, only the active tail window loads into memory, not the full history. The tail window is the entries from the latest compaction boundary, and the required branch metadata. The following sections note whether each method inspects only entries loaded in memory or reads older entries from storage on demand.
 
 ### Static creation methods
 
 - `SessionManager.create(cwd, sessionDir?, options?)`: create a new session in configured storage, or in flat-layout JSONL when `sessionDir` is provided.
 - `SessionManager.create(store, cwd, options?)`: create a new session in a supplied `SessionStore`.
-- `SessionManager.open(store, sessionId, cwdOverride?, options?)`: open an existing session by exact ID in any `SessionStore` (required for SQLite and PostgreSQL sessions), raising `SessionNotFoundError` if missing. `SessionOpenOptions` accepts `{ history?: "tail" | "full", leafId?: string }`: `"tail"` (default) loads from the latest compaction window; `"full"` loads every stored entry into memory; `leafId` resumes from a specific entry instead of the current leaf. `continueRecent(store, cwd, options?)` and `openSessionById()` share the same options.
-- `SessionManager.open(path, sessionDir?, cwdOverride?, options?)`: open a JSONL file directly by filesystem path, creating it if missing. This is a JSONL file API only and can't open a SQLite or PostgreSQL session ID.
+- `SessionManager.open(store, sessionId, cwdOverride?, options?)`: open an existing session by exact ID in any `SessionStore` (required for SQLite and PostgreSQL sessions), raising `SessionNotFoundError` if missing. `SessionOpenOptions` accepts `{ history?: "tail" | "full", leafId?: string }`:
+  - `"tail"` (default) loads from the latest compaction window.
+  - `"full"` loads all stored entries into memory.
+  - `leafId` resumes from a specific entry, not from the current leaf.
+
+  `continueRecent(store, cwd, options?)` and `openSessionById()` share the same options.
+- `SessionManager.open(path, sessionDir?, cwdOverride?, options?)`: open a JSONL file directly by filesystem path, creating it if missing. This is a JSONL file API only and cannot open a SQLite or PostgreSQL session ID.
 - `SessionManager.continueRecent(cwd, sessionDir?, options?)` or `continueRecent(store, cwd, options?)`: continue the most recent regular session or create a new one. Pass `{ includeInternal: true }` to include internal sessions.
 - `SessionManager.inMemory(cwd?, options?)`: create an empty memory-only session synchronously. To seed entries, await `SessionManager.inMemory(cwd, options, entries)` without mutating the supplied array until it resolves.
 - `SessionManager.forkFrom(sourcePath, targetCwd, sessionDir?, options?)`: fork a JSONL file into the target store. For database sessions, open the session by ID and await `manager.forkTo(targetCwd, targetStore?, options?)`.
@@ -856,16 +878,22 @@ By default, opening an existing session loads only the active tail window (entri
 - `SessionManager.list(cwd, storeOrDir?, onProgress?, options?)`: list sessions for one project (`cwd` is always the first argument), excluding internal sessions by default. When `storeOrDir` is omitted, Atomic opens and closes configured storage automatically.
 - `SessionManager.listAll(storeOrDir?, onProgress?, options?)` or `SessionManager.listAll(onProgress?, signal?)`: list sessions across all projects in the store. The first argument is `storeOrDir` or `onProgress`, never `cwd`; passing a string scans that string as a JSONL directory instead of filtering by project. When `storeOrDir` is omitted, Atomic opens and closes configured storage automatically.
 
-Both methods accept `{ includeInternal: true, signal }`. Select sessions by `SessionInfo.id`. `SessionInfo.path` holds a JSONL path when available and otherwise the session ID; don't treat it as a filesystem path.
+Both methods accept `{ includeInternal: true, signal }`. Select sessions by `SessionInfo.id`. `SessionInfo.path` holds a JSONL path when available and otherwise the session ID; do not treat it as a filesystem path.
 
 ### Session management methods
 
 - `newSession(options?)`: start a new session. `NewSessionOptions` accepts `id`, `parentSession`, and `internal` (`internal: true` hides the session from `/resume`, `atomic -r`, `-c`, and `history://sessions` while keeping it openable by ID).
-- `openSessionById(sessionId, cwdOverride?, sessionDirectory?, options?)`: open an existing session by exact ID from this manager's active store (or from a flat-layout JSONL directory when `sessionDirectory` is passed), returning a new `SessionManager`. Accepts `SessionOpenOptions` (`{ history?, leafId? }`).
+- `openSessionById(sessionId, cwdOverride?, sessionDirectory?, options?)`: open an existing session by exact ID from the active store of this manager, and return a new `SessionManager`. When you give `sessionDirectory`, it opens from a flat-layout JSONL directory. Accepts `SessionOpenOptions` (`{ history?, leafId? }`).
 - `setSessionFile(path)`: switch directly to a JSONL file. For ID-based loading, create a new manager with `SessionManager.open(store, sessionId)` or `manager.openSessionById(sessionId)`.
 - `createBranchedSession(leafId, options?)`: extract a branch into a new session in the same store (pass `{ history?: "tail", id?: string }` to copy only the active tail or set a custom ID).
 - `forkTo(cwd, targetStoreOrDir?, options?)`: copy the session into a new session at the destination.
-- `deleteSession(sessionId)`: delete another session and its entries from the active store. Deleting a missing ID is a no-op. Rejects for the open session, and raises `SessionOpenElsewhereError` if another live Atomic session holds an open-session marker for it (stored in SQL `session_open` or `<agentDir>/open-sessions/<id>/<token>.json`, refreshed every 15 seconds, expiring after 60 seconds on another host or 24 hours without a refresh on a same-host marker lacking a process start time such as macOS—distinct from the per-agent-dir `session-claims/` resume lock). A session deleted while running fails its next save once with `SessionDeletedError`. `SessionStore.delete(sessionId)` is the unguarded store-level operation underneath.
+- `deleteSession(sessionId)`: delete another session and its entries from the active store. Deleting a missing ID is a no-op. It rejects the open session. It raises `SessionOpenElsewhereError` if a different live Atomic session holds an open-session marker for it. These rules apply to the marker:
+  - It is stored in SQL `session_open` or `<agentDir>/open-sessions/<id>/<token>.json`.
+  - It is refreshed every 15 seconds.
+  - It expires after 60 seconds on a different host. A same-host marker without a process start time, such as on macOS, expires after 24 hours without a refresh.
+  - It is different from the per-agent-dir `session-claims/` resume lock.
+
+  A session deleted while running fails its next save once with `SessionDeletedError`. `SessionStore.delete(sessionId)` is the unguarded store-level operation underneath.
 
 ### Append methods
 
@@ -926,12 +954,20 @@ Await `branch`, `resetLeaf`, `recordBranch`, and `branchWithSummary`. The follow
 - `readEntry(id)`: read one entry by ID, including entries outside the loaded window, or return `undefined` if absent.
 - `getOmittedHistoryTotals()`: return usage and message counts omitted by a tail window, or `undefined` when full history is loaded.
 - `getLastSeq()`: return the session's last stored sequence number, including entries not loaded in memory.
-- `getEntrySeq(id)` and `findEntrySeq(id)`: return a loaded entry's sequence synchronously (`getEntrySeq`) or look up any entry's sequence in the store without loading earlier transcript entries (`findEntrySeq`).
+- `getEntrySeq(id)` and `findEntrySeq(id)`: `getEntrySeq` returns the sequence of a loaded entry synchronously. `findEntrySeq` finds the sequence of an entry in the store, and does not load earlier transcript entries.
 - `forEachStoredEntry(fromSeq, visit)`: visit every stored entry from `fromSeq` in store order, paging older entries without holding them in memory, and resolve to the last visited sequence.
-- `getAdmissionKeys()` and `getSessionRecoveryState()`: inspect persisted deduplication state used when recovering interrupted sessions. An **admission key** is a durable deduplication token recorded for delivered peer messages, queued prompts, or subagent completions so replaying interrupted deliveries after a crash never processes the same event twice. `getAdmissionKeys().has(key)` checks synchronously whether a key is already recorded; `getSessionRecoveryState()` returns the persisted admission keys and delivered Intercom message IDs, and for a tail window, in `acknowledgedIntentIds`, the IDs of loaded `task-completion-intent` entries whose completion was acknowledged outside the window, so those completions aren't delivered again.
+- `getAdmissionKeys()` and `getSessionRecoveryState()`: inspect persisted deduplication state used when recovering interrupted sessions. An **admission key** is a durable deduplication token. Atomic records it for delivered peer messages, queued prompts, or subagent completions. As a result, a replay of interrupted deliveries after a crash never processes the same event two times.
+  - `getAdmissionKeys().has(key)` checks synchronously if a key is already recorded.
+  - `getSessionRecoveryState()` returns the persisted admission keys and delivered Intercom message IDs. For a tail window, it also returns `acknowledgedIntentIds`. These are the IDs of loaded `task-completion-intent` entries whose completion was acknowledged outside the window. As a result, those completions are not delivered again.
 - `getHeader()`: return the session header metadata.
 - `getSessionName()` and `getSessionNameState()`: return the display name (`undefined` if unset or cleared), or the durable name state (`{ hasName: false }`, `{ hasName: true }`, or `{ hasName: true, name }`).
-- `getCwd()`, `getSessionDir()`, `getSessionId()`, `getSessionStore()`, `getSessionFile()`, and `isPersisted()`: inspect the session's working directory, JSONL directory (empty string for non-JSONL stores), exact ID, active `SessionStore`, optional JSONL file path, and whether the store is persisted rather than in-memory.
+- `getCwd()`, `getSessionDir()`, `getSessionId()`, `getSessionStore()`, `getSessionFile()`, and `isPersisted()`: examine these items of the session, in the same order:
+  - The working directory.
+  - The JSONL directory, or an empty string for non-JSONL stores.
+  - The exact ID.
+  - The active `SessionStore`.
+  - The optional JSONL file path.
+  - If the store is persisted, not in-memory.
 
 ### SessionManager and transfer errors
 

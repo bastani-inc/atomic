@@ -4,7 +4,15 @@ sidebarTitle: "Runtime & Overrides"
 description: "Supported APIs, credential and header value resolution, model capabilities, overrides, derived fast variants, and API compatibility rules."
 ---
 
-This reference describes how `models.json` and Atomic's model catalog behave at runtime: supported APIs, secret and header value resolution, built-in OpenAI model specifications, overrides, derived fast variants, and API compatibility flags. For task-based configuration examples, see [Configure custom models](/models).
+This reference tells how `models.json` and the model catalog of Atomic behave at runtime. It covers these subjects:
+
+- Supported APIs.
+- Secret and header value resolution.
+- Built-in OpenAI model specifications.
+- Overrides, and derived fast variants.
+- API compatibility flags.
+
+For task-based configuration examples, see [Configure custom models](/models).
 
 <Columns cols={2}>
   <Card title="models.json field reference" href="/models-configuration">
@@ -26,7 +34,7 @@ Set `api` at the provider level (default for chat and compactor models) or model
 | `anthropic-messages` | Anthropic Messages API. |
 | `google-generative-ai` | Google Generative AI. |
 
-Atomic also registers six provider-specific chat APIs (`mistral-conversations`, `azure-openai-responses`, `openai-codex-responses`, `bedrock-converse-stream`, `google-vertex`, and `pi-messages`). You can use them in `models.json` when connecting to a compatible gateway or proxy—such as `"api": "pi-messages"` for a gateway speaking Atomic's native `pi-messages` protocol, or `"api": "mistral-conversations"` for a native Mistral endpoint.
+Atomic also registers six provider-specific chat APIs (`mistral-conversations`, `azure-openai-responses`, `openai-codex-responses`, `bedrock-converse-stream`, `google-vertex`, and `pi-messages`). You can use them in `models.json` when you connect to a compatible gateway or proxy. For example, use `"api": "pi-messages"` for a gateway that speaks the native `pi-messages` protocol of Atomic. Use `"api": "mistral-conversations"` for a native Mistral endpoint.
 
 Models with `"type": "compactor"` declare their own compactor `api` string (such as `"custom-compact"` or `"morph-compact"`). See [Custom compaction models](/compaction/custom-compactors).
 
@@ -62,7 +70,11 @@ Replace the following:
 - `PROVIDER_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`).
 - `API_KEY_LITERAL`: a literal API key string.
 
-Legacy bare uppercase names such as `PROVIDER_API_KEY` migrate to `$PROVIDER_API_KEY` on startup only when that variable is set in the environment; otherwise Atomic keeps them as literals. Use explicit `${ENV_VAR}` or `$ENV_VAR` syntax in custom configurations. When resolution fails, Atomic omits `!command` text; braced `${NAME}` references always report the unset variable name, whereas unbraced `$NAME` references report the name only when it reads like a POSIX-style environment variable name so literal secrets containing `$` don't leak fragments.
+On startup, legacy bare uppercase names such as `PROVIDER_API_KEY` migrate to `$PROVIDER_API_KEY` only when that variable is set in the environment. If not, Atomic keeps them as literals. Use explicit `${ENV_VAR}` or `$ENV_VAR` syntax in custom configurations. When resolution fails, these rules apply:
+
+- Atomic does not show `!command` text.
+- Braced `${NAME}` references always report the unset variable name.
+- Unbraced `$NAME` references report the name only when it looks like a POSIX-style environment variable name. As a result, literal secrets that contain `$` do not leak fragments.
 
 <Note>
 Keep two runtime rules in mind for `apiKey` resolution:
@@ -104,16 +116,16 @@ In `models.json`, every header value must be a string. A `null` header value sup
 
 ## Model configuration
 
-Model entries define context limits, supported modalities, pricing, thinking controls, and request parameters. See [Models fields](/models-configuration#models) for the complete schema table (`id`, `name`, `type`, `api`, `baseUrl`, `endpointPath`, `reasoning`, `thinkingLevelMap`, `input`, `inputLimits`, `cost`, `promptCache`, `contextWindow`, `maxTokens`, `timeoutMs`, `samplingParams`, `samplingParamsByThinkingLevel`, `compactionParams`, `headers`, and `compat`).
+Model entries define context limits, supported modalities, pricing, thinking controls, and request parameters. For the complete schema table, see [Models fields](/models-configuration#models). It has these fields: `id`, `name`, `type`, `api`, `baseUrl`, `endpointPath`, `reasoning`, `thinkingLevelMap`, `input`, `inputLimits`, `cost`, `promptCache`, `contextWindow`, `maxTokens`, `timeoutMs`, `samplingParams`, `samplingParamsByThinkingLevel`, `compactionParams`, `headers`, and `compat`.
 
 Key display and modality rules:
 
-- `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id` (or `id` when the provider is clear) followed by the active thinking level, such as `anthropic/claude-sonnet-4-6 high`. That is the exact value `--model provider/id:level` accepts.
+- `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id`, and then the active thinking level. An example is `anthropic/claude-sonnet-4-6 high`. When the provider is clear, they show only `id`. That is the exact value `--model provider/id:level` accepts.
 - `name` is used for `--model` and `enabledModels` fuzzy matching and secondary text in `/model`; it never replaces `id`.
 - `input` declares the modalities Atomic sends: `["text"]`, `["text", "image"]`, or `["text", "image", "pdf"]`.
 - `promptCache` accepts `{ "short": <seconds>, "long": <seconds> }` (positive numbers) declaring best-effort prompt-cache lifetimes for [cache warming](/settings#models-and-thinking); see [Set prompt cache lifetimes](/models#prompt-cache-lifetimes).
 
-Anthropic documents that [all active Claude models support PDF input](https://platform.claude.com/docs/en/build-with-claude/pdf-support). Atomic advertises `"pdf"` only where it serializes document blocks (Anthropic Messages and Amazon Bedrock Converse); Claude mirrors on other providers stay at `["text", "image"]` and turn attached PDFs into a visible placeholder rather than dropping them silently. Bedrock Converse needs citations enabled for visual PDF processing and otherwise extracts text. Only `application/pdf` is accepted for `"pdf"`.
+Anthropic documents that [all active Claude models support PDF input](https://platform.claude.com/docs/en/build-with-claude/pdf-support). Atomic advertises `"pdf"` only where it serializes document blocks: Anthropic Messages and Amazon Bedrock Converse. Claude mirrors on other providers stay at `["text", "image"]`. They change attached PDFs into a visible placeholder, and do not drop them silently. Bedrock Converse needs citations enabled for visual PDF processing and otherwise extracts text. Only `application/pdf` is accepted for `"pdf"`.
 
 ### OpenAI built-in models
 
@@ -148,14 +160,17 @@ The following table lists supported thinking levels and tool capabilities for ea
 Additional rules apply across these rows:
 
 - All entries accept text and image input and have a 128,000-token output limit.
-- Over 272,000 aggregate input tokens, the long-context tier applies to the full request. OpenAI documents a 1,050,000-token API maximum for GPT-6 Astra, GPT-6.1 Terra, and both GPT-6.2 models; raise `contextWindow` with `modelOverrides` only when you want the larger window and its pricing.
+- Over 272,000 aggregate input tokens, the long-context tier applies to the full request. OpenAI documents a 1,050,000-token API maximum for GPT-6 Astra, GPT-6.1 Terra, and both GPT-6.2 models. Increase `contextWindow` with `modelOverrides` only when you want the larger window and its pricing.
 - With ChatGPT sign-in, GPT-6.1 Sol has no long-context surcharge on Standard, Fast, or Ultrafast. Provider aliases inherit the limits of their own sign-in method.
-- `-fast` sends the base model ID with `service_tier: priority`, and `-ultrafast` sends `service_tier: "ultrafast"`. Don't pre-multiply catalog costs. Ultrafast is 6x Standard for GPT-6 Astra and GPT-6.1 Sol ([OpenAI API pricing](https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast)); GPT-6.2 Astra and GPT-6.2 Sol Ultrafast cost 3x Standard through February 28, 2027 and 6x Standard from March 1, 2027. See [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers) and [Fast models](/providers#fast-models).
-- Codex's `minimal` UI alias and `ultra` orchestration preset aren't separate API reasoning levels.
+- `-fast` sends the base model ID with `service_tier: priority`, and `-ultrafast` sends `service_tier: "ultrafast"`. Do not pre-multiply catalog costs. Ultrafast is 6x Standard for GPT-6 Astra and GPT-6.1 Sol. See [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast). GPT-6.2 Astra and GPT-6.2 Sol Ultrafast cost 3x Standard through February 28, 2027, and 6x Standard from March 1, 2027. See [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers) and [Fast models](/providers#fast-models).
+- Codex's `minimal` UI alias and `ultra` orchestration preset are not separate API reasoning levels.
 - Mid-conversation effort changes are covered in [Change GPT-6 thinking levels](#changing-gpt-6-thinking-levels).
-- Amazon Bedrock also includes `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, and `gpt-6-luna` as direct `openai.*` IDs plus `global.openai.*` and `us.openai.*` inference profiles (1,050,000 context window, 128,000 max output, no Fast or Ultrafast variant; `global.` profiles use Standard rates while `openai.` and `us.` carry a 10% regional premium). Atomic sends each ID unchanged, passing reasoning effort in `reasoning_effort` for `gpt-6-astra` and in `reasoning.effort` for the other Bedrock GPT-6 models.
-- On GitHub Copilot, requests use Copilot's Responses endpoint and account policy governs access. Copilot fast models use their account-advertised IDs without derivation, and Codex Ultrafast doesn't apply.
-- Atomic doesn't synthesize Azure OpenAI Astra entries. OpenRouter publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-pro`; Vercel AI Gateway publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-fast` as ordinary provider-owned IDs.
+- Amazon Bedrock also includes `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, and `gpt-6-luna`. They are direct `openai.*` IDs, and `global.openai.*` and `us.openai.*` inference profiles.
+  - They have a 1,050,000 context window and 128,000 max output. They have no Fast or Ultrafast variant.
+  - `global.` profiles use Standard rates. `openai.` and `us.` have a 10% regional premium.
+  - Atomic sends each ID unchanged. It gives reasoning effort in `reasoning_effort` for `gpt-6-astra`, and in `reasoning.effort` for the other Bedrock GPT-6 models.
+- On GitHub Copilot, requests use Copilot's Responses endpoint and account policy governs access. Copilot fast models use their account-advertised IDs without derivation, and Codex Ultrafast does not apply.
+- Atomic does not synthesize Azure OpenAI Astra entries. OpenRouter publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-pro`; Vercel AI Gateway publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-fast` as ordinary provider-owned IDs.
 - On OpenAI Responses, these models use `prompt_cache_options.ttl: "30m"` for `cacheRetention: "long"` (earlier Responses models send `prompt_cache_retention: "24h"`). `none` sends explicit mode with no cache key; `short` omits cache options.
 
 ### Image input limits
@@ -183,7 +198,7 @@ Use `inputLimits.images.resize` to configure how incoming images are resized bef
 
 Atomic applies the active model's resize profile to `@file` attachments (after `before_agent_start` hooks finish), `read` output, and tool-returned images. Images are encoded one time before entering history, so switching models never rewrites past images or invalidates the prompt cache. Disable resizing globally with `images.autoResize`.
 
-`inputLimits.maxRequestBytes`, `images.maxPerMessage`, and `images.maxPerRequest` record provider caps as metadata; Atomic doesn't rewrite or reject history based on them.
+`inputLimits.maxRequestBytes`, `images.maxPerMessage`, and `images.maxPerRequest` record provider caps as metadata; Atomic does not rewrite or reject history based on them.
 
 ### Request sampling parameters {#sampling-parameters}
 
@@ -229,7 +244,7 @@ Other APIs ignore `samplingParams`. Per-request keys override model defaults, an
 
 Atomic clamps unsupported thinking levels to the nearest supported level, then merges model `samplingParams`, the effective level's override, and request-level `samplingParams` in order. In `modelOverrides`, each level merges per key with the base model's entry for that level. On `openai-completions` models with `compat.supportsTemperature: false`, restricted keys (`temperature`, `top_p`, `top_k`) are still stripped from the final body.
 
-For OpenAI-compatible servers that share reasoning and answer budgets (vLLM, Qwen/DashScope/SGLang, `llama.cpp`), set `compat.thinkingTokenBudgetField` (or its vLLM alias `compat.supportsThinkingTokenBudget: true`). Atomic sends the capped thinking budget and reserves at least 1,024 tokens for the answer. Atomic's default budgets are 1,024 (`minimal`), 2,048 (`low`), 8,192 (`medium`), and 16,384 (`high`), overridable with `thinkingBudgets`; `xhigh` and `max` use the `high` budget, and the field is omitted if no positive budget remains. Avoid putting a fixed thinking-token cap in `samplingParams`, because it ignores `thinkingBudgets` and answer reservation.
+For OpenAI-compatible servers that share reasoning and answer budgets (vLLM, Qwen/DashScope/SGLang, `llama.cpp`), set `compat.thinkingTokenBudgetField` (or its vLLM alias `compat.supportsThinkingTokenBudget: true`). Atomic sends the capped thinking budget and reserves at least 1,024 tokens for the answer. The default budgets of Atomic are 1,024 (`minimal`), 2,048 (`low`), 8,192 (`medium`), and 16,384 (`high`). You can override them with `thinkingBudgets`. `xhigh` and `max` use the `high` budget. If no positive budget remains, Atomic does not send the field. Avoid putting a fixed thinking-token cap in `samplingParams`, because it ignores `thinkingBudgets` and answer reservation.
 
 ### Request-wide cost tiers
 
@@ -279,7 +294,7 @@ In `modelOverrides`, scalar cost fields merge individually and preserve inherite
 
 ### Thinking level map
 
-Use `thinkingLevelMap` to map Atomic thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to provider values. Levels are selectable only when the active model supports them. In `modelOverrides`, `thinkingLevelMap` merges per key with the base model's map, so you only need to specify the keys you want to change or hide with `null`.
+Use `thinkingLevelMap` to map Atomic thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) to provider values. Levels are selectable only when the active model supports them. In `modelOverrides`, `thinkingLevelMap` merges each key with the map of the base model. As a result, specify only the keys that you want to change, or to hide with `null`.
 
 The following table describes each `thinkingLevelMap` value:
 
@@ -306,7 +321,7 @@ The following configuration declares a model supporting only `off`, `high`, and 
 }
 ```
 
-The following configuration declares a model where thinking can't be disabled:
+The following configuration declares a model where thinking cannot be disabled:
 
 ```json
 {
@@ -320,7 +335,13 @@ The following configuration declares a model where thinking can't be disabled:
 
 Requesting `off` on a model with `"off": null` runs it at its lowest supported level rather than leaving effort to the provider's default. Sessions, `:off` subagents, and branch summaries select the lowest supported level in the map, so mark unsupported levels `null`.
 
-SDK requests arriving without a reasoning level fall back automatically. OpenAI Responses, OpenAI Completions, and Mistral send the lowest mapped string value (or keep the provider default if none is mapped); `thinkingFormat: "openrouter"` sends the lowest supported level even without an explicit string value; budget-based Gemini models use that level's `thinkingBudgets` value. When this fallback happens, Atomic records a `thinking_off_fallback` diagnostic entry on the assistant message.
+SDK requests arriving without a reasoning level fall back automatically. These rules apply:
+
+- OpenAI Responses, OpenAI Completions, and Mistral send the lowest mapped string value. If no value is mapped, they keep the provider default.
+- `thinkingFormat: "openrouter"` sends the lowest supported level, also without an explicit string value.
+- Budget-based Gemini models use the `thinkingBudgets` value of that level.
+
+When this fallback occurs, Atomic records a `thinking_off_fallback` diagnostic entry on the assistant message.
 
 Move older `compat.reasoningEffortMap` entries to model-level `thinkingLevelMap`.
 
@@ -444,26 +465,28 @@ Overrides follow these rules:
 
 - Atomic reads a single `models.json` from the active agent directory and never merges `.pi` and `.atomic` model files.
 - Atomic retains parsed `modelOverrides` for models registered later by extensions through `atomic.registerProvider()`; unknown IDs are ignored otherwise.
-- `modelOverrides` runs after `models` and extension registrations, so it applies to built-in, extension-registered, and same-ID custom chat and compactor models (as well as derived `-fast` and `-ultrafast` variants). Image and classifier models are unaffected.
+- `modelOverrides` runs after `models` and extension registrations. As a result, it applies to built-in, extension-registered, and same-ID custom chat and compactor models. It also applies to derived `-fast` and `-ultrafast` variants. Image and classifier models are unaffected.
 - Nested objects merge per key rather than wiping siblings: `compat` (including `openRouterRouting`, `vercelGatewayRouting`, `chatTemplateKwargs`, and `chatTemplateArgs`), `inputLimits` (including `images` and `images.resize`), `promptCache`, `thinkingLevelMap`, `samplingParams`, `samplingParamsByThinkingLevel` (per level), and `compactionParams` (on compactor models).
 - `headers` shallow-merges (when both a custom `models` entry and `modelOverrides` set the same header key, the custom `models` entry's header wins). Provider-level headers stay separate and combine at request time.
 - Scalar `cost` overrides preserve inherited `tiers`; providing `cost.tiers` replaces the entire array (`[]` clears it).
 
 ## Derived fast model variants
 
-For providers that enable fast mode through a request parameter (OpenAI and xAI `service_tier`, Anthropic `speed`), Atomic derives `<model-id>-fast` (and eligible `<model-id>-ultrafast`) variants after composing built-in catalogs, `models.json` entries, extension models, and base `modelOverrides`. Any `modelOverrides` entry keyed on the derived `-fast` or `-ultrafast` ID then applies to that derived entry. GitHub Copilot publishes its own fast IDs without derivation. See [Fast models](/providers#fast-models) for eligibility.
+Some providers enable fast mode through a request parameter: OpenAI and xAI `service_tier`, and Anthropic `speed`. For these providers, Atomic derives `<model-id>-fast` variants, and eligible `<model-id>-ultrafast` variants. It does this after it composes built-in catalogs, `models.json` entries, extension models, and base `modelOverrides`. Any `modelOverrides` entry keyed on the derived `-fast` or `-ultrafast` ID then applies to that derived entry. GitHub Copilot publishes its own fast IDs without derivation. See [Fast models](/providers#fast-models) for eligibility.
 
 Keep these rules in mind when customizing providers in `models.json`:
 
 - **Custom entries in `models` never get derived fast or ultrafast variants**, even when replacing a built-in model ID. Use `modelOverrides` instead of `models` to customize a built-in model while keeping its derived sibling.
-- **Exact IDs win.** If a provider, `models.json`, or an extension defines the exact `<base-id>-fast` or `<base-id>-ultrafast` ID, Atomic keeps that entry without deriving a duplicate and warns at startup. The `-fast` or `-ultrafast` suffix alone never adds fast routing.
+- **Exact IDs win.** A provider, `models.json`, or an extension can define the exact `<base-id>-fast` or `<base-id>-ultrafast` ID. Then Atomic keeps that entry, does not derive a duplicate, and shows a warning at startup. The `-fast` or `-ultrafast` suffix alone never adds fast routing.
 - **`modelOverrides` works on derived IDs.** Overriding the base model flows down to its derived sibling; overriding the derived ID (such as `modelOverrides["gpt-6.2-sol-fast"]`) wins while keeping fast-route metadata intact.
 
-Both derived `-fast` and `-ultrafast` variants inherit the base model's standard `cost` and its built-in `serviceTiers` pricing metadata. At request time, the adapter bills from the serving tier's `serviceTiers` rates (or applies the Fast multiplier when no tier table is defined), ignoring `model.cost` whenever a matching tier rate exists. Don't pre-multiply standard costs in `modelOverrides`; overriding `cost` on a derived `-ultrafast` variant (or a `-fast` variant that carries `serviceTiers`) doesn't change billed tier rates because `modelOverrides` has no `serviceTiers` field. Other override fields (`name`, `contextWindow`, `thinkingLevelMap`, `headers`, `compat`) still apply to derived `-fast` and `-ultrafast` IDs.
+Both derived `-fast` and `-ultrafast` variants inherit the base model's standard `cost` and its built-in `serviceTiers` pricing metadata. At request time, the adapter bills from the `serviceTiers` rates of the serving tier. When no tier table is defined, it applies the Fast multiplier. When a matching tier rate exists, it ignores `model.cost`.
+
+Do not pre-multiply standard costs in `modelOverrides`. An override of `cost` on a derived `-ultrafast` variant, or on a `-fast` variant that has `serviceTiers`, does not change billed tier rates. The reason is that `modelOverrides` has no `serviceTiers` field. Other override fields (`name`, `contextWindow`, `thinkingLevelMap`, `headers`, `compat`) still apply to derived `-fast` and `-ultrafast` IDs.
 
 ## Anthropic messages compatibility
 
-See [Anthropic Messages compatibility fields](/models-configuration#anthropic-messages) for every `compat` option (`supportsEagerToolInputStreaming`, `supportsLongCacheRetention`, `sendSessionAffinityHeaders`, `supportsCacheControlOnTools`, `supportsTemperature`, `forceAdaptiveThinking`, `allowEmptySignature`, `supportsStrictTools`, `supportsMidConvoEffort`, `supportsMidConvoSystemMessages`, `supportsMidConvoToolChanges`, `supportsMessageThreads`, `allowedFallbackModels`, `enforcesPreservedThinkingBinding`, `delegatesThinkingModelBinding`, and `supportsForcedToolChoice`).
+For all `compat` options, see [Anthropic Messages compatibility fields](/models-configuration#anthropic-messages). The options are `supportsEagerToolInputStreaming`, `supportsLongCacheRetention`, `sendSessionAffinityHeaders`, `supportsCacheControlOnTools`, `supportsTemperature`, `forceAdaptiveThinking`, `allowEmptySignature`, `supportsStrictTools`, `supportsMidConvoEffort`, `supportsMidConvoSystemMessages`, `supportsMidConvoToolChanges`, `supportsMessageThreads`, `allowedFallbackModels`, `enforcesPreservedThinkingBinding`, `delegatesThinkingModelBinding`, and `supportsForcedToolChoice`.
 
 By default, Atomic sends per-tool `eager_input_streaming: true`. If a proxy rejects that field, set `supportsEagerToolInputStreaming: false` to omit it and send the legacy `fine-grained-tool-streaming-2025-05-14` beta header instead:
 
@@ -495,7 +518,7 @@ Replace the following:
 - `PROXY_HOST`: the hostname of your Anthropic proxy, for example `proxy.example.com`.
 - `ANTHROPIC_PROXY_KEY`: the environment variable name holding your proxy API key (keep the leading `$`).
 
-`supportsMidConvoEffort` and `enforcesPreservedThinkingBinding` compose independently. Enable `supportsMidConvoEffort` only for exact transports that accept effort-only system messages; it also instructs Anthropic (`prefix_mismatch_behavior: "drop_block"`) to drop invalidated signed thinking blocks rather than rejecting the request when effort changes mid-conversation. Use `enforcesPreservedThinkingBinding` for transports that enforce preserved-thinking prefixes without supporting effort-only system messages.
+`supportsMidConvoEffort` and `enforcesPreservedThinkingBinding` compose independently. Enable `supportsMidConvoEffort` only for exact transports that accept effort-only system messages. It also tells Anthropic (`prefix_mismatch_behavior: "drop_block"`) to drop invalidated signed thinking blocks when effort changes during the conversation. Then Anthropic does not reject the request. Use `enforcesPreservedThinkingBinding` for transports that enforce preserved-thinking prefixes without supporting effort-only system messages.
 
 `supportsForcedToolChoice` and `supportsTemperature` also apply on `bedrock-converse-stream` and `openai-completions` models because they describe model behavior across every mirror. On `openai-completions`, `supportsTemperature: false` strips `temperature`, `top_p`, and `top_k` after merging `samplingParams`.
 
@@ -523,21 +546,21 @@ Example target entry: `{ "provider": "anthropic", "model": "claude-opus-5", "cos
 
 Claude Fable 5.1 rejects forced tool use (`tool_choice` `any` or a named tool) with `HTTP 400` on every platform. Use `tool_choice: {"type": "auto"}` with strict tool schemas or structured outputs instead.
 
-Atomic's interactive agent loop sends only `auto` or `none`, so interactive sessions never hit this limit. Library callers using `@bastani/atomic-ai` (`anthropic-messages`, `bedrock-converse-stream`, or `openai-completions`) against any model with `supportsForcedToolChoice: false` fail immediately before sending the request, preventing gateways such as OpenRouter from silently dropping the forced choice.
+Atomic's interactive agent loop sends only `auto` or `none`, so interactive sessions never hit this limit. Library callers can use `@bastani/atomic-ai` (`anthropic-messages`, `bedrock-converse-stream`, or `openai-completions`) against a model with `supportsForcedToolChoice: false`. Then they fail immediately, before they send the request. As a result, gateways such as OpenRouter cannot silently drop the forced choice.
 
 Atomic never rewrites a forced tool choice to `auto` automatically; branch on `compat.supportsForcedToolChoice` if you want fallback behavior. `auto` and `none` are never altered.
 
 On `openai-completions`, the four rejected forced forms are `"required"`, `{"type": "function", ...}`, `{"type": "custom", ...}`, and `{"type": "allowed_tools", "allowed_tools": {"mode": "required", ...}}`. `allowed_tools` with `"mode": "auto"` narrows candidate tools without forcing a call and passes through unchanged.
 
-Scope notes: Claude Fable 5 and Claude Fable 5.2 aren't restricted (only Fable 5.1 / Mythos 5.1 restrict forced tool use), whereas `supportsTemperature: false` applies across Fable generations. Unversioned aliases such as OpenRouter's `~anthropic/claude-fable-latest` aren't guarded; pin a versioned ID if you need the guard.
+Scope notes: Claude Fable 5 and Claude Fable 5.2 are not restricted (only Fable 5.1 / Mythos 5.1 restrict forced tool use), whereas `supportsTemperature: false` applies across Fable generations. Unversioned aliases such as OpenRouter's `~anthropic/claude-fable-latest` are not guarded; pin a versioned ID if you need the guard.
 
 ### Preserved thinking and model switches
 
 On first-party `anthropic` models, switching to Claude Fable 5.1 preserves earlier Claude reasoning blocks, and switching back drops unreadable blocks without billing for them. Text, tool calls, and tool results always remain intact. See [Anthropic's preserved-thinking guide](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
 
-When changes to the system prompt, tools, or prefix invalidate signed reasoning, Atomic instructs Fable 5.1 to drop affected thinking blocks rather than fail the turn and records an `anthropic_input_transformations` diagnostic entry on the assistant message summarizing the dropped blocks. [Compaction](/compaction) resets the signed reasoning chain; earlier thinking blocks don't cross a compaction boundary.
+Changes to the system prompt, tools, or prefix can invalidate signed reasoning. Then Atomic tells Fable 5.1 to drop the affected thinking blocks, so that the turn does not fail. Atomic records an `anthropic_input_transformations` diagnostic entry on the assistant message, with a summary of the dropped blocks. [Compaction](/compaction) resets the signed reasoning chain; earlier thinking blocks do not cross a compaction boundary.
 
-Server-side fallback might continue a declined Claude Fable 5 (`claude-fable-5`) response with Claude Opus 4.8 or Claude Opus 5. Both Fable 5.1 (`claude-fable-5-1`) and Fable 5.2 (`claude-fable-5-2`) fall back only to Claude Opus 5 (`claude-opus-5`) because Opus 4.8 doesn't accept per-message effort. When a server-side fallback answers a turn, the assistant message keeps a `fallback` metadata marker recording which model served the response so usage and cost tracking stay accurate; keep that marker intact when replaying history in SDK callers.
+Server-side fallback might continue a declined Claude Fable 5 (`claude-fable-5`) response with Claude Opus 4.8 or Claude Opus 5. Both Fable 5.1 (`claude-fable-5-1`) and Fable 5.2 (`claude-fable-5-2`) fall back only to Claude Opus 5 (`claude-opus-5`) because Opus 4.8 does not accept per-message effort. When a server-side fallback answers a turn, the assistant message keeps a `fallback` metadata marker. It records the model that served the response, so that usage and cost tracking stay accurate. When SDK callers replay history, keep that marker unchanged.
 
 These behaviors apply automatically only on first-party `anthropic` routes. Enable `compat.delegatesThinkingModelBinding` and `compat.enforcesPreservedThinkingBinding` on custom providers only when the target service supports them.
 
@@ -599,9 +622,14 @@ Each entry in `chatTemplateKwargs` (`thinkingFormat: "chat-template"`) or `chatT
 
 Set `"omitWhenOff": true` on a `$var` entry to omit that key completely when thinking is `off`.
 
-`thinkingTokenBudgetField` is independent of `thinkingFormat`. Don't enable it on DashScope Qwen models that send `reasoning_effort`, because DashScope rejects both fields together. Set `cacheControlFormat: "anthropic"` for OpenAI-compatible proxies that accept Anthropic-style `cache_control` markers on text and tool definitions.
+`thinkingTokenBudgetField` is independent of `thinkingFormat`. Do not enable it on DashScope Qwen models that send `reasoning_effort`, because DashScope rejects both fields together. Set `cacheControlFormat: "anthropic"` for OpenAI-compatible proxies that accept Anthropic-style `cache_control` markers on text and tool definitions.
 
-The following example configures OpenRouter provider routing (`max_price` accepts `prompt`, `completion`, `image`, `audio`, and `request` as numbers or strings; `preferred_min_throughput` and `preferred_max_latency` accept `p50`, `p75`, `p90`, and `p99` cutoffs, or a single number shorthand applying to `p50`):
+The following example configures OpenRouter provider routing. These rules apply:
+
+- `max_price` accepts `prompt`, `completion`, `image`, `audio`, and `request` as numbers or strings.
+- `preferred_min_throughput` and `preferred_max_latency` accept `p50`, `p75`, `p90`, and `p99` cutoffs. A single number is a shorthand for `p50`.
+
+
 
 ```json
 {
@@ -694,7 +722,7 @@ The following example restricts Vercel AI Gateway routing to specific upstream p
 
 ### Change GPT-6 thinking levels {#changing-gpt-6-thinking-levels}
 
-With an API key on `openai` or `openai-api`, changing thinking effort mid-session on GPT-6 models sends a `configuration_update` input item to preserve the prompt-cache prefix, including during tool use. ChatGPT sign-in and thinking `off` send request-level effort instead. Other prompt or tool edits can still invalidate the cache.
+With an API key on `openai` or `openai-api`, a change of thinking effort during a session on GPT-6 models sends a `configuration_update` input item. This keeps the prompt-cache prefix, also during tool use. ChatGPT sign-in and thinking `off` send request-level effort instead. Other prompt or tool edits can still invalidate the cache.
 
 Enable `compat.supportsMidConvoEffort` on custom `openai-responses` endpoints only if they accept `configuration_update` items; set it to `false` if an endpoint rejects them.
 
@@ -702,15 +730,15 @@ Enable `compat.supportsMidConvoEffort` on custom `openai-responses` endpoints on
 
 Tools can request `{ type: "json_schema", strict: "prefer" | "require" }` or `{ type: "grammar", variants: { openai_lark?: string, openai_regex?: string } }`. `prefer` falls back to standard tool calling when strict enforcement is unavailable; `require` fails the request. Grammar tools use OpenAI custom-tool syntax and fall back to ordinary functions when unsupported.
 
-On the OpenAI Responses APIs (`openai-responses`, which GitHub Copilot's GPT models use, `azure-openai-responses`, and `openai-codex-responses`), Atomic sends every function tool that it doesn't make strict with `strict: false`. These backends treat a tool without the field as strict and require every optional property, so the model would have to fill fields it doesn't need.
+On the OpenAI Responses APIs, Atomic sends all function tools that it does not make strict with `strict: false`. These APIs are `openai-responses` (which the GPT models of GitHub Copilot use), `azure-openai-responses`, and `openai-codex-responses`. These backends treat a tool without the field as strict, and require all optional properties. Then the model must fill fields that it does not need.
 
 The other APIs never make a tool strict without saying so. Chat Completions sends `strict: false` where `compat.supportsStrictMode` allows the field and leaves it out elsewhere, and Mistral always sends it. Anthropic and Bedrock Converse add `strict: true` only to strict tools and treat a missing field as not strict.
 
-Gemini has no per-tool `strict` field and sets one function-calling mode for the whole request. A `toolChoice` of `"none"` or `"any"` selects `NONE` or `ANY`. Otherwise, on Gemini 3 and later, Atomic selects `VALIDATED` when at least one tool is strict, and that mode covers calls to every tool in the request. Only the strict tools get the strict schema; the other tools keep their own schema.
+Gemini has no per-tool `strict` field and sets one function-calling mode for the whole request. A `toolChoice` of `"none"` or `"any"` selects `NONE` or `ANY`. In other cases, on Gemini 3 and later, Atomic selects `VALIDATED` when one or more tools are strict. That mode covers calls to all tools in the request. Only the strict tools get the strict schema; the other tools keep their own schema.
 
 Strict mode lists every property as required, so Atomic sends an optional property as nullable (`{ anyOf: [schema, { type: "null" }] }`). The property's `description` stays on the property itself, where the model reads it, not inside the wrapped schema.
 
-Atomic checks explicit model capability metadata rather than guessing from provider names. Strict JSON-schema sampling is supported on capable OpenAI, Anthropic, Bedrock Converse, Mistral, and Gemini 3 (Google and Vertex) models; earlier Gemini models fall back on `prefer` and fail on `require`. OpenAI grammar tools require capable GPT-5 or later models on endpoints that preserve custom tools without gateway normalization.
+Atomic checks explicit model capability metadata rather than guessing from provider names. Capable OpenAI, Anthropic, Bedrock Converse, Mistral, and Gemini 3 (Google and Vertex) models support strict JSON-schema sampling. Earlier Gemini models fall back on `prefer`, and fail on `require`. OpenAI grammar tools require capable GPT-5 or later models on endpoints that preserve custom tools without gateway normalization.
 
 ## Catalog freshness and precedence
 
