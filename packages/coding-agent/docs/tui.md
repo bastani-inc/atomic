@@ -4,7 +4,11 @@ sidebarTitle: "Build TUI components"
 description: "Build custom interactive terminal UI components, overlays, selectors, widgets, and editors for Atomic extensions."
 ---
 
-This guide is for extension authors building interactive terminal UI (TUI) components inside Atomic. By the end of this page, you can show custom dialogs and overlays with `ctx.ui.custom()`, style components with the active theme, and reuse Atomic's built-in patterns for selectors, loaders, widgets, status indicators, footers, and custom editors.
+This guide is for extension authors building interactive terminal UI (TUI) components inside Atomic. With this page, you can do these tasks:
+
+- Show custom dialogs and overlays with `ctx.ui.custom()`.
+- Style components with the active theme.
+- Use the built-in patterns of Atomic again for selectors, loaders, widgets, status indicators, footers, and custom editors.
 
 For low-level rendering primitives (`TuiMainScreen`, `TuiAltScreen`, `Component`, `Focusable`, `matchesKey`, and layout primitives), see [`@bastani/atomic-tui`](/libraries/tui). For full extension contracts (`ToolBlock`, `ExtensionCustomComponent`, advanced `ctx.ui.custom()` options, theme invalidation, debug logging, and host-native dialogs), see [TUI API reference](/tui/reference).
 
@@ -13,7 +17,7 @@ For low-level rendering primitives (`TuiMainScreen`, `TuiAltScreen`, `Component`
 Before you build custom TUI components, confirm that you have:
 
 - An Atomic extension entry point (see [Author extensions](/extensions/authoring)).
-- An interactive terminal session (`ctx.mode === "tui"`). Guard terminal-only calls such as `ctx.ui.custom()` with `ctx.mode === "tui"` so your extension degrades cleanly in headless Remote Procedure Call (RPC) or print mode (see [Handle extension UI over RPC](/rpc/extension-ui)).
+- An interactive terminal session (`ctx.mode === "tui"`). Guard terminal-only calls such as `ctx.ui.custom()` with `ctx.mode === "tui"`. Then your extension degrades cleanly in headless Remote Procedure Call (RPC) or print mode. See [Handle extension UI over RPC](/rpc/extension-ui).
 
 ## Show a custom component with `ctx.ui.custom()`
 
@@ -38,14 +42,14 @@ The following table lists the common options accepted by `ctx.ui.custom(factory,
 | `overlay` | `false` | Mounts the component as a floating overlay instead of replacing the editor slot (see [Show floating overlays](#overlays)). |
 | `overlayOptions` | Centered, max 80 cols | Static `OverlayOptions` object or `() => OverlayOptions` callback evaluated on render. |
 | `onHandle` | None | Receives an `OverlayHandle` for programmatic focus and visibility control. |
-| `handlesCtrlC` | `false` | By default, Atomic closes a custom component on the first `Ctrl+C` so a wedged component can't trap input. Set `true` only if your component handles `Ctrl+C` cleanly itself. |
+| `handlesCtrlC` | `false` | By default, Atomic closes a custom component on the first `Ctrl+C` so a wedged component cannot trap input. Set `true` only if your component handles `Ctrl+C` cleanly itself. |
 | `signal` | None | `AbortSignal` that dismisses the component when aborted (resolves `undefined` in Atomic's CLI TUI; rejects with `signal.reason` in embedded SDK TUI hosts). |
 | `blocked` | None | `{ kind: "question" \| "permission" \| "auth", message: string }`. Reports Atomic as waiting for user input through [program status](/terminal-setup#program-status). |
 
 For advanced options (`purpose`, `handlesInternalUiAction`, `deferInlineCustomUiFocus`, `reserveTranscriptRows`, `OVERLAY_ACTIVE_ROW_MARKER`, and `HostCustomUiState`), see [Custom component options](/tui/reference#custom-component-options).
 
 <Note>
-Don't rely on host process globals from `render()` or `handleInput()`, and pass only JSON-safe values to `done()`. Return `true` for consumed viewport keys or overlay mouse events and `false` to let the transcript handle them. Non-overlay components leave mouse scrolling and selection with the transcript.
+Do not rely on host process globals from `render()` or `handleInput()`, and pass only JSON-safe values to `done()`. Return `true` for consumed viewport keys or overlay mouse events and `false` to let the transcript handle them. Non-overlay components leave mouse scrolling and selection with the transcript.
 </Note>
 
 ## Show floating overlays {#overlays}
@@ -100,7 +104,7 @@ const result = await ctx.ui.custom<string | null>(
 
 ### Overlay focus and lifecycle
 
-A focused visible overlay keeps input ownership across temporary non-overlay UI: if it opens another inline `ctx.ui.custom()` component, that component receives input while active, and the overlay reclaims input when it closes. Call `handle.unfocus()` to release input to the fallback target, or `handle.unfocus({ target })` to focus a specific component (or `null` for none).
+A focused visible overlay keeps input ownership across temporary non-overlay UI. It can open a different inline `ctx.ui.custom()` component. Then that component gets input while it is active, and the overlay gets input back when it closes. Call `handle.unfocus()` to release input to the fallback target, or `handle.unfocus({ target })` to focus a specific component (or `null` for none).
 
 Atomic disposes of overlay components when they close, so always create fresh instances instead of reusing closed references:
 
@@ -239,7 +243,7 @@ atomic.registerCommand("pick", {
 });
 ```
 
-Confirm that running `/pick` in an interactive session opens the selector, moves focus with the arrow keys, and notifies you of the chosen branch on **Enter**.
+Run `/pick` in an interactive session. Make sure that it opens the selector, and moves focus with the arrow keys. On **Enter**, it must tell you the chosen branch.
 
 ## Style components with the active theme
 
@@ -331,7 +335,16 @@ const choice = await ctx.ui.custom<string | null>((tui, _theme, _kb, done) => {
 });
 ```
 
-Navigation supports **Up** / **Down** (wrapping), **PageUp** / **PageDown**, **Home** / **End** (when search is off), **Enter**, **Right** (when search is empty), **Esc** (clears search, then cancels), `Ctrl+C`, mouse click, and wheel scrolling. Without a search box, `?` opens key help and `j` / `k` navigate.
+Navigation supports these keys and actions:
+
+- **Up** / **Down**, with wrapping.
+- **PageUp** / **PageDown**.
+- **Home** / **End**, when search is off.
+- **Enter**, and **Right** when search is empty.
+- **Esc**, which clears the search and then cancels.
+- `Ctrl+C`, mouse click, and wheel scrolling.
+
+Without a search box, `?` opens key help, and `j` / `k` navigate.
 
 The following table lists the key `SelectorOptions` and item fields:
 
@@ -564,7 +577,7 @@ ctx.ui.setWorkingIndicator({ frames: [] });
 ctx.ui.setWorkingIndicator();
 ```
 
-By default, Atomic shows a one-cell `∀` pulse beside a turn status message in a standalone row (custom editors can embed it in their top border with `embedWorkingStatus: true`). `NO_COLOR` disables colors and text styles, and `ATOMIC_REDUCED_MOTION=1` freezes the built-in pulse (custom frames and intervals render verbatim).
+By default, Atomic shows a one-cell `∀` pulse next to a turn status message in a standalone row. Custom editors can embed it in their top border with `embedWorkingStatus: true`. `NO_COLOR` disables colors and text styles. `ATOMIC_REDUCED_MOTION=1` stops the built-in pulse. Custom frames and intervals render verbatim.
 
 Working appears during prompt startup and response streaming and disappears on completion, failure, or a no-turn result. Automatic retry, fallback, and compaction loaders use their own built-in indicators and take precedence; successful mid-turn compaction restores Working automatically.
 
@@ -597,11 +610,11 @@ ctx.ui.setWidget("build-checklist", (_tui, theme) => {
 ctx.ui.setWidget("build-checklist", undefined);
 ```
 
-To react when the host clears a widget during a UI reset, subscribe with `ctx.ui.onWidgetRelease(key, listener)` when available (replacing a widget with another factory doesn't trigger release). For ordinary updates, mutate your component state and call `requestRender()` instead of re-registering `setWidget()`.
+To react when the host clears a widget during a UI reset, subscribe with `ctx.ui.onWidgetRelease(key, listener)`, if it is available. When you replace a widget with a different factory, the release does not occur. For ordinary updates, mutate your component state and call `requestRender()` instead of re-registering `setWidget()`.
 
 #### Scrollable widgets
 
-Pass `scroll: { maxHeight: 6 }` (or `{ maxHeight: 10, maxHeightFraction: 1 / 3 }` to scale with live terminal rows) to give a widget its own fullscreen viewport with mouse-wheel scrolling and a one-column overflow scrollbar. Render the full content instead of a pre-clipped slice:
+To give a widget its own fullscreen viewport, give `scroll: { maxHeight: 6 }`. The viewport has mouse-wheel scrolling and a one-column overflow scrollbar. To scale with live terminal rows, give `{ maxHeight: 10, maxHeightFraction: 1 / 3 }`. Render the full content instead of a pre-clipped slice:
 
 ```typescript
 import type {
@@ -651,7 +664,7 @@ ctx.ui.setFooter((tui, _theme, footerData) => ({
 ctx.ui.setFooter(undefined); // restore default
 ```
 
-`ctx.ui.getFooterDataProvider()` exposes the same read-only provider to embedded extension UIs. For a viewer showing a different working directory (`viewerCwd`), pass `viewerCwd` to both `footerData.onBranchChange(listener, viewerCwd)` and `footerData.getGitBranch(viewerCwd)`, and call the returned unsubscribe function on disposal (never call the parent provider's `dispose()`). An unsubscribed `getGitBranch(viewerCwd)` lookup is transient and doesn't retain a branch watcher.
+`ctx.ui.getFooterDataProvider()` exposes the same read-only provider to embedded extension UIs. A viewer can show a different working directory (`viewerCwd`). Then give `viewerCwd` to `footerData.onBranchChange(listener, viewerCwd)` and to `footerData.getGitBranch(viewerCwd)`. On disposal, call the returned unsubscribe function. Never call the `dispose()` of the parent provider. An unsubscribed `getGitBranch(viewerCwd)` lookup is transient and does not retain a branch watcher.
 
 See [custom-footer.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/custom-footer.ts) for a complete example.
 
@@ -731,14 +744,20 @@ The following table lists the `CustomEditorOptions` accepted by `new CustomEdito
 | `autocompleteMaxVisible` | `number` | Maximum visible autocomplete rows (inherited from `EditorOptions`). |
 
 <Note>
-`setEditorComponent`, `setFooter`, `setHeader`, `onTerminalInput`, and `addAutocompleteProvider` require synchronous terminal callbacks and run only in single-process TUI hosts (they warn and don't run in default isolated interactive mode). See [Extension UI](/extensions/ui).
+`setEditorComponent`, `setFooter`, `setHeader`, `onTerminalInput`, and `addAutocompleteProvider` need synchronous terminal callbacks. They run only in single-process TUI hosts. In default isolated interactive mode, they show a warning and do not run. See [Extension UI](/extensions/ui).
 </Note>
 
 See [modal-editor.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/modal-editor.ts) for a full example.
 
 ### Attached composer
 
-When an extension or custom SDK host embeds a secondary chat editor, use `applyAttachedComposer(style, label, placeholder, lines)` to style its rules with accent color, add a bold `label` to the top rule, and display a dim `placeholder` while empty:
+An extension or custom SDK host can embed a secondary chat editor. Then use `applyAttachedComposer(style, label, placeholder, lines)`. It does these steps:
+
+- It styles the rules of the editor with accent color.
+- It adds a bold `label` to the top rule.
+- It shows a dim `placeholder` while the editor is empty.
+
+The following example shows it:
 
 ```typescript
 import {
@@ -778,14 +797,14 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-`applyAttachedComposer()` replaces plain `─` rules and editor overflow rules (`↑ N more` / `↓ N more`). For the bottom border, it scans upward from the end of `lines` to find and recolor the last rule line even when non-rule lines (such as a hint or autocomplete menu) follow it. It inserts `placeholder` only when the editor has a single empty prompt row (the bottom rule is at line index `2` and line `1` is bare `❯`). Long labels truncate with `…`, and when the terminal is narrower than `INPUT_LABEL_MIN_COLUMNS` (`40`) columns, the rules render without the label. Pass `undefined` for `label` or `placeholder` to omit either.
+`applyAttachedComposer()` replaces plain `─` rules and editor overflow rules (`↑ N more` / `↓ N more`). For the bottom border, it scans up from the end of `lines` to find and recolor the last rule line. It does this also when lines that are not rules follow it, such as a hint or autocomplete menu. It inserts `placeholder` only when the editor has a single empty prompt row. In this case, the bottom rule is at line index `2`, and line `1` is bare `❯`. Long labels truncate with `…`, and when the terminal is narrower than `INPUT_LABEL_MIN_COLUMNS` (`40`) columns, the rules render without the label. Pass `undefined` for `label` or `placeholder` to omit either.
 
 For `buildInputLabel()` and `applyInputLabelToEditorTopRule()`, see [Input label helpers](/tui/reference#input-label-helpers).
 
 ## Key rules
 
 <Tip>
-- **Use `theme` from callbacks:** Don't import a theme singleton directly; use the `theme` passed to `ctx.ui.custom()`, `setWidget()`, `renderCall()`, or `renderResult()`.
+- **Use `theme` from callbacks:** Do not import a theme singleton directly; use the `theme` passed to `ctx.ui.custom()`, `setWidget()`, `renderCall()`, or `renderResult()`.
 - **Type `DynamicBorder` callbacks explicitly:** Write `(s: string) => theme.fg("accent", s)`.
 - **Call `tui.requestRender()` after state changes** inside `handleInput()`.
 - **Prefer built-in components:** `Selector`, `SelectList`, `SettingsList`, and `BorderedLoader` cover most interactive UI cases.
@@ -800,7 +819,7 @@ Use the following table to resolve common TUI component issues:
 | Renderer throws an error during `render(width)` | One or more returned lines exceed `width` terminal columns. | Measure and clip every line with `truncateToWidth()` or `wrapTextWithAnsi()`. |
 | Component keeps stale colors after switching themes | Styled ANSI strings were baked into child components in the constructor. | Store `theme` and rebuild pre-baked child strings inside `invalidate()` (see [Invalidation and theme changes](/tui/reference#invalidation-and-theme-changes)). |
 | Re-opening an overlay fails or renders blank | Atomic disposes of overlay components when they close. | Construct a fresh component inside `ctx.ui.custom()` each time you open the overlay. |
-| `setEditorComponent`, `setFooter`, or `setHeader` logs a warning and doesn't mount | Those synchronous callbacks run only in single-process TUI hosts, not default isolated interactive mode. | Use `ctx.ui.custom()`, `setWidget()`, or `setStatus()` for extensions targeting isolated interactive mode. |
+| `setEditorComponent`, `setFooter`, or `setHeader` logs a warning and does not mount | Those synchronous callbacks run only in single-process TUI hosts, not default isolated interactive mode. | Use `ctx.ui.custom()`, `setWidget()`, or `setStatus()` for extensions targeting isolated interactive mode. |
 | `ctx.ui.custom()` resolves to `undefined` immediately | The extension is running in headless RPC or print mode. | Guard custom TUI flows with `ctx.mode === "tui"` and fall back to `ctx.ui.select()`, `confirm()`, or `input()`. |
 
 ## Examples and next steps
@@ -819,7 +838,7 @@ Browse complete working extensions in the repository:
 
 <Columns cols={2}>
   <Card title="TUI API reference" href="/tui/reference">
-    Look up `ToolBlock`, `ExtensionCustomComponent`, theme invalidation, debug logging, and host-native UI contracts.
+    Find `ToolBlock`, `ExtensionCustomComponent`, theme invalidation, debug logging, and host-native UI contracts.
   </Card>
   <Card title="@bastani/atomic-tui" href="/libraries/tui">
     Explore low-level rendering, mouse events, IME focus, and keyboard utilities.

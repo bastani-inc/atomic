@@ -13,7 +13,7 @@ To publish your own package, see [Create and publish packages](/packages/authori
     Declare package manifests, subagents, MCP servers, storage adapters, convention directories, and dependencies.
   </Card>
   <Card title="Package reference" href="/packages/reference">
-    Look up filter patterns, `autoload: false` overrides, resource precedence, deduplication, and cache paths.
+    Find filter patterns, `autoload: false` overrides, resource precedence, deduplication, and cache paths.
   </Card>
   <Card title="Package CLI commands" href="/reference/cli#package-commands">
     Full reference for `install`, `remove`, `update`, `list`, and `config` flags.
@@ -55,7 +55,7 @@ atomic list --json
 atomic remove npm:@acme/review-kit
 ```
 
-`atomic uninstall` is an alias for `atomic remove`. Confirm that an install or removal succeeded by running `atomic list` and checking `User packages` or `Project packages`. For scripts, `atomic list --json` prints `{ "packages": [...] }` with each entry's `source`, `scope` (`"user"` or `"project"`), `filtered`, and `installedPath` (`null` when not yet installed), omitting untrusted project packages (see [List packages as JSON](/reference/cli#list-packages-as-json)).
+`atomic uninstall` is an alias for `atomic remove`. Confirm that an install or removal succeeded by running `atomic list` and checking `User packages` or `Project packages`. For scripts, `atomic list --json` shows `{ "packages": [...] }`. Each entry has `source`, `scope` (`"user"` or `"project"`), `filtered`, and `installedPath`. `installedPath` is `null` before the install. The output does not include untrusted project packages. See [List packages as JSON](/reference/cli#list-packages-as-json).
 
 Update installed packages, the Atomic CLI, or cached model catalogs with `atomic update`:
 
@@ -86,10 +86,13 @@ Package installs and removals follow these scope and trust rules:
 
 Package updates and offline startups follow these rules:
 
-- **Flag combinations:** `--all`, `--models`, and `--extension` are mutually exclusive and can't be combined with positional sources. Pass `--extension` at most once.
+- **Flag combinations:** `--all`, `--models`, and `--extension` are mutually exclusive and cannot be combined with positional sources. Pass `--extension` at most once.
 - **Output and partial failures:** Atomic prints each updated npm version or Git commit (for example `npm:@acme/review-kit 1.2.0 -> 1.3.0`, tagged `(project)` for project scope) or prints `Packages are already up to date`. If some packages fail during a batch update, Atomic still prints the packages that succeeded before exiting non-zero.
 - **Offline mode:** Pass `--offline` or set `ATOMIC_OFFLINE` to `1`, `true`, or `yes` (case-insensitive; Atomic also reads legacy `PI_OFFLINE`) to skip automatic startup installs and package updates.
-- **Startup resilience:** If an automatic startup install fails (for example offline), Atomic warns with the matching `atomic remove` command, skips that package's resources, and retries on the next start or `/reload` (`atomic install` and `atomic update --extensions` still exit non-zero). Concurrent installs serialize per package, interrupted Git clones re-clone on retry, and `atomic remove` cleans up orphaned directories.
+- **Startup resilience:** An automatic startup install can fail, for example offline. Then Atomic shows a warning with the matching `atomic remove` command, and skips the resources of that package. It tries again on the next start or `/reload`. `atomic install` and `atomic update --extensions` still exit with a non-zero code.
+  - Concurrent installs of one package run one after the other.
+  - On retry, interrupted Git clones clone again.
+  - `atomic remove` removes orphaned directories.
 
 ### Preview a package with `-e`
 
@@ -100,7 +103,7 @@ atomic -e npm:@acme/review-kit
 atomic -e git:github.com/acme/review-kit
 ```
 
-`-e` installs remote sources into a private user-owned cache (see [Temporary package cache](/packages/reference#temporary-package-cache) for exact paths). Unpinned npm specs and branch or tag Git refs refresh on start and `/reload` (falling back to cache offline or on error), while exact `@1.2.3` npm pins and matching Git commit hashes skip network checks. Local `-e PACKAGE_DIR` paths can also load `PACKAGE_DIR/.atomic`, `PACKAGE_DIR/.pi`, and `PACKAGE_DIR/.agents/skills` after resolving trust for that directory.
+`-e` installs remote sources into a private user-owned cache (see [Temporary package cache](/packages/reference#temporary-package-cache) for exact paths). Unpinned npm specs, and branch or tag Git refs, refresh on start and `/reload`. Offline or on an error, Atomic uses the cache. Exact `@1.2.3` npm pins and matching Git commit hashes skip network checks. Local `-e PACKAGE_DIR` paths can also load `PACKAGE_DIR/.atomic`, `PACKAGE_DIR/.pi`, and `PACKAGE_DIR/.agents/skills` after resolving trust for that directory.
 
 ## Package sources
 
@@ -119,7 +122,7 @@ npm:pkg
 
 npm package installation follows these rules:
 
-- **Install locations:** Global npm packages install under `~/.atomic/agent/npm/` (managed by Atomic rather than your system global `npm -g` root; Atomic checks system global `npm`, `pnpm`, or `bun` roots only for legacy installs already there). Project installs (`-l`) install under `.atomic/npm/` (legacy `.pi/npm/` fallback).
+- **Install locations:** Global npm packages install under `~/.atomic/agent/npm/`. Atomic manages this folder, not your system global `npm -g` root. Atomic checks system global `npm`, `pnpm`, or `bun` roots only for legacy installs that are already there. Project installs (`-l`) install under `.atomic/npm/` (legacy `.pi/npm/` fallback).
 - **Pinning, ranges, and dist-tags:** Exact semver versions (`npm:pkg@1.2.3`) stay pinned, so `atomic update --extensions` and `--all` skip them. Semver ranges (`^1.2.3`, `~1.2.3`) and dist-tags (`@next`) update when you run `atomic update --extensions` or `--all`. Dist-tags also check the registry on online startup and reinstall when the tag moves.
 - **Custom package manager (`npmCommand`):** To use `pnpm`, `bun`, or a version manager such as `mise` or `asdf`, set `npmCommand` in `settings.json`:
 
@@ -129,7 +132,7 @@ npm package installation follows these rules:
 }
 ```
 
-Atomic detects `npm`, `pnpm`, and `bun` even inside wrapper commands (include `--` if a wrapper mentions more than one manager name, or Atomic fails with `Ambiguous npmCommand package managers`) and passes manager-specific flags to avoid installing host peer dependencies:
+Atomic finds `npm`, `pnpm`, and `bun`, also in wrapper commands. If a wrapper mentions more than one manager name, include `--`. If not, Atomic fails with `Ambiguous npmCommand package managers`. Atomic gives manager-specific flags, so that it does not install host peer dependencies:
 
 - `npm`: `--legacy-peer-deps --no-audit --no-fund` (plus `--omit=dev` for Git package dependencies).
 - `pnpm`: `--config.auto-install-peers=false --config.strict-peer-dependencies=false --config.strict-dep-builds=false` (plus `--prod` for Git dependencies).
@@ -149,10 +152,10 @@ ssh://git@github.com/acme/review-kit@v1
 
 Git package installation follows these rules:
 
-- **URL syntax:** Bare protocol URLs (`https://`, `http://`, `ssh://`, and `git://`) work directly; shorthand (`github.com/acme/review-kit`, `git@github.com:acme/review-kit`) requires the `git:` prefix. Hosted URLs accept `#REF` alongside `@REF`. Repository paths must have at least two segments (`owner/repo`) and can't contain traversal (`..`, `.`), backslashes, or null bytes. Case-only path collisions on case-insensitive filesystems stop with an error.
+- **URL syntax:** Bare protocol URLs (`https://`, `http://`, `ssh://`, and `git://`) work directly; shorthand (`github.com/acme/review-kit`, `git@github.com:acme/review-kit`) requires the `git:` prefix. Hosted URLs accept `#REF` alongside `@REF`. Repository paths must have at least two segments (`owner/repo`) and cannot contain traversal (`..`, `.`), backslashes, or null bytes. Case-only path collisions on case-insensitive filesystems stop with an error.
 - **SSH and CI:** SSH uses your keys and `~/.ssh/config`. For non-interactive or CI runs, set `GIT_TERMINAL_PROMPT=0` and `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5"`.
 - **Clone locations:** Repositories clone to `~/.atomic/agent/git/HOST/REPO_PATH` (global) or `.atomic/git/HOST/REPO_PATH` (project; legacy `.pi/git/` fallback).
-- **Refs and updates:** `@REF` and `#REF` accept a branch, tag, or commit hash. Running `atomic update --extensions` or `--all` fetches a pinned ref (`git fetch origin -- REF`) and resets hard to `FETCH_HEAD`, advancing branches and reconciling tags or commits. Unpinned checkouts track `@{upstream}` (when on `origin/`) or refresh `origin/HEAD`, and repair missing `dependencies` even when `HEAD` hasn't changed. Whenever `HEAD` changes, Atomic runs `git clean -fdx` and installs production dependencies if `package.json` exists (on Windows, locked files during cleanup warn and retry on a later update). To switch a pinned repository to another ref, rerun `atomic install` with the target ref (for example `atomic install git:github.com/acme/review-kit@v2`).
+- **Refs and updates:** `@REF` and `#REF` accept a branch, tag, or commit hash. Running `atomic update --extensions` or `--all` fetches a pinned ref (`git fetch origin -- REF`) and resets hard to `FETCH_HEAD`, advancing branches and reconciling tags or commits. Unpinned checkouts track `@{upstream}` (when on `origin/`) or refresh `origin/HEAD`, and repair missing `dependencies` even when `HEAD` has not changed. When `HEAD` changes, Atomic runs `git clean -fdx`. If `package.json` exists, it installs production dependencies. On Windows, locked files during cleanup cause a warning, and Atomic tries again on a later update. To switch a pinned repository to another ref, rerun `atomic install` with the target ref (for example `atomic install git:github.com/acme/review-kit@v2`).
 
 ### Local paths
 
@@ -174,11 +177,11 @@ Local paths load in place without copying. Running `atomic install /opt/atomic/r
 
 Run `atomic config` to turn extensions, skills, prompt templates, and themes on or off interactively:
 
-- Running `atomic config` opens global settings (`~/.atomic/agent/settings.json`). Press **Tab** to switch between global and project scope in trusted projects (**Tab** is disabled in untrusted projects). `atomic config` requires a terminal on stdin and stdout; without one, it exits with code `2` and names the settings keys (`packages`, `extensions`, `skills`, `prompts`, and `themes`) to edit directly instead.
+- Running `atomic config` opens global settings (`~/.atomic/agent/settings.json`). Press **Tab** to switch between global and project scope in trusted projects (**Tab** is disabled in untrusted projects). `atomic config` needs a terminal on stdin and stdout. Without one, it exits with code `2`. It names the settings keys to edit directly: `packages`, `extensions`, `skills`, `prompts`, and `themes`.
 - Running `atomic config -l` (`--local`) opens project overrides (`.atomic/settings.json`) with inherited global entries dimmed. In an untrusted project, `atomic config -l` exits with code `1` (`Project is not trusted. Use --approve to modify local resource config.`) unless you pass `--approve`.
-- Package **subagents, MCP servers, and storage adapters** don't appear in `atomic config`. Filter `agents` and `mcpServers` per package in `settings.json` (see [Package filtering](/packages/reference#package-filtering)), and select storage adapters with `storage.adapter`.
+- Package **subagents, MCP servers, and storage adapters** do not appear in `atomic config`. Filter `agents` and `mcpServers` per package in `settings.json` (see [Package filtering](/packages/reference#package-filtering)), and select storage adapters with `storage.adapter`.
 - Turn built-in extensions (`llama.cpp`, `codemode`, and `tool-search`) on or off with `builtin:EXTENSION_NAME` entries (see [Built-in extension resources](/extensions#built-in-extension-resources)).
-- If an interactive session crashes with an uncaught error whose stack crosses a loaded extension, Atomic names the extension in the exit output and suggests `atomic config` or `atomic -ne` to isolate the cause.
+- An interactive session can crash with an uncaught error whose stack crosses a loaded extension. Then Atomic names the extension in the exit output. To isolate the cause, it suggests `atomic config` or `atomic -ne`.
 
 ## Troubleshoot packages {#troubleshooting}
 
@@ -189,7 +192,7 @@ The following table lists common package management errors and how to fix them:
 | `Project is not trusted. Use --approve to modify local package config.` | Running `install -l`, `remove -l`, or `config -l` in an untrusted project. | Run `/trust` inside Atomic for that directory, or pass `--approve` (`-a`) on the command. |
 | `config opens an interactive picker, so it needs a terminal` | `atomic config` was run with piped or non-TTY stdin or stdout. | Run `atomic config` in an interactive terminal, or edit `packages`, `extensions`, `skills`, `prompts`, and `themes` directly in `settings.json`. |
 | `Ambiguous npmCommand package managers` | Wrapper array in `npmCommand` contains more than one of `npm`, `pnpm`, or `bun`. | Place `--` immediately before the actual package manager command in `npmCommand`. |
-| `atomic update` didn't update installed packages | Plain `atomic update` updates only the Atomic CLI, or the package is pinned to an exact version (`@1.2.3`). | Run `atomic update --extensions` (or `--all`), and use a semver range or reinstall a newer version for exact pins. |
+| `atomic update` did not update installed packages | Plain `atomic update` updates only the Atomic CLI, or the package is pinned to an exact version (`@1.2.3`). | Run `atomic update --extensions` (or `--all`), and use a semver range or reinstall a newer version for exact pins. |
 | Package fails to install on startup while offline | Network access is unavailable when resolving an uncached package. | Pass `--offline` (or set `ATOMIC_OFFLINE=1`) to skip startup network installs, or remove the entry with `atomic remove`. |
 
 ## Next steps
