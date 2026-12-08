@@ -91,13 +91,13 @@ type ReleasedAskerReplyRouter,
 import { isVerticalBypass } from "./group-isolation.js";
 import { buildMessageSendSignature } from "./send-signature.js";
 import {
+  classifyEndedQueueRestoreHold,
   DurableEndedQueue,
   EndedQueueSendHold,
   endedQueueOpenWaitMs,
   isRestoredSend,
   type KeptFailure,
   type RestoredEndedQueues,
-  shouldHoldSendForEndedQueueRestore,
 } from "./durable-ended-queue.js";
 import type * as OpenBrokerStateModule from "./open-broker-state.js";
 import type * as EndedChildQueueStoreModule from "./sql-ended-child-queue-store.js";
@@ -2271,16 +2271,22 @@ class IntercomBroker {
           message?.replyTo === undefined &&
           clientMessage.requirePendingReply !== true &&
           clientMessage.expectedRecipientId === undefined;
-        if (
-          shouldHoldSendForEndedQueueRestore(this.endedQueue, clientMessage.to, sender, this.sessions, {
-            ...(this.multiNode === undefined || !plainSend
-              ? {}
-              : { localAliasTarget: (target) => this.multiNode?.localAliasTarget(target) }),
-            ...(extraReachable.length === 0 ? {} : { extraReachable }),
-            ...(returnPathReachable.length === 0 ? {} : { returnPathReachable }),
-          })
-        ) {
-          if (message !== undefined) {
+        const restoreHold = classifyEndedQueueRestoreHold(this.endedQueue, clientMessage.to, sender, this.sessions, {
+          ...(this.multiNode === undefined || !plainSend
+            ? {}
+            : { localAliasTarget: (target) => this.multiNode?.localAliasTarget(target) }),
+          ...(extraReachable.length === 0 ? {} : { extraReachable }),
+          ...(returnPathReachable.length === 0 ? {} : { returnPathReachable }),
+        });
+        if (restoreHold !== "none") {
+          // Only emit `send_held` on sender-authorized evidence (visible live subagent or reachable departed child);
+          // fallback matches against the global persisted target set stay silent so hidden targets are never disclosed.
+          const authorizedForHold =
+            restoreHold === "authorized" ||
+            (sender !== undefined &&
+              sendWakesEndedRecipient(clientMessage) &&
+              this.departedChildren.canReach(clientMessage.to, holdSenderOf(sender)));
+          if (authorizedForHold && message !== undefined) {
             const attemptId = typeof clientMessage.attemptId === "string" ? clientMessage.attemptId : undefined;
             this.endedQueueHolds.holdPhase(
               socket,
@@ -2825,14 +2831,16 @@ class IntercomBroker {
     // Durable wake queue: while restoration is still running, defer wake sends in the unified FIFO queue under the
     // shared ENDED_QUEUE_LOAD_WAIT_MS bound without mutating pending.
     if (this.endedQueue.deferForTarget(target, () => this.dispatchSend(held.socket, held.clientMessage, held.senderId))) {
-      this.endedQueueHolds.holdPhase(
-        held.socket,
-        held.clientMessage,
-        held.messageId,
-        held.attemptId,
-        "restore",
-        this.endedQueue.restoreRemainingMs(),
-      );
+      if (this.departedChildren.canReach(target, sender)) {
+        this.endedQueueHolds.holdPhase(
+          held.socket,
+          held.clientMessage,
+          held.messageId,
+          held.attemptId,
+          "restore",
+          this.endedQueue.restoreRemainingMs(),
+        );
+      }
       return true;
     }
     // A child its owner reported gone keeps that answer; one its owner already holds (restoring, resuming or pausing it)

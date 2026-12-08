@@ -104,6 +104,8 @@ export const ENDED_QUEUE_SEND_HOLD_MAX_MS = 30_000;
  * extra wire traffic.
  */
 export const ENDED_QUEUE_PERSIST_HOLD_DELAY_MS = 4_000;
+/** Margin kept ahead of the client's deadline so a delayed persist `send_held` always lands before expiration. */
+const ENDED_QUEUE_PERSIST_SAFETY_MARGIN_MS = 2_000;
 
 /** Hard total `send_held` bound from send receipt, honoring configured wait overrides up to {@link RECIPIENT_SAVE_MAX_WAIT_MS}. */
 export function endedQueueSendHoldCapMs(
@@ -127,10 +129,11 @@ interface EndedQueueSendHoldState {
 type SendHeldFrame = Extract<BrokerMessage, { type: "send_held" }>;
 
 /**
- * Issues bounded `send_held` keepalive frames while a send waits inside the durable ended-child queue pipeline
- * (`restore`, `count`, `persist`): at most once per phase, only when the broker is actually holding and extending the
- * client's deadline, only to clients advertising `awaitRestoringRecipient: true`, and strictly bounded by
- * {@link endedQueueSendHoldCapMs} so a client never waits forever.
+ * Issues bounded `send_held` keepalive frames while an authorized send waits inside the durable ended-child queue
+ * pipeline (`restore`, `count`, `persist`): at most once per phase, only when the broker is actually holding and
+ * remaining client budget would otherwise run out, only to clients advertising `awaitRestoringRecipient: true`, and
+ * strictly bounded from send receipt by {@link endedQueueSendHoldCapMs} (while the client enforces its own absolute
+ * deadline from send start in `PendingSendRegistry`).
  */
 export class EndedQueueSendHold {
 	private readonly states = new WeakMap<SendClientMessage, EndedQueueSendHoldState>();
@@ -143,7 +146,7 @@ export class EndedQueueSendHold {
 		private readonly persistDelayMs = ENDED_QUEUE_PERSIST_HOLD_DELAY_MS,
 	) {}
 
-	/** Record when the broker first received `clientMessage`, so total hold duration is measured from receipt. */
+	/** Record when the broker first received `clientMessage`, so total broker-granted holds are measured from receipt. */
 	track(clientMessage: SendClientMessage): void {
 		if (this.states.has(clientMessage)) return;
 		const receivedAt = this.now();
@@ -155,13 +158,12 @@ export class EndedQueueSendHold {
 		});
 	}
 
-	private stateOf(clientMessage: SendClientMessage): EndedQueueSendHoldState {
+	private stateOf(clientMessage: SendClientMessage, now: number): EndedQueueSendHoldState {
 		let state = this.states.get(clientMessage);
 		if (state === undefined) {
-			const receivedAt = this.now();
 			state = {
-				startedAt: receivedAt,
-				clientDeadlineAt: receivedAt + SEND_RESPONSE_TIMEOUT_MS,
+				startedAt: now,
+				clientDeadlineAt: now + SEND_RESPONSE_TIMEOUT_MS,
 				heldPhases: new Set(),
 				settled: false,
 			};
@@ -172,7 +174,7 @@ export class EndedQueueSendHold {
 
 	/**
 	 * Emit at most one `send_held` frame for `phase` when `clientMessage` supports it and extending covers `waitMs`
-	 * plus downstream processing within the hard total bound. Returns `true` iff a `send_held` frame was written.
+	 * plus downstream processing within the broker's hard grant cap. Returns `true` iff a `send_held` frame was written.
 	 */
 	holdPhase(
 		socket: net.Socket,
@@ -184,14 +186,15 @@ export class EndedQueueSendHold {
 	): boolean {
 		if (clientMessage.awaitRestoringRecipient !== true || messageId.length === 0) return false;
 		if (socket.destroyed || socket.writableEnded) return false;
-		const state = this.stateOf(clientMessage);
-		if (state.settled || state.heldPhases.has(phase)) return false;
+		const boundedWaitMs = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0;
+		if (boundedWaitMs <= 0) return false;
 		const now = this.now();
+		const state = this.stateOf(clientMessage, now);
+		if (state.settled || state.heldPhases.has(phase)) return false;
 		const capAt = state.startedAt + this.capMs();
 		const remainingToCap = capAt - now - HELD_SEND_GRACE_MS;
 		if (remainingToCap <= 0) return false;
 		const downstreamMs = phase === "persist" ? HELD_SEND_GRACE_MS : SEND_RESPONSE_TIMEOUT_MS;
-		const boundedWaitMs = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 0;
 		const desiredDeadline = Math.min(capAt, now + boundedWaitMs + downstreamMs);
 		if (desiredDeadline <= state.clientDeadlineAt) return false;
 		const timeoutMs = Math.min(
@@ -211,10 +214,10 @@ export class EndedQueueSendHold {
 	}
 
 	/**
-	 * Guard an in-flight durable `store.add()` (`kept` promise): extends immediately if earlier waits left less than
-	 * `ENDED_QUEUE_LOCK_WAIT_MS + HELD_SEND_GRACE_MS`, otherwise arms one unref'd timer at {@link persistDelayMs} so
-	 * fast writes emit zero extra frames while slow disk commits still extend once within the hard total bound.
-	 * Returns a cleanup callback that MUST be called when `kept` settles.
+	 * Guard an in-flight durable `store.add()` (`kept` promise): extends immediately if earlier waits left
+	 * `<= persistDelayMs + ENDED_QUEUE_PERSIST_SAFETY_MARGIN_MS` of client budget, otherwise arms one unref'd timer at
+	 * {@link persistDelayMs} so fast writes emit zero extra frames while slow disk commits still extend once within the
+	 * broker's hard grant cap. Returns a cleanup callback that MUST be called when `kept` settles.
 	 */
 	beginPersist(
 		socket: net.Socket,
@@ -224,7 +227,8 @@ export class EndedQueueSendHold {
 	): () => void {
 		if (clientMessage.awaitRestoringRecipient !== true || messageId.length === 0) return () => {};
 		if (socket.destroyed || socket.writableEnded) return () => {};
-		const state = this.stateOf(clientMessage);
+		const now = this.now();
+		const state = this.stateOf(clientMessage, now);
 		if (state.settled) return () => {};
 		const finish = (): void => {
 			state.settled = true;
@@ -234,11 +238,11 @@ export class EndedQueueSendHold {
 				state.persistTimer = undefined;
 			}
 		};
-		if (this.holdPhase(socket, clientMessage, messageId, attemptId, "persist", ENDED_QUEUE_LOCK_WAIT_MS)) {
+		if (state.clientDeadlineAt - now <= this.persistDelayMs + ENDED_QUEUE_PERSIST_SAFETY_MARGIN_MS) {
+			this.holdPhase(socket, clientMessage, messageId, attemptId, "persist", ENDED_QUEUE_LOCK_WAIT_MS);
 			return finish;
 		}
 		if (state.heldPhases.has("persist") || state.persistTimer !== undefined) return finish;
-		const now = this.now();
 		if (state.startedAt + this.capMs() - now - HELD_SEND_GRACE_MS <= 0) return finish;
 		const timer = setTimeout(() => {
 			this.activeTimers.delete(timer);
@@ -441,17 +445,27 @@ export interface RestoreHoldLookupOptions {
  *   (matched canonically by `registrationName`, `registrationReturnAddress`, or `info.id`), or if `target` does not
  *   resolve to a live local session and is literally in the restored set.
  */
-export function shouldHoldSendForEndedQueueRestore(
+/**
+ * Classification of why a send waits on the durable ended-subagent queue's restoration barrier:
+ * - `"none"`: send proceeds immediately.
+ * - `"authorized"`: target resolved to a sender-visible live local subagent that passed reachability checks.
+ * - `"fallback"`: target did not resolve to a visible live local session and matched only the global persisted
+ *   target set during `loading` (defer silently for ordering, never emit `send_held` without separate sender
+ *   authorization so hidden cross-group targets are never disclosed).
+ */
+export type EndedQueueRestoreHoldKind = "none" | "authorized" | "fallback";
+
+export function classifyEndedQueueRestoreHold(
 	queue: Pick<DurableEndedQueue, "restorePhase" | "holds" | "hasPendingTargets">,
 	target: string,
 	sender: BrokerConnectedSession | undefined,
 	sessions: ReadonlyMap<string, BrokerConnectedSession>,
 	options?: RestoreHoldLookupOptions | ((target: string) => BrokerConnectedSession | undefined),
-): boolean {
+): EndedQueueRestoreHoldKind {
 	const phase = queue.restorePhase;
-	if (phase === "idle" || phase === "ready") return false;
+	if (phase === "idle" || phase === "ready") return "none";
 	const trimmed = target.trim();
-	if (trimmed.length === 0) return false;
+	if (trimmed.length === 0) return "none";
 	const localAliasTarget = typeof options === "function" ? options : options?.localAliasTarget;
 	const extraReachable = typeof options === "function" ? undefined : options?.extraReachable;
 	const returnPathReachable = typeof options === "function" ? undefined : options?.returnPathReachable;
@@ -471,10 +485,10 @@ export function shouldHoldSendForEndedQueueRestore(
 		return false;
 	};
 
-	const holdResolved = (session: BrokerConnectedSession): boolean => {
-		if (session.supervisorId === undefined || !senderCanReach(session)) return false;
-		if (phase === "deciding" || phase === "identifying_targets") return true;
-		return isSessionInRestoredSet(queue, session);
+	const holdResolved = (session: BrokerConnectedSession): EndedQueueRestoreHoldKind => {
+		if (session.supervisorId === undefined || !senderCanReach(session)) return "none";
+		if (phase === "deciding" || phase === "identifying_targets") return "authorized";
+		return isSessionInRestoredSet(queue, session) ? "authorized" : "none";
 	};
 
 	const exact = sessions.get(trimmed);
@@ -529,12 +543,22 @@ export function shouldHoldSendForEndedQueueRestore(
 			const live = sessions.get(resolved.session.id);
 			if (live !== undefined) return holdResolved(live);
 		} else if (resolved.kind !== "not_found") {
-			return false;
+			return "none";
 		}
 	}
 
-	if (phase === "deciding" || phase === "identifying_targets") return false;
-	return queue.hasPendingTargets && queue.holds(trimmed);
+	if (phase === "deciding" || phase === "identifying_targets") return "none";
+	return queue.hasPendingTargets && queue.holds(trimmed) ? "fallback" : "none";
+}
+
+export function shouldHoldSendForEndedQueueRestore(
+	queue: Pick<DurableEndedQueue, "restorePhase" | "holds" | "hasPendingTargets">,
+	target: string,
+	sender: BrokerConnectedSession | undefined,
+	sessions: ReadonlyMap<string, BrokerConnectedSession>,
+	options?: RestoreHoldLookupOptions | ((target: string) => BrokerConnectedSession | undefined),
+): boolean {
+	return classifyEndedQueueRestoreHold(queue, target, sender, sessions, options) !== "none";
 }
 
 export class DurableEndedQueue {

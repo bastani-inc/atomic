@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +14,7 @@ import {
 } from "../../packages/intercom/broker/durable-ended-queue.js";
 import { RESUMING_RECIPIENT_TARGET } from "../../packages/intercom/broker/ended-child-wakes.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
+import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import { SEND_RESPONSE_TIMEOUT_MS } from "../../packages/intercom/retry-policy.js";
 import { sleep } from "../helpers/runtime.js";
 import {
@@ -25,6 +27,7 @@ import {
 	owner,
 	STORE_OPEN_WAIT_MS,
 	tempDirs,
+	untilGone,
 	WAIT,
 } from "./intercom-ended-child-queue-restart-helpers.js";
 
@@ -233,6 +236,118 @@ test(
 			await client.disconnect().catch(() => {});
 			for (const socket of sockets) socket.destroy();
 			await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+		}
+	},
+	SEND_HELD_TEST_TIMEOUT_MS,
+);
+
+test(
+	"an unauthorized cross-group sender probing a hidden persisted target during restore receives zero send_held frames",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-unauth-probe-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const loadGate = join(directory, "load-gate");
+		const host = new Host(shared, undefined, loadGate);
+
+		await host.start();
+		const secretOwner = await connect(host, "secret-owner", { group: "secret-group", ownerToken: randomUUID() });
+		const hiddenChildName = "worker-hidden-probe-1";
+		const hiddenChild = await connect(host, hiddenChildName, {
+			group: "secret-group",
+			supervisor: await secretOwner.client.authorizeSupervisorChild(hiddenChildName),
+		});
+		const hiddenChildId = hiddenChild.client.sessionId;
+		await hiddenChild.client.disconnect();
+		await untilGone(secretOwner.client, hiddenChildId);
+		await secretOwner.client.markEndedChildren([
+			{
+				childName: hiddenChildName,
+				childId: `${hiddenChildName}:0`,
+				outcome: "completed",
+				aliases: [],
+				messages: "wake",
+			},
+		]);
+		const secretSender = await connect(host, "secret-sender", { group: "secret-group" });
+		const seed = await secretSender.client.send(hiddenChildName, { text: "secret", wakeEndedRecipient: true });
+		assert.equal(seed.queued, true, seed.reason);
+
+		await host.kill();
+		writeFileSync(loadGate, "closed");
+		let probeSocket: net.Socket | undefined;
+		try {
+			await host.start();
+			await vi.waitFor(() => assert.equal(existsSync(`${loadGate}.parked`), true, "load() parked"), WAIT);
+
+			// Connect a raw wire client in a different group ("outsider-group") to observe every frame from the broker.
+			const frames: Array<Record<string, unknown>> = [];
+			probeSocket = net.connect(getBrokerSocketPath(process.platform, host.agentDir));
+			await new Promise<void>((resolveConnect, rejectConnect) => {
+				probeSocket!.once("error", rejectConnect);
+				probeSocket!.once("connect", () => resolveConnect());
+			});
+			probeSocket.on(
+				"data",
+				createMessageReader(
+					(message) => {
+						if (typeof message === "object" && message !== null && !Array.isArray(message)) {
+							frames.push(message as Record<string, unknown>);
+						}
+					},
+					() => {},
+				),
+			);
+			const now = Date.now();
+			writeMessage(probeSocket, {
+				type: "register",
+				session: {
+					name: "outsider-probe",
+					cwd: directory,
+					model: "test-model",
+					pid: process.pid,
+					status: "idle",
+					startedAt: now,
+					lastActivity: now,
+					group: "outsider-group",
+					groups: ["outsider-group"],
+				},
+			});
+			await vi.waitFor(() => assert.ok(frames.some((frame) => frame.type === "registered")), WAIT);
+
+			const probeMessageId = "unauth-probe-msg-1";
+			writeMessage(probeSocket, {
+				type: "send",
+				to: hiddenChildName,
+				awaitRestoringRecipient: true,
+				wakeEndedRecipient: true,
+				attemptId: "attempt-unauth-1",
+				message: {
+					id: probeMessageId,
+					timestamp: Date.now(),
+					content: { text: "probing hidden target" },
+				},
+			});
+
+			// Wait briefly while loadGate remains closed, then release restore.
+			await sleep(300);
+			writeFileSync(loadGate, "open");
+
+			await vi.waitFor(
+				() =>
+					assert.ok(
+						frames.some((frame) => frame.type === "delivery_failed" && frame.messageId === probeMessageId),
+						"unauthorized probe eventually fails with delivery_failed",
+					),
+				WAIT,
+			);
+			const heldFrames = frames.filter((frame) => frame.type === "send_held" && frame.messageId === probeMessageId);
+			assert.deepEqual(heldFrames, [], "unauthorized cross-group probe must never receive send_held");
+			const failure = frames.find((frame) => frame.type === "delivery_failed" && frame.messageId === probeMessageId);
+			assert.equal(failure?.reason, "Session not found");
+		} finally {
+			probeSocket?.destroy();
+			writeFileSync(loadGate, "open");
 		}
 	},
 	SEND_HELD_TEST_TIMEOUT_MS,

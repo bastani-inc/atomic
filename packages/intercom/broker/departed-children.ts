@@ -1292,6 +1292,11 @@ export class DepartedChildren {
 		else members.add(departure);
 	}
 
+	/** Whether `sender` is authorized to see a departed subagent matching `target` (owner or reachable group). */
+	canReach(target: string, sender: HoldSender): boolean {
+		return this.visible(target, sender) !== undefined;
+	}
+
 	private visible(target: string, sender: HoldSender): Departure | undefined {
 		const candidates = this.byTarget.get(normalizeReservationTarget(target));
 		if (candidates === undefined) return undefined;

@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { Socket } from "node:net";
 import { afterEach, test, vi } from "vitest";
 import { IntercomClient } from "../../packages/intercom/broker/client.js";
+import { DepartedChildren } from "../../packages/intercom/broker/departed-children.js";
 import {
+	classifyEndedQueueRestoreHold,
 	DurableEndedQueue,
 	ENDED_QUEUE_LOAD_WAIT_MS,
 	ENDED_QUEUE_OPEN_WAIT_ENV,
@@ -17,11 +19,13 @@ import {
 	EndedChildWakeBudget,
 	RESUMING_RECIPIENT_TARGET,
 } from "../../packages/intercom/broker/ended-child-wakes.js";
-import type { SendClientMessage } from "../../packages/intercom/broker/send-handler.js";
+import { PendingSendRegistry } from "../../packages/intercom/broker/pending-send-registry.js";
+import type { BrokerConnectedSession, SendClientMessage } from "../../packages/intercom/broker/send-handler.js";
 import type { EndedChildQueueStore } from "../../packages/intercom/broker/sql-ended-child-queue-store.js";
 import {
 	HELD_SEND_GRACE_MS,
 	RECIPIENT_SAVE_MAX_WAIT_MS,
+	SEND_HOLD_MAX_EXTENSION_MS,
 	SEND_RESPONSE_TIMEOUT_MS,
 } from "../../packages/intercom/retry-policy.js";
 import type { BrokerMessage } from "../../packages/intercom/types.js";
@@ -162,12 +166,10 @@ test("hard total bound prevents infinite waiting when a durable store hangs", as
 	});
 	cleanups.push(() => holds.clear());
 
-	const sent = client
-		.send("worker-1", { text: "hung", messageId: "msg-hung", wakeEndedRecipient: true })
-		.then(
-			() => "resolved",
-			(error: Error) => `${error.name}: ${error.message}`,
-		);
+	const sent = client.send("worker-1", { text: "hung", messageId: "msg-hung", wakeEndedRecipient: true }).then(
+		() => "resolved",
+		(error: Error) => `${error.name}: ${error.message}`,
+	);
 	const wire = outbound[0] as SendClientMessage;
 	const attemptId = wire.attemptId as string;
 	holds.track(wire);
@@ -210,14 +212,36 @@ test("send_held is emitted at most once per phase, never for legacy clients, and
 	assert.equal(holds.holdPhase(socket, capable, "msg-1", "attempt-1", "restore", ENDED_QUEUE_LOAD_WAIT_MS), false);
 	assert.equal(emitted.length, 1);
 
-	// Fast fresh durable persist (< ENDED_QUEUE_PERSIST_HOLD_DELAY_MS) emits zero send_held and clears its timer.
+	// Fast fresh durable persist (< ENDED_QUEUE_PERSIST_HOLD_DELAY_MS) emits zero send_held even with a realistic
+	// dispatch-to-persist gap (+0.25 ms / +10 ms) and clears its timer on settlement.
+	let clockMs = 1_000;
+	const fastEmitted: SendHeldFrame[] = [];
+	const clockHolds = new EndedQueueSendHold(
+		(_sock, frame) => fastEmitted.push(frame),
+		() => clockMs,
+	);
+	cleanups.push(() => clockHolds.clear());
 	const fast = sendFrame({ message: { id: "msg-fast", timestamp: 1, content: { text: "fast" } } });
-	holds.track(fast);
-	const stopFast = holds.beginPersist(socket, fast, "msg-fast", "attempt-fast");
-	await vi.advanceTimersByTimeAsync(100);
+	clockHolds.track(fast);
+	clockMs += 0.25;
+	const stopFast = clockHolds.beginPersist(socket, fast, "msg-fast", "attempt-fast");
+	assert.equal(fastEmitted.length, 0, "fresh write after 0.25 ms dispatch gap must not emit immediate send_held");
+	clockMs += 10;
+	await vi.advanceTimersByTimeAsync(10);
 	stopFast();
+	clockMs += ENDED_QUEUE_PERSIST_HOLD_DELAY_MS * 2;
 	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_PERSIST_HOLD_DELAY_MS * 2);
-	assert.equal(emitted.length, 1, "fast persist must emit zero send_held");
+	assert.equal(fastEmitted.length, 0, "settled fast persist must emit zero send_held");
+
+	// When earlier waits left <= persistDelayMs + 2 s of client budget, beginPersist emits immediately.
+	const tight = sendFrame({ message: { id: "msg-tight", timestamp: 1, content: { text: "tight" } } });
+	clockHolds.track(tight);
+	clockMs += 4_500;
+	const stopTight = clockHolds.beginPersist(socket, tight, "msg-tight", "attempt-tight");
+	assert.equal(fastEmitted.length, 1, "exhausted budget emits persist send_held immediately");
+	assert.equal(fastEmitted[0]?.messageId, "msg-tight");
+	assert.equal(fastEmitted[0]?.timeoutMs, ENDED_QUEUE_LOCK_WAIT_MS);
+	stopTight();
 
 	// Slow fresh durable persist (>= ENDED_QUEUE_PERSIST_HOLD_DELAY_MS) emits once and never repeats.
 	const slow = sendFrame({ message: { id: "msg-slow", timestamp: 1, content: { text: "slow" } } });
@@ -246,16 +270,14 @@ test("a genuinely dead broker still times out at the existing send + health-chec
 	vi.useFakeTimers();
 	const { client } = connectedClient();
 	let outcome: string | undefined;
-	const sent = client
-		.send("worker-1", { text: "dead", messageId: "msg-dead", wakeEndedRecipient: true })
-		.then(
-			() => {
-				outcome = "resolved";
-			},
-			(error: Error) => {
-				outcome = `${error.name}: ${error.message}`;
-			},
-		);
+	const sent = client.send("worker-1", { text: "dead", messageId: "msg-dead", wakeEndedRecipient: true }).then(
+		() => {
+			outcome = "resolved";
+		},
+		(error: Error) => {
+			outcome = `${error.name}: ${error.message}`;
+		},
+	);
 
 	await vi.advanceTimersByTimeAsync(SEND_RESPONSE_TIMEOUT_MS - 1);
 	assert.equal(outcome, undefined);
@@ -307,4 +329,139 @@ test("DurableEndedQueue.restoreRemainingMs stays bounded in [0, loadWaitMs] and 
 	releaseTargets([]);
 	await queue.untilLoaded();
 	assert.equal(queue.restoreRemainingMs(), 0, "ready reports 0");
+});
+
+test("unauthorized cross-group sender gets fallback classification and canReach=false (never authorized for send_held)", () => {
+	const hiddenName = "worker-secret-1";
+	const outsider: BrokerConnectedSession = {
+		socket: new Socket(),
+		info: {
+			id: "outsider-1",
+			name: "outsider",
+			cwd: "/repo",
+			model: "test",
+			pid: 1,
+			startedAt: 1,
+			lastActivity: 1,
+			group: "outsider-group",
+			groups: ["outsider-group"],
+		},
+	};
+	const teammate: BrokerConnectedSession = {
+		socket: new Socket(),
+		info: {
+			id: "teammate-1",
+			name: "teammate",
+			cwd: "/repo",
+			model: "test",
+			pid: 1,
+			startedAt: 1,
+			lastActivity: 1,
+			group: "secret-group",
+			groups: ["secret-group"],
+		},
+	};
+	const liveChild: BrokerConnectedSession = {
+		socket: new Socket(),
+		supervisorId: "owner-1",
+		registrationName: hiddenName,
+		info: {
+			id: "child-1",
+			name: hiddenName,
+			cwd: "/repo",
+			model: "test",
+			pid: 1,
+			startedAt: 1,
+			lastActivity: 1,
+			group: "secret-group",
+			groups: ["secret-group"],
+		},
+	};
+	const queue = {
+		restorePhase: "loading" as const,
+		hasPendingTargets: true,
+		holds: (target: string) => target.trim().toLowerCase() === hiddenName,
+	};
+
+	// When the hidden child is NOT live, outsider falls back to the unauthenticated global target set ("fallback"),
+	// NOT "authorized"; even when it IS live in secret-group, outsider cannot reach it ("fallback" only, never "authorized").
+	assert.equal(classifyEndedQueueRestoreHold(queue, hiddenName, outsider, new Map()), "fallback");
+	assert.equal(
+		classifyEndedQueueRestoreHold(queue, hiddenName, outsider, new Map([[liveChild.info.id, liveChild]])),
+		"fallback",
+	);
+	assert.equal(
+		classifyEndedQueueRestoreHold(queue, hiddenName, teammate, new Map([[liveChild.info.id, liveChild]])),
+		"authorized",
+	);
+
+	// DepartedChildren reachability check independently denies outsider while admitting teammate.
+	const departed = new DepartedChildren(() => {});
+	departed.mark("owner-1", [{ childName: hiddenName, group: "secret-group", aliases: [], outcome: "completed" }]);
+	assert.equal(
+		departed.canReach(hiddenName, { id: outsider.info.id, info: outsider.info }),
+		false,
+		"outsider cannot reach departed child in secret-group",
+	);
+	assert.equal(
+		departed.canReach(hiddenName, { id: teammate.info.id, info: teammate.info }),
+		true,
+		"teammate in secret-group can reach departed child",
+	);
+});
+
+test("PendingSendRegistry and IntercomClient enforce an absolute deadline from send start against delayed, repeated, or oversized send_held frames", async () => {
+	vi.useFakeTimers();
+	// 1. Direct PendingSendRegistry test with deterministic monotonic clock: delayed and repeated extensions cannot pass cap.
+	let nowMs = 1_000;
+	const registry = new PendingSendRegistry(undefined, undefined, Date.now, () => nowMs);
+	const { attempt } = registry.acquire("m-cap", "sig-1", 10_000, 20_000); // absolute cap = startedAt + 30_000
+	const outcome = attempt.promise.then(
+		() => "resolved",
+		(error: Error) => error.message,
+	);
+
+	// Delayed send_held arriving at +9 s asking for +25 s would reach +34 s without cap; must clamp to +30 s.
+	nowMs += 9_000;
+	await vi.advanceTimersByTimeAsync(9_000);
+	assert.equal(registry.extend("m-cap", attempt.attemptId, 25_000), true);
+
+	// Repeated extensions at +20 s and +29 s asking for +25 s each still cannot push past +30 s.
+	nowMs += 11_000;
+	await vi.advanceTimersByTimeAsync(11_000);
+	assert.equal(registry.extend("m-cap", attempt.attemptId, 25_000), true);
+	nowMs += 9_000;
+	await vi.advanceTimersByTimeAsync(9_000);
+	assert.equal(registry.extend("m-cap", attempt.attemptId, 25_000), true);
+
+	// Still alive at +29,999 ms, expires strictly at +30,000 ms (absolute cap from send start).
+	nowMs += 999;
+	await vi.advanceTimersByTimeAsync(999);
+	assert.equal(registry.extend("m-cap", attempt.attemptId, 25_000), true);
+	nowMs += 1;
+	await vi.advanceTimersByTimeAsync(1);
+	assert.equal(await outcome, "Send timeout");
+
+	// 2. IntercomClient with oversized send_held (2^31 - 1) clamps strictly to SEND_RESPONSE_TIMEOUT_MS + SEND_HOLD_MAX_EXTENSION_MS.
+	const { client, outbound, receive } = connectedClient();
+	const clientOutcome = client
+		.send("worker-1", { text: "oversized", messageId: "msg-over", wakeEndedRecipient: true })
+		.then(
+			() => "resolved",
+			(error: Error) => error.message,
+		);
+	const attemptId = (outbound[0] as SendClientMessage).attemptId as string;
+	receive({ type: "send_held", messageId: "msg-over", attemptId, timeoutMs: 2_147_483_647 });
+	await vi.advanceTimersByTimeAsync(SEND_RESPONSE_TIMEOUT_MS + SEND_HOLD_MAX_EXTENSION_MS - 1);
+	// Respond to health check after expiry so PendingSendTimeoutError surfaces cleanly.
+	const answerHealthChecks = setInterval(() => {
+		for (const frame of outbound.splice(0)) {
+			if (frame.type === "list_groups" && typeof frame.requestId === "string") {
+				receive({ type: "groups", requestId: frame.requestId, groups: [] });
+			}
+		}
+	}, 100);
+	cleanups.push(() => clearInterval(answerHealthChecks));
+	await vi.advanceTimersByTimeAsync(500);
+	assert.equal(await clientOutcome, "Send timeout");
 });

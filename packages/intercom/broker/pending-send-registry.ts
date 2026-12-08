@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { SEND_HOLD_MAX_EXTENSION_MS } from "../retry-policy.js";
 import type { LogicalSendOptions } from "./send-signature.js";
 export { buildSendSignature } from "./send-signature.js";
 
@@ -36,6 +37,7 @@ interface OwnedPendingSend extends PendingSendAttempt {
   reject(error: Error): void;
   timer?: ReturnType<typeof setTimeout>;
   expiresAt?: number;
+  maxExpiresAt?: number;
   timedOut?: boolean;
 }
 
@@ -58,6 +60,7 @@ export class PendingSendRegistry {
     private readonly generationTtlMs = DEFAULT_GENERATION_TTL_MS,
     private readonly maxGenerations = DEFAULT_MAX_GENERATIONS,
     private readonly now: () => number = Date.now,
+    private readonly monotonicNow: () => number = () => performance.now(),
   ) {}
 
   private nextGeneration(messageId: string): number {
@@ -87,7 +90,12 @@ export class PendingSendRegistry {
       this.generations.delete(oldest);
     }
   }
-  acquire(messageId: string, signature: string, timeoutMs: number): PendingSendAcquisition {
+  acquire(
+    messageId: string,
+    signature: string,
+    timeoutMs: number,
+    maxExtensionMs = SEND_HOLD_MAX_EXTENSION_MS,
+  ): PendingSendAcquisition {
     const existing = this.attempts.get(messageId);
     if (existing) {
       if (existing.signature !== signature) {
@@ -113,7 +121,10 @@ export class PendingSendRegistry {
       legacyEligible: generation === 1,
       generation,
     };
-    attempt.expiresAt = performance.now() + timeoutMs;
+    const startedAt = this.monotonicNow();
+    const boundedExtensionMs = Number.isFinite(maxExtensionMs) && maxExtensionMs > 0 ? maxExtensionMs : 0;
+    attempt.expiresAt = startedAt + timeoutMs;
+    attempt.maxExpiresAt = startedAt + timeoutMs + boundedExtensionMs;
     attempt.timer = setTimeout(() => {
       this.expire(attempt);
     }, timeoutMs);
@@ -138,13 +149,22 @@ export class PendingSendRegistry {
   extend(messageId: string, attemptId: string | undefined, timeoutMs: number): boolean {
     const attempt = this.attempts.get(messageId);
     if (!attempt || attempt.timedOut || (attemptId === undefined ? !attempt.legacyEligible : attempt.attemptId !== attemptId)) return false;
-    const nextExpiresAt = performance.now() + timeoutMs;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return false;
+    const now = this.monotonicNow();
+    const requestedExpiresAt = now + timeoutMs;
+    const nextExpiresAt =
+      attempt.maxExpiresAt === undefined ? requestedExpiresAt : Math.min(requestedExpiresAt, attempt.maxExpiresAt);
     if (attempt.expiresAt !== undefined && nextExpiresAt <= attempt.expiresAt) return true;
+    const remainingMs = Math.max(0, nextExpiresAt - now);
     attempt.expiresAt = nextExpiresAt;
     if (attempt.timer) clearTimeout(attempt.timer);
+    if (remainingMs === 0) {
+      this.expire(attempt);
+      return true;
+    }
     attempt.timer = setTimeout(() => {
       this.expire(attempt);
-    }, timeoutMs);
+    }, remainingMs);
     return true;
   }
 
