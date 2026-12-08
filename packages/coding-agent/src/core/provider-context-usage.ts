@@ -1,17 +1,39 @@
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { AssistantMessage, Usage } from "@bastani/atomic-ai/compat";
+import { SessionBranchTracker, type TrackedSessionBranch } from "./session-branch-tracker.ts";
 import type { CompactionEntry, SessionEntry } from "./session-manager.ts";
+
+function isVerbatimCompactionBoundary(entry: SessionEntry): entry is CompactionEntry {
+	return (
+		entry.type === "compaction" && (entry.details as { strategy?: string } | undefined)?.strategy === "verbatim-lines"
+	);
+}
 
 function findLatestCompactionBoundary(entries: readonly SessionEntry[]): CompactionEntry | undefined {
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (
-			entry.type === "compaction" &&
-			(entry.details as { strategy?: string } | undefined)?.strategy === "verbatim-lines"
-		)
-			return entry;
+		const entry = entries[i]!;
+		if (isVerbatimCompactionBoundary(entry)) return entry;
 	}
 	return undefined;
+}
+
+const latestCompactionBySession = new WeakMap<
+	TrackedSessionBranch,
+	SessionBranchTracker<{ boundary: CompactionEntry | undefined }>
+>();
+
+function latestCompactionBoundaryForSession(session: TrackedSessionBranch): CompactionEntry | undefined {
+	let tracker = latestCompactionBySession.get(session);
+	if (tracker === undefined) {
+		tracker = new SessionBranchTracker<{ boundary: CompactionEntry | undefined }>(
+			() => ({ boundary: undefined }),
+			(state, entry) => {
+				if (isVerbatimCompactionBoundary(entry)) state.boundary = entry;
+			},
+		);
+		latestCompactionBySession.set(session, tracker);
+	}
+	return tracker.read(session).boundary;
 }
 
 function hasTokenUsage(usage: Usage): boolean {
@@ -50,7 +72,24 @@ export function scrubPreCompactionAssistantUsage(
 	messages: AgentMessage[],
 	entries: readonly SessionEntry[],
 ): AgentMessage[] {
-	const compactionBoundary = findLatestCompactionBoundary(entries);
+	return scrubPreCompactionAssistantUsageAtBoundary(messages, findLatestCompactionBoundary(entries));
+}
+
+/**
+ * Incremental form of {@link scrubPreCompactionAssistantUsage} for a live session manager, tracking the active
+ * branch's latest verbatim compaction boundary across appends so turns without compaction return immediately.
+ */
+export function scrubPreCompactionAssistantUsageForSession(
+	messages: AgentMessage[],
+	session: TrackedSessionBranch,
+): AgentMessage[] {
+	return scrubPreCompactionAssistantUsageAtBoundary(messages, latestCompactionBoundaryForSession(session));
+}
+
+function scrubPreCompactionAssistantUsageAtBoundary(
+	messages: AgentMessage[],
+	compactionBoundary: CompactionEntry | undefined,
+): AgentMessage[] {
 	if (!compactionBoundary) return messages;
 
 	const boundaryTime = Date.parse(compactionBoundary.timestamp);

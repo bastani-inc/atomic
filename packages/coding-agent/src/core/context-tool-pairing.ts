@@ -33,11 +33,6 @@ function isToolCallBlock(block: unknown): block is ToolCallBlock {
 	return candidate.type === "toolCall" && typeof candidate.id === "string";
 }
 
-function toolCallBlocks(message: AgentMessage): ToolCallBlock[] {
-	const content = (message as { content?: unknown }).content;
-	return Array.isArray(content) ? content.filter(isToolCallBlock) : [];
-}
-
 /** A tool call whose id may be missing; a missing id is treated like an empty one. */
 function isToolCallWithOptionalId(block: unknown): block is { type: "toolCall"; id?: string } {
 	if (!block || typeof block !== "object") return false;
@@ -63,21 +58,68 @@ function isSameAssistantTurn(first: AgentMessage, second: AgentMessage): boolean
 	return first.timestamp === second.timestamp && JSON.stringify(first) === JSON.stringify(second);
 }
 
-export function findDuplicateToolCallIds(messages: readonly AgentMessage[]): string[] {
-	const announcers = new Map<string, AgentMessage[]>();
-	const duplicates = new Set<string>();
-	for (const message of messages) {
-		if (message.role !== "assistant") continue;
-		if ((message as { excludeFromContext?: boolean }).excludeFromContext === true) continue;
-		for (const id of new Set(toolCallBlocks(message).map((block) => block.id))) {
-			const previous = announcers.get(id);
-			if (!previous) {
-				announcers.set(id, [message]);
-				continue;
-			}
-			if (previous.some((earlier) => isSameAssistantTurn(earlier, message))) duplicates.add(id);
-			previous.push(message);
+type AnnouncerEntry = AgentMessage | AgentMessage[];
+
+function hasDuplicateWith(existing: AnnouncerEntry, message: AgentMessage): boolean {
+	if (!Array.isArray(existing)) return isSameAssistantTurn(existing, message);
+	for (let i = 0; i < existing.length; i++) {
+		if (isSameAssistantTurn(existing[i]!, message)) return true;
+	}
+	return false;
+}
+
+function addAnnouncer(announcers: Map<string, AnnouncerEntry>, id: string, message: AgentMessage): void {
+	const existing = announcers.get(id);
+	if (existing === undefined) {
+		announcers.set(id, message);
+	} else if (Array.isArray(existing)) {
+		existing.push(message);
+	} else {
+		announcers.set(id, [existing, message]);
+	}
+}
+
+/** Visit each distinct tool-call id announced by `message`, stopping early if `onId` returns true. */
+function visitDistinctAssistantToolCallIds(message: AgentMessage, onId: (id: string) => boolean): boolean {
+	if (message.role !== "assistant") return false;
+	if ((message as { excludeFromContext?: boolean }).excludeFromContext === true) return false;
+	const content = (message as { content?: unknown }).content;
+	if (!Array.isArray(content)) return false;
+	let firstId: string | undefined;
+	let seen: Set<string> | undefined;
+	for (let i = 0; i < content.length; i++) {
+		const block = content[i];
+		if (!isToolCallBlock(block)) continue;
+		const id = block.id;
+		if (firstId === undefined) {
+			firstId = id;
+		} else if (seen === undefined) {
+			if (id === firstId) continue;
+			seen = new Set([firstId, id]);
+		} else {
+			if (seen.has(id)) continue;
+			seen.add(id);
 		}
+		if (onId(id)) return true;
+	}
+	return false;
+}
+
+export function findDuplicateToolCallIds(messages: readonly AgentMessage[]): string[] {
+	const announcers = new Map<string, AnnouncerEntry>();
+	const duplicates = new Set<string>();
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i]!;
+		visitDistinctAssistantToolCallIds(message, (id) => {
+			const previous = announcers.get(id);
+			if (previous === undefined) {
+				announcers.set(id, message);
+				return false;
+			}
+			if (hasDuplicateWith(previous, message)) duplicates.add(id);
+			addAnnouncer(announcers, id, message);
+			return false;
+		});
 	}
 	return [...duplicates];
 }
@@ -92,6 +134,92 @@ export function assertToolPairingInvariant(messages: readonly AgentMessage[]): v
 			`${duplicates.join(", ")} ${plural ? "appear" : "appears"} in more than one assistant message. ` +
 			"The request was not sent.",
 	);
+}
+
+const trustedContextTransforms = new WeakSet<(...args: never[]) => unknown>();
+
+/** Mark an internal `transformContext` wrapper that does not mutate prior messages in place when no user hooks run. */
+export function markTrustedContextTransform<T extends (...args: never[]) => unknown>(fn: T): T {
+	trustedContextTransforms.add(fn);
+	return fn;
+}
+
+export function isTrustedContextTransform(fn: (...args: never[]) => unknown): boolean {
+	return trustedContextTransforms.has(fn);
+}
+
+function prefixMatches(messages: readonly AgentMessage[], prefix: readonly AgentMessage[]): boolean {
+	for (let i = 0; i < prefix.length; i++) {
+		if (messages[i] !== prefix[i]) return false;
+	}
+	return true;
+}
+
+/**
+ * Incremental form of {@link assertToolPairingInvariant} for an append-only session context whose earlier message
+ * objects are not mutated in place. Reuses the verified prefix's announcer map when `messages` starts with the exact
+ * same message objects (`===`), and delegates to {@link assertToolPairingInvariant} whenever a duplicate is detected
+ * so the thrown error message and id ordering stay identical.
+ */
+export class DuplicateToolCallIdCheck {
+	private prefix: AgentMessage[] = [];
+	private announcers = new Map<string, AnnouncerEntry>();
+
+	clear(): void {
+		this.prefix = [];
+		this.announcers = new Map();
+	}
+
+	assert(messages: readonly AgentMessage[]): void {
+		const cachedLength = this.prefix.length;
+		if (cachedLength > 0 && messages.length >= cachedLength && prefixMatches(messages, this.prefix)) {
+			if (messages.length === cachedLength) return;
+			const tailAnnouncers = new Map<string, AnnouncerEntry>();
+			let duplicate = false;
+			for (let i = cachedLength; i < messages.length && !duplicate; i++) {
+				const message = messages[i]!;
+				duplicate = visitDistinctAssistantToolCallIds(message, (id) => {
+					const existing = this.announcers.get(id);
+					if (existing !== undefined && hasDuplicateWith(existing, message)) return true;
+					const tailExisting = tailAnnouncers.get(id);
+					if (tailExisting !== undefined && hasDuplicateWith(tailExisting, message)) return true;
+					addAnnouncer(tailAnnouncers, id, message);
+					return false;
+				});
+			}
+			if (duplicate) {
+				assertToolPairingInvariant(messages);
+				return;
+			}
+			for (const [id, entry] of tailAnnouncers) {
+				if (Array.isArray(entry)) {
+					for (let i = 0; i < entry.length; i++) addAnnouncer(this.announcers, id, entry[i]!);
+				} else {
+					addAnnouncer(this.announcers, id, entry);
+				}
+			}
+			for (let i = cachedLength; i < messages.length; i++) this.prefix.push(messages[i]!);
+			return;
+		}
+		const nextAnnouncers = new Map<string, AnnouncerEntry>();
+		let duplicate = false;
+		for (let i = 0; i < messages.length && !duplicate; i++) {
+			const message = messages[i]!;
+			duplicate = visitDistinctAssistantToolCallIds(message, (id) => {
+				const existing = nextAnnouncers.get(id);
+				if (existing !== undefined && hasDuplicateWith(existing, message)) return true;
+				addAnnouncer(nextAnnouncers, id, message);
+				return false;
+			});
+		}
+		if (duplicate) {
+			this.clear();
+			assertToolPairingInvariant(messages);
+			return;
+		}
+		this.prefix = messages.slice();
+		this.announcers = nextAnnouncers;
+	}
 }
 
 const EMPTY_TOOL_CALL_ID_BASE = "call";

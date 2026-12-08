@@ -39,6 +39,7 @@ import { CacheWarmer } from "./cache-warmer.ts";
 import { inheritChildSessionOptionsWithDefaults } from "./child-session-options.ts";
 import { getClientIdentity } from "./client-identity.ts";
 import { migrateCompactionModelSettings } from "./compaction/model-resolver.js";
+import { markTrustedContextTransform } from "./context-tool-pairing.js";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { startupCleanupFailureMessage } from "./extension-startup-failure.ts";
 import type { ExtensionRunner } from "./extensions/index.js";
@@ -80,7 +81,7 @@ import { findInitialModel, resolveRestoredModelReference, uncachedCopilotModelHi
 import { ModelRuntime } from "./model-runtime.js";
 import { type ModelRuntimeSimpleStreamOptions, mergeHeaders } from "./model-runtime-streaming.ts";
 import { sanitizeOpenAIResponsesPayload } from "./openai-responses-payload-sanitizer.ts";
-import { scrubPreCompactionAssistantUsage } from "./provider-context-usage.ts";
+import { scrubPreCompactionAssistantUsageForSession } from "./provider-context-usage.ts";
 import { providerAdmissionTimeout } from "./provider-request-admission.js";
 import { notifySessionProviderRequestDispatched } from "./provider-request-dispatch.ts";
 import { rememberRequestSecrets, requestSecrets } from "./request-secret-redaction.ts";
@@ -1058,11 +1059,11 @@ async function constructAgentSession(
 			});
 		},
 		sessionId: requestSessionId(),
-		transformContext: async (messages) => {
+		transformContext: markTrustedContextTransform(async (messages) => {
 			const runner = extensionRunnerRef.current;
 			const transformed = runner ? await runner.emitContext(messages) : messages;
-			return scrubPreCompactionAssistantUsage(transformed, sessionManager.getBranch());
-		},
+			return scrubPreCompactionAssistantUsageForSession(transformed, sessionManager);
+		}),
 		steeringMode: settingsManager.getSteeringMode(),
 		followUpMode: settingsManager.getFollowUpMode(),
 		transport: settingsManager.getTransport(),
