@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
+import type { ResourceAdmission } from "../src/core/sdk-types.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
@@ -218,6 +220,24 @@ describe("a resume that stops before the admission", () => {
 		await releaseClaim();
 		assert.deepEqual(stepsSinceResume(), ["put", "revision", "remove"]);
 		await sessionManager.getSessionStore().close();
+	});
+
+	test("removes the mark before the SDK's rollback of a failed start closes the store", async () => {
+		const id = await savedSession();
+		steps.length = 0;
+		const { sessionManager, releaseClaim } = await resume(id);
+		const refused = {
+			acquire: async () => {
+				throw new Error("no permit");
+			},
+		} as unknown as ResourceAdmission;
+		await assert.rejects(
+			createAgentSession({ cwd, agentDir, sessionManager, resourceAdmission: refused }),
+			/no permit/,
+		);
+		assert.deepEqual(stepsSinceResume(), ["put", "revision", "remove"]);
+		await releaseClaim();
+		assert.deepEqual(await withStore((store) => store.openMarkers!.list(id)), []);
 	});
 
 	test("removes the first read's mark before it reads the session again for a missing folder", async () => {

@@ -1628,14 +1628,41 @@ export class SqlSessionStore implements SessionStore {
 				return row === undefined ? undefined : String(row.revision);
 			},
 			readAdmission: async (sessionId: string, token: string) => {
-				const row = await database.get<SqliteRow & { revision: string; mark_age_ms: number | null }>(
-					`SELECT s.revision AS revision,
+				type AdmissionRow = SqliteRow & { revision: string; mark_age_ms: number | null };
+				const read: SqliteStatement = {
+					sql: `SELECT s.revision AS revision,
 						(SELECT ${dialect.nowMs} - o.heartbeat_at FROM ${presence.open} o WHERE o.session_id = s.id AND o.token = ?)
 							AS mark_age_ms
 					FROM ${tables.sessions} s WHERE s.id = ?`,
-					token,
-					sessionId,
-				);
+					params: [token, sessionId],
+				};
+				let row: AdmissionRow | undefined;
+				if (dialect.name === "postgres") {
+					// The session's open lock first, shared, as a put takes it: a trim batch holds it exclusively until it
+					// commits. The read is a second statement, so in READ COMMITTED its snapshot comes after the lock and sees
+					// that batch's trim. Both go with the transaction's begin and commit in one request.
+					const domain = sessionOpenLockDomain(presence.open, sessionId);
+					const lock: SqliteStatement = {
+						sql: `SELECT pg_catalog.pg_advisory_xact_lock_shared(${POSTGRES_SCOPED_LOCK_KEY_SQL}) IS NULL AS locked`,
+						params: [domain],
+					};
+					row = await database.transaction(
+						async (tx) => {
+							await tx.get(lock.sql, ...lock.params);
+							return tx.get<AdmissionRow>(read.sql, ...read.params);
+						},
+						{
+							retryTransientFailures: true,
+							concurrency: {
+								kind: "fenced",
+								audit: fencedPath("session-open-marker"),
+								queueDomain: `${domain}:${token}`,
+							},
+							leading: [lock, read],
+							leadingOnly: true,
+						},
+					);
+				} else row = await database.get<AdmissionRow>(read.sql, ...read.params);
 				return {
 					revision: row === undefined ? undefined : String(row.revision),
 					markAgeMs:

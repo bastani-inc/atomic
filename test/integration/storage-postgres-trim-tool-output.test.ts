@@ -18,6 +18,7 @@ import {
 	admitSessionManagerOpen,
 	openSessionManagerKeepingReadHold,
 	releaseSessionManagerReadHold,
+	sqlSessionStoreOpenInfo,
 } from "../../packages/coding-agent/src/core/storage/session/session-open-fence.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { toolOutputTrimStep } from "../../packages/coding-agent/src/core/storage/session/tool-output-trim-step.js";
@@ -1065,6 +1066,46 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				await release();
 			}
 			await store.close();
+		});
+	});
+
+	test("an admission's check waits for a trim batch in flight and then reads the revision that batch wrote", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "racing-admission");
+			const marker = sessionOpenProcessMarker();
+			await store.openMarkers.put("racing-admission", marker);
+			const info = sqlSessionStoreOpenInfo(store)!;
+			const before = (await info.readAdmission!("racing-admission", marker.token)).revision;
+
+			// A trim batch holds the session's open lock exclusively and has changed the revision, not yet committed.
+			const trim = rawClient(scope);
+			await trim.connect();
+			let committed = false;
+			try {
+				await trim.query("BEGIN");
+				await trim.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
+				await trim.query(`SELECT pg_catalog.pg_advisory_xact_lock(${openLockKey("racing-admission")})`);
+				await trim.query("UPDATE session_sessions SET revision = 'trimmed-in-flight' WHERE id = $1", [
+					"racing-admission",
+				]);
+				const checking = info.readAdmission!("racing-admission", marker.token);
+				assert.equal(await settlesWithin(checking, STILL_WAITING_MS), false, "the check waits for the trim batch");
+				await trim.query("COMMIT");
+				committed = true;
+				const checked = await checking;
+				assert.notEqual(checked.revision, before);
+				assert.equal(
+					checked.revision,
+					"trimmed-in-flight",
+					"the check reads the revision the trim batch committed",
+				);
+				assert.ok(checked.markAgeMs !== undefined && checked.markAgeMs >= 0);
+			} finally {
+				if (!committed) await trim.query("ROLLBACK").catch(() => {});
+				await trim.end();
+				await store.close();
+			}
 		});
 	});
 

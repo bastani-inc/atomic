@@ -153,6 +153,7 @@ const FENCED_PATHS = {
 		fences: [
 			"put: shared session open advisory lock, then single-row upsert on (session_id, token)",
 			"remove: single-row delete on (session_id, token)",
+			"admission check: shared session open advisory lock, then a read of the session's revision and the marker's heartbeat age in a later snapshot",
 		],
 		conformance:
 			"concurrent opens share the lock without blocking one another, wait only for an active trim of the same session, and trim sees markers committed before its exclusive lock",
