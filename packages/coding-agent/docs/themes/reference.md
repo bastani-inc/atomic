@@ -4,7 +4,12 @@ sidebarTitle: "Theme format"
 description: "Reference for theme JSON structure, all 51 required and 3 optional color tokens, color formats, and terminal color modes."
 ---
 
-Use this reference to check the exact JSON structure of Atomic theme files, every required and optional color token, accepted color value formats, and terminal color detection rules.
+Use this reference to check these items:
+
+- The exact JSON structure of Atomic theme files.
+- All required and optional color tokens.
+- Accepted color value formats.
+- Terminal color detection rules.
 
 To switch built-in themes or build a custom theme step by step, see [Create themes](/themes).
 
@@ -45,10 +50,14 @@ The following example shows every top-level section of a theme JSON file (shorte
 
 Top-level fields follow these rules:
 
-- **`name`:** Required non-empty unique string without `/`. The name `system` is reserved, and Atomic ignores custom themes named `system`. Avoid reusing other built-in names (`dark`, `light`, or `catppuccin-*`): they override interactive rendering, while `/export` still uses the built-in theme and live hot reload turns off.
+- **`name`:** Required non-empty unique string without `/`. The name `system` is reserved, and Atomic ignores custom themes named `system`. Do not use other built-in names again (`dark`, `light`, or `catppuccin-*`). They override interactive rendering, but `/export` still uses the built-in theme, and live hot reload is disabled.
 - **`vars`:** Optional map of reusable color variables referenced from `colors`, `workingIndicator`, `export`, or other `vars` entries. Chained variable references work; circular references fail with `"Circular variable reference detected"`, and undefined names fail with `"Variable reference not found"`.
 - **`colors`:** Required map defining all 51 required tokens. `scrollbarThumb` is optional and falls back to `selectedBg` when omitted. `searchMatchBg` and `searchMatchText` remain accepted for compatibility with older theme files and are unused.
-- **`workingIndicator`:** Optional overrides for Atomic's busy indicator (`∀`), which pulses across a six-step brightness gradient (`dark` → `lift` → `muted` → `accent` → `bright` → `peak`) and back. Atomic derives omitted tones from the theme's selected background, accent, and text colors. Explicit numeric values from `0` through `255` stay exact terminal palette indices. When a basic ANSI index (`0` through `15`) seeds an omitted tone, Atomic mixes from its built-in approximation of common ANSI RGB values while the terminal renders the explicit index itself. Both explicit and derived tones update on theme hot reload.
+- **`workingIndicator`:** Optional overrides for Atomic's busy indicator (`∀`), which pulses across a six-step brightness gradient (`dark` → `lift` → `muted` → `accent` → `bright` → `peak`) and back.
+  - Atomic derives omitted tones from the theme's selected background, accent, and text colors.
+  - Explicit numeric values from `0` through `255` stay exact terminal palette indices.
+  - A basic ANSI index (`0` through `15`) can be the start value of an omitted tone. Then Atomic mixes from its built-in approximation of common ANSI RGB values. The terminal renders the explicit index itself.
+  - Both explicit and derived tones update on theme hot reload.
 
 The `$schema` field enables editor completion and validation against the [theme JSON schema](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/schemas/theme.schema.json). Atomic rejects unknown top-level keys and unknown properties under `colors`, `workingIndicator`, or `export`. Put reusable custom colors in `vars`.
 
@@ -173,7 +182,7 @@ The `export` section controls background colors for `/export` HTML output. Each 
 }
 ```
 
-In HTML exports, an empty string `""` color token renders as `#000000` for built-in light themes (`light`, `catppuccin-latte`, or `system` on a light terminal) and `#e5e5e7` for all other themes.
+In HTML exports, an empty string `""` color token renders as `#000000` for built-in light themes. These are `light`, `catppuccin-latte`, or `system` on a light terminal. For all other themes, it renders as `#e5e5e7`.
 
 ## Color values
 
@@ -208,7 +217,7 @@ Atomic selects truecolor (24-bit RGB) or 256-color output in the following prece
 
 When falling back to 256-color mode, Atomic maps 24-bit RGB colors to the nearest palette entry, which can turn a subtly tinted background gray. The tool status backgrounds `toolPendingBg`, `toolSuccessBg`, and `toolErrorBg` preserve their hue instead by picking the nearest palette color whose strongest RGB channel matches. Give those three tokens distinct dominant channels (for example blue, green, and red tints) or explicit 256-color indices so they stay distinguishable in 256-color terminals.
 
-When detecting light or dark terminal appearance from `COLORFGBG`, Atomic reads the last `;`-separated integer: indices `0` through `6` and `8` map to `dark`, and all other integers map to `light`.
+To find the light or dark terminal appearance from `COLORFGBG`, Atomic reads the last `;`-separated integer. Indices `0` through `6` and `8` map to `dark`. All other integers map to `light`.
 
 To check your terminal's advertised color capability, run the following command:
 
@@ -226,8 +235,12 @@ truecolor
 
 Environment variables override terminal color output as follows:
 
-- `NO_COLOR` (any value) disables every theme color (foreground and background) and text style (bold, italic, underline, inverse, strikethrough, and dim) while keeping layout and text unchanged. `NO_COLOR` always takes precedence over `FORCE_COLOR`.
+- `NO_COLOR` (any value) disables all theme colors (foreground and background) and text styles (bold, italic, underline, inverse, strikethrough, and dim). Layout and text do not change. `NO_COLOR` always takes precedence over `FORCE_COLOR`.
 - `FORCE_COLOR=0` (or `FORCE_COLOR=false`) disables colors and styles the same way.
 - `FORCE_COLOR=1` (or `true` or empty) and `FORCE_COLOR=2` cap truecolor themes at the 256-color palette.
-- `FORCE_COLOR=3` keeps the terminal's resolved color mode for `Theme` rendering (Atomic doesn't upgrade a 256-color terminal to truecolor).
-- Extensions painting custom `#rrggbb` colors can call `hexColorAnsi(hex, "fg")` or `hexColorAnsi(hex, "bg")` from `@bastani/atomic`. It returns `""` when color is disabled (`NO_COLOR` or `FORCE_COLOR=0` / `false`), maps to 256-color under `FORCE_COLOR=1` or `2`, forces truecolor under `FORCE_COLOR=3`, and otherwise follows the active theme's resolved color mode (including `terminal.trueColor`, `ATOMIC_TRUE_COLOR` / legacy `PI_TRUE_COLOR`, and terminal auto-detection).
+- `FORCE_COLOR=3` keeps the terminal's resolved color mode for `Theme` rendering (Atomic does not upgrade a 256-color terminal to truecolor).
+- Extensions painting custom `#rrggbb` colors can call `hexColorAnsi(hex, "fg")` or `hexColorAnsi(hex, "bg")` from `@bastani/atomic`. It has these results:
+  - It returns `""` when color is disabled (`NO_COLOR` or `FORCE_COLOR=0` / `false`).
+  - It maps to 256-color under `FORCE_COLOR=1` or `2`.
+  - It forces truecolor under `FORCE_COLOR=3`.
+  - In other cases, it follows the resolved color mode of the active theme. This includes `terminal.trueColor`, `ATOMIC_TRUE_COLOR` / legacy `PI_TRUE_COLOR`, and terminal auto-detection.

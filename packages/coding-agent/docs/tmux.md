@@ -4,7 +4,14 @@ sidebarTitle: "Run in tmux"
 description: "Configure tmux for modified keys, Escape timing, hyperlinks, clipboard copy, mouse scrolling, and image paste with Atomic."
 ---
 
-For developers running Atomic interactively inside tmux, this guide configures modified keys (`Shift+Enter` and `Ctrl+Enter`), fast `Escape` handling, mouse scrolling, Operating System Command (OSC) 52 clipboard copying, and OSC 8 clickable hyperlinks. Without configuration, tmux strips modifier keys, delays `Escape`, and filters hyperlinks by default, causing `Shift+Enter` and `Ctrl+Enter` to arrive as plain `Enter`. For terminal automation, prefer [Herdr](/herdr) when available, with tmux or native Windows psmux as fallbacks (see [Computer use](/computer-use#terminal-automation-with-herdr) and `/skill:tmux` in [Bundled skills](/skills#bundled-skills)).
+This guide is for developers who run Atomic interactively in tmux. It configures these items:
+
+- Modified keys (`Shift+Enter` and `Ctrl+Enter`).
+- Fast `Escape` handling, and mouse scrolling.
+- Operating System Command (OSC) 52 clipboard copying.
+- OSC 8 clickable hyperlinks.
+
+Without configuration, tmux removes modifier keys, delays `Escape`, and filters hyperlinks by default. Then `Shift+Enter` and `Ctrl+Enter` arrive as plain `Enter`. For terminal automation, prefer [Herdr](/herdr) when available, with tmux or native Windows psmux as fallbacks (see [Computer use](/computer-use#terminal-automation-with-herdr) and `/skill:tmux` in [Bundled skills](/skills#bundled-skills)).
 
 ## Before you begin
 
@@ -33,7 +40,7 @@ Follow these steps to enable extended keys, mouse input, clipboard forwarding, a
     If you run tmux 3.2 through 3.4, omit `set -g extended-keys-format csi-u`.
   </Step>
   <Step title="Restart the tmux server">
-    Reloading a running config doesn't always apply extended-keys and terminal-feature changes to existing sessions. Restart the server cleanly:
+    Reloading a running config does not always apply extended-keys and terminal-feature changes to existing sessions. Restart the server cleanly:
 
     ```bash
     tmux kill-server
@@ -55,7 +62,7 @@ Each setting controls a specific terminal feature:
 
 ## CSI-u extended-key encoding {#why-csi-u-is-recommended}
 
-With only `set -g extended-keys on`, tmux defaults to `extended-keys-format xterm`, which encodes modified keys using legacy xterm `modifyOtherKeys` sequences. Setting `extended-keys-format csi-u` (tmux 3.5 and later) switches to unambiguous Control Sequence Introducer u (CSI-u) encoding; Atomic parses both formats, and `csi-u` works most reliably across modern outer terminals.
+With only `set -g extended-keys on`, tmux defaults to `extended-keys-format xterm`, which encodes modified keys using legacy xterm `modifyOtherKeys` sequences. `extended-keys-format csi-u` (tmux 3.5 and later) changes to unambiguous Control Sequence Introducer u (CSI-u) encoding. Atomic parses both formats. `csi-u` works most reliably across modern outer terminals.
 
 The following table compares how Enter combinations arrive with and without extended keys:
 
@@ -74,24 +81,24 @@ The following table compares how Enter combinations arrive with and without exte
 
 Keep the following multiplexer behaviors in mind when running Atomic inside tmux:
 
-- **Inline images:** Atomic disables inline image protocols whenever `$TMUX` is set or `TERM` starts with `tmux`, even if tmux has `allow-passthrough on`. If your outer terminal and tmux setup support image passthrough, explicitly override the protocol with `terminal.images` in `~/.atomic/agent/settings.json` ([Terminal and images settings](/settings#terminal-and-images)) or `ATOMIC_IMAGE_PROTOCOL=kitty` (or `iterm2`; see [Terminal and display variables](/environment-variables#terminal-and-display-variables)).
+- **Inline images:** Atomic disables inline image protocols whenever `$TMUX` is set or `TERM` starts with `tmux`, even if tmux has `allow-passthrough on`. Your outer terminal and tmux setup can support image passthrough. Then explicitly override the protocol with `terminal.images` in `~/.atomic/agent/settings.json` ([Terminal and images settings](/settings#terminal-and-images)). Or use `ATOMIC_IMAGE_PROTOCOL=kitty` or `iterm2`. See [Terminal and display variables](/environment-variables#terminal-and-display-variables).
 - **OSC 8 hyperlinks:** Inside tmux, Atomic queries `client_termfeatures` (250 ms timeout) and emits clickable hyperlinks only when `hyperlinks` is listed. Add `set -as terminal-features ',*:hyperlinks'` to `~/.tmux.conf`, or force hyperlinks with `"terminal": { "hyperlinks": true }` or `ATOMIC_HYPERLINKS=1`.
 - **Clipboard over SSH (OSC 52):** Over SSH inside tmux, OSC 52 copies require `set -g set-clipboard on` (and `set -g allow-passthrough on` depending on your tmux version) so copied text reaches your local clipboard. See [Clipboard and mouse behavior](/terminal-setup#clipboard-and-mouse-behavior).
 - **Mouse scrolling and selection:** With `set -g mouse on`, Atomic handles clicks, drag selection, and wheel scrolling inside panes. Inside tmux, Atomic reports mouse movement only while dragging instead of tracking every pointer move, keeping terminal traffic light.
-- **Program status (OSC 7501):** tmux doesn't forward OSC 7501 status reports. See [Program status](/terminal-setup#program-status).
+- **Program status (OSC 7501):** tmux does not forward OSC 7501 status reports. See [Program status](/terminal-setup#program-status).
 - **Image paste:** Inside tmux on macOS, paste clipboard images with `Ctrl+V` instead of `Cmd+V`. On Linux, `Ctrl+V` pastes images as usual; on Windows and Windows Subsystem for Linux (WSL), use `Alt+V` or `Ctrl+V`. See [Keybindings](/keybindings).
 
 ## Troubleshoot tmux {#troubleshooting}
 
 <Warning>
-**tmux 3.6 startup text corruption ([tmux#4749](https://github.com/tmux/tmux/issues/4749)):** In tmux 3.6, fragments such as `c0c/0c0c/0c0c` can appear in the editor at startup because tmux 3.6 forwards Atomic's startup color queries and can pass a split reply into the editor as typed text. Changing Atomic's theme doesn't fix it—upgrade tmux to a fixed release.
+**tmux 3.6 startup text corruption ([tmux#4749](https://github.com/tmux/tmux/issues/4749)):** In tmux 3.6, fragments such as `c0c/0c0c/0c0c` can appear in the editor at startup. The reason is that tmux 3.6 forwards the startup color queries of Atomic, and can send a split reply into the editor as typed text. A different Atomic theme does not repair it. Upgrade tmux to a fixed release.
 </Warning>
 
 Use the following checks for other common tmux issues:
 
 - **`Shift+Enter` still submits after editing `~/.tmux.conf`:** Restart the tmux server completely with `tmux kill-server && tmux` instead of running `tmux source-file`, and verify your outer terminal supports extended keys.
-- **Links aren't clickable inside tmux:** Confirm `tmux display-message -p '#{client_termfeatures}'` includes `hyperlinks`, or force hyperlinks with `ATOMIC_HYPERLINKS=1`.
-- **Clipboard copies don't reach your local machine over SSH:** Enable `set -g set-clipboard on` (and `set -g allow-passthrough on` if your tmux version requires it), confirm your outer terminal allows OSC 52, and launch Atomic with `ATOMIC_CLIPBOARD_OSC52=1`.
+- **Links are not clickable inside tmux:** Confirm `tmux display-message -p '#{client_termfeatures}'` includes `hyperlinks`, or force hyperlinks with `ATOMIC_HYPERLINKS=1`.
+- **Clipboard copies do not reach your local machine over SSH:** Enable `set -g set-clipboard on` (and `set -g allow-passthrough on` if your tmux version requires it), confirm your outer terminal allows OSC 52, and launch Atomic with `ATOMIC_CLIPBOARD_OSC52=1`.
 
 ## Next steps
 
