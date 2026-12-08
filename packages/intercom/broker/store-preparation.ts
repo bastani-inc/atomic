@@ -167,7 +167,15 @@ try {
 export const STORE_PREPARATION_WAIT_MS = 30_000;
 
 /** The files were not ready within the wait. The thread making them ready is told to end, and may hold them until it does. */
-export class StoreFilesNotReadyInTime extends Error {}
+export class StoreFilesNotReadyInTime extends Error {
+	/** Settles once the timed-out worker thread has exited so callers know the files are no longer held by it. */
+	readonly settled: Promise<void>;
+
+	constructor(message: string, settled: Promise<void> = Promise.resolve()) {
+		super(message);
+		this.settled = settled;
+	}
+}
 
 export interface StorePreparationOptions {
 	/** How long a test makes the preparation take. */
@@ -219,8 +227,17 @@ export function prepareStoreFiles(
 		const timer = setTimeout(() => {
 			// Decided now: a thread held in a native call (a write waiting for another process's lock, a sync on a busy
 			// disk) ends only once that call returns.
-			finish(new StoreFilesNotReadyInTime(`its files were not ready within ${waitMs} ms`));
-			void worker.terminate().catch(() => {});
+			const exited = new Promise<void>((done) => {
+				let ended = false;
+				const settleExit = (): void => {
+					if (ended) return;
+					ended = true;
+					done();
+				};
+				worker.once("exit", settleExit);
+				void worker.terminate().then(settleExit, settleExit);
+			});
+			finish(new StoreFilesNotReadyInTime(`its files were not ready within ${waitMs} ms`, exited));
 		}, waitMs);
 		worker.once("message", (answer: { ok: boolean; message?: string }) =>
 			finish(answer.ok ? undefined : new Error(answer.message ?? "its files could not be made ready")),

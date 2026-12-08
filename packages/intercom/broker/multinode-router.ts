@@ -124,6 +124,7 @@ import {
 	returnPathParty,
 	type SendClientMessage,
 	senderGroupIdentity,
+	unwindUnusedSharedReply,
 } from "./send-handler.js";
 import {
 	RETURN_PATH_MAX_ENTRIES,
@@ -497,10 +498,10 @@ export interface MultiNodeRouterOptions {
 	readonly handoffs?: () => SavedHandoffStore | undefined;
 }
 
-/** #4997: a shared ask route awaiting withdrawal (`release`) or settlement (`clear`) after local restoration/answer. */
+/** #4997: a shared ask route awaiting withdrawal (`release`), unmark (`unmark`), or settlement (`clear`). */
 export interface PendingRouteSettlement {
 	readonly question: PendingQuestion;
-	readonly mode: "release" | "clear";
+	readonly mode: "release" | "unmark" | "clear";
 	/** #4997: exact shared `"order"` generation captured at the ownership decision for fenced `"release"` calls. */
 	readonly expectedOrder?: number;
 	/** #4997: local per-ask ownership epoch; a newer `publishAwayRoutes` supersedes stale `"release"` entries. */
@@ -1289,10 +1290,18 @@ export class MultiNodeRouter {
 	private readonly unpublishedAwayRoutes = new Map<string, PendingQuestion>();
 	/** #4997: local dormant asks the shared store refused as invalid, so periodic retries do not spin on them. */
 	private readonly invalidAwayRoutes = new Set<string>();
-	/** #4997: shared routes awaiting withdrawal (`release`) or settlement (`clear`) after local restoration or answer. */
+	/** #4997: shared routes awaiting withdrawal (`release`), unmark (`unmark`), or settlement (`clear`). */
 	private readonly pendingRouteSettlements: Map<string, PendingRouteSettlement>;
-	/** #4997: per-ask monotonic local ownership epoch fencing stale queued `"release"` withdrawals. */
+	/** #4997: per-ask monotonic local ownership epoch fencing stale queued `"release"` withdrawals; pruned once settled. */
 	private readonly routeEpochs = new Map<string, number>();
+	private nextRouteEpoch = 0;
+	/** #4997: exact shared `"order"` generations published by this broker, captured at publish time for fenced withdrawals. */
+	private readonly publishedOrders = new Map<string, number>();
+	/** #4997: local shared-route replies currently awaiting delivery/receipt confirmation, by reply messageId. */
+	private readonly inFlightSharedReplies = new Map<
+		string,
+		{ readonly senderSessionId: string; readonly targetSessionId: string; readonly replyTo: string }
+	>();
 	private retryingAwayRoutes = false;
 	private publishingAwayRoutes = 0;
 	private leaseAdvertisesUnpublishedAwayRoutes = false;
@@ -4916,6 +4925,68 @@ export class MultiNodeRouter {
 		const moved = routedHere();
 		if (moved !== undefined && alias !== undefined && moved === alias.id) await this.confirmAlias(request, alias);
 		if (moved !== undefined) return answering(moved);
+		// A retry whose local delivery record already settled/conflicted is answered directly by `handleBrokerSend`
+		// without touching shared `pending_asks` or re-marking `replied`.
+		const localDelivered = this.host.deliveredMessages.lookupForTarget(
+			request.message.id,
+			request.signature,
+			deliveryTargetIdentity(target),
+		);
+		if (localDelivered === "match" || localDelivered === "conflict" || localDelivered === "invalid") return request;
+		const attachSharedReply = (
+			sending: RemoteSendRequest,
+			replySenderSessionId: string,
+			settledAsk: PendingQuestion,
+		): RemoteSendRequest => {
+			this.inFlightSharedReplies.set(request.message.id, {
+				senderSessionId: replySenderSessionId,
+				targetSessionId: target.info.id,
+				replyTo,
+			});
+			authorizeSharedReply(sending.clientMessage, {
+				senderSessionId: replySenderSessionId,
+				targetSessionId: target.info.id,
+				replyTo,
+				onDelivered: () => {
+					this.inFlightSharedReplies.delete(request.message.id);
+					const clearing = this.settleOrQueueSharedRoute(settledAsk, "clear").catch((error: Error) => {
+						this.report(error);
+						this.scheduleAwayRouteRetry();
+					});
+					this.settling.add(clearing);
+					void clearing.finally(() => this.settling.delete(clearing));
+					return clearing;
+				},
+				onNotDelivered: () => {
+					this.inFlightSharedReplies.delete(request.message.id);
+					const unmarking = this.settleOrQueueSharedRoute(settledAsk, "unmark").catch((error: Error) => {
+						this.report(error);
+						this.scheduleAwayRouteRetry();
+					});
+					this.settling.add(unmarking);
+					void unmarking.finally(() => this.settling.delete(unmarking));
+					return unmarking;
+				},
+			});
+			return sending;
+		};
+		// Same-messageId retry of an in-flight local reply (e.g. recipient confirms saves): reuse its authorization
+		// without re-calling `markReplied`.
+		const inFlight = this.inFlightSharedReplies.get(request.message.id);
+		if (inFlight !== undefined && inFlight.targetSessionId === target.info.id && inFlight.replyTo === replyTo) {
+			if (repliers.includes(inFlight.senderSessionId)) {
+				if (alias !== undefined && inFlight.senderSessionId === alias.id) await this.confirmAlias(request, alias);
+				if (late.abandoned || !this.sameLocalTarget(target)) return request;
+				const sending = answering(inFlight.senderSessionId);
+				if (sending === UNCERTAIN_ALIAS || (sending === request && inFlight.senderSessionId !== request.from.info.id))
+					return sending;
+				return attachSharedReply(sending, inFlight.senderSessionId, {
+					senderSessionId: target.info.id,
+					targetSessionId: inFlight.senderSessionId,
+					messageId: replyTo,
+				});
+			}
+		}
 		for (const replySenderSessionId of repliers) {
 			const settledAsk = {
 				senderSessionId: target.info.id,
@@ -4924,7 +4995,7 @@ export class MultiNodeRouter {
 			};
 			if (this.pendingRouteSettlements.get(askKey(settledAsk))?.mode === "clear") continue;
 			const route = { replySenderSessionId, replyTargetSessionId: target.info.id, replyTo };
-			const matched = await this.state.pendingAsks.matchesReply(route);
+			const matched = await this.state.pendingAsks.matchesReply(route, { openOnly: true });
 			this.markRoutingProgress(request);
 			if (matched.status !== "match") continue;
 			if (alias !== undefined && replySenderSessionId === alias.id) await this.confirmAlias(request, alias);
@@ -4938,28 +5009,22 @@ export class MultiNodeRouter {
 			// Its alias lost meanwhile authorizes nothing; one held unconfirmed leaves the shared route where it is.
 			if (sending === UNCERTAIN_ALIAS || (sending === request && replySenderSessionId !== request.from.info.id))
 				return sending;
-			// #4997: keep the ask on its existing shared route (non-destructive `markReplied`, zero `releaseRoute`, zero
-			// local `pendingQuestions.record`), authorizing only this single reply frame and settling `clearReply` when
-			// delivery is confirmed.
+			// #4997: keep the ask on its existing shared route (atomic `markReplied` from open -> 1, zero `releaseRoute`,
+			// zero local `pendingQuestions.record`), authorizing only this single reply frame, unwinding `replied` on any
+			// proven non-delivery, and settling `clearReply` once delivery is confirmed.
 			const marked = await this.state.pendingAsks.markReplied(route);
 			this.markRoutingProgress(request);
-			if (late.abandoned || !this.sameLocalTarget(target)) return request;
 			if (marked.status !== "marked") continue;
-			authorizeSharedReply(sending.clientMessage, {
-				senderSessionId: replySenderSessionId,
-				targetSessionId: target.info.id,
-				replyTo,
-				onDelivered: () => {
-					const clearing = this.settleOrQueueSharedRoute(settledAsk, "clear").catch((error: Error) => {
-						this.report(error);
-						this.scheduleAwayRouteRetry();
-					});
-					this.settling.add(clearing);
-					void clearing.finally(() => this.settling.delete(clearing));
-					return clearing;
-				},
-			});
-			return sending;
+			if (late.abandoned || !this.sameLocalTarget(target)) {
+				const unmarking = this.settleOrQueueSharedRoute(settledAsk, "unmark").catch((error: Error) => {
+					this.report(error);
+					this.scheduleAwayRouteRetry();
+				});
+				this.settling.add(unmarking);
+				void unmarking.finally(() => this.settling.delete(unmarking));
+				return request;
+			}
+			return attachSharedReply(sending, replySenderSessionId, settledAsk);
 		}
 		return request;
 	}
@@ -5052,9 +5117,25 @@ export class MultiNodeRouter {
 	}
 
 	private bumpRouteEpoch(key: string): number {
-		const next = (this.routeEpochs.get(key) ?? 0) + 1;
+		const next = ++this.nextRouteEpoch;
 		this.routeEpochs.set(key, next);
 		return next;
+	}
+
+	private pruneRouteEpoch(key: string, expectedEpoch?: number): void {
+		if (this.pendingRouteSettlements.has(key)) return;
+		if (expectedEpoch === undefined || this.routeEpochs.get(key) === expectedEpoch) {
+			this.routeEpochs.delete(key);
+		}
+	}
+
+	private recordPublishedOrder(key: string, order: number): void {
+		if (this.publishedOrders.has(key)) this.publishedOrders.delete(key);
+		else if (this.publishedOrders.size >= 10_000) {
+			const oldest = this.publishedOrders.keys().next().value;
+			if (oldest !== undefined) this.publishedOrders.delete(oldest);
+		}
+		this.publishedOrders.set(key, order);
 	}
 
 	/** #4997: serialize membership lease subject updates so stale snapshots can never overwrite a newer true marker. */
@@ -5088,28 +5169,51 @@ export class MultiNodeRouter {
 	}
 
 	/**
-	 * #4997: withdraw (`release`, generation-fenced by exact `expectedOrder` and local `epoch`) or permanently settle
-	 * (`clear`, persisted in `away-asks.sqlite` across restarts) a shared route. Never downgrades `"clear"` to `"release"`,
-	 * and never falls back to an unfenced `"release"` when `expectedOrder` is unknown.
+	 * #4997: withdraw (`release`, generation-fenced by exact `expectedOrder` captured at publish time and local `epoch`),
+	 * undo an unconfirmed `replied` mark (`unmark`), or permanently settle (`clear`, persisted in `away-asks.sqlite`
+	 * across restarts) a shared route. Never downgrades `"clear"` to `"release"` or `"unmark"`, and never falls back to
+	 * an unfenced `"release"` when `expectedOrder` is unknown.
 	 */
 	private async settleOrQueueSharedRoute(
 		question: PendingQuestion,
-		mode: "release" | "clear",
+		mode: "release" | "unmark" | "clear",
 		expectedOrder?: number,
 		epoch?: number,
 	): Promise<void> {
 		const key = askKey(question);
 		const existing = this.pendingRouteSettlements.get(key);
-		const effectiveMode = existing?.mode === "clear" || mode === "clear" ? "clear" : "release";
+		const effectiveMode: "release" | "unmark" | "clear" =
+			existing?.mode === "clear" || mode === "clear" ? "clear" : mode;
+		const route = {
+			replySenderSessionId: question.targetSessionId,
+			replyTargetSessionId: question.senderSessionId,
+			replyTo: question.messageId,
+		};
+		if (effectiveMode === "unmark") {
+			this.pendingRouteSettlements.set(key, { question, mode: "unmark" });
+			try {
+				if (this.state.pendingAsks.unmarkReplied !== undefined) {
+					await this.state.pendingAsks.unmarkReplied(route);
+					this.storeAnswered();
+				}
+				if (this.pendingRouteSettlements.get(key)?.mode === "unmark") this.pendingRouteSettlements.delete(key);
+			} catch (error) {
+				if (this.membership !== undefined) this.scheduleAwayRouteRetry();
+				throw error;
+			}
+			return;
+		}
 		if (effectiveMode === "release") {
 			const effectiveEpoch = epoch ?? existing?.epoch;
 			if (effectiveEpoch !== undefined && this.routeEpochs.get(key) !== effectiveEpoch) {
 				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
+				this.pruneRouteEpoch(key);
 				return;
 			}
 			const order = expectedOrder ?? existing?.expectedOrder;
 			if (order === undefined) {
 				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
+				this.pruneRouteEpoch(key, effectiveEpoch);
 				return;
 			}
 			this.pendingRouteSettlements.set(key, {
@@ -5118,17 +5222,13 @@ export class MultiNodeRouter {
 				expectedOrder: order,
 				...(effectiveEpoch === undefined ? {} : { epoch: effectiveEpoch }),
 			});
-			const route = {
-				replySenderSessionId: question.targetSessionId,
-				replyTargetSessionId: question.senderSessionId,
-				replyTo: question.messageId,
-			};
 			try {
 				this.adopted.add(key);
 				await this.state.pendingAsks.releaseRoute(route, order);
 				this.storeAnswered();
 				const current = this.pendingRouteSettlements.get(key);
 				if (current?.mode === "release" && current.expectedOrder === order) this.pendingRouteSettlements.delete(key);
+				this.pruneRouteEpoch(key, effectiveEpoch);
 			} catch (error) {
 				if (this.membership !== undefined) this.scheduleAwayRouteRetry();
 				throw error;
@@ -5136,18 +5236,15 @@ export class MultiNodeRouter {
 			return;
 		}
 		this.pendingRouteSettlements.set(key, { question, mode: "clear" });
+		this.publishedOrders.delete(key);
 		this.host.pendingQuestions.recordPendingSharedSettlement(question, "clear");
-		const route = {
-			replySenderSessionId: question.targetSessionId,
-			replyTargetSessionId: question.senderSessionId,
-			replyTo: question.messageId,
-		};
 		try {
 			this.adopted.delete(key);
 			await this.state.pendingAsks.clearReply(route);
 			this.storeAnswered();
 			this.host.pendingQuestions.forgetPendingSharedSettlement(question);
 			if (this.pendingRouteSettlements.get(key)?.mode === "clear") this.pendingRouteSettlements.delete(key);
+			this.pruneRouteEpoch(key);
 		} catch (error) {
 			if (this.membership !== undefined) this.scheduleAwayRouteRetry();
 			throw error;
@@ -5187,7 +5284,7 @@ export class MultiNodeRouter {
 				if (!this.host.pendingQuestions.beginPublishingDormant(question)) continue;
 				const existingSettlement = this.pendingRouteSettlements.get(key);
 				if (existingSettlement?.mode === "release") this.pendingRouteSettlements.delete(key);
-				this.bumpRouteEpoch(key);
+				if (this.routeEpochs.has(key)) this.bumpRouteEpoch(key);
 				const ask = {
 					senderSessionId: question.senderSessionId,
 					targetSessionId: question.targetSessionId,
@@ -5201,9 +5298,12 @@ export class MultiNodeRouter {
 					continue;
 				}
 				progressed = true;
+				if (recorded.status === "settled") this.publishedOrders.delete(key);
+				else if (recorded.order !== undefined) this.recordPublishedOrder(key, recorded.order);
 				this.unpublishedAwayRoutes.delete(key);
 				// #4997: shared transfer confirmed ("recorded" | "duplicate" | "settled"): complete via dedicated operation.
 				this.host.pendingQuestions.completePublishingDormant(question);
+				this.pruneRouteEpoch(key);
 			}
 			if (!progressed && this.pendingRouteSettlements.size === 0) return;
 		}
@@ -5227,11 +5327,11 @@ export class MultiNodeRouter {
 		for (const question of questions) {
 			const key = askKey(question);
 			if (this.invalidAwayRoutes.has(key)) continue;
-			// Synchronously bump epoch and cancel any stale queued `"release"` before enqueuing on `"away-routes"`.
+			// Synchronously invalidate any stale queued `"release"` before enqueuing on `"away-routes"`.
 			if (this.host.pendingQuestions.isDormant(question)) {
-				this.bumpRouteEpoch(key);
 				const existing = this.pendingRouteSettlements.get(key);
 				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
+				if (this.routeEpochs.has(key)) this.bumpRouteEpoch(key);
 			}
 		}
 		let finished!: () => void;
@@ -5281,9 +5381,12 @@ export class MultiNodeRouter {
 							this.recordInvalidAwayRoute(key);
 							continue;
 						}
+						if (recorded.status === "settled") this.publishedOrders.delete(key);
+						else if (recorded.order !== undefined) this.recordPublishedOrder(key, recorded.order);
 						this.unpublishedAwayRoutes.delete(key);
 						// Dedicated publish-completion operation removes the fenced (`publishing = 1`) local row.
 						this.host.pendingQuestions.completePublishingDormant(question);
+						this.pruneRouteEpoch(key);
 					} catch (error) {
 						// Uncertain write: keep `publishing = 1` persisted locally so no local answer can occur while retrying.
 						if (this.host.pendingQuestions.isDormant(question)) this.unpublishedAwayRoutes.set(key, question);
@@ -5368,32 +5471,35 @@ export class MultiNodeRouter {
 	}
 
 	/**
-	 * #4997: asks this broker took up again, as both of their peers are here: capture each shared route's exact
-	 * `"order"` generation at the ownership decision and issue a generation-fenced `releaseRoute` serialized on
-	 * `"away-routes"`, so a stale withdrawal can never delete a newer publication of the same still-open ask.
+	 * #4997: asks this broker took up again, as both of their peers are here: withdraw ONLY the exact `"order"`
+	 * generation this broker itself previously published (captured synchronously at decision time without lazily
+	 * reading shared state), so a delayed withdrawal can never read or delete a peer's newer publication.
 	 */
 	settleRestoredRoutes(questions: readonly PendingQuestion[]): void {
 		if (questions.length === 0) return;
-		const scheduled = questions.map((question) => {
+		const scheduled: Array<{
+			readonly question: PendingQuestion;
+			readonly key: string;
+			readonly order: number;
+			readonly epoch: number;
+		}> = [];
+		for (const question of questions) {
 			const key = askKey(question);
+			const order = this.publishedOrders.get(key);
+			if (order === undefined) continue;
+			this.publishedOrders.delete(key);
 			const epoch = this.bumpRouteEpoch(key);
-			return { question, key, epoch };
-		});
+			this.adopted.add(key);
+			scheduled.push({ question, key, order, epoch });
+		}
+		if (scheduled.length === 0) return;
 		this.serial("away-routes", async () => {
-			for (const { question, key, epoch } of scheduled) {
-				if (this.closed || this.routeEpochs.get(key) !== epoch) continue;
-				const route = {
-					replySenderSessionId: question.targetSessionId,
-					replyTargetSessionId: question.senderSessionId,
-					replyTo: question.messageId,
-				};
+			for (const { question, key, order, epoch } of scheduled) {
+				if (this.closed || this.routeEpochs.get(key) !== epoch) {
+					this.pruneRouteEpoch(key);
+					continue;
+				}
 				try {
-					const order =
-						this.state.pendingAsks.routeOrder !== undefined
-							? await this.state.pendingAsks.routeOrder(route)
-							: undefined;
-					if (this.closed || this.routeEpochs.get(key) !== epoch) continue;
-					if (order === undefined) continue;
 					await this.settleOrQueueSharedRoute(question, "release", order, epoch);
 				} catch (error) {
 					this.report(error);
@@ -5581,6 +5687,7 @@ export class MultiNodeRouter {
 		});
 		let bound: ReturnType<typeof setTimeout> | undefined;
 		let boundExpired = false;
+		let sending = request;
 		const expired = new Promise<"expired">((resolve) => {
 			bound = setTimeout(() => {
 				boundExpired = true;
@@ -5607,7 +5714,6 @@ export class MultiNodeRouter {
 			const existing = await Promise.race([lookup, expired]);
 			if (existing === "expired") {
 				lookup.catch((error: Error) => this.report(error));
-				let sending = request;
 				if (request.message.replyTo !== undefined) {
 					if (!this.routedHere(request, target)) this.sendOrder.markUnbounded(ticket);
 					const decisionStartedAt = performance.now();
@@ -5620,7 +5726,10 @@ export class MultiNodeRouter {
 					sending = adopted;
 				}
 				await this.waitForEarlierLocal(ticket, target, expired, boundExpired);
-				if (!(await this.waitForEarlierOutboxSends(sending, ticket.senderKey, target))) return;
+				if (!(await this.waitForEarlierOutboxSends(sending, ticket.senderKey, target))) {
+					await unwindUnusedSharedReply(sending.clientMessage);
+					return;
+				}
 				this.extendBeforeLocalReceiptWait(sending, target);
 				await this.commitLocalNotFound(sending, ticket, openingDeadlineAt);
 				return;
@@ -5653,7 +5762,6 @@ export class MultiNodeRouter {
 				this.sendOrder.markUnbounded(ticket);
 				if (await this.routeReleasedReply(request, moved, ticket)) return;
 			}
-			let sending = request;
 			if (request.message.replyTo !== undefined) {
 				if (!this.routedHere(request, target)) this.sendOrder.markUnbounded(ticket);
 				const decisionStartedAt = performance.now();
@@ -5663,11 +5771,15 @@ export class MultiNodeRouter {
 				sending = adopted;
 			}
 			await this.waitForEarlierLocal(ticket, target, expired, boundExpired);
-			if (!(await this.waitForEarlierOutboxSends(sending, ticket.senderKey, target))) return;
+			if (!(await this.waitForEarlierOutboxSends(sending, ticket.senderKey, target))) {
+				await unwindUnusedSharedReply(sending.clientMessage);
+				return;
+			}
 			this.extendBeforeLocalReceiptWait(sending, target);
 			await this.commitLocalNotFound(sending, ticket, openingDeadlineAt);
 		} finally {
 			clearTimeout(bound);
+			void unwindUnusedSharedReply(sending.clientMessage);
 		}
 	}
 
@@ -5693,7 +5805,7 @@ export class MultiNodeRouter {
 		const alias = this.replyAlias(request);
 		const answers = async (replier: string, sessionId: string) => {
 			const route = { replySenderSessionId: replier, replyTargetSessionId: sessionId, replyTo };
-			return (await this.state.pendingAsks.matchesReply(route)).status === "match";
+			return (await this.state.pendingAsks.matchesReply(route, { openOnly: true })).status === "match";
 		};
 		for (const sessionId of new Set(sessionIds)) {
 			if (this.host.supervisorCache.matchReply(replyTo, replySenderSessionId, sessionId)) authorized.add(sessionId);
@@ -5988,8 +6100,12 @@ export class MultiNodeRouter {
 			)
 				return false;
 			return (
-				(await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
-					.status === "match"
+				(
+					await this.state.pendingAsks.matchesReply(
+						{ replySenderSessionId, replyTargetSessionId: asker, replyTo },
+						{ openOnly: true },
+					)
+				).status === "match"
 			);
 		};
 		if (await answers(request.from.info.id)) return request;
@@ -7577,6 +7693,8 @@ export class MultiNodeRouter {
 		this.invalidAwayRoutes.clear();
 		this.pendingRouteSettlements.clear();
 		this.routeEpochs.clear();
+		this.publishedOrders.clear();
+		this.inFlightSharedReplies.clear();
 		await this.subscription?.close();
 		await this.bus.close();
 		await this.state.close();

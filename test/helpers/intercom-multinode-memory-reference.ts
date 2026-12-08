@@ -772,21 +772,26 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			if (settled.has(settledKey(ask.senderSessionId, ask.targetSessionId, ask.messageId)))
 				return { status: "settled" };
 			if (existingIndex >= 0) {
-				if (options?.advanceGeneration === true) orders.set(asks[existingIndex]!, nextOrder++);
+				if (options?.advanceGeneration === true) {
+					const order = nextOrder++;
+					orders.set(asks[existingIndex]!, order);
+					return { status: "duplicate", order };
+				}
 				return { status: "duplicate" };
 			}
 			const created = plainAsk(ask);
-			orders.set(created, nextOrder++);
+			const order = nextOrder++;
+			orders.set(created, order);
 			asks.push(created);
-			return { status: "recorded" };
+			return options?.advanceGeneration === true ? { status: "recorded", order } : { status: "recorded" };
 		},
-		async matchesReply(route) {
-			return invalidRoute(route) ?? (reverseOf(route) >= 0 ? { status: "match" } : { status: "no-match" });
-		},
-		async routeOrder(route) {
-			if (invalidRoute(route) !== undefined) return undefined;
+		async matchesReply(route, options) {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
 			const index = reverseOf(route);
-			return index < 0 ? undefined : orders.get(asks[index]!);
+			if (index < 0) return { status: "no-match" };
+			if (options?.openOnly === true && asks[index]!.replied !== undefined) return { status: "no-match" };
+			return { status: "match" };
 		},
 		async clearReply(route) {
 			const bad = invalidRoute(route);
@@ -813,8 +818,16 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const index = reverseOf(route);
-			if (index < 0) return { status: "no-match" };
+			if (index < 0 || asks[index]!.replied !== undefined) return { status: "no-match" };
 			asks[index]!.replied = true;
+			return { status: "marked" };
+		},
+		async unmarkReplied(route) {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			const index = reverseOf(route);
+			if (index < 0 || asks[index]!.replied !== true) return { status: "no-match" };
+			asks[index]!.replied = undefined;
 			return { status: "marked" };
 		},
 		async pruneSender(senderSessionId) {

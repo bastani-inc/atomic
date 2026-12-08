@@ -679,8 +679,8 @@ export interface ReplyRoute {
 }
 
 export type PendingAskRecordResult =
-	| { readonly status: "recorded" }
-	| { readonly status: "duplicate" }
+	| { readonly status: "recorded"; readonly order?: number }
+	| { readonly status: "duplicate"; readonly order?: number }
 	/** #4997: the ask was answered or failed already (`clearReply`): it is not recorded again. */
 	| { readonly status: "settled" }
 	| InvalidStateInput;
@@ -729,12 +729,20 @@ export interface PendingAskRecordOptions {
 	readonly advanceGeneration?: boolean;
 }
 
+/** #4997: options for matching a shared pending ask route. */
+export interface PendingAskMatchOptions {
+	/**
+	 * When true, matches only an open (`replied IS NULL`) ask row so new reply attempts cannot reuse an ask that
+	 * already has an in-flight or confirmed-but-not-yet-cleared reply. Delivering an already-queued outbox frame omits
+	 * this option so its own `replied = 1` row still authorizes delivery (#4992).
+	 */
+	readonly openOnly?: boolean;
+}
+
 export interface PendingAskStore {
 	record(ask: PendingAsk, options?: PendingAskRecordOptions): Promise<PendingAskRecordResult>;
 	/** Only the exact reverse route of a recorded ask matches. */
-	matchesReply(route: ReplyRoute): Promise<PendingAskMatchResult>;
-	/** #4997: current monotonic generation (`"order"`) of a recorded shared route, if present. */
-	routeOrder?(route: ReplyRoute): Promise<number | undefined>;
+	matchesReply(route: ReplyRoute, options?: PendingAskMatchOptions): Promise<PendingAskMatchResult>;
 	/**
 	 * The ask is answered or failed: its route is removed, and the ask is remembered as settled (#4997), whether or not
 	 * a route was still recorded, so `record` does not record it again.
@@ -748,10 +756,16 @@ export interface PendingAskStore {
 	 */
 	releaseRoute(route: ReplyRoute, expectedOrder?: number): Promise<PendingAskClearResult>;
 	/**
-	 * #4992: a reply to the ask is queued: its route stays, so the reply is still authorized when it is delivered, but
-	 * the ask is answered: `listForTarget` and `listParked` no longer return it, so it does not also fail.
+	 * #4992: a reply to the ask is queued or being delivered: its route stays, so the reply is still authorized when it
+	 * is delivered, but the ask is marked replied (`replied IS NULL -> 1`): `listForTarget`, `listParked`, and
+	 * `matchesReply(route, { openOnly: true })` no longer return it.
 	 */
 	markReplied(route: ReplyRoute): Promise<PendingAskMarkResult>;
+	/**
+	 * #4997: undo `markReplied` (`replied = 1 -> NULL`) when a local reply to a shared-route ask is proven not written
+	 * or its receipt lapsed unsaved, preserving the open ask for retries and recipient-end/lost handling.
+	 */
+	unmarkReplied?(route: ReplyRoute): Promise<PendingAskMarkResult>;
 	pruneSender(senderSessionId: string): Promise<PendingAskPruneResult>;
 	/** The sender's asks, in insertion order, without removing them. */
 	listForSender(senderSessionId: string): Promise<PendingAskListResult>;

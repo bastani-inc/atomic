@@ -152,9 +152,9 @@ export interface HeldAwayMessage {
 const PROVEN_RECIPIENT = "(target_return_address = '' OR target_return_address = ?)";
 
 interface Statement {
-	all(...params: Array<string | number>): Array<Record<string, unknown>>;
-	get(...params: Array<string | number>): Record<string, unknown> | undefined;
-	run(...params: Array<string | number>): { changes: number | bigint };
+	all(...params: Array<string | number | null>): Array<Record<string, unknown>>;
+	get(...params: Array<string | number | null>): Record<string, unknown> | undefined;
+	run(...params: Array<string | number | null>): { changes: number | bigint };
 }
 
 /**
@@ -939,6 +939,151 @@ export class AwayAsks {
 			messageId,
 			askerReturnAddress,
 		);
+	}
+
+	/**
+	 * #4997: carry over rows kept in a temporary in-memory fallback store once the durable `away-asks.sqlite` file
+	 * becomes readable without restarting the broker. Uses `INSERT OR IGNORE` so any pre-existing durable rows (and
+	 * their `publishing = 1` fences) are preserved untouched.
+	 */
+	adoptFrom(source: AwayAsks): void {
+		this.batch(() => {
+			for (const row of source.statement(
+				"SELECT message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, movable, publishing, kept_at FROM away_questions",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO away_questions(
+						message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, movable, publishing, kept_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					String(row.message_id),
+					String(row.sender_session_id),
+					String(row.target_session_id),
+					row.sender_return_address === null ? null : String(row.sender_return_address),
+					String(row.target_return_address ?? ""),
+					Number(row.movable ?? 0),
+					Number(row.publishing ?? 0),
+					Number(row.kept_at),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, broker_instance, movable, recorded_at FROM live_questions",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO live_questions(
+						message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, broker_instance, movable, recorded_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					String(row.message_id),
+					String(row.sender_session_id),
+					String(row.target_session_id),
+					String(row.sender_return_address),
+					String(row.target_return_address),
+					this.instance,
+					Number(row.movable ?? 0),
+					Number(row.recorded_at),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT message_id, asker_session_id, asker_return_address, replier_session_id, from_json, message_json, broker_instance, held_at FROM live_held",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO live_held(
+						message_id, asker_session_id, asker_return_address, replier_session_id, from_json, message_json, broker_instance, held_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					String(row.message_id),
+					String(row.asker_session_id),
+					String(row.asker_return_address),
+					String(row.replier_session_id),
+					String(row.from_json),
+					String(row.message_json),
+					this.instance,
+					Number(row.held_at),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT owner_session_id, child_name, child_key, target_session_id, parked_at FROM parked_targets",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO parked_targets(owner_session_id, child_name, child_key, target_session_id, parked_at)
+					 VALUES (?, ?, ?, ?, ?)`,
+				).run(
+					String(row.owner_session_id),
+					String(row.child_name),
+					String(row.child_key),
+					String(row.target_session_id),
+					Number(row.parked_at),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT asker_return_address, owner_session_id, child_name, kept_at FROM released_askers",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO released_askers(asker_return_address, owner_session_id, child_name, kept_at)
+					 VALUES (?, ?, ?, ?)`,
+				).run(
+					String(row.asker_return_address),
+					String(row.owner_session_id),
+					String(row.child_name),
+					Number(row.kept_at),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT identity, handoff, session_id, alias, alias_token, recovery, at FROM id_handoffs",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO id_handoffs(identity, handoff, session_id, alias, alias_token, recovery, at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					String(row.identity),
+					String(row.handoff),
+					String(row.session_id),
+					String(row.alias),
+					String(row.alias_token),
+					String(row.recovery),
+					Number(row.at),
+				);
+			}
+			for (const row of source.statement("SELECT only, holder FROM id_handoff_holder").all()) {
+				this.statement("INSERT OR IGNORE INTO id_handoff_holder(only, holder) VALUES (?, ?)").run(
+					Number(row.only),
+					String(row.holder),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT message_id, asker_session_id, asker_return_address, replier_session_id, from_json, message_json, held_at FROM held_messages",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO held_messages(
+						message_id, asker_session_id, asker_return_address, replier_session_id, from_json, message_json, held_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				).run(
+					String(row.message_id),
+					String(row.asker_session_id),
+					String(row.asker_return_address),
+					String(row.replier_session_id),
+					String(row.from_json),
+					String(row.message_json),
+					Number(row.held_at),
+				);
+			}
+			for (const row of source.statement(
+				"SELECT message_id, sender_session_id, target_session_id, mode, recorded_at FROM pending_shared_settlements",
+			).all()) {
+				this.statement(
+					`INSERT OR IGNORE INTO pending_shared_settlements(
+						message_id, sender_session_id, target_session_id, mode, recorded_at
+					) VALUES (?, ?, ?, ?, ?)`,
+				).run(
+					String(row.message_id),
+					String(row.sender_session_id),
+					String(row.target_session_id),
+					String(row.mode),
+					Number(row.recorded_at),
+				);
+			}
+		});
 	}
 
 	close(): void {

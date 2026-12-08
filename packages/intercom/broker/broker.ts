@@ -450,11 +450,18 @@ class IntercomBroker {
     const busy = this.storeFilesPreparing ? "the threads making its files ready still run" : this.storeFilesNotReady;
     const durable = this.holdsIntercomDirectory() && busy === undefined;
     if (this.deliveredMessageCache !== undefined) {
-      // #4997: if a previous open failed transiently on the durable away-ask store before any fallback store was
-      // attached, retry opening it durably before multi-node startup decides whether disk routes were read.
-      if (durable && !this.awayAsksDurable && this.awayAsks === undefined && !this.pendingQuestions.hasAwayStore()) {
+      // #4997: if a previous open failed transiently or fell back to memory because away-ask file preparation outlasted
+      // its wait, retry opening the durable away-ask store once the preparation thread has exited, carrying over any
+      // rows kept in memory meanwhile so multi-node routing can recover without restarting the broker.
+      const awayReady = this.holdsIntercomDirectory() && !this.storeFilesPreparing && this.awayFileNotReady === undefined;
+      if (awayReady && !this.awayAsksDurable) {
         try {
+          const previous = this.awayAsks;
           const awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
+          if (previous !== undefined) {
+            awayAsks.adoptFrom(previous);
+            previous.close();
+          }
           this.awayAsks = awayAsks;
           this.awayAsksDurable = true;
           this.pendingQuestions.useAwayStore(
@@ -509,7 +516,7 @@ class IntercomBroker {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
     }
     throw new Error(
-      `Durable away-ask store at ${path} could not be read (${this.storeFilesNotReady ?? "open failed"}); delaying multi-node routing so peer brokers keep replies retryable`,
+      `Durable away-ask store at ${path} could not be read (${this.awayFileNotReady ?? "open failed"}); delaying multi-node routing so peer brokers keep replies retryable`,
     );
   }
 
@@ -517,6 +524,9 @@ class IntercomBroker {
   private storesPrepared: Promise<void> | undefined;
   /** Why the files were not ready in time, once making them ready outlasted its wait: they are then never opened. */
   private storeFilesNotReady: string | undefined;
+  /** #4997: why the away-ask file preparation thread still holds it; cleared once that thread exits so startup retries can open it durably. */
+  private awayFileNotReady: string | undefined;
+  private pendingAwayPrepWorkers = 0;
   /** Whether threads are making the files ready now: nothing opens them meanwhile. */
   private storeFilesPreparing = false;
   /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
@@ -551,10 +561,18 @@ class IntercomBroker {
       waitMs: storePreparationWaitMs(STORE_PREPARATION_WAIT_MS),
       directory: { path: directory.path, identity: directory.identity },
     };
-    const report = (store: string) => (error: unknown) => {
+    const report = (store: "away-ask" | "delivery-record") => (error: unknown) => {
       const why = error instanceof Error ? error.message : String(error);
       if (error instanceof StoreFilesNotReadyInTime) {
-        this.storeFilesNotReady ??= `its ${store} file was not ready within ${options.waitMs} ms, and the thread making it ready may still hold it`;
+        const reason = `its ${store} file was not ready within ${options.waitMs} ms, and the thread making it ready may still hold it`;
+        this.storeFilesNotReady ??= reason;
+        if (store === "away-ask") {
+          this.awayFileNotReady = reason;
+          this.pendingAwayPrepWorkers += 1;
+          void error.settled.finally(() => {
+            if (--this.pendingAwayPrepWorkers === 0) this.awayFileNotReady = undefined;
+          });
+        }
         return;
       }
       console.error(`Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${why}`);

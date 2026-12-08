@@ -81,6 +81,13 @@ test(
 		// prepareStores() times out and openDeliveredMessages() falls back to memory without reading disk routes.
 		const lock = new DatabaseSync(getBrokerAwayAsksPath(harness.agentDir("b")));
 		lock.exec("BEGIN EXCLUSIVE");
+		let locked = true;
+		const releaseLock = () => {
+			if (!locked) return;
+			locked = false;
+			lock.exec("ROLLBACK");
+			lock.close();
+		};
 		const fallbackBroker = spawn(
 			process.execPath,
 			[getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
@@ -125,27 +132,38 @@ test(
 			assert.equal(refused.delivered, false);
 			assert.equal(refused.reasonCode, "route_unavailable", refused.reason);
 			assert.deepEqual(outcomes, []);
+
+			// Release the file lock WITHOUT restarting fallbackBroker: once the timed-out preparation worker exits,
+			// startMultiNode retries opening durable away-asks.sqlite, publishes the route, retires the crashed lease,
+			// transitions multiNode to "on", and peer replies deliver without needing a broker restart.
+			releaseLock();
+			await vi.waitFor(async () => {
+				assert.equal(fallbackBroker.exitCode, null, "fallback broker exited unexpectedly during recovery");
+				const status = await queryIntercomBroker(harness.agentDir("b"));
+				assert.equal(status.state, "running");
+				assert.equal(
+					status.report.multiNode.status,
+					"on",
+					`expected multi-node recovery without restart, got ${JSON.stringify(status.report.multiNode)}`,
+				);
+			}, WAIT);
+			const replied = await recipientOnA.client.send(ids.asker, {
+				text: "answer-after-recovery-without-restart",
+				replyTo: askId,
+				requirePendingReply: true,
+				expectedRecipientId: ids.asker,
+			});
+			assert.equal(replied.delivered, true, replied.reason);
+			await vi.waitFor(() => assert.deepEqual(outcomes, ["reply"]), WAIT);
 		} finally {
 			fallbackBroker.kill("SIGKILL");
 			await new Promise<void>((resolveExit) => {
 				if (fallbackBroker.exitCode !== null || fallbackBroker.signalCode !== null) resolveExit();
 				else fallbackBroker.once("close", () => resolveExit());
 			});
-			lock.exec("ROLLBACK");
-			lock.close();
+			releaseLock();
 		}
 
-		// Once the file lock clears and broker b restarts cleanly, it reads away-asks.sqlite, publishes the route,
-		// retires the crashed lease, and the reply delivers immediately.
-		await harness.startBroker("b");
-		const replied = await recipientOnA.client.send(ids.asker, {
-			text: "answer-after-clean-restart",
-			replyTo: askId,
-			requirePendingReply: true,
-			expectedRecipientId: ids.asker,
-		});
-		assert.equal(replied.delivered, true, replied.reason);
-		await vi.waitFor(() => assert.deepEqual(outcomes, ["reply"]), WAIT);
 		for (const client of [recipientOnA, askerOnA]) await harness.disconnect(client);
 	},
 	TWO_BROKER_HARNESS_START_TIMEOUT_MS + 30_000,

@@ -417,13 +417,16 @@ export interface SharedReplyAuthorization {
   readonly targetSessionId: string;
   readonly replyTo: string;
   readonly onDelivered: () => Promise<void>;
+  /** Called on proven non-delivery (write failed, early refusal, receipt lapsed) to unwind the shared `replied` mark. */
+  readonly onNotDelivered: () => Promise<void>;
 }
 
 const sharedReplyAuthorizations = new WeakMap<SendClientMessage, SharedReplyAuthorization>();
 
 /**
  * #4997: authorize a single local reply on its existing shared `pending_asks` route (settling via `clearReply` on
- * confirmed delivery) instead of installing a local route in `PendingQuestionIndex` or deleting the shared row early.
+ * confirmed delivery, or unwinding via `unmarkReplied` on proven non-delivery) instead of installing a local route in
+ * `PendingQuestionIndex` or deleting the shared row early.
  */
 export function authorizeSharedReply(
   clientMessage: SendClientMessage,
@@ -435,6 +438,14 @@ export function authorizeSharedReply(
 /** #4997: whether `clientMessage` already carries a one-shot shared-route authorization for local delivery. */
 export function isSharedReplyAuthorized(clientMessage: SendClientMessage): boolean {
   return sharedReplyAuthorizations.has(clientMessage);
+}
+
+/** #4997: unwind a one-shot shared-route authorization if the local send exited before `handleBrokerSend` consumed it. */
+export function unwindUnusedSharedReply(clientMessage: SendClientMessage): Promise<void> | undefined {
+  const authorization = sharedReplyAuthorizations.get(clientMessage);
+  if (authorization === undefined) return undefined;
+  sharedReplyAuthorizations.delete(clientMessage);
+  return authorization.onNotDelivered();
 }
 
 /** Durable wake queue: the sender of `clientMessage` as the broker took it, once it has. */
@@ -986,6 +997,20 @@ export function handleBrokerSend(
 		sharedReply.senderSessionId === fromSession.info.id &&
 		sharedReply.targetSessionId === target.info.id &&
 		sharedReply.replyTo === message.replyTo;
+	let sharedReplySettled = false;
+	const unwindSharedReply = (): Promise<void> | undefined => {
+		if (sharedReply === undefined || sharedReplySettled) return undefined;
+		sharedReplySettled = true;
+		return sharedReply.onNotDelivered();
+	};
+	const finishAfterUnwind = (done: () => void): void => {
+		const unwinding = sharedReplyMatches ? unwindSharedReply() : undefined;
+		if (unwinding === undefined) done();
+		else void unwinding.then(done, done);
+	};
+	if (sharedReply !== undefined && !sharedReplyMatches) {
+		void unwindSharedReply();
+	}
 	const correlatedReply =
 		(message.replyTo !== undefined &&
 			pendingQuestions.matchesReply(fromSession.info.id, target.info.id, message.replyTo)) ||
@@ -996,9 +1021,24 @@ export function handleBrokerSend(
 		// the bound passes is refused as retryable, never as unauthorized.
 		let refused = false;
 		let bound: ReturnType<typeof setTimeout> | undefined;
+		let cancelPublishedWait: (() => void) | undefined;
+		const detachSocketClose = (): void => {
+			if (typeof socket.off === "function") socket.off("close", onSocketClose);
+			else if (typeof socket.removeListener === "function") socket.removeListener("close", onSocketClose);
+		};
+		const onSocketClose = (): void => {
+			if (refused) return;
+			refused = true;
+			clearTimeout(bound);
+			cancelPublishedWait?.();
+			cancelPublishedWait = undefined;
+		};
 		const decideAgain = (): void => {
 			if (refused) return;
 			clearTimeout(bound);
+			detachSocketClose();
+			cancelPublishedWait?.();
+			cancelPublishedWait = undefined;
 			handleBrokerSend(
 				socket,
 				clientMessage,
@@ -1024,14 +1064,33 @@ export function handleBrokerSend(
 			pendingQuestions.whenAskWritten(target.info.id, fromSession.info.id, message.replyTo, decideAgain)
 		)
 			return;
-		if (
+		let waiting =
 			pendingQuestions.whenRestored(target.info.id, decideAgain) ||
-			pendingQuestions.whenRestored(fromSession.info.id, decideAgain) ||
-			(message.replyTo !== undefined &&
-				pendingQuestions.whenPublished(target.info.id, fromSession.info.id, message.replyTo, decideAgain))
-		) {
+			pendingQuestions.whenRestored(fromSession.info.id, decideAgain);
+		if (!waiting && message.replyTo !== undefined) {
+			const publishedWait = pendingQuestions.whenPublished(target.info.id, fromSession.info.id, message.replyTo, decideAgain);
+			if (publishedWait === "full") {
+				write(socket, {
+					type: "delivery_failed",
+					messageId: message.id,
+					attemptId,
+					reason: ROUTE_UNAVAILABLE_REASON,
+					routeUnavailable: true,
+				});
+				return;
+			}
+			if (publishedWait !== undefined) {
+				cancelPublishedWait = publishedWait;
+				if (typeof socket.once === "function") socket.once("close", onSocketClose);
+				waiting = true;
+			}
+		}
+		if (waiting) {
 			bound = setTimeout(() => {
 				refused = true;
+				detachSocketClose();
+				cancelPublishedWait?.();
+				cancelPublishedWait = undefined;
 				write(socket, {
 					type: "delivery_failed",
 					messageId: message.id,
@@ -1109,7 +1168,9 @@ export function handleBrokerSend(
       return;
     }
   if (message.expectsReply === true && target.info.replyCapability === "terminal") {
-    write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: terminalChildAskRefusal(target.info.name, target.terminalAt) });
+    finishAfterUnwind(() =>
+      write(socket, { type: "delivery_failed", messageId: message.id, attemptId, reason: terminalChildAskRefusal(target.info.name, target.terminalAt) }),
+    );
     return;
   }
 	if (deliveredMatch === "match") {
@@ -1139,22 +1200,26 @@ export function handleBrokerSend(
 		return;
 	}
 	if (deliveredMatch === "conflict") {
-		write(socket, {
-			type: "delivery_failed",
-			messageId: message.id,
-			attemptId,
-			reason: `Intercom message ID '${message.id}' was already delivered with a different target or payload`,
-			reasonCode: "message_id_conflict",
-		});
+		finishAfterUnwind(() =>
+			write(socket, {
+				type: "delivery_failed",
+				messageId: message.id,
+				attemptId,
+				reason: `Intercom message ID '${message.id}' was already delivered with a different target or payload`,
+				reasonCode: "message_id_conflict",
+			}),
+		);
 		return;
 	}
 	if (deliveredMatch === "invalid") {
-		write(socket, {
-			type: "delivery_failed",
-			messageId: message.id,
-			attemptId,
-			reason: "Intercom accepted-delivery authority is invalid; refusing possible duplicate delivery",
-		});
+		finishAfterUnwind(() =>
+			write(socket, {
+				type: "delivery_failed",
+				messageId: message.id,
+				attemptId,
+				reason: "Intercom accepted-delivery authority is invalid; refusing possible duplicate delivery",
+			}),
+		);
 		return;
 	}
 	if (deliveredMatch === "uncertain" && !confirmsSaves) {
@@ -1178,13 +1243,15 @@ export function handleBrokerSend(
 	  if (reservation === "recorded") deliveredMessages.forget(message.id, signature);
 	  // #5095: the reply was never written, so its ask is still unanswered.
 	  if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
-      write(socket, {
-        type: "delivery_failed",
-        messageId: message.id,
-        attemptId,
-        reason: "Session not found",
-        ...(requirePendingReply ? { reasonCode: "session_not_found" as const } : {}),
-      });
+      finishAfterUnwind(() =>
+        write(socket, {
+          type: "delivery_failed",
+          messageId: message.id,
+          attemptId,
+          reason: "Session not found",
+          ...(requirePendingReply ? { reasonCode: "session_not_found" as const } : {}),
+        }),
+      );
     };
 	const notRecorded = (): void => {
 		write(socket, {
@@ -1233,18 +1300,22 @@ export function handleBrokerSend(
 		return;
 	}
 	if (reservation !== "recorded" && !(reservation === "uncertain" && confirmsSaves)) {
-		write(socket, {
-			type: "delivery_failed",
-			messageId: message.id,
-			attemptId,
-			reason: reservation === "capacity"
-				? "Intercom accepted-delivery capacity is full; refusing delivery without evicting live retry authority"
-				: reservation === "uncertain"
-					? "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery"
-					: "Intercom accepted-delivery authority changed before forwarding; refusing possible duplicate delivery",
-			...(reservation === "uncertain" ? { outcomeUnknown: true as const } : {}),
-			...(reservation === "conflict" ? { reasonCode: "message_id_conflict" as const } : {}),
-		});
+		const refuseReservation = (): void => {
+			write(socket, {
+				type: "delivery_failed",
+				messageId: message.id,
+				attemptId,
+				reason: reservation === "capacity"
+					? "Intercom accepted-delivery capacity is full; refusing delivery without evicting live retry authority"
+					: reservation === "uncertain"
+						? "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery"
+						: "Intercom accepted-delivery authority changed before forwarding; refusing possible duplicate delivery",
+				...(reservation === "uncertain" ? { outcomeUnknown: true as const } : {}),
+				...(reservation === "conflict" ? { reasonCode: "message_id_conflict" as const } : {}),
+			});
+		};
+		if (reservation === "uncertain") refuseReservation();
+		else finishAfterUnwind(refuseReservation);
 		return;
 	}
 	// A send allowed because the sender reaches the recipient's groups: checked again as it is forwarded, after its
@@ -1263,13 +1334,17 @@ export function handleBrokerSend(
 		if (reservation === "recorded") deliveredMessages.forget(message.id, signature);
 		if (message.replyTo !== undefined && !mayHaveArrived)
 			pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
-		write(socket, {
-			type: "delivery_failed",
-			messageId: message.id,
-			attemptId,
-			reason: fromSession.reach !== undefined ? outsideReachReason(fromSession.reach) : "Target session is in a different intercom group",
-			...(mayHaveArrived ? { outcomeUnknown: true as const } : {}),
-		});
+		const refuseReach = (): void => {
+			write(socket, {
+				type: "delivery_failed",
+				messageId: message.id,
+				attemptId,
+				reason: fromSession.reach !== undefined ? outsideReachReason(fromSession.reach) : "Target session is in a different intercom group",
+				...(mayHaveArrived ? { outcomeUnknown: true as const } : {}),
+			});
+		};
+		if (mayHaveArrived) refuseReach();
+		else finishAfterUnwind(refuseReach);
 		return;
 	}
 	if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
@@ -1335,7 +1410,13 @@ export function handleBrokerSend(
       if (localCleared || sharedReplyMatches) {
         deliveredMessages.settleQuestion(message.replyTo!);
       }
-      const settleShared = sharedReplyMatches ? sharedReply.onDelivered() : undefined;
+      if (sharedReplyMatches) {
+        sharedReplySettled = true;
+        // Clear runs in the background after recording the durable local `"clear"` settlement marker synchronously;
+        // `replied = 1` is already committed in shared storage so peers cannot authorize a duplicate meanwhile, and
+        // the sender's `delivered` ack is not delayed behind a slow shared-database transaction.
+        void sharedReply.onDelivered();
+      }
       if (message.replyTo !== undefined)
         pendingQuestions.releaseHeldFailures(message.replyTo, fromSession.info.id, recipient.registrationReturnAddress);
       if (supervisorSend) supervisorCache.record(message.id, fromSession.info.id, recipient.info.id);
@@ -1345,17 +1426,13 @@ export function handleBrokerSend(
       // before: an older client takes `queued` for an ask as a send it may forget.
       // The sender learns the message arrived only once the accepted record is durable, so its retry after a broker
       // that stopped first is answered from that record rather than delivered again.
-      const reportDelivered = (): void =>
-        notify(
-          paused === true && clientMessage.wakeEndedRecipient === true
-            ? { type: "queued", messageId: message.id, attemptId: senderAttemptId, target: PAUSED_LIVE_RECIPIENT_TARGET, position: 1 }
-            : { type: "delivered", messageId: message.id, attemptId: senderAttemptId },
-        );
       afterDurable(
-        () => {
-          if (settleShared === undefined) reportDelivered();
-          else void settleShared.then(reportDelivered, reportDelivered);
-        },
+        () =>
+          notify(
+            paused === true && clientMessage.wakeEndedRecipient === true
+              ? { type: "queued", messageId: message.id, attemptId: senderAttemptId, target: PAUSED_LIVE_RECIPIENT_TARGET, position: 1 }
+              : { type: "delivered", messageId: message.id, attemptId: senderAttemptId },
+          ),
         () =>
           notify({
             type: "delivery_failed",
@@ -1389,7 +1466,12 @@ export function handleBrokerSend(
           // #5095: a reply its asker never saved did not answer the ask.
           ...(message.replyTo === undefined
             ? {}
-            : { lapse: () => pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo as string) }),
+            : {
+                lapse: () => {
+                  pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo as string);
+                  if (sharedReplyMatches) void unwindSharedReply();
+                },
+              }),
         },
         senderWaiting,
       );
@@ -1449,14 +1531,20 @@ export function handleBrokerSend(
 	// the calls that sent after it, instead of being told to send it again after them.
 	afterDurable(forward, () => {
 		// An uncertain reservation's earlier attempt may have delivered the reply: its ask stays answered.
-		if (message.replyTo !== undefined && reservation !== "uncertain")
-			pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
-		if (reservation === "recorded" && endConnection !== undefined) {
-			endConnection(socket);
+		const finishRollback = (): void => {
+			if (reservation === "recorded" && endConnection !== undefined) {
+				endConnection(socket);
+				return;
+			}
+			(reservation === "recorded" ? notRecorded : notConfirmed)();
+			endConnection?.(socket);
+		};
+		if (reservation !== "uncertain") {
+			if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
+			finishAfterUnwind(finishRollback);
 			return;
 		}
-		(reservation === "recorded" ? notRecorded : notConfirmed)();
-		endConnection?.(socket);
+		finishRollback();
 	});
     return;
   }

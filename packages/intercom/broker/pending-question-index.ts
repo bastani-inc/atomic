@@ -18,11 +18,6 @@ export class PendingQuestionIndex {
   /** Return addresses of sessions by id, live or departed: a live route is written durably with its peers' (#4829). */
   private returnAddressOf: (sessionId: string) => string | undefined = () => undefined;
 
-  /** Whether an away store has already been attached (durably or via in-memory fallback). */
-  hasAwayStore(): boolean {
-    return this.away !== undefined;
-  }
-
   /**
    * Keep what waits for away sessions in this store (the broker's durable one); in memory until then. #4829: live
    * routes are written to it too, with the return addresses `returnAddressOf` resolves, so they outlive the broker.
@@ -155,7 +150,8 @@ export class PendingQuestionIndex {
     return this.away?.forget(question) === true;
   }
 
-  private readonly publishingWaiters = new Map<string, Array<() => void>>();
+  private static readonly MAX_PUBLISHING_WAITERS_PER_ASK = 64;
+  private readonly publishingWaiters = new Map<string, Set<() => void>>();
 
   private static publishingKey(senderSessionId: string, targetSessionId: string, messageId: string): string {
     return JSON.stringify([senderSessionId, targetSessionId, messageId]);
@@ -184,14 +180,33 @@ export class PendingQuestionIndex {
     this.notifyPublished(question);
   }
 
-  /** #4997: defer a local reply while the ask's dormant row is fenced for shared transfer. */
-  whenPublished(senderSessionId: string, targetSessionId: string, messageId: string, onSettled: () => void): boolean {
-    if (!this.isPublishingDormant({ senderSessionId, targetSessionId, messageId })) return false;
+  /**
+   * #4997: defer a local reply while the ask's dormant row is fenced for shared transfer. Returns an idempotent
+   * unregister callback (which the caller invokes on timeout or socket close so timed-out requests are never retained
+   * under an unavailable store), `"full"` when the per-ask waiter cap is reached while still fenced, or `undefined`
+   * when the ask is not fenced.
+   */
+  whenPublished(
+    senderSessionId: string,
+    targetSessionId: string,
+    messageId: string,
+    onSettled: () => void,
+  ): (() => void) | "full" | undefined {
+    if (!this.isPublishingDormant({ senderSessionId, targetSessionId, messageId })) return undefined;
     const key = PendingQuestionIndex.publishingKey(senderSessionId, targetSessionId, messageId);
-    const waiters = this.publishingWaiters.get(key);
-    if (waiters !== undefined) waiters.push(onSettled);
-    else this.publishingWaiters.set(key, [onSettled]);
-    return true;
+    let waiters = this.publishingWaiters.get(key);
+    if (waiters !== undefined && waiters.size >= PendingQuestionIndex.MAX_PUBLISHING_WAITERS_PER_ASK) return "full";
+    if (waiters === undefined) {
+      waiters = new Set();
+      this.publishingWaiters.set(key, waiters);
+    }
+    waiters.add(onSettled);
+    return () => {
+      const current = this.publishingWaiters.get(key);
+      if (current === undefined) return;
+      current.delete(onSettled);
+      if (current.size === 0) this.publishingWaiters.delete(key);
+    };
   }
 
   private notifyPublished(question: PendingQuestion): void {
