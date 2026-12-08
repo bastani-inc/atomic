@@ -48,11 +48,11 @@ The `approvals (exact head)` job checks out `scripts/exact-head-approvals.mjs` f
 
 To land an approved pull request, add it to the queue:
 
-1. Check that the pull request's head passed `test (all platforms)`, and verify its exact-head reviews before queueing. Always run `scripts/exact-head-approvals.mjs` from an up-to-date trusted `main` checkout, never from the pull request's branch or worktree, so you never execute untrusted candidate code with `GH_TOKEN`:
+1. Check that the pull request's head passed `test (all platforms)`, and verify its exact-head reviews before queueing. Always run `scripts/exact-head-approvals.mjs` from a clean, up-to-date, trusted `main` checkout, never from the pull request's branch or worktree, so you never execute untrusted candidate code with `GH_TOKEN`:
 
    ```sh
-   git checkout main && git pull --ff-only
-   GH_TOKEN="$(gh auth token)" node scripts/exact-head-approvals.mjs --pr PR_NUMBER
+   git checkout main && git pull --ff-only && git diff --quiet HEAD -- scripts/exact-head-approvals.mjs && \
+     GH_TOKEN="$(gh auth token)" node scripts/exact-head-approvals.mjs --pr PR_NUMBER
    ```
 
    Replace `PR_NUMBER` with the pull request number. For any pull request that changes `.github/` or `scripts/exact-head-approvals.mjs`, you must also read its exact-head code and security reviews directly on GitHub before queueing, because the automatic check isn't independent when a pull request changes the workflow that runs it.
