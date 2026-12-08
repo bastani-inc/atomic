@@ -122,6 +122,18 @@ export function argumentStarts(args: string[]): number[] {
 	return starts;
 }
 
+/**
+ * Flags `atomic` no longer takes that took a value, often a credential file path. They are refused while the command
+ * line is parsed, with their value, so the value is never read as a prompt or an `@file` and no store opens.
+ */
+const REMOVED_VALUE_FLAGS: ReadonlySet<string> = new Set([
+	"--snapshots-storage",
+	"--snapshots-credential-file",
+	"--snapshots-base-storage",
+	"--snapshots-base-credential-file",
+	"--snapshots-chain",
+]);
+
 function parseArgumentList(args: string[], starts: number[]): Args {
 	const result: Args = {
 		messages: [],
@@ -214,6 +226,10 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 			result.snapshotsEnabled = true;
 		} else if (arg === "--no-snapshots") {
 			result.snapshotsEnabled = false;
+		} else if (REMOVED_VALUE_FLAGS.has(arg.split("=", 1)[0]!)) {
+			const next = args[i + 1];
+			if (!arg.includes("=") && next !== undefined && !next.startsWith("-")) i++;
+			result.diagnostics.push({ type: "error", message: `Unknown option: ${arg.split("=", 1)[0]}` });
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")

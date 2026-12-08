@@ -395,7 +395,7 @@ Single and parallel launches both return `{ action: "launch", tasks }`. Each slo
 
 Keep these script-mode rules in mind:
 
-- **Wait budgets.** In `wait`, `budgetMs` takes a finite non-negative number or plain decimal string such as `"2000"` (defaults to `30000` ms even when a host configures unlimited foreground waits; `0` checks immediately).
+- **Wait budgets.** In `wait`, `budgetMs` takes a finite non-negative number, or a plain decimal string such as `"2000"`. The default is `30000` ms, also when a host sets unlimited foreground waits. A value of `0` checks immediately.
 - **`wait` outcomes.**
   - `wait` returns `outcome: "settled"`, `"running"`, or `"stopped-waiting"` (when the script's signal aborts; script timeouts cancel `wait`, not the subagent). On settled results, non-released `pause` and `quit` stops resolve to `result.status: "paused"` (`result.reason: "pause"` or `"quit"`), while a released child resolves to `result.status: "cancelled"`.
   - A released attempt keeps no output of its own because its session continues in the waking attempt; its `result.reason` names `/tasks TASK_ID` for reading its transcript. Because `wait` reports only the named task, when the child has moved to a newer task the settled result keeps the earlier attempt's `result` and adds `currentTaskId` and `currentState` (such as `"running"`), which a direct `wait` also appends on its last line.

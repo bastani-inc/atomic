@@ -642,7 +642,13 @@ In every `atomic snapshots` subcommand, `--worktree DIR` names the worktree fold
 
 ### `atomic snapshots status`
 
-Reports requested and effective snapshot state, configuration provenance, `snapshots.storage` and optional `snapshots.baseStorage`, effective chain, image format, local engine and filesystem probe, size limits (`imageSizeBytes`, `maxDiffBytes`), compression, turn-end capture support (`Turn-end snapshots: on`, or `off` with reason), worktree state, behind-head warnings, last snapshot, and cache settings.
+Shows the snapshot state that you requested and the state that applies. Shows where each setting comes from. It also shows these items:
+
+- `snapshots.storage`, and `snapshots.baseStorage` when it is set.
+- The chain that applies, the image format, the local engine, and the file system check.
+- The size limits (`imageSizeBytes`, `maxDiffBytes`) and the compression.
+- The turn-end capture support (`Turn-end snapshots: on`, or `off` with the reason).
+- The worktree state, a warning when the worktree is behind the head, the last snapshot, and the cache settings.
 
 - **Text output examples:** Prints lines such as `Requested: on (global settings: PATH) · Storage: not configured · Snapshots: off, nothing is being saved`, `Storage: invalid (...)`, or `Storage: unreachable · Snapshots: not saving until the storage answers` (with `--check`).
 - **`--json` schema:** Uses explicit `null` for absent values (never omitting keys). Reports `on` (requested), `active` (effective), `configError`, `imageInOtherFolder` (`imagePath`, `imageDir`, `chain`, `message`) when the image comes from another image folder than `snapshots.imageDir`, and `notMounted` (`imagePath`, `chain`, `message`) when a local worktree image isn't mounted (text prints a `This folder:` line with `atomic snapshots restore --chain CHAIN_ID --into DIR`).
@@ -656,7 +662,7 @@ Reports requested and effective snapshot state, configuration provenance, `snaps
 
 These subcommands save snapshot settings in global `~/.atomic/agent/settings.json` (or `.atomic/settings.json` with `--project`):
 
-- **`on [--storage URL] [--project]`:** Writes `snapshots.on: true` and runs the same storage and mount checks as `status --check` (warning on failures while still exiting `0`). Exits `1` if no storage URL is configured anywhere. If an environment variable or trusted project overrides the saved setting, or another snapshot setting is invalid, it still saves and exits `0`, printing `Saved snapshots on ...`, what overrides or blocks it, and the `status` line (such as `Snapshots: off (environment variable)`).
+- **`on [--storage URL] [--project]`:** Writes `snapshots.on: true` and runs the storage and mount checks of `status --check`. If a check fails, the command shows a warning and exits `0`. If no storage URL is set anywhere, the command exits `1`. An environment variable or a trusted project can override the saved setting, or another snapshot setting can be invalid. In these cases, the command saves the setting and exits `0`. It shows `Saved snapshots on ...`, what overrides or blocks the setting, and the `status` line. An example of the `status` line is `Snapshots: off (environment variable)`.
 - **`off [--project]`:** Writes `snapshots.on: false`. If `ATOMIC_SNAPSHOTS` or trusted project settings still keep snapshots on here, prints `Saved snapshots off in global settings.` and names what overrides it.
 - **`storage URL [--project]`:** Validates and saves `snapshots.storage` (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`), rejecting database URLs and embedded credentials. Notes if `ATOMIC_SNAPSHOTS_STORAGE` or trusted project settings override it.
 - **Refusals:** Each command exits `1` without writing if `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` omits the target layer (`user` or `project`), or with `--project` in an untrusted project. The error gives the `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` value that adds the source and names the other settings file if writable.
