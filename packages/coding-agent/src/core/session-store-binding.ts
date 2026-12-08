@@ -1,3 +1,4 @@
+import { terminalDisplayText } from "../utils/terminal-text.ts";
 import { redactUrlCredentials } from "./error-contract.js";
 import { describeStorageFailure, StorageConfigError } from "./storage/errors.js";
 import type { SessionStore } from "./storage/session/types.js";
@@ -280,7 +281,7 @@ export function sessionStoreBinding(manager: object): SessionStoreBinding | unde
 /**
  * Resolves once `manager`'s session lives in its selected store, opening it again after a failed open. Resolves at
  * once for a session that never had a provisional store. Rejects with the open's own error, with any URL's user info
- * removed.
+ * and any terminal control sequence removed.
  */
 export function sessionStoreReady(manager: object): Promise<void> {
 	return bindings.get(manager)?.ready() ?? Promise.resolve();
@@ -302,16 +303,17 @@ export function sessionStoreMove(manager: object): Promise<void> | undefined {
 
 /**
  * What the binding reports and rejects with for a failure: an error that holds only the failure's text, as
- * {@link sessionStoreFailureText} gives it, and its class name, so no URL's user info, getter or original cause of an
- * error an adapter made reaches anything that shows it. The failure itself is never changed.
+ * {@link sessionStoreFailureText} gives it, and its class name, both made inert for a terminal, so no URL's user info,
+ * control sequence, getter or original cause of an error an adapter made reaches anything that shows it. The failure
+ * itself is never changed.
  */
 function presentableFailure(error: unknown): Error {
-	const shown = new Error(sessionStoreFailureText(error));
+	const shown = new Error(terminalDisplayText(sessionStoreFailureText(error)));
 	const name =
 		error instanceof Error
 			? (Object.getOwnPropertyDescriptor(error, "name")?.value ?? error.constructor?.name)
 			: undefined;
-	if (typeof name === "string" && name !== "") shown.name = redactUrlCredentials(name);
+	if (typeof name === "string" && name !== "") shown.name = terminalDisplayText(redactUrlCredentials(name));
 	return shown;
 }
 

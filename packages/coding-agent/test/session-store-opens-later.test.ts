@@ -493,6 +493,27 @@ describe("errors the session shows for a store that failed", () => {
 			return true;
 		});
 	});
+
+	test("carry no terminal control sequence in their message or name, because /resume shows the message as it is", async () => {
+		const styled = new Error(
+			"connect failed \u001b]8;;https://evil.example\u0007click\u001b]8;;\u0007 \u001b[2J\u202eoops",
+		);
+		styled.name = "Adapter\u001b[31mError";
+		const binding = bindSessionStoreLater(controlledManager([{ id: "a" }]), {
+			open: async () => {
+				throw styled;
+			},
+		});
+		await assert.rejects(binding.ready(), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.equal(error.message, "connect failed click <U+202E>oops");
+			assert.equal(error.name, "AdapterError");
+			return true;
+		});
+		const state = binding.state;
+		assert.equal(state.status, "failed");
+		assert.equal((state as { error: Error }).error.message, "connect failed click <U+202E>oops");
+	});
 });
 
 describe("a project move while the startup move is still making its open mark", () => {
