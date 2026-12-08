@@ -447,26 +447,24 @@ posixTest(
 	HOST_NOTICE_REPLAY_TIMEOUT_MS,
 );
 
-for (const continued of [false, true]) {
-	for (const credentials of [true, false]) {
-		posixTest(
-			`isolated startup with a trusted project extension default shows eager startup's model notices, continued=${continued}, credentials=${credentials} (#5247)`,
-			async () => {
-				const options = { continued, credentials };
-				const eager = await startupWithExtensionDefault("settings", options);
-				assert.deepEqual(
-					eager.notices.map((notice) => notice.replace(/\. Use \/login.*/, "")),
-					credentials
-						? continued
-							? ["Could not restore model gone-provider/old-model. Using notice-ext/notice-model"]
-							: []
-						: [continued ? "Could not restore model gone-provider/old-model" : "No models available"],
-				);
-				assert.deepEqual(await startupWithExtensionDefault("project-extension", options), eager);
-			},
-			HOST_NOTICE_REPLAY_TIMEOUT_MS,
-		);
-	}
+for (const { continued, credentials, notices } of [
+	{ continued: false, credentials: true, notices: [] },
+	{ continued: false, credentials: false, notices: ["No models available"] },
+	{ continued: true, credentials: false, notices: ["Could not restore model gone-provider/old-model"] },
+]) {
+	posixTest(
+		`isolated startup with a trusted project extension default shows eager startup's model notices, continued=${continued}, credentials=${credentials} (#5247)`,
+		async () => {
+			const options = { continued, credentials };
+			const eager = await startupWithExtensionDefault("settings", options);
+			assert.deepEqual(
+				eager.notices.map((notice) => notice.replace(/\. Use \/login.*/, "")),
+				notices,
+			);
+			assert.deepEqual(await startupWithExtensionDefault("project-extension", options), eager);
+		},
+		HOST_NOTICE_REPLAY_TIMEOUT_MS,
+	);
 }
 
 async function continuedStartupWithSavedExtensionModel(

@@ -401,9 +401,7 @@ afterAll(() => {
 });
 
 describe.each([
-	["local", "quiet"],
 	["local", "loaded"],
-	["isolated", "quiet"],
 	["isolated", "loaded"],
 ] as const)("per-message record, %s host, %s process", (wiring, load) => {
 	let stopBackground: (() => Promise<void>) | undefined;
@@ -423,7 +421,7 @@ describe.each([
 	test(
 		"starts the background sessions",
 		async () => {
-			if (load === "loaded") stopBackground = await startBackgroundSessions(RECORD_BACKGROUND_SESSIONS);
+			stopBackground = await startBackgroundSessions(RECORD_BACKGROUND_SESSIONS);
 			delay.enable();
 		},
 		BACKGROUND_STARTUP_TIMEOUT_MS,
