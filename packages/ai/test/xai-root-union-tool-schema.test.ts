@@ -161,6 +161,50 @@ describe("root object unions in tool schemas (#8041)", () => {
 		}
 	});
 
+	it("leaves a root union branch alone when a reference can apply it at another place (#8041)", () => {
+		// `{ required: ["name"] }` accepts any string, but `{ type: "object", required: ["name"] }` rejects one.
+		const referenced = [
+			jsonTool("pointer_ref", {
+				type: "object",
+				properties: { child: { $ref: "#/anyOf/0" } },
+				anyOf: [{ required: ["name"] }, { required: ["id"] }],
+			}),
+			jsonTool("encoded_pointer_ref", {
+				type: "object",
+				properties: { child: { $ref: "#/%6FneOf/0" } },
+				oneOf: [{ required: ["name"] }, { required: ["id"] }],
+			}),
+			jsonTool("nested_pointer_ref", {
+				type: "object",
+				$defs: { wrapper: { properties: { child: { $ref: "#/anyOf/0" } } } },
+				anyOf: [{ required: ["name"] }, { $ref: "#/$defs/wrapper", required: ["id"] }],
+			}),
+		];
+		for (const tool of referenced) {
+			expect(getJsonSchemaToolParameters(tool, false), tool.name).toBe(tool.parameters);
+		}
+
+		const anchored = jsonTool("anchored_branch", {
+			type: "object",
+			properties: { child: { $ref: "#first" } },
+			anyOf: [{ $anchor: "first", required: ["name"] }, { required: ["id"] }],
+		});
+		const sent = getJsonSchemaToolParameters(anchored, false) as unknown as Record<string, unknown>;
+		expect(sent.anyOf).toEqual([
+			{ $anchor: "first", required: ["name"] },
+			{ type: "object", required: ["id"] },
+		]);
+		const argumentsWithStringChild = { child: "text", id: 1 };
+		expect(compile(anchored.parameters).check(argumentsWithStringChild)).toBe(true);
+		expect(compile(sent).check(argumentsWithStringChild)).toBe(true);
+	});
+
+	it("returns a parameters value that is not an object as it is (#8041)", () => {
+		const tool = jsonTool("null_parameters", null);
+
+		expect(getJsonSchemaToolParameters(tool, false)).toBe(null);
+	});
+
 	it.each([
 		{
 			api: "Responses",
@@ -301,6 +345,19 @@ function randomRootUnionSchema(random: Random): Record<string, unknown> {
 		if (random() < 0.6)
 			schema[key] = Array.from({ length: 1 + Math.floor(random() * 3) }, () => randomBranch(random));
 	}
+	// A reference applies a root union branch to a property value too, where the root's object type does not apply.
+	const unionKey = pick(random, ["anyOf", "oneOf"]);
+	const branches = schema[unionKey] as unknown[] | undefined;
+	if (branches !== undefined && random() < 0.3) {
+		const branchIndex = Math.floor(random() * branches.length);
+		const branch = branches[branchIndex];
+		let reference = `#/${unionKey}/${branchIndex}`;
+		if (isPlainSchemaObject(branch) && random() < 0.5) {
+			branches[branchIndex] = { $anchor: "picked", ...branch };
+			reference = "#picked";
+		}
+		schema.properties = { ...(schema.properties as object | undefined), [pick(random, KEYS)]: { $ref: reference } };
+	}
 	if (JSON.stringify(schema).includes("#/$defs/shared")) schema.$defs = { shared: { required: [pick(random, KEYS)] } };
 	return schema;
 }
@@ -343,14 +400,19 @@ describe(`generated root object unions (#8041, seed ${PROPERTY_SEED})`, () => {
 				expect(getJsonSchemaToolParameters(jsonTool(tool.name, sent), false), label).toBe(sent);
 				expect(withoutRootUnions(sent), label).toEqual(withoutRootUnions(authored));
 				if (sent !== authored) changedSchemas++;
+				const unionIsReferenced = /"\$ref":"#\/(anyOf|oneOf)\//.test(label);
 				for (const key of ["anyOf", "oneOf"] as const) {
 					const authoredBranches = authored[key] as unknown[] | undefined;
 					const sentBranches = sent[key] as unknown[] | undefined;
 					expect(sentBranches?.length, label).toBe(authoredBranches?.length);
 					authoredBranches?.forEach((branch, branchIndex) => {
 						const sentBranch = sentBranches?.[branchIndex];
-						const untyped = isPlainSchemaObject(branch) && !("type" in branch) && !("$ref" in branch);
-						if (authored.type === "object" && untyped) {
+						const untyped =
+							isPlainSchemaObject(branch) &&
+							!("type" in branch) &&
+							!("$ref" in branch) &&
+							!("$anchor" in branch);
+						if (authored.type === "object" && untyped && !unionIsReferenced) {
 							expect(sentBranch, label).toEqual({ type: "object", ...branch });
 						} else {
 							expect(sentBranch, label).toBe(branch);
