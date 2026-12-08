@@ -151,7 +151,11 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 				{ name: "StorageUnavailableError", adapter: "node-sqlite", location: journal },
 			);
 
-			await assert.rejects(startupFailure(storage), storage);
+			const { printed, code } = await startupFailure(storage);
+			assert.equal(code, 1);
+			const text = printed.join("\n");
+			assert.doesNotMatch(text, /To fix it, run:/, text);
+			assert.ok(text.includes("database disk image is malformed"), text);
 		});
 
 		it("offers no command for a folder a link in the state folder leads out to", async () => {
@@ -357,17 +361,24 @@ describe("a startup on a read-only file system", () => {
 });
 
 describe("other startup failures", () => {
-	it("still rethrows an error that isn't a refused file or folder", async () => {
+	it("prints an error that isn't a refused file or folder with its stack, and exits 1 (#8016)", async () => {
 		const unexpected = new Error("something else");
-		await assert.rejects(startupFailure(unexpected), unexpected);
+		const { printed, code } = await startupFailure(unexpected);
+		assert.equal(code, 1);
+		assert.equal(printed.length, 1);
+		assert.match(printed[0]!, /Error: something else\n\s+at /);
 	});
 
-	it("still rethrows a refused file or folder outside Atomic's state, with no command for it", async () => {
+	it("prints a refused file or folder outside Atomic's state as it is, with no command for it (#8016)", async () => {
 		const outside = Object.assign(new Error("EACCES: permission denied, open '/usr/lib/example/settings.json'"), {
 			code: "EACCES",
 			syscall: "open",
 			path: "/usr/lib/example/settings.json",
 		});
-		await assert.rejects(startupFailure(outside), outside);
+		const { printed, code } = await startupFailure(outside);
+		assert.equal(code, 1);
+		const text = printed.join("\n");
+		assert.doesNotMatch(text, /To fix it, run:/, text);
+		assert.ok(text.includes("EACCES: permission denied, open '/usr/lib/example/settings.json'"), text);
 	});
 });

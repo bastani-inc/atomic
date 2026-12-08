@@ -1,6 +1,10 @@
-import { inspect, types } from "node:util";
-import { startupNodeOptions } from "@bastani/atomic-codemode/node-options";
+import { types } from "node:util";
 import { graphemeAt, sanitizeTerminalText } from "../../utils/terminal-text.ts";
+import {
+	hasUnhandledRejectionOwner,
+	shouldThrowUnhandledRejection,
+	UNHANDLED_REJECTION_OWNER,
+} from "../../utils/unhandled-rejections.ts";
 import type { ExtensionError } from "../extensions/runtime-types.ts";
 import { childOfAttempt, waitingReleasedTools, withoutSupersededAttempts } from "./completion.js";
 import type { TaskId, TaskRecord } from "./contracts.js";
@@ -599,44 +603,6 @@ const drainQueue: Array<{ readonly value: unknown; readonly seen?: Set<object> }
 let draining = false;
 const unattachablePromises = new WeakSet<Promise<unknown>>();
 let unattachableGuardInstalled = false;
-const UNHANDLED_REJECTION_OWNER = Symbol.for("atomic.unhandled-rejection-owner");
-
-function hasUnhandledRejectionOwner(
-	self: (reason: unknown, rejected: Promise<unknown>) => void,
-	rejected: Promise<unknown>,
-	reason: unknown,
-): boolean {
-	for (const candidate of process.listeners("unhandledRejection")) {
-		if (candidate === self) continue;
-		const owns = (
-			candidate as {
-				readonly [UNHANDLED_REJECTION_OWNER]?: (
-					promise: Promise<unknown> | undefined,
-					rejectionReason?: unknown,
-				) => boolean;
-			}
-		)[UNHANDLED_REJECTION_OWNER];
-		if (typeof owns !== "function" || owns(rejected, reason)) return true;
-	}
-	return false;
-}
-
-function shouldThrowUnhandledRejection(reason: unknown): boolean {
-	let mode = "throw";
-	for (const option of startupNodeOptions()) {
-		if (option.name === "--unhandled-rejections" && option.value !== undefined) mode = option.value;
-	}
-	if (mode === "none" || mode === "warn") return false;
-	if (mode === "warn-with-error-code") {
-		process.emitWarning(
-			inspect(reason, { customInspect: false, getters: false }),
-			"UnhandledPromiseRejectionWarning",
-		);
-		process.exitCode = 1;
-		return false;
-	}
-	return true;
-}
 
 function markUnattachable(promise: Promise<unknown>): void {
 	unattachablePromises.add(promise);

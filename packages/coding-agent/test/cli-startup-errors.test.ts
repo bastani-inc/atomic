@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
-import { exitOnDecisionConfigError } from "../src/cli/settings-startup.ts";
+import { exitOnDecisionConfigError, exitOnStartupFailure, type StartupFailureIo } from "../src/cli/settings-startup.ts";
 import { SessionAlreadyOpenError } from "../src/core/session-manager-errors.ts";
+import { StorageConfigError, StorageUnavailableError } from "../src/core/storage/errors.ts";
 import { SessionConflictError } from "../src/core/storage/session/errors.ts";
 import { rpcTransportError } from "../src/modes/rpc/rpc-transport-error.ts";
 
@@ -63,4 +64,66 @@ it("ends a run whose session another process wrote to meanwhile with exit code 1
 			"Error: Another process wrote to session s-2 while this one was writing to it (expected 1 entries, found 4), so this run stopped. Resume the session again",
 		),
 	]);
+});
+
+class Exited extends Error {
+	constructor(readonly code: number) {
+		super(`exited with ${code}`);
+	}
+}
+
+/** What `exitOnStartupFailure` prints for `error`, and the status it exits with. */
+async function startupFailure(error: unknown): Promise<{ printed: string[]; code: number }> {
+	const printed: string[] = [];
+	const io: StartupFailureIo = {
+		error: (text) => printed.push(text),
+		exit: (code) => {
+			throw new Exited(code);
+		},
+	};
+	const exited = await exitOnStartupFailure(error, io).then(
+		() => undefined,
+		(caught: unknown) => caught,
+	);
+	expect(exited).toBeInstanceOf(Exited);
+	return { printed, code: (exited as Exited).code };
+}
+
+const MIGRATE_HINT =
+	'Role "atomic_runtime" lacks a privilege PostgreSQL requires: must be owner of table atomic_open (SQLSTATE 42501). Changing Atomic\'s tables needs their owner: the schema is behind this version of Atomic. Run `atomic storage migrate` as the owner role (the role that owns schema atomic), then start again.';
+
+it("ends startup with a storage configuration error a store's open reported inside a storage error, without a stack (#8016)", async () => {
+	const config = new StorageConfigError("sdk", "privileges", "missing-privilege", MIGRATE_HINT);
+	const wrapped = new StorageUnavailableError({ adapter: "postgres", location: "db.example.com/atomic" }, config);
+
+	const { printed, code } = await startupFailure(wrapped);
+
+	expect(code).toBe(1);
+	expect(printed).toEqual([
+		expect.stringContaining(
+			'Error: Invalid storage configuration: privileges (missing-privilege). Role "atomic_runtime" lacks a privilege',
+		),
+	]);
+	expect(printed[0]).toContain("Run `atomic storage migrate` as the owner role");
+	expect(printed[0]).not.toMatch(/\n\s+at /);
+});
+
+it("prints a startup failure Atomic does not know, with its stack and what caused it, and exits 1 instead of rejecting (#8016)", async () => {
+	const failure = new TypeError("cannot read the session header", { cause: new RangeError("offset out of range") });
+
+	const { printed, code } = await startupFailure(failure);
+
+	expect(code).toBe(1);
+	expect(printed).toHaveLength(1);
+	const [text] = printed;
+	expect(text).toContain("TypeError: cannot read the session header");
+	expect(text).toMatch(/\n\s+at /);
+	expect(text).toContain("Caused by: RangeError: offset out of range");
+});
+
+it("prints a thrown value that is not an error, and exits 1 (#8016)", async () => {
+	const { printed, code } = await startupFailure("the engine closed its pipe");
+
+	expect(code).toBe(1);
+	expect(printed).toEqual([expect.stringContaining("Error: the engine closed its pipe")]);
 });

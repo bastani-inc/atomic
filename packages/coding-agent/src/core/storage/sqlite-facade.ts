@@ -15,6 +15,7 @@ import type {
 } from "./database.js";
 import { type StorageDialect, sqliteDialect } from "./dialect.js";
 import {
+	isStorageConfigError,
 	largestValueBytes,
 	payloadTooLargeKind,
 	StorageConfigError,
@@ -370,6 +371,21 @@ function redactCause(cause: StorageFailureCause, redact: (text: string) => strin
 	// The code names the failure, such as a TLS error's, and holds no credential.
 	const code = (cause as { readonly code?: string | number }).code;
 	if (typeof code === "string") Object.assign(safe, { code });
+	return safe;
+}
+
+/**
+ * `error`, a configuration error a driver threw, as it is when redacting changes nothing; otherwise a copy with its
+ * message and its cause redacted as `redactCause` does.
+ */
+function redactConfigError(error: StorageConfigError, redact: (text: string) => string): StorageConfigError {
+	const cause = error.cause as StorageFailureCause;
+	const safeCause = redactCause(cause, redact);
+	const message = redact(error.message);
+	if (safeCause === cause && message === error.message) return error;
+	const safe = new StorageConfigError(error.source, error.field, error.reason, error.hint);
+	safe.message = message;
+	Object.defineProperty(safe, "cause", { value: safeCause, configurable: true, writable: true });
 	return safe;
 }
 
@@ -1295,8 +1311,9 @@ class DriverDatabase implements SqliteDatabase {
 
 	/**
 	 * Maps a driver failure to `StorageUnavailableError` with a credential-free cause: a `StorageTransientError` when
-	 * the driver recognizes it and the call belongs to an `attempt`. `applies` says whether the call commits on its
-	 * own; a failed call inside an open transaction applied nothing, whatever the driver says of the request.
+	 * the driver recognizes it and the call belongs to an `attempt`. A `StorageConfigError` the driver threw stays one.
+	 * `applies` says whether the call commits on its own; a failed call inside an open transaction applied nothing,
+	 * whatever the driver says of the request.
 	 */
 	private async call<T>(
 		operation: () => Awaitable<T>,
@@ -1307,6 +1324,9 @@ class DriverDatabase implements SqliteDatabase {
 		try {
 			return await operation();
 		} catch (cause) {
+			// A configuration error the driver reports, such as a privilege the database role lacks, fails the same way every
+			// time: permanent, never an outage, and named as what it is, so a store's open fails with it (#8016).
+			if (isStorageConfigError(cause)) throw redactConfigError(cause, this.redact);
 			const safe = redactCause(cause as StorageFailureCause, this.redact);
 			// A payload too large for the backend fails the same way every time: permanent, never an outage (#4954).
 			const kind = payloadTooLargeKind(cause as StorageFailureCause);

@@ -1,11 +1,65 @@
+import { inspect } from "node:util";
 import chalk from "chalk";
 import { isDecisionConfigError } from "../core/decision/errors.js";
 import { SESSION_ALREADY_OPEN_EXIT_CODE, SessionAlreadyOpenError } from "../core/session-manager-errors.js";
 import { SessionConflictError } from "../core/storage/session/errors.js";
 import { isRpcTransportFailure } from "../modes/rpc/rpc-transport-error.ts";
 
-function isStorageConfigErrorLike(error: unknown): error is Error {
-	return error instanceof Error && error.name === "StorageConfigError";
+/** How many errors deep a startup failure is read for what caused it. */
+const MAX_CAUSE_DEPTH = 8;
+
+/**
+ * The storage configuration error `error` is or wraps: a store's open reports one from its database inside a storage
+ * error, and an engine relays one by name (#8016).
+ */
+function storageConfigErrorIn(error: unknown): Error | undefined {
+	let current = error;
+	for (let depth = 0; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth++) {
+		if (current.name === "StorageConfigError") return current;
+		current = current.cause;
+	}
+	return undefined;
+}
+
+/** What a failed startup prints, and the status it exits with. */
+interface StartupFailureReport {
+	readonly text: string;
+	readonly code: number;
+}
+
+/** The report of a startup failure Atomic knows, or undefined for any other. */
+function knownStartupFailure(error: unknown): StartupFailureReport | undefined {
+	if (error instanceof SessionAlreadyOpenError)
+		return { text: `Error: ${error.message}`, code: SESSION_ALREADY_OPEN_EXIT_CODE };
+	if (error instanceof SessionConflictError) return { text: sessionConflictMessage(error), code: 1 };
+	if (isDecisionConfigError(error) || isRpcTransportFailure(error))
+		return { text: `Error: ${error.message}`, code: 1 };
+	const config = storageConfigErrorIn(error);
+	if (config !== undefined) return { text: `Error: ${config.message}`, code: 1 };
+	return undefined;
+}
+
+/** One error of a failure's chain as the runtime would print it: its stack, which starts with its name and message. */
+function errorText(value: unknown): string {
+	if (!(value instanceof Error)) return `Error: ${typeof value === "string" ? value : inspect(value)}`;
+	const heading = `${value.name}: ${value.message}`;
+	const stack = typeof value.stack === "string" ? value.stack : "";
+	if (stack.includes(value.message)) return stack;
+	return stack === "" ? heading : `${heading}\n${stack}`;
+}
+
+/**
+ * A startup failure Atomic does not know, printed as the runtime would print it, with each error it wraps after
+ * "Caused by:", instead of leaving it to the runtime (#8016).
+ */
+function unexpectedStartupFailure(error: unknown): StartupFailureReport {
+	const lines: string[] = [];
+	let current: unknown = error;
+	for (let depth = 0; depth < MAX_CAUSE_DEPTH && (depth === 0 || current !== undefined); depth++) {
+		lines.push(depth === 0 ? errorText(current) : `Caused by: ${errorText(current)}`);
+		current = current instanceof Error ? current.cause : undefined;
+	}
+	return { text: lines.join("\n"), code: 1 };
 }
 
 export interface StartupFailureIo {
@@ -21,17 +75,44 @@ const PROCESS_IO: StartupFailureIo = {
 /**
  * Handles a failed CLI or RPC startup: a file or folder of Atomic's state the account may not write, such as an
  * unwritable `~/.atomic`, ends it with status 1 and a message naming it and the command that fixes it, instead of the
- * runtime's stack trace; every other failure goes to {@link exitOnDecisionConfigError}.
+ * runtime's stack trace; a failure {@link exitOnDecisionConfigError} knows ends as it says. Any other failure is
+ * printed with its stack and what caused it, and ends it with status 1: it never reaches the runtime's handler of
+ * unhandled rejections, which prints past the early editor's screen (#8016).
  */
 export async function exitOnStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
+	const refused = await stateFolderRefusal(error).catch(() => undefined);
+	return exitWithReport(error, refused, io);
+}
+
+/**
+ * Ends Atomic with a failure nothing handled while it started, such as a rejected promise nobody waited for, at once:
+ * as {@link exitOnStartupFailure} does, without the check of the state folder, which reads files first (#8016).
+ */
+export function exitOnUnhandledStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): never {
+	return exitWithReport(error, undefined, io);
+}
+
+function exitWithReport(error: unknown, refused: StartupFailureReport | undefined, io: StartupFailureIo): never {
+	let report: StartupFailureReport;
+	try {
+		report = refused ?? knownStartupFailure(error) ?? unexpectedStartupFailure(error);
+	} catch {
+		report = { text: "Error: Atomic failed to start, and the failure could not be read.", code: 1 };
+	}
+	try {
+		io.error(chalk.red(report.text));
+	} catch {
+		// Exits with the failure's status all the same: what failed is the terminal.
+	}
+	return io.exit(report.code);
+}
+
+/** The report of a state folder the account may not write, or undefined for any other failure. */
+async function stateFolderRefusal(error: unknown): Promise<StartupFailureReport | undefined> {
 	// Loaded only once startup has failed: it reads Atomic's configuration, which this standalone startup module mustn't carry.
 	const { stateFolderRefusalMessage } = await import("./state-folder-refusal.ts");
 	const refused = await stateFolderRefusalMessage(error);
-	if (refused !== undefined) {
-		io.error(chalk.red(refused));
-		return io.exit(1);
-	}
-	return exitOnDecisionConfigError(error, io);
+	return refused === undefined ? undefined : { text: refused, code: 1 };
 }
 
 /** What a run ended by another process's write to its session reports (#5135). */
@@ -40,21 +121,15 @@ export function sessionConflictMessage(error: SessionConflictError): string {
 }
 
 /**
- * Handles a failed CLI startup. Invalid `decisionModel` settings and a failed isolated engine print their
- * diagnostic once without a host stack and exit with status 1. Migrated legacy settings do not reach this path.
- * Another process writing to the session while this one did ends the run with status 1, and a session another live
- * process holds with status 75 (#5135). Unexpected failures are still rethrown.
+ * Handles a failed CLI startup. Invalid `decisionModel` settings, a failed isolated engine and a storage configuration
+ * error, also one a storage error wraps, print their diagnostic once without a host stack and exit with status 1.
+ * Migrated legacy settings do not reach this path. Another process writing to the session while this one did ends the
+ * run with status 1, and a session another live process holds with status 75 (#5135). Unexpected failures are still
+ * rethrown.
  */
 export function exitOnDecisionConfigError(error: unknown, io: StartupFailureIo = PROCESS_IO): never {
-	if (error instanceof SessionAlreadyOpenError) {
-		io.error(chalk.red(`Error: ${error.message}`));
-		return io.exit(SESSION_ALREADY_OPEN_EXIT_CODE);
-	}
-	if (error instanceof SessionConflictError) {
-		io.error(chalk.red(sessionConflictMessage(error)));
-		return io.exit(1);
-	}
-	if (!isDecisionConfigError(error) && !isRpcTransportFailure(error) && !isStorageConfigErrorLike(error)) throw error;
-	io.error(chalk.red(`Error: ${error.message}`));
-	return io.exit(1);
+	const report = knownStartupFailure(error);
+	if (report === undefined) throw error;
+	io.error(chalk.red(report.text));
+	return io.exit(report.code);
 }

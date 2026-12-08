@@ -8,7 +8,7 @@ import { removeTempRootReleasingBroker } from "../helpers/detached-broker.js";
 import { prepareAgentDir, prepareInstalledPackage } from "../helpers/event-loop-guard-fixture.js";
 import { type PtyExit, type PtyProgram, startPtyProgram } from "../helpers/pty-program.js";
 import { recordProcess, signalRecordedProcess } from "../helpers/recorded-process.js";
-import { makeTempDirectory, moduleDir, sleep } from "../helpers/runtime.js";
+import { bunExecutable, makeTempDirectory, moduleDir, sleep } from "../helpers/runtime.js";
 
 const PACKAGE = join(moduleDir(import.meta.url), "../../packages/coding-agent");
 const CLI_TIMEOUT_MS = 90_000;
@@ -41,6 +41,10 @@ function startCli(
 	args: readonly string[],
 	env: Record<string, string> = {},
 	prepare?: (agentDir: string) => void,
+	runtime: { readonly executable: string; readonly args: readonly string[] } = {
+		executable: process.execPath,
+		args: [],
+	},
 ): PtyProgram {
 	const root = makeTempDirectory("atomic-early-editor-");
 	roots.push(root);
@@ -52,8 +56,8 @@ function startCli(
 	prepareInstalledPackage(PACKAGE, installed);
 	prepare?.(agentDir);
 	const program = startPtyProgram({
-		executable: process.execPath,
-		args: [join(PACKAGE, "dist/cli.js"), "--offline", ...args],
+		executable: runtime.executable,
+		args: [...runtime.args, join(PACKAGE, "dist/cli.js"), "--offline", ...args],
 		cwd: project,
 		env: {
 			...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
@@ -358,6 +362,112 @@ test(
 	},
 	REAL_CLI_TEST_TIMEOUT_MS,
 );
+
+const RUNTIMES = [
+	["Node.js", () => process.execPath],
+	["Bun", bunExecutable],
+] as const;
+const FAILURES = ["a promise nothing handles is rejected", "an exception nothing catches is thrown"] as const;
+
+/**
+ * Starts Atomic on `runtime` with a module that fails as `failure` says, outside anything that handles its failure, once
+ * Atomic writes `shown` to the terminal. Only in the process that shows the interface: an engine child fails nothing.
+ */
+function startFailingCli(
+	runtime: (typeof RUNTIMES)[number],
+	failure: (typeof FAILURES)[number],
+	shown: string,
+): PtyProgram {
+	const dir = makeTempDirectory("atomic-early-editor-failure-");
+	roots.push(dir);
+	const preload = join(dir, "startup-failure.cjs");
+	writeFileSync(
+		preload,
+		`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	const write = process.stdout.write;
+	let failed = false;
+	process.stdout.write = function (chunk, ...rest) {
+		const result = write.call(this, chunk, ...rest);
+		if (!failed && String(chunk).includes(${JSON.stringify(shown)})) {
+			failed = true;
+			setImmediate(() => {
+				const error = new Error("THE FAILURE");
+				if (${JSON.stringify(failure === FAILURES[0])}) Promise.reject(error);
+				else throw error;
+			});
+		}
+		return result;
+	};
+}
+`,
+	);
+	const [name, executable] = runtime;
+	return startCli(["--approve"], {}, undefined, {
+		executable: executable(),
+		args: [name === "Bun" ? "--preload" : "--require", preload],
+	});
+}
+
+/** The lines of `lines` that are the runtime's own report of a failure, which Atomic prints instead. */
+function runtimeReport(lines: readonly string[]): string[] {
+	return lines.filter((line) => /missing sourcemaps|^(Bun|Node\.js) v\d/.test(line));
+}
+
+// The release runs on Bun, whose own handler of a rejected promise nothing handles prints past every listener of the
+// process, onto the alternate screen, which leaving it erases (#8016).
+for (const runtime of RUNTIMES)
+	for (const failure of FAILURES) {
+		test(
+			`on ${runtime[0]}, when ${failure} after the prompt showed, the error is printed where the user sees it and Atomic exits with 1`,
+			async () => {
+				const program = startFailingCli(runtime, failure, "❯");
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				assert.ok(output.includes("❯"), "the early editor showed");
+				// As a failed startup: the screen the user returns to shows the error, once, and no line of the prompt.
+				const lines = await normalScreenLines(output, 100, 30);
+				assert.deepEqual(
+					lines.filter((line) => /[❯─]/u.test(line)),
+					[],
+					`the prompt's lines are gone:\n${lines.join("\n")}`,
+				);
+				assert.equal(
+					lines.filter((line) => line.includes("Error: THE FAILURE")).length,
+					1,
+					`the error is shown once:\n${lines.join("\n")}`,
+				);
+				assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
+
+		test(
+			`on ${runtime[0]}, when ${failure} while the session runs, the error is printed where the user sees it and Atomic exits with 1`,
+			async () => {
+				const program = startFailingCli(runtime, failure, SESSION_HEADER);
+				const exit = (await program.exited) as PtyExit;
+				assert.equal(exit.timedOut, false);
+				assert.equal(exit.exitCode, 1);
+				const output = program.output();
+				assert.ok(output.includes(SESSION_HEADER), "the session showed");
+				// As the session's crash: the screen the user returns to says Atomic stopped and shows the error, once.
+				const lines = await normalScreenLines(output, 100, 30);
+				assert.ok(
+					lines.some((line) => line.includes("exiting due to uncaughtException")),
+					`the session says it stopped:\n${lines.join("\n")}`,
+				);
+				assert.equal(
+					lines.filter((line) => /error: THE FAILURE/i.test(line)).length,
+					1,
+					`the error is shown once:\n${lines.join("\n")}`,
+				);
+				assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			},
+			REAL_CLI_TEST_TIMEOUT_MS,
+		);
+	}
 
 test(
 	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",

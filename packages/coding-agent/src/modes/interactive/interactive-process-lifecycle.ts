@@ -6,6 +6,7 @@ import { quitAsInteractiveApp } from "../../core/interactive-quit.js";
 import { killSupervisedProcessTrees } from "../../core/tasks/supervisor.js";
 import { exitWithStatus } from "../../utils/process-exit-status.js";
 import { suspendCurrentProcessGroup } from "../../utils/process-group-signal.js";
+import { hasUnhandledRejectionOwner, shouldThrowUnhandledRejection } from "../../utils/unhandled-rejections.ts";
 import { isModuleLoadFailure, UpdatedInstallError, updatedInstallError } from "../../utils/updated-install.ts";
 import { CONSOLE_CLOSED_EXIT_CODE, CONSOLE_CLOSED_SHUTDOWN_MS } from "../../utils/windows-console-close.js";
 import {
@@ -602,6 +603,15 @@ InteractiveModeBase.prototype.registerSignalHandlers = function (this: Interacti
 	};
 	process.prependListener("uncaughtException", uncaughtExceptionHandler);
 	this.signalCleanupHandlers.push(() => process.off("uncaughtException", uncaughtExceptionHandler));
+	// A rejected promise nothing handles ends the session as an uncaught exception does. Node.js passes it to the handler
+	// above itself; Bun reports it past every listener while the session's screen is up, and stopping that screen
+	// erases the report (#8016). One another listener handles, or that `--unhandled-rejections` keeps alive, is left.
+	const unhandledRejectionHandler = (reason: unknown, rejected: Promise<unknown>) => {
+		if (hasUnhandledRejectionOwner(unhandledRejectionHandler, rejected, reason)) return;
+		if (shouldThrowUnhandledRejection(reason)) uncaughtExceptionHandler(reason as Error);
+	};
+	process.on("unhandledRejection", unhandledRejectionHandler);
+	this.signalCleanupHandlers.push(() => process.off("unhandledRejection", unhandledRejectionHandler));
 };
 
 InteractiveModeBase.prototype.unregisterSignalHandlers = function (this: InteractiveModeBase): void {
