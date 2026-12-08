@@ -41,10 +41,45 @@ export const ENDED_CHILD_OWNER_RETURN_MS = RESTORING_RECIPIENT_HOLD_MS;
  * machine (`KNOWN_SESSION_RETENTION_MS`). Back, its count starts again; while it is connected they wait with no limit.
  */
 export const ENDED_CHILD_OWNER_AWAY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long a durable ended-child queue write waits for another process's write lock before failing. */
+export const ENDED_QUEUE_LOCK_WAIT_MS = 5_000;
 /** The most bytes of messages queued for one subagent that ended; a message beyond it is refused. */
 export const ENDED_CHILD_QUEUE_BYTES_MAX = 32 * 1024 * 1024;
 /** The most bytes of messages queued for subagents that ended, across the broker. */
 export const ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX = 256 * 1024 * 1024;
+
+/**
+ * Durable wake queue: a send's server deadline passed before commit, so its write was rolled back or never started
+ * (proven non-committed) and its sender receives the existing retryable failure before the client send timeout.
+ */
+export class EndedChildQueueDeadlineError extends Error {
+	constructor() {
+		super("send deadline exceeded");
+		this.name = "EndedChildQueueDeadlineError";
+	}
+}
+
+/**
+ * Durable wake queue: a failure occurred strictly before any write for this send started (e.g. lock acquisition
+ * failed before `item.write(tx)` ran), proving non-commit so the sender may safely retry.
+ */
+export class EndedChildQueuePreWriteError extends Error {
+	constructor(cause: unknown) {
+		super(cause instanceof Error ? cause.message : String(cause), { cause });
+		this.name = "EndedChildQueuePreWriteError";
+	}
+}
+
+/**
+ * Durable wake queue: a write started (or committed) before a deadline or adapter failure occurred, so the broker
+ * cannot prove no row was committed; its sender receives `outcomeUnknown: true` rather than a retryable "not queued".
+ */
+export class EndedChildQueueCommitUncertainError extends Error {
+	constructor(cause?: unknown) {
+		super("durable ended-child queue commit outcome unknown", cause === undefined ? undefined : { cause });
+		this.name = "EndedChildQueueCommitUncertainError";
+	}
+}
 
 /**
  * Durable wake queue: the store has no room left for a message (its file reached its page limit, or the disk is full):

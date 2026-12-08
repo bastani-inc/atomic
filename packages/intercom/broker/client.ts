@@ -74,7 +74,12 @@ import {
 	VERIFIED_REGISTRATION_PROTOCOL,
 } from "./protocol-version.js";
 import { IntercomSupervisorAuthorizationRefusedError, SUPERVISOR_AUTHORIZATION_REFUSED_CODE } from "../supervisor-refusal.js";
-import { BROKER_DISCONNECT_TIMEOUT_MS, HELD_SEND_GRACE_MS, SEND_RESPONSE_TIMEOUT_MS } from "../retry-policy.js";
+import {
+	BROKER_DISCONNECT_TIMEOUT_MS,
+	HELD_SEND_GRACE_MS,
+	SEND_HOLD_MAX_EXTENSION_MS,
+	SEND_RESPONSE_TIMEOUT_MS,
+} from "../retry-policy.js";
 import {
 	ENDED_CHILD_OWNER_AWAY_MAX_MS,
 	ENDED_CHILD_WAKE_ANSWER_MS,
@@ -2312,7 +2317,12 @@ export class IntercomClient extends EventEmitter {
 			requirePendingReply: options.requirePendingReply ?? false,
 			...(options.expectedRecipientId === undefined ? {} : { expectedRecipientId: options.expectedRecipientId }),
 		});
-		acquired = this.pendingSends.acquire(messageId, pendingSignature, SEND_RESPONSE_TIMEOUT_MS);
+		acquired = this.pendingSends.acquire(
+			messageId,
+			pendingSignature,
+			SEND_RESPONSE_TIMEOUT_MS,
+			SEND_HOLD_MAX_EXTENSION_MS,
+		);
     } catch (error) {
       return Promise.reject(toError(error));
     }

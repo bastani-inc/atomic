@@ -114,19 +114,28 @@ export class Host {
 		private readonly shared?: string,
 		private readonly openGate?: string,
 		loadGate?: string,
+		extraGates?: { readonly takeOverGate?: string; readonly insertGate?: string; readonly failDeleteGate?: string },
 	) {
 		this.fixture = new IntercomBrokerFixture(mkdtempSync(join(tmpdir(), "ecq-")));
 		fixtures.push(this.fixture);
+		const useGateAdapter =
+			loadGate !== undefined ||
+			extraGates?.takeOverGate !== undefined ||
+			extraGates?.insertGate !== undefined ||
+			extraGates?.failDeleteGate !== undefined;
 		if (shared !== undefined)
 			writeFileSync(
 				join(this.agentDir, "settings.json"),
 				JSON.stringify({
 					storage: {
-						adapter: loadGate === undefined ? STORAGE_ADAPTER : LOAD_GATE_ADAPTER,
+						adapter: useGateAdapter ? LOAD_GATE_ADAPTER : STORAGE_ADAPTER,
 						options: {
 							path: shared,
 							...(openGate === undefined ? {} : { openGate }),
 							...(loadGate === undefined ? {} : { loadGate }),
+							...(extraGates?.takeOverGate === undefined ? {} : { takeOverGate: extraGates.takeOverGate }),
+							...(extraGates?.insertGate === undefined ? {} : { insertGate: extraGates.insertGate }),
+							...(extraGates?.failDeleteGate === undefined ? {} : { failDeleteGate: extraGates.failDeleteGate }),
 						},
 						prefix: SHARED_PREFIX,
 					},

@@ -14,6 +14,12 @@ export const SEND_RESPONSE_TIMEOUT_MS = 10_000;
 export const BROKER_DISCONNECT_TIMEOUT_MS = 2_000;
 /** Extra wait past a broker hold, so the broker's own outcome for a held send always arrives first (#3760). */
 export const HELD_SEND_GRACE_MS = 5_000;
+/**
+ * Maximum total extension `send_held` frames may add past `SEND_RESPONSE_TIMEOUT_MS`, measured from when the send
+ * started. Accommodates the longest legitimate broker hold (a starting subagent's 60-minute ceiling plus grace) while
+ * ensuring delayed, oversized, or repeated `send_held` frames can never extend a client send indefinitely.
+ */
+export const SEND_HOLD_MAX_EXTENSION_MS = 60 * 60_000 + HELD_SEND_GRACE_MS;
 /** The broker answers an unconfirmed save before the sender's own wait ends, so the sender learns the outcome is uncertain. */
 export const RECIPIENT_RECEIPT_TIMEOUT_MS = 8_000;
 /**

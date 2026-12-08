@@ -2,6 +2,7 @@ import type net from "node:net";
 import { Socket } from "node:net";
 import { intercomMessageBytes } from "../message-size.js";
 import { isAgentRecipient } from "../recipient-purpose.js";
+import { SEND_RESPONSE_TIMEOUT_MS } from "../retry-policy.js";
 import { resolveSessionTarget, resolveSessionTargetByHostSessionId } from "../session-target.js";
 import type { Message, SessionInfo } from "../types.js";
 import {
@@ -28,6 +29,7 @@ import type {
 	EndedChildQueueStore,
 	EndedQueueCounted,
 	EndedQueueEntry,
+	EndedQueueRemoveOutcome,
 	EndedQueueRow,
 	EndedWakeBudgetEvent,
 } from "./sql-ended-child-queue-store.js";
@@ -80,6 +82,19 @@ export function endedQueueLoadWaitMs(env: NodeJS.ProcessEnv = process.env): numb
 	const value = env[ENDED_QUEUE_LOAD_WAIT_ENV];
 	const parsed = value === undefined || value.trim() === "" ? Number.NaN : Number(value);
 	return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_TIMER_MS ? parsed : ENDED_QUEUE_LOAD_WAIT_MS;
+}
+
+/** Safety margin kept below `SEND_RESPONSE_TIMEOUT_MS` so server-deadline refusals land before client timeout. */
+export const ENDED_QUEUE_SEND_DEADLINE_MARGIN_MS = 1_500;
+/** Total monotonic server wait budget for a send traversing ended-child queue waits (restore + count + lock/write). */
+export const ENDED_QUEUE_SEND_BUDGET_MS = SEND_RESPONSE_TIMEOUT_MS - ENDED_QUEUE_SEND_DEADLINE_MARGIN_MS;
+
+/** Bound one phase wait by `min(capMs, remainingMs)` against a send's server deadline, never negative. */
+export function endedQueueRemainingMs(deadlineAt: number, capMs: number, now = performance.now()): number {
+	const safeCap = Number.isFinite(capMs) && capMs > 0 ? capMs : 0;
+	const remaining = deadlineAt - now;
+	if (!Number.isFinite(remaining) || remaining <= 0) return 0;
+	return Math.min(safeCap, remaining);
 }
 
 /** What a queued message's sender is told while its `queued` answer still waits for the message to be kept. */
@@ -150,6 +165,7 @@ export interface DurableEndedQueueHost {
 	 */
 	readonly delivered: (held: HeldSend, sender: BrokerConnectedSession) => "delivered" | "uncertain" | "unknown";
 	readonly log: (text: string) => void;
+	readonly now?: () => number;
 }
 
 function snapshotOf(sender: BrokerConnectedSession, wakeChain?: PersistedWakeChainEvidence): SenderSnapshot {
@@ -367,11 +383,16 @@ export class DurableEndedQueue {
 	private loading: Promise<void> | undefined;
 	private restoreState: RestoreState = { phase: "idle" };
 	private restoreTimer: ReturnType<typeof setTimeout> | undefined;
+	private readonly deferredTimers = new Set<ReturnType<typeof setTimeout>>();
 	private readonly early = new Map<string, EarlyOutcome | undefined>();
 	/** Failures kept for senders that were not connected, by the sender's return address (or session id). */
 	private readonly kept = new Map<string, Map<string, KeptFailure>>();
 
 	constructor(private readonly host: DurableEndedQueueHost) {}
+
+	private now(): number {
+		return this.host.now?.() ?? performance.now();
+	}
 
 	/** The identity of the store that keeps the queue, once it is decided and durable. */
 	get storeId(): string | undefined {
@@ -542,28 +563,71 @@ export class DurableEndedQueue {
 		return state.pending.has(target.trim().toLowerCase());
 	}
 
+	private enqueueDeferred(
+		deferred: Array<() => void>,
+		send: () => void,
+		deadlineAt?: number,
+		onDeadline?: () => void,
+	): void {
+		if (deadlineAt === undefined || onDeadline === undefined) {
+			deferred.push(send);
+			return;
+		}
+		const remainingMs = Math.max(0, deadlineAt - this.now());
+		if (remainingMs <= 0) {
+			onDeadline();
+			return;
+		}
+		let done = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const run = (): void => {
+			if (done) return;
+			done = true;
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				this.deferredTimers.delete(timer);
+				timer = undefined;
+			}
+			send();
+		};
+		timer = setTimeout(() => {
+			if (timer !== undefined) this.deferredTimers.delete(timer);
+			timer = undefined;
+			if (done) return;
+			done = true;
+			const index = deferred.indexOf(run);
+			if (index >= 0) deferred.splice(index, 1);
+			onDeadline();
+		}, remainingMs);
+		timer.unref?.();
+		this.deferredTimers.add(timer);
+		deferred.push(run);
+	}
+
 	/**
 	 * Runs `send` once the current restoration barrier passes, in FIFO order:
 	 * - in `deciding` / `identifying_targets`, re-runs once `store.targets()` resolves (or restoration finishes);
 	 * - in `loading`, runs once `store.load()` and `restore()` finish;
 	 * - in `idle` / `ready`, runs immediately.
+	 * When `deadlineAt` and `onDeadline` are supplied, bounds this send's wait by `remainingMs` and invokes `onDeadline`
+	 * (removing it from the deferred queue) if the deadline expires before the barrier lifts.
 	 */
-	whenRestored(send: () => void): void {
+	whenRestored(send: () => void, deadlineAt?: number, onDeadline?: () => void): void {
 		const state = this.restoreState;
 		if (state.phase === "idle" || state.phase === "ready") send();
-		else state.deferred.push(send);
+		else this.enqueueDeferred(state.deferred, send, deadlineAt, onDeadline);
 	}
 
 	/**
 	 * Defers `send` in the unified FIFO restoration queue while restoration is still in progress (`deciding`,
-	 * `identifying_targets`, or `loading`), under the shared `ENDED_QUEUE_LOAD_WAIT_MS` bound. Never mutates `pending`,
-	 * so live sends to non-pending targets still proceed immediately during `loading`. Returns `false` once restoration
-	 * is complete (`idle` / `ready`), without calling `send`.
+	 * `identifying_targets`, or `loading`), under the shared `ENDED_QUEUE_LOAD_WAIT_MS` bound (and optionally capped by
+	 * `deadlineAt`). Never mutates `pending`, so live sends to non-pending targets still proceed immediately during
+	 * `loading`. Returns `false` once restoration is complete (`idle` / `ready`), without calling `send`.
 	 */
-	deferForTarget(_target: string, send: () => void): boolean {
+	deferForTarget(_target: string, send: () => void, deadlineAt?: number, onDeadline?: () => void): boolean {
 		const state = this.restoreState;
 		if (state.phase === "idle" || state.phase === "ready") return false;
-		state.deferred.push(send);
+		this.enqueueDeferred(state.deferred, send, deadlineAt, onDeadline);
 		return true;
 	}
 
@@ -587,14 +651,14 @@ export class DurableEndedQueue {
 
 	/** What `DepartedChildren` writes through. */
 	readonly journal: DepartedChildrenJournal = {
-		queued: (held, departure) => {
+		queued: (held, departure, deadlineAt) => {
 			const store = this.store;
 			if (store === undefined) return undefined;
 			const sender = this.senderOf(held);
 			// Never answered `queued` from memory while the store is what this broker says keeps it.
 			if (sender === undefined) return Promise.reject(new Error("its sender is not known"));
 			this.early.set(held.messageId, undefined);
-			return store.add(this.entryOf(held, departure, sender));
+			return store.add(this.entryOf(held, departure, sender), undefined, deadlineAt);
 		},
 		wake: (departure, wake) => {
 			this.write(this.store?.setWake(departureKeyOf(departure), wake));
@@ -622,16 +686,21 @@ export class DurableEndedQueue {
 
 	/**
 	 * Resolves once the store has counted what it kept before this broker opened it, at once while only memory keeps the
-	 * queue, or after {@link ENDED_QUEUE_OPEN_WAIT_MS} at most: a message that may not fit waits no longer than that.
+	 * queue, or after `min(endedQueueOpenWaitMs(), remainingMs)` at most.
 	 */
-	untilCounted(): Promise<void> {
+	untilCounted(deadlineAt?: number): Promise<void> {
 		const store = this.store;
 		if (store === undefined) return Promise.resolve();
+		const waitMs =
+			deadlineAt === undefined
+				? endedQueueOpenWaitMs()
+				: endedQueueRemainingMs(deadlineAt, endedQueueOpenWaitMs(), this.now());
+		if (waitMs <= 0) return Promise.resolve();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		return Promise.race([
 			store.whenCounted(),
 			new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, endedQueueOpenWaitMs());
+				timer = setTimeout(resolve, waitMs);
 				timer.unref();
 			}),
 		]).finally(() => clearTimeout(timer));
@@ -710,6 +779,25 @@ export class DurableEndedQueue {
 	/** The message reached its subagent, or its sender was told it failed: its row goes. */
 	settled(messageIds: readonly string[]): void {
 		this.write(this.store?.remove(messageIds));
+	}
+
+	/**
+	 * Remove one committed row and report tri-state durable absence:
+	 * - `"deleted"` or `"absent"`: durable absence is proven (memory-only returns `"absent"`);
+	 * - `"retained"`: deletion failed, a holder-scoped delete left a row behind, or the store cannot prove absence.
+	 */
+	async settledConfirmed(messageId: string): Promise<EndedQueueRemoveOutcome> {
+		const store = this.store;
+		if (store === undefined) return "absent";
+		if (store.removeConfirmed === undefined) {
+			this.settled([messageId]);
+			return "retained";
+		}
+		try {
+			return await store.removeConfirmed(messageId);
+		} catch {
+			return "retained";
+		}
 	}
 
 	/** The messages were handed to their subagent: a restart before it confirms them does not wake it for them. */
@@ -825,6 +913,8 @@ export class DurableEndedQueue {
 			clearTimeout(this.restoreTimer);
 			this.restoreTimer = undefined;
 		}
+		for (const timer of this.deferredTimers) clearTimeout(timer);
+		this.deferredTimers.clear();
 		await this.store?.close().catch(() => {});
 	}
 }
