@@ -2781,6 +2781,20 @@ export class SqlSessionStore implements SessionStore {
 	}
 
 	/**
+	 * @internal Opens the reader ahead of a read that comes soon, and has it run one statement, so its connection opens
+	 * while the steps before that read run: on a network database, its handshake no longer comes before the read. Never
+	 * fails: a reader that cannot open is opened again by the read, as {@link readerDatabase} does.
+	 */
+	openReaderEarly(): void {
+		if (this.database.openReader === undefined || this.reader !== undefined) return;
+		try {
+			void Promise.resolve(this.readerDatabase())
+				.then((reader) => (reader === this.database ? undefined : reader.get("SELECT 1")))
+				.catch(() => undefined);
+		} catch {}
+	}
+
+	/**
 	 * @internal Gives every fork that shares history with `sessionId` its own copy of what it reads, so the session's
 	 * rows no longer stay for them; see fork-detach.ts. Detaches a crash stopped are finished first. Nothing to do where
 	 * shared-history forks are off.

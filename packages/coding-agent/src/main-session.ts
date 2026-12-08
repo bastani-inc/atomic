@@ -44,7 +44,7 @@ import { type StorageSelection, storageSelectionKey } from "./core/storage/provi
 import { MemorySessionStore } from "./core/storage/session/memory-session-store.js";
 import { describeSessionParentRepairs } from "./core/storage/session/parent-links.js";
 import { findMostRecentResumable } from "./core/storage/session/session-summary.js";
-import type { SessionStore } from "./core/storage/session/types.js";
+import type { SessionRecordHeader, SessionStore } from "./core/storage/session/types.js";
 import { timeStep } from "./core/timings.ts";
 import type { ProjectTrustStore } from "./core/trust-manager.ts";
 import type { AppMode } from "./main-app-mode.ts";
@@ -76,12 +76,20 @@ async function findLocalSessionByExactId(sessionId: string, cwd: string, store: 
 		: undefined;
 }
 
+/** A session's header as the store's probe read it, so the lookup that follows does not read it again. */
+interface ProbedHeader {
+	readonly sessionId: string;
+	readonly header: SessionRecordHeader | undefined;
+}
+
 async function findSessionByExactId(
 	sessionId: string,
 	cwd: string,
 	store: SessionStore,
+	probed?: ProbedHeader,
 ): Promise<ResolvedSession | undefined> {
-	const header = await store.readHeader(sessionId).catch(() => undefined);
+	const header =
+		probed?.sessionId === sessionId ? probed.header : await store.readHeader(sessionId).catch(() => undefined);
 	if (!header) return undefined;
 	const inProject = await createSessionCwdMatcherAsync(resolvePath(cwd))(resolvePath(header.cwd));
 	return { type: inProject ? "local" : "global", id: header.id, cwd: header.cwd };
@@ -98,8 +106,13 @@ async function sessionsWithIdPrefix(
 	return sessions;
 }
 
-async function resolveSessionId(sessionArg: string, cwd: string, store: SessionStore): Promise<ResolvedSession> {
-	const exact = await findSessionByExactId(sessionArg, cwd, store);
+async function resolveSessionId(
+	sessionArg: string,
+	cwd: string,
+	store: SessionStore,
+	probed?: ProbedHeader,
+): Promise<ResolvedSession> {
+	const exact = await findSessionByExactId(sessionArg, cwd, store, probed);
 	if (exact) return exact;
 	const candidates = isSessionIdPrefix(sessionArg) ? await sessionsWithIdPrefix(sessionArg, store) : [];
 	const inProject = createSessionCwdMatcherAsync(resolvePath(cwd));
@@ -445,13 +458,34 @@ export async function createSessionManager(
 	if (selection !== undefined && !("load" in selection) && selection.kind === "adapter" && startsNewSession(parsed)) {
 		return createSessionManagerOpeningStoreLater(cwd, storageOptions, selection, reserve);
 	}
-	const store = await timeStep("store", "resume", () =>
-		probe
-			? openProbedSessionStorage(cwd, probe.selection, probe.agentDir, parsed.session, probe.timeoutMs)
-			: resolveSessionStore(cwd, storageOptions),
-	);
+	let probed: ProbedHeader | undefined;
+	const store = await timeStep("store", "resume", async () => {
+		if (!probe) {
+			const resolved = await resolveSessionStore(cwd, storageOptions);
+			// A fork reads its source next.
+			if (parsed.fork !== undefined) openReaderEarly(resolved);
+			return resolved;
+		}
+		const opened = await openProbedSessionStorage(
+			cwd,
+			probe.selection,
+			probe.agentDir,
+			parsed.session,
+			probe.timeoutMs,
+		);
+		probed = opened.probed;
+		return opened.store;
+	});
 	try {
-		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store, progress, reserve);
+		const manager = await createSessionManagerWithStore(
+			parsed,
+			cwd,
+			settingsManager,
+			store,
+			progress,
+			reserve,
+			probed,
+		);
 		if (store !== sessionStore) ownedSessionManagerStores.set(manager, store);
 		const selected = await selectSessionStorageWithSettingsAsync(cwd, storageOptions);
 		if (!("load" in selected)) initialStorageKeys.set(manager, storageSelectionKey(selected, getAgentDir()));
@@ -530,6 +564,7 @@ async function createSessionManagerWithStore(
 	store: SessionStore,
 	progress?: SessionOpeningProgress,
 	reserve?: ReserveCliSession,
+	probed?: ProbedHeader,
 ): Promise<SessionManager> {
 	if (parsed.import !== undefined) {
 		const manager = await SessionManager.importFromJsonl(
@@ -576,7 +611,7 @@ async function createSessionManagerWithStore(
 	}
 
 	if (parsed.session !== undefined) {
-		const resolved = await resolveSessionId(parsed.session, cwd, store);
+		const resolved = await resolveSessionId(parsed.session, cwd, store, probed);
 
 		switch (resolved.type) {
 			case "local":
@@ -745,19 +780,31 @@ export function cliSessionStorageSelection(
 /** An id no session has, for probing storage when the resume names none. */
 const PROBE_SESSION_ID = "00000000-0000-7000-8000-000000000000";
 
-/** Open the store and prove it answers before the real lookup, using that same store for the rest of the session. */
+/**
+ * Starts opening `store`'s read connection, for a read of a saved session that comes soon, so that on a network
+ * database its handshake runs beside the lookup and claim before that read.
+ */
+function openReaderEarly(store: SessionStore): void {
+	(store as { openReaderEarly?: () => void }).openReaderEarly?.();
+}
+
+/**
+ * Open the store and prove it answers before the real lookup, using that same store for the rest of the session. The
+ * probe reads the header of the session the resume names, which the lookup then takes from it.
+ */
 async function openProbedSessionStorage(
 	cwd: string,
 	selection: Extract<StorageSelection, { kind: "adapter" }>,
 	agentDir: string,
 	sessionId: string | undefined,
 	timeoutMs: number,
-): Promise<SessionStore> {
+): Promise<{ readonly store: SessionStore; readonly probed?: ProbedHeader }> {
 	const probing = (async () => {
 		const store = await resolveSessionStore(cwd, { agentDir, sessionStore: selection });
 		try {
-			await store.readHeader(sessionId ?? PROBE_SESSION_ID);
-			return store;
+			openReaderEarly(store);
+			const header = await store.readHeader(sessionId ?? PROBE_SESSION_ID);
+			return { store, ...(sessionId === undefined ? {} : { probed: { sessionId, header } }) };
 		} catch (error) {
 			await closeStoreAfter(store, error);
 			throw error;
@@ -772,7 +819,7 @@ async function openProbedSessionStorage(
 	} catch (error) {
 		// If the probe finishes after the deadline, nobody will take ownership of its store.
 		void probing.then(
-			(store) => closeStoreAfter(store, error),
+			({ store }) => closeStoreAfter(store, error),
 			() => undefined,
 		);
 		throw error;
