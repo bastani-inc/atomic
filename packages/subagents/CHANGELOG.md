@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.4 with engine v0.1.38. The skill's main file shrinks from 12.7 KB to 7.2 KB without dropping rules, new-work prompts ask two or three clarifying questions before building, the live browser overlay handles timed-out steers cleanly, and the launchers skip an older home-directory engine even when it is also on `PATH`. Telemetry, update checks, and sign-in offers stay off by default.
+
 ### Fixed
 
 - The feedback skill's `scrub.mjs` reads its input file or standard input as bytes, not through Node's UTF-8 fast path, which Node 24.21 to 24.23 can crash on when a read comes back short, as reads from a pipe do ([#7878](https://github.com/bastani-inc/atomic/pull/7878))
