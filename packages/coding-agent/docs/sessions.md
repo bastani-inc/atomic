@@ -288,7 +288,9 @@ The following table compares the three branching commands of Atomic:
 
 ### Shared-history forks {#forks-share-history}
 
-In SQLite and PostgreSQL stores, a fork shares the earlier history with the original session. It does not copy each row. Thus a fork of a long session is as fast as a fork of a short session. The fork still behaves as an independent copy. Later edits do not change the fork, and a delete of the original does not change it. Exports always write complete copies. JSONL and in-memory stores always copy. For more information, see [Shared-history forks](/storage#shared-history-forks).
+In SQLite and PostgreSQL stores, a fork shares the earlier history with the original session. It does not copy each row. Thus a fork of a long session is as fast as a fork of a short session.
+
+The fork still behaves as an independent copy. Later edits do not change the fork, and a delete of the original does not change it. Exports always write complete copies. JSONL and in-memory stores always copy. For more information, see [Shared-history forks](/storage#shared-history-forks).
 
 ## Summarize abandoned branches
 

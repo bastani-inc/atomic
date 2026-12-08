@@ -50,7 +50,9 @@ At launch, Atomic shows a startup animation. To skip to the prompt, press any ke
 
 Terminal text styles are bold, italic, dim, underline, inverse, and strikethrough. To disable colors and these styles, set `NO_COLOR` to any value, also an empty string. You can also set `FORCE_COLOR=0` or `FORCE_COLOR=false`. To force color output, set `FORCE_COLOR` to `1`, `2`, `3`, `true`, or `""`.
 
-While the agent works, `∀` pulses next to a status line. The status line shows the elapsed time and the output tokens. A new run resets the meter. Steering keeps the current meter. Retry, fallback, compaction, cancellation, and error notices have priority. Approval prompts hide the usual status text. Extensions can [customize the working indicator](/tui#pattern-4b-working-indicator-customization).
+While the agent works, `∀` pulses next to a status line. The status line shows the elapsed time and the output tokens. A new run resets the meter. Steering keeps the current meter.
+
+Retry, fallback, compaction, cancellation, and error notices have priority. Approval prompts hide the usual status text. Extensions can [customize the working indicator](/tui#pattern-4b-working-indicator-customization).
 
 During compaction, `∀` does not move. The status line shows the elapsed time and the cancel key. After compaction, Atomic shows one boundary line:
 
