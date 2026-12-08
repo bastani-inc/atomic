@@ -1510,19 +1510,30 @@ export async function openLocalEndedChildQueueStore(
 	if (directoryHeld === undefined) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 	const [{ openNodeSqliteDatabase }] = await Promise.all([import("@bastani/atomic/storage"), import("node:sqlite")]);
 	if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed");
-	const database = await openNodeSqliteDatabase(path, {
-		busyTimeoutMs: ENDED_QUEUE_LOCK_WAIT_MS,
-		lockWaitMs: ENDED_QUEUE_LOCK_WAIT_MS,
-	});
+	let database: SqliteDatabase;
 	try {
+		database = await openNodeSqliteDatabase(path, {
+			busyTimeoutMs: ENDED_QUEUE_LOCK_WAIT_MS,
+			lockWaitMs: ENDED_QUEUE_LOCK_WAIT_MS,
+			...(directoryHeld === undefined ? {} : { directoryHeld }),
+		});
+	} catch (error) {
+		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed", { cause: error });
+		throw error;
+	}
+	try {
+		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed");
 		if (process.platform !== "win32")
 			for (const file of [path, `${path}-wal`, `${path}-shm`]) if (existsSync(file)) chmodSync(file, 0o600);
-		return await openSqlEndedChildQueueStore(
+		const store = await openSqlEndedChildQueueStore(
 			{ database, prefix: "" },
 			{ home: "local", holder, ownsDatabase: true, retire, compact: true, ...continuity },
 		);
+		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed");
+		return store;
 	} catch (error) {
 		await database.close().catch(() => {});
+		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed", { cause: error });
 		throw error;
 	}
 }

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Worker } from "node:worker_threads";
 import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 import { afterEach, test, vi } from "vitest";
+import { takeExclusiveSqliteOpenLock } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import { holdDirectory } from "../../packages/intercom/broker/directory-hold.js";
 import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
 import {
 	ENDED_QUEUE_LOCK_WAIT_MS,
@@ -107,6 +110,148 @@ test("a store whose caller's directory was removed while its code loaded creates
 	);
 	assert.equal(existsSync(intercom), false);
 });
+
+test("a store whose directory is removed right after directoryHeld answers true neither opens nor recreates it", async () => {
+	const agentDir = join(directory(), "agent");
+	const intercom = join(agentDir, "intercom");
+	mkdirSync(intercom, { recursive: true, mode: 0o700 });
+	const path = join(intercom, "ended-child-queue.sqlite");
+	const hold = holdDirectory(intercom);
+	assert.ok(hold);
+	try {
+		let removed = false;
+		const held = () => {
+			const ok = hold.held();
+			if (!removed) {
+				removed = true;
+				rmSync(agentDir, { recursive: true, force: true });
+			}
+			return ok;
+		};
+		await assert.rejects(openLocalEndedChildQueueStore(path, "broker-b", false, {}, held), /was removed/);
+		assert.equal(existsSync(intercom), false, "the removed Intercom directory must not be created again");
+		assert.equal(existsSync(agentDir), false, "the removed agent directory must not be created again");
+	} finally {
+		hold.release();
+	}
+});
+
+test.skipIf(process.platform === "win32")(
+	"a store whose directory is removed while waiting on the open lock neither opens nor recreates it",
+	async () => {
+		const agentDir = join(directory(), "agent");
+		const intercom = join(agentDir, "intercom");
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const path = join(intercom, "ended-child-queue.sqlite");
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		let exclusive: Awaited<ReturnType<typeof takeExclusiveSqliteOpenLock>>;
+		try {
+			const first = await openLocalEndedChildQueueStore(path, "broker-a", false, {}, () => hold.held());
+			await first.close();
+			exclusive = await takeExclusiveSqliteOpenLock(path);
+			assert.ok(exclusive, "the exclusive open lock is taken");
+			const opening = openLocalEndedChildQueueStore(path, "broker-b", false, {}, () => hold.held());
+			await sleep(200);
+			rmSync(agentDir, { recursive: true, force: true });
+			assert.equal(existsSync(intercom), false);
+			await exclusive.release();
+			exclusive = undefined;
+			await assert.rejects(opening, /was removed/);
+			assert.equal(existsSync(intercom), false, "the removed Intercom directory must not be created again");
+			assert.equal(existsSync(agentDir), false, "the removed agent directory must not be created again");
+		} finally {
+			if (exclusive) await exclusive.release().catch(() => {});
+			hold.release();
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"a store whose directory is removed and replaced while waiting on the open lock writes nothing into the new one",
+	async () => {
+		const agentDir = join(directory(), "agent");
+		const intercom = join(agentDir, "intercom");
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const path = join(intercom, "ended-child-queue.sqlite");
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		let exclusive: Awaited<ReturnType<typeof takeExclusiveSqliteOpenLock>>;
+		try {
+			const first = await openLocalEndedChildQueueStore(path, "broker-a", false, {}, () => hold.held());
+			await first.close();
+			exclusive = await takeExclusiveSqliteOpenLock(path);
+			assert.ok(exclusive, "the exclusive open lock is taken");
+			const opening = openLocalEndedChildQueueStore(path, "broker-b", false, {}, () => hold.held());
+			await sleep(200);
+			rmSync(agentDir, { recursive: true, force: true });
+			mkdirSync(intercom, { recursive: true, mode: 0o700 });
+			await exclusive.release();
+			exclusive = undefined;
+			await assert.rejects(opening, /was removed/);
+			assert.deepEqual(readdirSync(intercom), [], "no files or side directories leaked into replacement directory");
+		} finally {
+			if (exclusive) await exclusive.release().catch(() => {});
+			hold.release();
+		}
+	},
+);
+
+test("an open store whose directory is no longer held creates no writer-queue directories under contention", async () => {
+	const agentDir = join(directory(), "agent");
+	const intercom = join(agentDir, "intercom");
+	mkdirSync(intercom, { recursive: true, mode: 0o700 });
+	const path = join(intercom, "ended-child-queue.sqlite");
+	let stillHeld = true;
+	const store = await openLocalEndedChildQueueStore(path, "broker-a", false, {}, () => stillHeld);
+	opened.push(store);
+	const blocker = new DatabaseSync(path);
+	let locked = false;
+	try {
+		blocker.exec("BEGIN IMMEDIATE");
+		locked = true;
+		stillHeld = false;
+		await assert.rejects(store.add(entry("m-contended")));
+		assert.equal(existsSync(`${path}-writers`), false, "writers queue directory must not be created");
+		assert.equal(existsSync(`${path}-wakes`), false, "wakes queue directory must not be created");
+	} finally {
+		if (locked) blocker.exec("ROLLBACK");
+		blocker.close();
+	}
+});
+
+test.skipIf(process.platform === "win32")(
+	"an open store whose directory is removed under write contention does not recreate the directory",
+	async () => {
+		const agentDir = join(directory(), "agent");
+		const intercom = join(agentDir, "intercom");
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const path = join(intercom, "ended-child-queue.sqlite");
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		const store = await openLocalEndedChildQueueStore(path, "broker-a", false, {}, () => hold.held());
+		opened.push(store);
+		const blocker = new DatabaseSync(path);
+		let locked = false;
+		try {
+			blocker.exec("BEGIN IMMEDIATE");
+			locked = true;
+			rmSync(agentDir, { recursive: true, force: true });
+			assert.equal(existsSync(intercom), false);
+			await assert.rejects(store.add(entry("m-contended")));
+			assert.equal(existsSync(intercom), false, "contended write must not recreate the removed Intercom directory");
+			assert.equal(existsSync(agentDir), false, "contended write must not recreate the removed agent directory");
+		} finally {
+			if (locked) {
+				try {
+					blocker.exec("ROLLBACK");
+				} catch {}
+			}
+			blocker.close();
+			hold.release();
+		}
+	},
+);
 
 test("a message kept once is kept once: the same id again is a duplicate", async () => {
 	const store = await open(join(directory(), "ended-child-queue.sqlite"), "broker-1");
