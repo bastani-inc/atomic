@@ -4,7 +4,7 @@ sidebarTitle: "Implement Streaming"
 description: "Build a custom streamSimple handler with stream events, content blocks, tool calls, stop reasons, and cost calculation."
 ---
 
-Use this guide when your model provider speaks a streaming protocol that none of Atomic's built-in APIs support. Supply a `streamSimple` handler in `atomic.registerProvider()` to translate upstream chunks into normalized Atomic stream events so the UI, retries, compaction, and tool execution work identically to built-in providers.
+Use this guide when your model provider speaks a streaming protocol that none of Atomic's built-in APIs support. Give a `streamSimple` handler in `atomic.registerProvider()` to translate upstream chunks into normalized Atomic stream events. Then the UI, retries, compaction, and tool execution work the same as with built-in providers.
 
 ## Before you begin
 
@@ -35,7 +35,7 @@ Every `streamSimple` handler follows these five steps:
 
 ## Stream pattern
 
-Return a stream created by `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`). A plain `EventStream` subclass doesn't satisfy Atomic's response stream contract.
+Return a stream created by `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`). A plain `EventStream` subclass does not satisfy Atomic's response stream contract.
 
 `AssistantMessageEventStream` fills `output.durationMs` automatically using a monotonic clock when you push `done` or `error`. Set `timestamp: Date.now()` when the request starts; existing durations are preserved, and messages whose timestamps predate the stream (such as fetched deferred results) remain untimed.
 
@@ -157,7 +157,7 @@ Push events through `stream.push()` in the following sequence:
 
 Initialize every in-flight message to `"pending"`. Assign the mapped reason when the provider emits its terminal event, and run two checks before pushing `done`:
 
-- If `output.stopReason` is still `"pending"`, throw an error so a stream that drops before its terminal event doesn't appear complete.
+- If `output.stopReason` is still `"pending"`, throw an error so a stream that drops before its terminal event does not appear complete.
 - If `output.stopReason` is `"error"` or `"aborted"`, throw `output.errorMessage` so the `catch` block emits an `error` event.
 
 After those two checks, the remaining terminal reasons (`"stop"`, `"length"`, `"toolUse"`, and `"deferred"`) are all valid for `done`.
@@ -288,7 +288,7 @@ Confirm that streaming, cancellation, usage reporting, and tool calls work end t
 Use these checks when a custom stream hangs or fails:
 
 - **Turn hangs after the final chunk:** Confirm that your handler pushes a terminal `done` or `error` event and always calls `stream.end()`, including in the `catch` block.
-- **Duration isn't recorded on completed turns:** Return a stream from `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`) rather than a plain `EventStream` subclass.
+- **Duration is not recorded on completed turns:** Return a stream from `createAssistantMessageEventStream()` (or `new AssistantMessageEventStream()`) rather than a plain `EventStream` subclass.
 - **Cut or refused responses look complete:** Initialize `output.stopReason` to `"pending"` and throw on any unrecognized upstream stop reason rather than defaulting to `"stop"`.
 
 <Tip>
@@ -299,7 +299,7 @@ For general streaming utilities, transcript helpers, and standalone `@bastani/at
 
 <Columns cols={2}>
   <Card title="Custom provider API reference" href="/custom-provider/api-reference">
-    Look up exact TypeScript interfaces for `ProviderConfig` and native `Provider`.
+    Find exact TypeScript interfaces for `ProviderConfig` and native `Provider`.
   </Card>
   <Card title="Build custom providers" href="/custom-provider#verify-your-implementation">
     Run through the end-to-end custom provider verification checklist.

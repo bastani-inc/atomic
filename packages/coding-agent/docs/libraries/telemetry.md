@@ -10,7 +10,7 @@ This page covers recording spans, propagating trace context, recording metrics, 
 
 ## Before you begin
 
-Make sure you have Node.js 24.20 or later (the root package is also runtime-neutral and runs in Bun, browsers, and workers; `@bastani/atomic-telemetry/testing` uses Node's assertion APIs). Inside an Atomic extension, you can import `@bastani/atomic-telemetry` without installing it.
+Make sure that you have Node.js 24.20 or later. The root package is also runtime-neutral, and runs in Bun, browsers, and workers. `@bastani/atomic-telemetry/testing` uses the assertion APIs of Node. Inside an Atomic extension, you can import `@bastani/atomic-telemetry` without installing it.
 
 ## Install the package
 
@@ -162,7 +162,7 @@ await caller.startSpan({ name: "rpc.client" }, async (span) => {
 
 `inject()` returns a detached carrier, or `undefined` for roots, no-op contexts, and unsupported contexts. `extract()` returns a receiver-owned parent context, falling back to the adapter's root context for absent or unrecognized carriers. `NOOP_TELEMETRY_PROPAGATION` returns `undefined` from `inject()` and `NOOP_TELEMETRY_CONTEXT` from `extract()`.
 
-To relate spans across separate traces or triggers without changing parent-child nesting, pass `links` in `SpanOptions` at creation or call `span.addLink()` while the span is active:
+To relate spans across separate traces or triggers without a change to parent-child nesting, give `links` in `SpanOptions` at creation. Or call `span.addLink()` while the span is active:
 
 ```typescript
 await telemetry.startSpan(
@@ -329,7 +329,7 @@ The following table compares start and completion attributes in a span schema:
 | `startAttributes` | Passed in the `attributes` argument when calling `startSpan()`. | Explicit `required: true` or `required: false`. |
 | `endAttributes` | Added later through `span.setAttributes()` while the callback runs. | Always optional (calling zero times is valid). |
 
-Both attribute sets merge into the same span attribute map, where later defined values overwrite earlier ones and the span ignores `undefined` values. Supported attribute types are `string`, `number`, `boolean`, and homogeneous arrays (`string[]`, `number[]`, `boolean[]`), with optional metadata fields `values`, `elementValues`, `examples`, `sensitive`, and `cardinality` (`"low"` or `"high"`). Descriptive `parents` rules accept `{ kind: "any" }`, `{ kind: "root_or_external" }`, or `{ kind: "spans", spans: [...] }`.
+Both attribute sets merge into the same span attribute map, where later defined values overwrite earlier ones and the span ignores `undefined` values. Supported attribute types are `string`, `number`, `boolean`, and homogeneous arrays (`string[]`, `number[]`, `boolean[]`). Optional metadata fields are `values`, `elementValues`, `examples`, `sensitive`, and `cardinality` (`"low"` or `"high"`). Descriptive `parents` rules accept `{ kind: "any" }`, `{ kind: "root_or_external" }`, or `{ kind: "spans", spans: [...] }`.
 
 ## Query and render stored telemetry
 
@@ -361,7 +361,7 @@ The package ships two ready-to-use `TelemetryContext` implementations:
 
 ### Build a custom adapter
 
-Custom adapters implement `TelemetryContext` to bridge spans and metrics to your observability tool. Typed inputs are trusted, so adapters don't need to validate inputs or suppress exporter errors. Every adapter must satisfy these behaviors:
+Custom adapters implement `TelemetryContext` to bridge spans and metrics to your observability tool. Typed inputs are trusted, so adapters do not need to validate inputs or suppress exporter errors. Every adapter must satisfy these behaviors:
 
 - Create a child span and invoke the callback synchronously, exactly once.
 - Preserve return values and rejections, converting synchronous throws into rejected promises with the same error.
@@ -371,7 +371,13 @@ Custom adapters implement `TelemetryContext` to bridge spans and metrics to your
 
 ### Verify an adapter with conformance tests {#adapter-conformance}
 
-`@bastani/atomic-telemetry/testing` exports `createTelemetryAdapterConformance()`, a runner-independent suite that checks capability identity, synchronous single invocation, return and rejection preservation, status rules, attribute merging, event ordering, post-settlement inertness, nested and concurrent parentage, span links, and optional propagation and metrics behavior.
+`@bastani/atomic-telemetry/testing` exports `createTelemetryAdapterConformance()`, a runner-independent suite. It checks these items:
+
+- Capability identity, and synchronous single invocation.
+- Return and rejection preservation, and status rules.
+- Attribute merging, event ordering, and post-settlement inertness.
+- Nested and concurrent parentage, and span links.
+- Optional propagation and metrics behavior.
 
 The following example runs the conformance suite in Vitest:
 
@@ -418,7 +424,7 @@ await models.completeSimple(model, context, { telemetryContext: telemetry });
 ## Security and portability
 
 <Warning>
-Telemetry is diagnostic data, not durable app state. Never persist a `TelemetryContext`, `TelemetrySpan`, or vendor trace object inside records, messages, or snapshots, and never record prompts, completions, tool arguments or output, file contents, credentials, or raw headers unless your schema and data policy explicitly permit them.
+Telemetry is diagnostic data, not durable app state. Never save a `TelemetryContext`, `TelemetrySpan`, or vendor trace object in records, messages, or snapshots. Never record prompts, completions, tool arguments or output, file contents, credentials, or raw headers, unless your schema and data policy explicitly permit them.
 </Warning>
 
 You can send an injected `TelemetryCarrier` across a network or process boundary and store it as optional diagnostic correlation data. `@bastani/atomic-telemetry` uses no `AsyncLocalStorage` or runtime-specific globals, so the root package runs in Node.js, Bun, browsers, and workers (individual adapters own their own runtime compatibility).

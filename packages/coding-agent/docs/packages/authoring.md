@@ -4,7 +4,7 @@ sidebarTitle: "Create packages"
 description: "Declare Atomic package manifests for extensions, skills, subagents, prompts, themes, MCP servers, and storage adapters."
 ---
 
-This guide is for package authors bundling extensions, skills, prompt templates, themes, subagents, Model Context Protocol (MCP) servers, or storage adapters into a shareable npm, Git, or local Atomic package.
+This guide is for package authors. They bundle extensions, skills, prompt templates, themes, subagents, Model Context Protocol (MCP) servers, or storage adapters into a shareable npm, Git, or local Atomic package.
 
 To install and update existing packages, see [Install and manage packages](/packages) and [Package CLI commands](/reference/cli#package-commands). For filtering and precedence rules, see [Package reference](/packages/reference).
 
@@ -36,14 +36,18 @@ Declare package resources under the `atomic` key in `package.json` (legacy `pi` 
 <Warning>
 **Manifest and convention discovery:** For an unfiltered string package entry (`"npm:acme-kit"`), adding an `"atomic"` (or legacy `"pi"`) key stops auto-discovery of omitted convention directories. For example, declaring only `"mcpServers"` prevents `extensions/` from loading automatically. List every resource directory your package exposes.
 
-When `settings.json` configures a **package filter object** (`{ "source": "...", ... }`), omitted manifest keys—and omitted or empty (`[]`) manifest arrays under a configured filter or `autoload: false`—fall back to scanning the package's convention directories (`extensions/`, `skills/`, `prompts/`, and `themes/`).
+`settings.json` can configure a **package filter object** (`{ "source": "...", ... }`). Then omitted manifest keys fall back to a scan of the convention directories of the package: `extensions/`, `skills/`, `prompts/`, and `themes/`. Omitted or empty (`[]`) manifest arrays under a configured filter or `autoload: false` also fall back.
 </Warning>
 
 Manifest arrays follow these rules:
 
 - Every entry in `extensions`, `skills`, `prompts`, `themes`, `agents`, and `storageAdapters` must be a string (non-string arrays are ignored).
-- In `extensions`, `skills`, `prompts`, `themes`, and `agents`, paths resolve relative to the package root, glob patterns skip dotfiles and dot-directories, and `!`, `+`, and `-` entries filter the files matched by plain entries in the same array. Plain globs don't honor `.gitignore`, `.ignore`, or `.fdignore`, whereas plain directory entries do.
-- In `storageAdapters`, every entry is treated as a **literal relative path only**—globs and `!`, `+`, and `-` filters aren't supported.
+- In `extensions`, `skills`, `prompts`, `themes`, and `agents`, these rules apply:
+  - Paths resolve relative to the package root.
+  - Glob patterns skip dotfiles and dot-directories.
+  - `!`, `+`, and `-` entries filter the files that plain entries in the same array match.
+  - Plain globs do not obey `.gitignore`, `.ignore`, or `.fdignore`. Plain directory entries obey them.
+- In `storageAdapters`, every entry is treated as a **literal relative path only**—globs and `!`, `+`, and `-` filters are not supported.
 
 ## Subagents
 
@@ -90,7 +94,7 @@ The following table summarizes how package subagents are named, launched, and ov
 | **Qualified name** | Runs as `NAMESPACE.AGENT_NAME`, where `NAMESPACE` is the lowercased `package.json` `name` with `@scope/` converted to `scope.` (`@acme/review-kit` + `reviewer` becomes `acme.review-kit.reviewer`; unnamed packages use their directory name). Atomic ignores frontmatter `package:` and skips subagent names with dots or packages without a valid namespace identifier with a diagnostic. |
 | **Models and tools** | Attach [reasoning levels](/subagents/reference#reasoning-levels) directly to `model` and `fallbackModels`. `tools` is an exact allowlist: `mcp:SERVER` adds every tool on that server and `mcp:SERVER/TOOL` adds one. Ship the server through [`mcpServers`](#mcp-servers). |
 | **Launching** | From codemode, call `await tools.subagent({ agent: "acme.review-kit.reviewer", task })` without a per-call `model` so the agent's model pins apply. |
-| **Overrides and trust** | User or project agents with matching `name:` and `package:` override the package agent. Builtins have no dots and can't be replaced by packages. Project-installed package agents require [project trust](/security); `-e` package agents load for that run. |
+| **Overrides and trust** | User or project agents with matching `name:` and `package:` override the package agent. Builtins have no dots and cannot be replaced by packages. Project-installed package agents require [project trust](/security); `-e` package agents load for that run. |
 | **Lifecycle and filtering** | Run `/reload` after install, update, or remove (running children keep their launch definition). Filter per package with `agents` in [`settings.json`](/packages/reference#package-filtering) (`atomic config` omits agents). `subagent` `update` and `delete` refuse package agents—edit the package or add an override instead. |
 
 ## MCP servers
@@ -131,11 +135,11 @@ Package MCP servers follow these rules:
 
 - A referenced JSON file accepts a top-level `"mcpServers"` or `"mcp-servers"` key.
 - Contributed servers follow the standard `mcp.json` schema (URL environment interpolation, `exposure`, `toolExposure`, and positive `timeout` in seconds), and server names must match `^[A-Za-z0-9_-]+$`.
-- Relative `cwd` values resolve against the package root when they don't start with `/`, `~`, or `$` (`"cwd": "."` points at the package root; absolute, home-relative, and `$VAR` paths stay as written).
+- Relative `cwd` values resolve against the package root when they do not start with `/`, `~`, or `$`. `"cwd": "."` points at the package root. Absolute, home-relative, and `$VAR` paths stay as written.
 - Atomic rejects `type: "sse"` (use streamable HTTP) and disallows `auth.provider` in package manifests.
 - Contributed servers have lowest precedence so user and project configs can override or disable them by name, and settings can filter them with `mcpServers` patterns. Project packages contribute servers only in trusted projects.
 - For dynamically computed server configs, call [`atomic.registerMcpServer()`](/extensions/api-reference#atomic-registermcpserver-name-config) from an extension.
-- An extension in the package can call the tools of the servers its package declares with [`atomic.callMcpTool()`](/extensions/api-reference#atomic-callmcptool-server-tool-args-options). When your `mcp.json` defines a server of the same name, that entry takes its place, and the extension can call it only if the global `mcp.json` grants the package access with `extensionAccess` (see [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured)).
+- An extension in the package can call the tools of the servers its package declares with [`atomic.callMcpTool()`](/extensions/api-reference#atomic-callmcptool-server-tool-args-options). Your `mcp.json` can define a server with the same name. Then that entry replaces it. The extension can call it only if the global `mcp.json` gives the package access with `extensionAccess`. See [Let an extension call a server you configured](/mcp-servers#let-an-extension-call-a-server-you-configured).
 
 ## Storage adapters
 
@@ -154,11 +158,15 @@ Storage adapter loading follows these rules:
 
 - Select a package's default adapter by package name (`"storage": { "adapter": "@example/atomic-mydb" }`), which picks the first entry in `storageAdapters`.
 - Select a specific adapter from a multi-adapter package with `PACKAGE/FILE_STEM`, where `FILE_STEM` is the filename without its extension (for example `"@example/atomic-mydb/mydb-adapter"`).
-- Storage adapters load only from user-settings packages or **local** `--extension PACKAGE_DIR` / [`DefaultResourceLoader({ additionalExtensionPaths })`](/sdk/reference#extensions) directories (which take precedence over settings). Non-local `npm:` and `git:` `--extension` sources never register storage adapters, project-installed packages can't supply them, and global npm lookup checks `~/.atomic/agent/npm/` only. See [Adapters from Atomic packages](/storage/custom-adapters#adapters-from-atomic-packages).
+- Storage adapters load only from user-settings packages or **local** `--extension PACKAGE_DIR` / [`DefaultResourceLoader({ additionalExtensionPaths })`](/sdk/reference#extensions) directories (which take precedence over settings). Non-local `npm:` and `git:` `--extension` sources never register storage adapters, project-installed packages cannot supply them, and global npm lookup checks `~/.atomic/agent/npm/` only. See [Adapters from Atomic packages](/storage/custom-adapters#adapters-from-atomic-packages).
 
 ## Gallery metadata
 
-When publishing a package for Atomic package gallery listings and previews, include `"atomic-package"` (and optionally legacy `"pi-package"`) in `keywords`, plus optional `video` (MP4; autoplays on hover in gallery cards and takes precedence over `image`) or `image` (PNG, JPEG, GIF, or WebP):
+When you publish a package for Atomic package gallery listings and previews, include these fields:
+
+- `"atomic-package"` in `keywords`, and optionally legacy `"pi-package"`.
+- Optional `video` (MP4). It plays automatically on hover in gallery cards, and has priority over `image`.
+- Optional `image` (PNG, JPEG, GIF, or WebP).
 
 ```json
 {
@@ -198,7 +206,7 @@ Subagents, MCP servers, and storage adapters always require an explicit manifest
 Declare dependencies carefully so Atomic installs runtime packages cleanly without duplicating host modules:
 
 - **Third-party runtime dependencies:** Declare them in `dependencies`. Atomic installs them automatically for npm and Git packages; local path packages manage their own `node_modules`.
-- **Host-provided packages (`peerDependencies: "*"` only):** Never list Atomic host packages or TypeBox in `dependencies` (doing so duplicates host registries and triggers a startup warning). Declare them in `peerDependencies` with `"*"` and don't bundle them:
+- **Host-provided packages (`peerDependencies: "*"` only):** Never list Atomic host packages or TypeBox in `dependencies` (doing so duplicates host registries and triggers a startup warning). Declare them in `peerDependencies` with `"*"` and do not bundle them:
   - `@bastani/atomic`
   - `@bastani/atomic-ai`
   - `@bastani/atomic-agent-core`
@@ -248,7 +256,7 @@ The following table lists common package authoring issues and how to fix them:
 | --- | --- | --- |
 | Convention folders (`extensions/`, `skills/`) stopped loading after adding `mcpServers` | Adding any `"atomic"` key disables convention auto-discovery for omitted resource types. | List every resource directory your package ships inside `"atomic"` in `package.json`. |
 | Startup warning about duplicate host packages | `@bastani/atomic*` or `typebox` was placed in `dependencies` instead of `peerDependencies`. | Move host packages to `peerDependencies` with `"*"` and reinstall. |
-| Package subagents or MCP servers aren't discovered | Placed in `agents/` or `mcp.json` without a manifest entry. | Declare `"agents"` and `"mcpServers"` explicitly under `"atomic"` in `package.json`. |
+| Package subagents or MCP servers are not discovered | Placed in `agents/` or `mcp.json` without a manifest entry. | Declare `"agents"` and `"mcpServers"` explicitly under `"atomic"` in `package.json`. |
 
 ## Next steps
 

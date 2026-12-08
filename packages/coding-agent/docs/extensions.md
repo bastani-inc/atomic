@@ -311,7 +311,7 @@ Atomic protects keyboard responsiveness with the following cancellation rules:
   - If a `ctx.ui.custom()` component sets `{ handlesCtrlC: true }`, it receives the first `Ctrl+C` press for its own skip, close, or cancel behavior. If the same component still holds input on a second `Ctrl+C`, Atomic closes it so no extension can trap your keyboard.
   - Without `handlesCtrlC: true`, the first `Ctrl+C` closes the component immediately, and resolves its `ctx.ui.custom()` promise with `undefined`. The focus goes back to the editor, and the session continues to run.
   - Set `handlesCtrlC: true` whenever your component displays a `ctrl+c` hint. Built-in selectors, dialogs, input forms, and session pickers handle `Ctrl+C` directly.
-- **Ctrl+C when the worker is hung:** `Ctrl+C` stops and restarts the worker in these cases. It has priority over custom UI bindings.
+- **Ctrl+C when the worker is hung:** In these cases, `Ctrl+C` stops and restarts the worker, and has priority over custom UI bindings:
   - The extension worker stops responding.
   - An abort or restart waits longer than one second.
   - A prior restart failed.

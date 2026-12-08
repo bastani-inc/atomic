@@ -13,14 +13,14 @@ Atomic resolves credentials for every provider in the following order, from high
 1. **CLI flag or SDK runtime override:** The [`--api-key`](/reference/cli#model-options) flag or an [SDK runtime API key override](/sdk/reference#api-keys-and-oauth).
 2. **Stored credential in `auth.json`:** An API key or OAuth token saved in `~/.atomic/agent/auth.json` with `/login` or `atomic auth login` (falls back to legacy `~/.pi/agent/auth.json`).
 3. **Provider configuration `apiKey`:** An `apiKey` supplied by an extension's [`registerProvider()`](/custom-provider) call, followed by `apiKey` in [`~/.atomic/agent/models.json`](/models).
-4. **Environment variable or cloud identity:** The provider's built-in [environment variable](/environment-variables#provider-credentials) or ambient cloud credentials (such as `ANTHROPIC_API_KEY`, AWS profiles, Identity and Access Management (IAM) roles, IAM Roles for Service Accounts (IRSA), Google Application Default Credentials, or Anthropic Workload Identity Federation).
+4. **Environment variable or cloud identity:** The built-in [environment variable](/environment-variables#provider-credentials) of the provider, or ambient cloud credentials. Examples are `ANTHROPIC_API_KEY`, AWS profiles, and Identity and Access Management (IAM) roles. Other examples are IAM Roles for Service Accounts (IRSA), Google Application Default Credentials, or Anthropic Workload Identity Federation.
 
 <Note>
 Three precedence rules apply across providers:
 
-- **An unset `$VAR` in `models.json` stops resolution.** If you set `"apiKey": "$UNSET_VAR"` on a built-in provider in `models.json` and `UNSET_VAR` is unset or empty, Atomic returns no credential instead of falling back to the provider's built-in environment variable.
+- **An unset `$VAR` in `models.json` stops resolution.** You can set `"apiKey": "$UNSET_VAR"` on a built-in provider in `models.json` while `UNSET_VAR` is unset or empty. Then Atomic returns no credential. It does not fall back to the built-in environment variable of the provider.
 - **Anthropic environment variable priority.** When no CLI flag, `auth.json` entry, or `models.json` `apiKey` is set for `anthropic`, Atomic checks `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_OAUTH_TOKEN`, then `ANTHROPIC_API_KEY`, then Anthropic Workload Identity Federation.
-- **Amazon Bedrock bearer token exception.** For `amazon-bedrock`, a stored bearer token key in `auth.json` takes highest priority; otherwise an ambient `AWS_BEARER_TOKEN_BEDROCK` environment variable takes precedence over an `AWS_PROFILE` stored in `auth.json`.
+- **Amazon Bedrock bearer token exception.** For `amazon-bedrock`, a stored bearer token key in `auth.json` has the highest priority. If there is none, an ambient `AWS_BEARER_TOKEN_BEDROCK` environment variable has priority over an `AWS_PROFILE` stored in `auth.json`.
 </Note>
 
 ## SDK login options {#sdk-login-options}
@@ -36,7 +36,7 @@ For host session authentication helpers, see [SDK API keys and OAuth](/sdk/refer
 
 ## Stop reasons
 
-Every provider reports why a response ended. Atomic normalizes raw provider stop reasons (such as `end_turn`, `MAX_TOKENS`, or `tool_calls`) onto a single set of values so sessions, retries, continuations, and extensions behave consistently across providers.
+Every provider reports why a response ended. Atomic normalizes raw provider stop reasons, such as `end_turn`, `MAX_TOKENS`, or `tool_calls`, onto a single set of values. As a result, sessions, retries, continuations, and extensions behave consistently across providers.
 
 The following table lists every normalized stop reason:
 
@@ -50,7 +50,7 @@ The following table lists every normalized stop reason:
 | `deferred` | The request was handed off to an asynchronous batch API. |
 | `pending` | In-progress state on a streaming partial message before a terminal reason arrives. |
 
-An unrecognized terminal stop reason becomes a provider `error` naming the raw value instead of an ordinary `stop`. This surfaces unhandled truncation or safety signals rather than letting a turn appear complete. Safety and refusal responses keep their raw reason (for example, `Provider stopped with: SAFETY`). A completed turn can't remain `pending`, so a stream that ends without a terminal reason becomes an error.
+An unrecognized terminal stop reason becomes a provider `error` naming the raw value instead of an ordinary `stop`. This surfaces unhandled truncation or safety signals rather than letting a turn appear complete. Safety and refusal responses keep their raw reason (for example, `Provider stopped with: SAFETY`). A completed turn cannot remain `pending`, so a stream that ends without a terminal reason becomes an error.
 
 For custom streaming providers, see [Implement provider streaming](/custom-provider/streaming#stop-reasons).
 
@@ -79,11 +79,11 @@ The following SDK helpers inspect, classify, and serialize these errors (exporte
 - `findGitHubCopilotError()`: Gets the first `GitHubCopilotError` in an error's cause chain, or returns `undefined`.
 - `classifyGitHubCopilotFailure()`: Classifies a raw Copilot failure into the matching `GitHubCopilotError` subclass, or returns `undefined` when the failure never reached Copilot.
 - `describeGitHubCopilotModel()`: Gets capability metadata for a GitHub Copilot `Model`, or returns `undefined`.
-- `serializeGitHubCopilotError()` / `deserializeGitHubCopilotError()`: Serializes a `GitHubCopilotError` to a JSON-safe object and reconstructs it (`deserializeGitHubCopilotError()` returns `undefined` for any value that isn't a valid serialized `GitHubCopilotError`).
+- `serializeGitHubCopilotError()` / `deserializeGitHubCopilotError()`: Serializes a `GitHubCopilotError` to a JSON-safe object and reconstructs it (`deserializeGitHubCopilotError()` returns `undefined` for any value that is not a valid serialized `GitHubCopilotError`).
 - `isGitHubCopilotError()` / `isRetryableGitHubCopilotError()` / `isGitHubCopilot*Error()`: Checks whether an error matches the base class, is retryable, or matches a specific subclass. Returns `true` if the error matches; `false` otherwise.
 - `GITHUB_COPILOT_ERROR_DIAGNOSTIC` (from `@bastani/atomic` and `@bastani/atomic-ai`) and `GITHUB_COPILOT_INFERRED_STOP_REASON_DIAGNOSTIC` (from `@bastani/atomic-ai`): Diagnostic entry type constants recorded on assistant messages.
 </Accordion>
 
 ### Account model list errors
 
-When Atomic can't save a GitHub Copilot account's model list on this machine, `session.prompt()` rejects before the turn starts with an `Error` whose `code` is `account_model_list_unreadable`, and a direct `ModelRuntime` request for one of the provider's built-in models ends with `stopReason: "error"` and the same message. When Atomic can't fetch the list and no model was chosen, `session.prompt()` rejects with `code` `account_model_list_unfetched`. Each message names the cause and the fix; see [Troubleshooting](/models/choose-a-model#troubleshooting).
+Atomic can fail to save the model list of a GitHub Copilot account on this machine. Then `session.prompt()` rejects before the turn starts, with an `Error` whose `code` is `account_model_list_unreadable`. A direct `ModelRuntime` request for one of the built-in models of the provider ends with `stopReason: "error"` and the same message. When Atomic cannot fetch the list and no model was chosen, `session.prompt()` rejects with `code` `account_model_list_unfetched`. Each message names the cause and the fix; see [Troubleshooting](/models/choose-a-model#troubleshooting).

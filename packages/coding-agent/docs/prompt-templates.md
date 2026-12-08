@@ -82,7 +82,7 @@ Type `/` followed by the template name and any arguments:
 
 Template expansion behaves as follows across modes and views:
 
-- **Multiline arguments:** The command name ends at the first space, tab, or line break, so arguments can start on the next line with `Shift+Enter`, and line breaks inside arguments stay intact.
+- **Multiline arguments:** The command name ends at the first space, tab, or line break. As a result, arguments can start on the next line with `Shift+Enter`. Line breaks in arguments stay intact.
 - **Subagent views:** While viewing a subagent, invoking a prompt template expands and sends the prompt to that subagent instead of `main` (see [Commands while viewing a subagent](/background-tasks/reference#commands-while-viewing-a-subagent)).
 - **Non-interactive and queued inputs:** Prompt templates also expand in print (`-p`), JSON, and Remote Procedure Call (RPC) modes as well as queued `steer` and `followUp` messages. From extensions, `atomic.sendUserMessage()` expands templates only when you pass `{ expandPromptTemplates: true }`. Skill commands (`/skill:...`) expand before prompt templates.
 
@@ -101,7 +101,7 @@ The following table lists every supported placeholder:
 | `${@:N}` | Arguments from 1-based position `N` to the end, joined with spaces. `N = 0` clamps to `1`, and `N` past the last argument expands to `""`. |
 | `${@:N:L}` | Up to `L` arguments starting at 1-based position `N`, joined with spaces. `L = 0` expands to `""`. Works with `@` only (not `${ARGUMENTS:N}`). |
 
-Default values inside `${N:-default}` or `${@:-default}` can't contain `}`. Defaults longer than 1,024 characters don't match and stay literal text.
+Default values inside `${N:-default}` or `${@:-default}` cannot contain `}`. Defaults longer than 1,024 characters do not match and stay literal text.
 
 The following template combines `$1` and `$@`:
 
@@ -132,14 +132,18 @@ Atomic loads prompt templates from the following sources:
 - **Global:** `~/.atomic/agent/prompts/*.md` (`%USERPROFILE%\.atomic\agent\prompts\*.md` on Windows).
 - **Project** (requires [project trust](/security#project-trust)): `.atomic/prompts/*.md`.
 - **Packages:** `prompts/` directories or `atomic.prompts` entries in `package.json`.
-- **Settings:** The `prompts` array in global or project `settings.json` ([Resource settings](/settings#resources)), accepting files, directories, and filter patterns (`!glob`, `+path`, and `-path` with `~` expansion; see [Package filtering](/packages/reference#package-filtering)).
+- **Settings:** The `prompts` array in global or project `settings.json` ([Resource settings](/settings#resources)). It accepts files, directories, and filter patterns: `!glob`, `+path`, and `-path` with `~` expansion. See [Package filtering](/packages/reference#package-filtering).
 - **CLI:** `--prompt-template TEMPLATE_PATH` (repeatable; accepts a `.md` file or a directory and still loads with `--no-prompt-templates` / `-np`; see [CLI resource options](/reference/cli#resource-options)).
 
 Discovery and precedence follow these rules:
 
 - Auto-discovery in `~/.atomic/agent/prompts/` and `.atomic/prompts/` is non-recursive and skips dotfiles, `node_modules`, broken symlinks, and files matched by `.gitignore`, `.ignore`, or `.fdignore` inside `prompts/`. Atomic follows direct symlinks to `.md` files.
 - Explicit `--prompt-template TEMPLATE_DIR` paths read all `.md` files in that directory without applying dotfile or `.gitignore` filters. Atomic ignores a non-`.md` file path passed to `--prompt-template` silently.
-- Built-in [slash commands](/slash-commands) and extension slash commands always take precedence over prompt templates with the same name. Among templates themselves, `-e` packages win first, then project overrides global, both override configured and bundled packages, and explicit `--prompt-template` paths apply last (see [Resource precedence order](/packages/reference#resource-precedence-order)).
+- Built-in [slash commands](/slash-commands) and extension slash commands always take precedence over prompt templates with the same name. Among templates, this order applies. See [Resource precedence order](/packages/reference#resource-precedence-order).
+  1. `-e` packages win first.
+  2. Project templates override global templates.
+  3. Both override configured and bundled packages.
+  4. Explicit `--prompt-template` paths apply last.
 
 <Note>
 Legacy `.pi` paths (`~/.pi/agent/prompts/*.md`, `.pi/prompts/*.md`, and `pi.prompts` in `package.json`) continue to load alongside `.atomic` paths. If an inherited legacy `.pi` template collides with a bundled template, the bundled template wins.
@@ -151,7 +155,7 @@ The following table lists common prompt template issues and how to fix them:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| Template doesn't appear in `/` autocomplete | File sits in a nested subfolder of `.atomic/prompts/`, project isn't trusted, or YAML frontmatter has a parse error. | Move the `.md` file directly under `.atomic/prompts/`, grant `/trust` if needed, quote any `: ` in frontmatter values, and run `/reload`. |
+| Template does not appear in `/` autocomplete | File sits in a nested subfolder of `.atomic/prompts/`, project is not trusted, or YAML frontmatter has a parse error. | Move the `.md` file directly under `.atomic/prompts/`, grant `/trust` if needed, quote any `: ` in frontmatter values, and run `/reload`. |
 | Typing `/name` runs a different command | A built-in slash command, extension command, or higher-precedence template uses the same name. | Rename the template file, or pass `--no-prompt-templates` with `--prompt-template` when overriding another template from the CLI. |
 | Default value like `${1:-...}` stays literal in the prompt | The default contains `}` or exceeds 1,024 characters. | Remove `}` from the default text and keep defaults under 1,024 characters. |
 

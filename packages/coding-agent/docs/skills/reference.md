@@ -60,7 +60,7 @@ Atomic ignores unknown frontmatter fields.
 Missing descriptions and malformed YAML behave differently for `SKILL.md` files compared with other Markdown files:
 
 - If a `SKILL.md` file has a missing, empty, or whitespace-only `description`—or malformed YAML frontmatter—Atomic emits a warning and skips the file.
-- Atomic silently ignores other `.md` files, such as `README.md` or a root `.md` file, in two cases. The file has no valid non-empty string `description`, or its frontmatter is malformed.
+- Atomic silently ignores other `.md` files, such as `README.md` or a root `.md` file, when they have no valid non-empty string `description`. It also ignores them when their frontmatter is malformed.
 
 Atomic deduplicates symlinks pointing to the same real file silently. Two or more different real files can declare the same `name`. Then Atomic emits collision diagnostics. It keeps the first skill in [resource precedence order](/packages/reference#resource-precedence-order) for bare `/skill:<name>`. It makes `@source` qualified aliases for the colliding candidates.
 
