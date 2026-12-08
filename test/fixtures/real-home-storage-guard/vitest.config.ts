@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import { repositoryRoot, sharedAliases } from "../../../vitest.base.js";
+import { tsconfigCacheKey } from "../../helpers/tsconfig-cache-key.js";
 
 /**
  * The fixtures under the shared test setup's agent-directory default and real-home guards, run one at a time as a
@@ -7,6 +8,7 @@ import { repositoryRoot, sharedAliases } from "../../../vitest.base.js";
  */
 export default defineConfig({
 	resolve: { alias: [...sharedAliases] },
+	plugins: [tsconfigCacheKey()],
 	test: {
 		root: repositoryRoot,
 		environment: "node",

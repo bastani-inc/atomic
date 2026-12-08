@@ -7,12 +7,14 @@
  */
 import { defineConfig } from "vitest/config";
 import { repositoryRoot, sharedAliases } from "../../vitest.base.js";
+import { tsconfigCacheKey } from "../helpers/tsconfig-cache-key.js";
 
 /** Each scenario sets its own bounds on what it waits for; this only stops a hung file. */
 const SCENARIO_TIMEOUT_MS = 900_000;
 
 export default defineConfig({
 	resolve: { alias: sharedAliases },
+	plugins: [tsconfigCacheKey()],
 	test: {
 		name: "distributed",
 		root: repositoryRoot,
