@@ -64,7 +64,59 @@ const state = vi.hoisted(() => ({
 	mountDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
 	umountCalls: [] as Array<readonly string[]>,
 	umountDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
+	sudoAvailable: true,
+	nativeMountCalls: [] as Array<{
+		readonly imagePath: string;
+		readonly mountPoint: string;
+		readonly expectedDevice: string;
+		readonly expectedInode: string;
+	}>,
+	nativeMountResult: undefined as
+		| {
+				readonly mounted: boolean;
+				readonly code?: string;
+				readonly stage?: string;
+				readonly message?: string;
+				readonly loopDevice?: string;
+				readonly fallbackEligible: boolean;
+		  }
+		| undefined,
+	nativeMountOmitted: false,
 }));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js")>();
+	return {
+		...actual,
+		loadNativeBlockdiff: () => {
+			const real = actual.loadNativeBlockdiff();
+			if (state.nativeMountOmitted) {
+				return { ...real, mountLinuxLoopVerified: undefined };
+			}
+			return {
+				...real,
+				mountLinuxLoopVerified: async (options: {
+					readonly imagePath: string;
+					readonly mountPoint: string;
+					readonly expectedDevice: string;
+					readonly expectedInode: string;
+				}) => {
+					state.nativeMountCalls.push(options);
+					return (
+						state.nativeMountResult ?? {
+							mounted: false,
+							code: "ENOSYS",
+							stage: "unsupported",
+							message: "not configured in test",
+							fallbackEligible: true,
+						}
+					);
+				},
+			};
+		},
+	};
+});
 
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
@@ -87,12 +139,16 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (i
 		...real,
 		findPrivilegedProgram: (command: string) =>
 			command === "sudo"
-				? "/usr/bin/sudo"
+				? state.sudoAvailable
+					? "/usr/bin/sudo"
+					: undefined
 				: command === "mount"
 					? "/usr/bin/mount"
 					: command === "umount"
 						? "/usr/bin/umount"
-						: real.findProgram(command),
+						: command === "/bin/sh"
+							? "/bin/sh"
+							: real.findProgram(command),
 	};
 });
 
@@ -283,6 +339,10 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.mountDefault = { exitCode: 0, stdout: "" };
 		state.umountCalls = [];
 		state.umountDefault = { exitCode: 0, stdout: "" };
+		state.sudoAvailable = true;
+		state.nativeMountCalls = [];
+		state.nativeMountResult = undefined;
+		state.nativeMountOmitted = false;
 		vi.spyOn(performance, "now").mockImplementation(() => state.nowMs);
 		setupValidLoopNode();
 	});
@@ -722,7 +782,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.readQueue.set("/proc/self/mountinfo", ["21 1 8:1 / / rw - ext4 /dev/sda1 rw\n", mountInfoAfterMount]);
 			state.readDefault.set("/proc/self/mountinfo", mountInfoAfterMount);
 			state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t500\n");
-			state.readDefault.set("/proc/self/status", "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n");
+			state.readDefault.set("/proc/self/status", "CapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n");
 			state.lstatMap.set("/dev/loop-control", { isBlockDevice: false, rdev: 0n });
 			state.openMap.set(IMAGE_FILE, { fd: 77, isFile: true, dev: IMAGE_DEV, ino: IMAGE_INO });
 			state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
@@ -815,5 +875,161 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			/left the worktree detached/u,
 			"failed lstat after umount must fail closed, never claim detached",
 		);
+		assert.equal(
+			state.nativeMountCalls.length,
+			0,
+			"unprivileged sudo path must never invoke native mountLinuxLoopVerified",
+		);
+	});
+
+	test("privileged recovery remount (CapEff CAP_SYS_ADMIN) uses native fd-pinned mountLinuxLoopVerified, handles hard errors truthfully, and falls back directly without sudo only when eligible", async () => {
+		setupValidLoopNode();
+		const mnt = "/worktrees/a/wt";
+		const imgDir = "/worktrees/a";
+		const controller = createDefaultMountController("linux");
+		const origErr = new SnapshotError({ code: "io", message: "upload failed", retryable: true });
+		const context = {
+			imagePath: IMAGE_FILE,
+			mountPoint: mnt,
+			format: "xfs-raw" as const,
+			chain: "main",
+			generation: 2,
+			baseId: "base-1",
+		};
+		const setupPrivileged = () => {
+			state.losetupCalls = [];
+			state.mountCalls = [];
+			state.umountCalls = [];
+			state.nativeMountCalls = [];
+			state.nativeMountOmitted = false;
+			state.sudoAvailable = false; // No sudo at all: effective CAP_SYS_ADMIN alone suffices!
+			state.mkdirMocked.add(mnt);
+			state.readdirMap.set(imgDir, []);
+			state.readQueue.set("/proc/self/mountinfo", [
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			]);
+			state.readDefault.set(
+				"/proc/self/mountinfo",
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			);
+			state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t500\n");
+			// Effective CAP_SYS_ADMIN (bit 21 = 0x200000) even when euid != 0.
+			state.readDefault.set("/proc/self/status", "CapEff:\t0000000000200000\nCapBnd:\t0000000000200000\n");
+			state.lstatMap.set("/dev/loop-control", { isBlockDevice: false, rdev: 0n });
+			state.lstatMap.set(mnt, { isDirectory: true, dev: LOOP_DEV, ino: 128n });
+			state.openMap.set(IMAGE_FILE, { fd: 77, isFile: true, dev: IMAGE_DEV, ino: IMAGE_INO });
+			state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
+			state.losetupQueue = [{ exitCode: 0, stdout: "" }];
+		};
+
+		// 1. Privileged native happy path: mounts via mountLinuxLoopVerified with zero mount/sudo/umount subprocesses.
+		setupPrivileged();
+		state.nativeMountResult = { mounted: true, loopDevice: "/dev/loop3", fallbackEligible: false };
+		const okResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(okResult.message, origErr.message, "native recovery mount succeeded cleanly");
+		assert.equal(state.nativeMountCalls.length, 1);
+		assert.deepEqual(state.nativeMountCalls[0], {
+			imagePath: IMAGE_FILE,
+			mountPoint: mnt,
+			expectedDevice: IMAGE_DEV.toString(),
+			expectedInode: IMAGE_INO.toString(),
+		});
+		assert.equal(state.mountCalls.length, 0, "must not spawn mount -o loop when native succeeds");
+		assert.equal(state.umountCalls.length, 0);
+
+		// 2. Native open_image ESTALE -> fails closed detached, NEVER falls back to mount -o loop.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "ESTALE",
+			stage: "open_image",
+			message: "image identity mismatch",
+			fallbackEligible: false,
+		};
+		const staleResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.nativeMountCalls.length, 1);
+		assert.equal(state.mountCalls.length, 0, "must never fall back to mount -o loop on ESTALE");
+		assert.match(staleResult.message, /left the worktree detached instead of mounting an unverified image/u);
+
+		// 3. Native post_mount_changed -> NEVER claims detached, NEVER advises blind sudo umount, NEVER calls umount.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "EIO",
+			stage: "post_mount_changed",
+			message: "the mount point changed during recovery mount, so Atomic did not unmount it",
+			loopDevice: "/dev/loop7",
+			fallbackEligible: false,
+		};
+		const changedResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.mountCalls.length, 0);
+		assert.equal(state.umountCalls.length, 0, "must never blind-unmount a changed mount");
+		assert.doesNotMatch(changedResult.message, /left the worktree detached/u);
+		assert.doesNotMatch(changedResult.message, /sudo umount/u);
+		assert.match(changedResult.message, /\/dev\/loop7/u);
+
+		// 4. Native scan EEXIST (duplicate loop) -> fails closed detached, no mount -o loop fallback.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "EEXIST",
+			stage: "scan",
+			message: "loop device /dev/loop5 already backs this image",
+			fallbackEligible: false,
+		};
+		const dupResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.mountCalls.length, 0, "must never fall back to mount -o loop on duplicate loop");
+		assert.match(dupResult.message, /loop device \/dev\/loop5 already backs this image/u);
+
+		// 5. Privileged fallback eligible (no /dev/loop-control & no usable visible node -> ENODEV) ->
+		// runs /usr/bin/mount -o loop + post-mount verification DIRECTLY WITHOUT SUDO!
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "ENODEV",
+			stage: "loop_control",
+			message: "no /dev/loop-control or usable visible /dev/loopN device is available",
+			fallbackEligible: true,
+		};
+		state.losetupQueue = [
+			{ exitCode: 0, stdout: "" },
+			{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+		];
+		const fallbackOk = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(fallbackOk.message, origErr.message, "privileged direct fallback succeeded");
+		assert.equal(state.nativeMountCalls.length, 1);
+		assert.equal(state.mountCalls.length, 1, "fell back to direct mount -o loop");
+		assert.equal(
+			state.mountCalls[0]?.[0],
+			"/usr/bin/mount",
+			"privileged fallback must invoke mount directly without sudo",
+		);
+		assert.equal(state.losetupCalls.length, 2, "post-mount losetup verification ran");
+		assert.equal(state.losetupCalls[1]?.[0], "/bin/sh", "post-mount losetup ran directly without sudo");
+
+		// 6. Native binding missing mountLinuxLoopVerified (older addon) -> same direct fallback without sudo.
+		setupPrivileged();
+		state.nativeMountOmitted = true;
+		state.losetupQueue = [
+			{ exitCode: 0, stdout: "" },
+			{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+		];
+		const missingExportOk = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(missingExportOk.message, origErr.message);
+		assert.equal(state.mountCalls.length, 1);
+		assert.equal(state.mountCalls[0]?.[0], "/usr/bin/mount");
 	});
 });

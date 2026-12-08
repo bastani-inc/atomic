@@ -1,0 +1,3 @@
+### Added
+
+- `mountLinuxLoopVerified()` (internal Linux helper; returns `ENOSYS` with `fallbackEligible: true` off Linux) attaches a verified disk image by open file descriptor using `LOOP_CONFIGURE` with `LO_FLAGS_AUTOCLEAR`, `offset = 0`, `sizelimit = 0`, and read-write access (falling back to `LOOP_SET_FD` + `LOOP_SET_STATUS64` with immediate `LOOP_CLR_FD` cleanup on kernels older than 5.8), verifies zero duplicate loop attachments before calling `mount(2)` onto the pinned `/proc/self/fd/<dir_fd>` target, and confirms the live mount's `st_dev`, `mnt_id`, and `/proc/self/mountinfo` entry while the loop descriptor stays open.

@@ -1840,8 +1840,9 @@ async function runLinuxPrivileged(
 	action: string,
 	signal?: AbortSignal,
 	cwd?: string,
+	direct = false,
 ): Promise<CommandResult> {
-	const res = await runLinuxPrivilegedCommand(command, args, action, signal, cwd);
+	const res = await runLinuxPrivilegedCommand(command, args, action, signal, cwd, direct);
 	if (res.exitCode !== 0) {
 		throw await linuxCommandFailure(action, res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
 	}
@@ -1855,8 +1856,9 @@ async function runLinuxPrivilegedCommand(
 	action: string,
 	signal?: AbortSignal,
 	cwd?: string,
+	direct = false,
 ): Promise<CommandResult> {
-	const prefix = await linuxNeedsPrivilegePrefix();
+	const prefix = direct ? [] : await linuxNeedsPrivilegePrefix();
 	if (prefix === null) {
 		throw linuxPrivilegesError(action);
 	}
@@ -3868,7 +3870,12 @@ export async function syncLinuxWorktree(context: SnapshotMountContext, target = 
  * retrying while the host disk is full can leave damaged directory blocks behind. Best effort: kernels without
  * the setting keep their default.
  */
-async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Promise<void> {
+async function hasEffectiveLinuxSysAdmin(): Promise<boolean> {
+	const capEff = await readLinuxCapability("CapEff");
+	return capEff !== undefined && (capEff & CAP_SYS_ADMIN) !== 0n;
+}
+
+async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal, direct = false): Promise<void> {
 	const mounted = await readLinuxMountIdentity(mountPoint);
 	const loop = mounted?.source.match(/^\/dev\/(loop\d+)$/u)?.[1];
 	if (!loop) return;
@@ -3879,6 +3886,8 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 		["-c", 'PATH=/usr/bin:/bin; printf 0 > "$1"', "sh", setting],
 		`set ${setting}`,
 		signal,
+		undefined,
+		direct,
 	).catch(() => {});
 }
 
@@ -3974,32 +3983,41 @@ function createLinuxMountController(): SnapshotMountController {
 		async mount(mountContext) {
 			const { imagePath, mountPoint, signal } = mountContext;
 			const expectedIdentity = verifiedLinuxMountIdentity.get(mountContext);
-			await assertLinuxCanMount();
+			const effectiveSysAdmin = expectedIdentity !== undefined ? await hasEffectiveLinuxSysAdmin() : false;
+			if (!effectiveSysAdmin) {
+				await assertLinuxCanMount();
+			}
 			// Linux would mount the same file system twice while a read-only check of the image is still mounted.
 			// Always pass the real `imagePath` so stale check folders in `dirname(imagePath)` are scanned; when
 			// `expectedIdentity` is pinned, match kernel RO loop devices directly against `(dev, ino)`.
-			await assertNoReadOnlyCheckMounted(imagePath, signal, expectedIdentity);
+			await assertNoReadOnlyCheckMounted(imagePath, signal, expectedIdentity, effectiveSysAdmin);
 			await mkdir(mountPoint, { recursive: true });
-			// Read-write or not at all: `mount -o loop` arms autoclear and reuses an existing whole-image loop device.
-			await runLinuxPrivileged(
-				"mount",
-				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
-				`mount "${imagePath}" at "${mountPoint}"`,
-				signal,
-			);
 			if (expectedIdentity !== undefined) {
-				await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
+				await mountLinuxVerifiedRecovery(imagePath, mountPoint, expectedIdentity, signal, effectiveSysAdmin);
+			} else {
+				// Read-write or not at all: `mount -o loop` arms autoclear and reuses an existing whole-image loop device.
+				await runLinuxPrivileged(
+					"mount",
+					["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+					`mount "${imagePath}" at "${mountPoint}"`,
+					signal,
+				);
 			}
-			await stopXfsOnFullDisk(mountPoint, signal);
+			await stopXfsOnFullDisk(mountPoint, signal, effectiveSysAdmin);
 			await clearWorktreeWriteErrors(imagePath);
 			if (typeof process.getuid === "function" && typeof process.getgid === "function" && process.getuid() !== 0) {
 				const uid = process.getuid();
 				const gid = process.getgid();
 				const st = await lstat(mountPoint).catch(() => undefined);
 				if (!st || st.uid !== uid || st.gid !== gid) {
-					await runLinuxPrivileged("chown", [`${uid}:${gid}`, mountPoint], `chown "${mountPoint}"`, signal).catch(
-						() => {},
-					);
+					await runLinuxPrivileged(
+						"chown",
+						[`${uid}:${gid}`, mountPoint],
+						`chown "${mountPoint}"`,
+						signal,
+						undefined,
+						effectiveSysAdmin,
+					).catch(() => {});
 				}
 			}
 		},
@@ -4883,6 +4901,7 @@ export async function detachReadOnlyCheck(
 	imagePath: string,
 	format: WorktreeImageFormat,
 	folder: string,
+	direct = false,
 ): Promise<void> {
 	if (format === "apfs-sparseimage") {
 		const detached = await runCommandAsync("hdiutil", ["detach", folder]);
@@ -4893,7 +4912,7 @@ export async function detachReadOnlyCheck(
 		}
 		return;
 	}
-	await runLinuxSystemTool("umount", [folder], `detach the read-only check of "${imagePath}"`);
+	await runLinuxSystemTool("umount", [folder], `detach the read-only check of "${imagePath}"`, undefined, direct);
 }
 
 /**
@@ -4955,16 +4974,17 @@ export async function reclaimReadOnlyCheck(
 	format: WorktreeImageFormat,
 	folder: string,
 	expectedIdentity?: FileIdentity,
+	direct = false,
 ): Promise<boolean> {
 	let target = folder;
-	let state = await reclaimReadOnlyCheckAt(imagePath, format, folder, expectedIdentity);
+	let state = await reclaimReadOnlyCheckAt(imagePath, format, folder, expectedIdentity, direct);
 	const mnt = readOnlyCheckMountFolder(folder);
 	if (state === "bare") {
 		const inner = await mountFolderKind(mnt);
 		if (inner === "unknown") return false;
 		if (inner === "folder") {
 			target = mnt;
-			state = await reclaimReadOnlyCheckAt(imagePath, format, mnt, expectedIdentity);
+			state = await reclaimReadOnlyCheckAt(imagePath, format, mnt, expectedIdentity, direct);
 		}
 	}
 	if (state !== "bare") return false;
@@ -4986,6 +5006,7 @@ async function reclaimReadOnlyCheckAt(
 	format: WorktreeImageFormat,
 	target: string,
 	expectedIdentity?: FileIdentity,
+	direct = false,
 ): Promise<"bare" | "mounted" | "unknown" | "other"> {
 	if (format === "vhdx-ntfs") {
 		const res = await runCommandAsync("powershell.exe", [
@@ -5003,11 +5024,11 @@ async function reclaimReadOnlyCheckAt(
 	if (
 		state !== "mounted" ||
 		(format === "apfs-sparseimage" && !(await macImageMountedAt(imagePath, target))) ||
-		(format === "xfs-raw" && !(await linuxCheckMountReads(target, imagePath, expectedIdentity)))
+		(format === "xfs-raw" && !(await linuxCheckMountReads(target, imagePath, expectedIdentity, direct)))
 	) {
 		return state;
 	}
-	await detachReadOnlyCheck(imagePath, format, target).catch(() => undefined);
+	await detachReadOnlyCheck(imagePath, format, target, direct).catch(() => undefined);
 	return await readOnlyCheckFolderState(target);
 }
 
@@ -5088,6 +5109,7 @@ async function linuxCheckMountReads(
 	folder: string,
 	imagePath: string,
 	expectedIdentity?: FileIdentity,
+	direct = false,
 ): Promise<boolean> {
 	const [mounts, file] = await Promise.all([
 		linuxMountsAt(folder),
@@ -5104,6 +5126,8 @@ async function linuxCheckMountReads(
 		"losetup",
 		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO,RO", mount.source],
 		`read which file "${mount.source}" reads`,
+		undefined,
+		direct,
 	).catch(() => undefined);
 	return reads !== undefined && loopReads(reads.stdout, file);
 }
@@ -5122,11 +5146,12 @@ export async function reclaimStaleReadOnlyChecks(
 	imagePath: string,
 	format: WorktreeImageFormat,
 	expectedIdentity?: FileIdentity,
+	direct = false,
 ): Promise<void> {
 	await sweepStalePidTempEntries(dirname(imagePath), READ_ONLY_CHECK_FOLDER_PREFIX, {
 		// The sweep itself never removes a check folder: the reclaim removes it, or it stays.
 		keep: async (folder) => {
-			await reclaimReadOnlyCheck(imagePath, format, folder, expectedIdentity).catch(() => false);
+			await reclaimReadOnlyCheck(imagePath, format, folder, expectedIdentity, direct).catch(() => false);
 			return true;
 		},
 	});
@@ -5149,6 +5174,7 @@ async function linuxReadOnlyLoopDevicesOf(
 	imagePath: string,
 	signal?: AbortSignal,
 	expectedIdentity?: FileIdentity,
+	direct = false,
 ): Promise<readonly string[]> {
 	let file: Pick<BackingFileStatStamp, "dev" | "ino">;
 	if (expectedIdentity !== undefined) {
@@ -5166,6 +5192,7 @@ async function linuxReadOnlyLoopDevicesOf(
 		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO,RO"],
 		`list the loop devices that read "${imagePath}"`,
 		signal,
+		direct,
 	);
 	return listed.stdout.split("\n").flatMap((line) => {
 		const [name = "", ...identity] = line.trim().split(/\s+/u);
@@ -5185,8 +5212,9 @@ export async function assertNoReadOnlyCheckMounted(
 	imagePath: string,
 	signal?: AbortSignal,
 	expectedIdentity?: FileIdentity,
+	direct = false,
 ): Promise<void> {
-	await reclaimStaleReadOnlyChecks(imagePath, "xfs-raw", expectedIdentity);
+	await reclaimStaleReadOnlyChecks(imagePath, "xfs-raw", expectedIdentity, direct);
 	const dir = dirname(imagePath);
 	// Only a folder that is confirmed gone, or confirmed to show nothing, lets the mount go on.
 	const cantTell = (folder: string, error: unknown) =>
@@ -5220,7 +5248,7 @@ export async function assertNoReadOnlyCheckMounted(
 		// The folder the volume is at: the check folder's `mnt`, or the folder itself in an earlier version's layout.
 		const { state, at } = await readOnlyCheckState(folder);
 		if (state === "bare") continue;
-		if (state === "mounted" && !(await linuxCheckMountReads(at, imagePath, expectedIdentity))) {
+		if (state === "mounted" && !(await linuxCheckMountReads(at, imagePath, expectedIdentity, direct))) {
 			throw new ReadOnlyCheckLeftAttached(
 				imagePath,
 				"xfs-raw",
@@ -5256,6 +5284,7 @@ export async function assertNoReadOnlyCheckMounted(
 				imagePath,
 				signal ? AbortSignal.any([signal, listingDeadline.signal]) : listingDeadline.signal,
 				expectedIdentity,
+				direct,
 			);
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -5983,6 +6012,7 @@ async function runLinuxSystemTool(
 	args: readonly string[],
 	action: string,
 	signal?: AbortSignal,
+	direct = false,
 ): Promise<CommandResult> {
 	return await runLinuxPrivileged(
 		LINUX_SYSTEM_SHELL,
@@ -5990,6 +6020,7 @@ async function runLinuxSystemTool(
 		action,
 		signal,
 		"/",
+		direct,
 	);
 }
 
@@ -6002,6 +6033,7 @@ async function inspectOpenLinuxMountLoopIdentity(
 	root: FileHandle,
 	expectedIdentity: FileIdentity,
 	signal?: AbortSignal,
+	direct = false,
 ): Promise<{ readonly verified: boolean; readonly shownDev?: bigint; readonly devPath?: string }> {
 	let shownDev: bigint;
 	try {
@@ -6022,6 +6054,7 @@ async function inspectOpenLinuxMountLoopIdentity(
 			["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO,RO,OFFSET,SIZELIMIT", devPath],
 			`verify mounted loop backing of "${devPath}"`,
 			checkSignal,
+			direct,
 		).catch(() => undefined);
 	} finally {
 		timeout.clear();
@@ -6126,6 +6159,7 @@ async function verifyOrRollbackMountedLinuxLoop(
 	mountPoint: string,
 	expectedIdentity: FileIdentity,
 	signal?: AbortSignal,
+	direct = false,
 ): Promise<void> {
 	const root = await open(
 		mountPoint,
@@ -6143,7 +6177,7 @@ async function verifyOrRollbackMountedLinuxLoop(
 	try {
 		const [rootMountId, check] = await Promise.all([
 			readMountIdOfFd(root.fd),
-			inspectOpenLinuxMountLoopIdentity(root, expectedIdentity, signal),
+			inspectOpenLinuxMountLoopIdentity(root, expectedIdentity, signal, direct),
 		]);
 		const live = await liveMountIdentityAt(mountPoint);
 		const sameMountInstance =
@@ -6173,6 +6207,7 @@ async function verifyOrRollbackMountedLinuxLoop(
 				`unmount unverified "${mountPoint}"`,
 				umountTimeout.signal,
 				"/",
+				direct,
 			);
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
@@ -6200,6 +6235,118 @@ async function verifyOrRollbackMountedLinuxLoop(
 	} finally {
 		await closeRoot();
 	}
+}
+
+const NATIVE_IDENTITY_FAILURE_CODES = new Set(["ESTALE", "ELOOP", "EFTYPE", "ENOENT", "EISDIR", "ENXIO", "ENOTDIR"]);
+
+/**
+ * Mounts a Linux worktree image during failed-release recovery against `expectedIdentity`.
+ *
+ * - When this process already holds effective `CAP_SYS_ADMIN` (`CapEff`), invokes the in-process
+ *   native `mountLinuxLoopVerified` binding (fd-pinned `LOOP_CONFIGURE` with `LO_FLAGS_AUTOCLEAR`,
+ *   kernel < 5.8 fallback with `LOOP_CLR_FD` on error, mounted onto `/proc/self/fd/<dir_fd>` and
+ *   verified by `st_dev` + `mnt_id`). Falls back to direct `mount -o loop` + post-mount verification
+ *   without `sudo` only when the native binding is unavailable or reports `fallbackEligible` (for
+ *   example no `/dev/loop-control` and no usable visible `/dev/loopN` node, or `ENOSYS`).
+ * - When running unprivileged (relying on `sudo -n`), never invokes native code as root and uses
+ *   `sudo -n mount -o loop` followed by `verifyOrRollbackMountedLinuxLoop`.
+ */
+async function mountLinuxVerifiedRecovery(
+	imagePath: string,
+	mountPoint: string,
+	expectedIdentity: FileIdentity,
+	signal: AbortSignal | undefined,
+	effectiveSysAdmin: boolean,
+): Promise<void> {
+	if (effectiveSysAdmin) {
+		signal?.throwIfAborted();
+		let nativeMount:
+			| ((options: {
+					readonly imagePath: string;
+					readonly mountPoint: string;
+					readonly expectedDevice: string;
+					readonly expectedInode: string;
+			  }) => Promise<{
+					readonly mounted: boolean;
+					readonly code?: string;
+					readonly stage?: string;
+					readonly message?: string;
+					readonly loopDevice?: string;
+					readonly fallbackEligible: boolean;
+			  }>)
+			| undefined;
+		try {
+			const binding = loadNativeBlockdiff();
+			if (typeof binding.mountLinuxLoopVerified === "function") {
+				nativeMount = binding.mountLinuxLoopVerified.bind(binding);
+			}
+		} catch {
+			nativeMount = undefined;
+		}
+		if (nativeMount !== undefined) {
+			const outcome = await nativeMount({
+				imagePath,
+				mountPoint,
+				expectedDevice: expectedIdentity.dev.toString(),
+				expectedInode: expectedIdentity.ino.toString(),
+			});
+			if (outcome.mounted) return;
+			if (!outcome.fallbackEligible) {
+				const detail = outcome.message?.trim() || outcome.code || "native loop mount failed";
+				if (outcome.stage === "post_mount_changed") {
+					throw unverifiedMountChangedError(imagePath, mountPoint, detail, outcome.loopDevice);
+				}
+				if (
+					(outcome.stage === "open_image" &&
+						outcome.code !== undefined &&
+						NATIVE_IDENTITY_FAILURE_CODES.has(outcome.code)) ||
+					(outcome.stage === "verify" && outcome.code === "ESTALE") ||
+					(outcome.stage === "open_mount_point" && (outcome.code === "ELOOP" || outcome.code === "ENOTDIR"))
+				) {
+					throw imageIdentityChangedError(imagePath, mountPoint);
+				}
+				if (outcome.stage === "loop_control" && outcome.code === "EBUSY") {
+					const refusal = await containerLoopMountRefusal(`mount: failed to setup loop device: ${detail}`);
+					if (refusal !== undefined) throw refusal;
+					throw new SnapshotError({
+						code: "busy",
+						message: `Failed to mount "${imagePath}" at "${mountPoint}": ${detail}`,
+						retryable: false,
+					});
+				}
+				if (outcome.stage === "mount" && (outcome.code === "EACCES" || outcome.code === "EPERM")) {
+					const refusal = await containerLoopMountRefusal(`mount: ${detail}`);
+					if (refusal !== undefined) throw refusal;
+				}
+				if (outcome.stage === "scan" || outcome.stage === "verify") {
+					throw new SnapshotError({
+						code: "busy",
+						message: `Failed to mount "${imagePath}" at "${mountPoint}": ${detail}`,
+						retryable: false,
+					});
+				}
+				throw await linuxCommandFailure(`mount "${imagePath}" at "${mountPoint}"`, detail);
+			}
+		}
+		// Privileged direct fallback (without sudo): no usable native loop path or ENOSYS.
+		await runLinuxPrivileged(
+			"mount",
+			["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+			`mount "${imagePath}" at "${mountPoint}"`,
+			signal,
+			undefined,
+			true,
+		);
+		await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal, true);
+		return;
+	}
+	await runLinuxPrivileged(
+		"mount",
+		["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+		`mount "${imagePath}" at "${mountPoint}"`,
+		signal,
+	);
+	await verifyOrRollbackMountedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
 }
 
 /** The exit status of the check's root shell when it set up a loop device and couldn't free it; it prints the device. */

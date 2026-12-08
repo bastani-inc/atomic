@@ -1221,6 +1221,55 @@ export interface MountHelperResponse {
   descriptorsRefused: boolean
 }
 
+/** Input options for [`mount_linux_loop_verified`]. */
+export interface MountLinuxLoopOptions {
+  /** Path to the worktree XFS disk image file. */
+  imagePath: string
+  /** Path to the existing mount-point directory (must not be a symlink). */
+  mountPoint: string
+  /** Expected backing file `st_dev` as an unsigned decimal integer. */
+  expectedDevice: string
+  /** Expected backing file `st_ino` as an unsigned decimal integer. */
+  expectedInode: string
+}
+
+/** Structured outcome of [`mount_linux_loop_verified`]. */
+export interface MountLinuxLoopOutcome {
+  /**
+   * `true` only when the verified file descriptor was attached with `LO_FLAGS_AUTOCLEAR`
+   * (`offset = 0`, `sizelimit = 0`, read-write), verified with zero duplicate loops, mounted
+   * onto `mountPoint`, and confirmed by live `st_dev`, kernel `mnt_id`, and `/proc/self/mountinfo`.
+   */
+  mounted: boolean
+  /**
+   * POSIX error code name when `mounted` is `false` (for example `ESTALE`, `ELOOP`, `EFTYPE`,
+   * `ENOENT`, `ENODEV`, `EEXIST`, `EBUSY`, `EACCES`, `EPERM`, `ENOSYS`, `EINVAL`, `EIO`).
+   */
+  code?: string
+  /**
+   * Pipeline stage where a failure occurred (`open_image`, `scan`, `open_mount_point`,
+   * `loop_control`, `configure`, `verify`, `mount`, `post_mount_changed`, `unsupported`).
+   */
+  stage?: string
+  /** Human-readable diagnostic when `mounted` is `false`. */
+  message?: string
+  /** Loop block device path (`/dev/loopN`) when mounted or identified during a post-mount check. */
+  loopDevice?: string
+  /**
+   * `true` when the caller may fall back to direct `mount -o loop` plus post-mount verification
+   * (for example off Linux or in a privileged environment with no `/dev/loop-control` and no
+   * usable visible `/dev/loopN` node).
+   */
+  fallbackEligible: boolean
+}
+
+/**
+ * Attaches a verified Linux worktree disk image by pinned file descriptor (`LOOP_CONFIGURE` with
+ * `LO_FLAGS_AUTOCLEAR`, `offset = 0`, `sizelimit = 0`, read-write) and mounts it read-write as XFS
+ * on a worker thread. Returns `code: "ENOSYS"` and `fallbackEligible: true` off Linux.
+ */
+export declare function mountLinuxLoopVerified(options: MountLinuxLoopOptions): Promise<MountLinuxLoopOutcome>
+
 export interface NativeAdmissionRefusal {
   kind: AdmissionRefusalKind
   reason: string
