@@ -66,15 +66,37 @@ jobs:
     if: ${{ !cancelled() && !github.event.pull_request.draft && (needs.approvals.result == 'success' || (github.event_name != 'merge_group' && needs.approvals.result == 'skipped')) }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.model-data.linux-amd64
     timeout-minutes: 4
+    outputs:
+      release_gates: ${{ steps.release-gates.outputs.release_gates }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           lfs: false
+          # Two commits: a pull request's checkout is its merge commit, and HEAD^1 is the base it merges into.
+          fetch-depth: 2
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: package.json
           package-manager-cache: false
+      # The release gate tests build, pack, install and update Atomic (test/helpers/release-gate-tests.json). A pull
+      # request run includes them only when it changes one of their trigger paths or comes from a release branch. All
+      # other runs include them. If the changed paths are unknown, the run includes them. See docs/ci.md ("Release gate
+      # tests").
+      - name: Decide whether the release gate tests run
+        id: release-gates
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          changed=""
+          if [ "$EVENT_NAME" = pull_request ]; then
+            changed="$(git diff --name-only HEAD^1 HEAD)" || changed=""
+          fi
+          decision="$(printf '%s\n' "$changed" | node scripts/release-gate-tests.mjs decide --event "$EVENT_NAME" --head-ref "$HEAD_REF")"
+          echo "release_gates=$decision" >> "$GITHUB_OUTPUT"
       - name: Restore model data from main
         id: model-data
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -370,6 +392,7 @@ jobs:
         env:
           # The skill-creator tests that need PyYAML fail instead of skipping when it is missing.
           ATOMIC_REQUIRE_PYYAML: "1"
+          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
         run: >-
           bun run scripts/run-test-suite.ts --label "unit tests (${{ matrix.binary_platform }})"
           -- npm run test:unit -- --maxWorkers=${{ matrix.workers }}
@@ -504,6 +527,7 @@ jobs:
         env:
           # Hard-require the installed-package Node smoke on both supported hosts.
           ATOMIC_REQUIRE_INSTALLED_NODE_SMOKE: "1"
+          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
       - name: Upload test diagnostics
         if: always()
         # The tests decide the job's result, not a failed diagnostics upload (such as an artifact service timeout).
@@ -911,6 +935,7 @@ jobs:
         env:
           ATOMIC_REQUIRE_NATIVE_BINDING_SMOKE: "1"
           ATOMIC_REQUIRE_PROVISIONED_RIPGREP: "1"
+          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
       - name: Upload test diagnostics
         if: always()
         # The tests decide the job's result, not a failed diagnostics upload (such as an artifact service timeout).
