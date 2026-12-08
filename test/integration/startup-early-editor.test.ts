@@ -499,6 +499,12 @@ for (const runtime of RUNTIMES)
 		);
 	}
 
+/** What a failed startup prints when the redaction of its report could not load. */
+const WITHHELD_REPORT = [
+	"Error: Atomic failed to start.",
+	"Its details are not shown: they could not be checked for credentials. Start Atomic again to see them; if it fails the same way, install it again.",
+];
+
 /** A database URL with a password in it, as a startup error can quote one. */
 const urlWith = (password: string) => `postgres://atomic:${password}@db.example.com/atomic`;
 const CREDENTIAL_ERRORS = [
@@ -510,7 +516,7 @@ const CREDENTIAL_ERRORS = [
 	[
 		"or a token in its message, in an error it wraps and in a line of its stack",
 		`(() => {
-					const error = new Error("THE FAILURE password=MESSAGE-PASSWORD", { cause: new Error("the pool closed: token: ghp_0123456789abcdefghijCAUSEPASSWORD") });
+					const error = new Error("THE FAILURE password=MESSAGE-PASSWORD", { cause: new Error("the pool closed: token: " + ["ghp", "0123456789abcdefghijCAUSEPASSWORD"].join("_")) });
 					error.stack = "Error: THE FAILURE password=MESSAGE-PASSWORD\\n    at connect (dbPassword=STACK-PASSWORD)";
 					return error;
 				})()`,
@@ -562,7 +568,7 @@ for (const runtime of RUNTIMES)
 	);
 
 	test(
-		`on ${runtime[0]}, when the redaction cannot load, a startup failure shows only its name and message, redacted`,
+		`on ${runtime[0]}, when the redaction cannot load, a startup failure shows fixed words only`,
 		async () => {
 			const program = startFailingCli(runtime, FAILURES[0], "❯", {
 				error: CREDENTIAL_ERRORS[1][1],
@@ -574,19 +580,91 @@ for (const runtime of RUNTIMES)
 			assert.equal(exit.exitCode, 1);
 			const output = program.output();
 			const lines = await normalScreenLines(output, 100, 30);
-			const text = lines.join("");
-			assert.ok(text.includes("Error: THE FAILURE password=[redacted]"), `the error is shown:\n${lines.join("\n")}`);
-			assert.ok(
-				text.includes(
-					"Its stack and the errors it wraps are not shown: they could not be checked for credentials.",
-				),
-				`it says what it withheld:\n${lines.join("\n")}`,
+			// Rows joined back into the lines the terminal wrapped.
+			assert.ok(lines.join("").includes(WITHHELD_REPORT.join("")), `the report is shown:\n${lines.join("\n")}`);
+			assert.doesNotMatch(
+				output,
+				/PASSWORD|THE FAILURE|pool closed/,
+				"nothing of the error is written to the terminal",
 			);
-			assert.doesNotMatch(output, /PASSWORD|pool closed/, "nothing it withheld is written to the terminal");
 		},
 		REAL_CLI_TEST_TIMEOUT_MS,
 	);
 }
+
+for (const runtime of RUNTIMES)
+	test(
+		`on ${runtime[0]}, a token in a rejected promise nothing handles while the session runs is not printed`,
+		async () => {
+			const program = startFailingCli(runtime, FAILURES[0], SESSION_HEADER, {
+				error: `new Error("THE FAILURE token=" + ["ghp", "0123456789abcdefghijPASSWORD"].join("_"))`,
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			const lines = await normalScreenLines(output, 100, 30);
+			assert.ok(
+				lines.some((line) => /error: THE FAILURE token=/i.test(line)),
+				`the error is shown:\n${lines.join("\n")}`,
+			);
+			assert.doesNotMatch(output, /PASSWORD/, "no token is written to the terminal");
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
+
+// Bun has no module hooks that run when Atomic's own files load, which this needs: it runs on Node.js only.
+test(
+	"on Node.js, an exception nothing catches while the startup input capture waits behind the early editor ends Atomic with its report and status 1",
+	async () => {
+		const dir = makeTempDirectory("atomic-early-editor-capture-");
+		roots.push(dir);
+		// When the session asks for its interface module, the startup input capture already waits behind the early
+		// editor, which still shows: the exception is thrown then. The redaction does not load, so the report is printed
+		// only after a turn of the event loop, once every other handler of the exception has run.
+		const preload = join(dir, "fail-while-capture-waits.cjs");
+		writeFileSync(
+			preload,
+			`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	const { fileURLToPath } = require("node:url");
+	const { join } = require("node:path");
+	const dist = ${JSON.stringify(join(PACKAGE, "dist"))};
+	let thrown = false;
+	require("node:module").registerHooks({
+		load(url, context, next) {
+			const path = url.startsWith("file:") ? fileURLToPath(url) : "";
+			if (path === join(dist, "utils", "credential-redaction.js"))
+				return { format: "module", source: 'throw new Error("the redaction did not load");', shortCircuit: true };
+			if (path === join(dist, "modes", "interactive", "interactive-mode.js") && !thrown) {
+				thrown = true;
+				// Before the module, and the session that needs it, run.
+				queueMicrotask(() => {
+					throw new Error("THE FAILURE token=" + ["ghp", "0123456789abcdefghijPASSWORD"].join("_"));
+				});
+			}
+			return next(url, context);
+		},
+	});
+}
+`,
+		);
+		const program = startCli(["--approve"], {}, undefined, {
+			executable: process.execPath,
+			args: ["--require", preload],
+		});
+		const exit = (await program.exited) as PtyExit;
+		assert.equal(exit.timedOut, false);
+		assert.equal(exit.exitCode, 1);
+		const output = program.output();
+		assert.ok(output.includes("❯"), "the early editor showed");
+		const lines = await normalScreenLines(output, 100, 30);
+		// Rows joined back into the lines the terminal wrapped.
+		assert.ok(lines.join("").endsWith(WITHHELD_REPORT.join("")), `the report is shown:\n${lines.join("\n")}`);
+		assert.doesNotMatch(output, /PASSWORD|THE FAILURE/, "nothing of the error is written to the terminal");
+		assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+	},
+	REAL_CLI_TEST_TIMEOUT_MS,
+);
 
 test(
 	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",

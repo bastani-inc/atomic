@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
-import { afterEach, describe, test, vi } from "vitest";
+import { afterEach, beforeAll, describe, test, vi } from "vitest";
 import { type Args, printHelp } from "../../packages/coding-agent/src/cli/args.js";
 import { buildInitialMessage } from "../../packages/coding-agent/src/cli/initial-message.js";
-import { exitOnDecisionConfigError } from "../../packages/coding-agent/src/cli/settings-startup.js";
+import {
+	exitOnDecisionConfigError,
+	loadStartupFailureRedaction,
+} from "../../packages/coding-agent/src/cli/settings-startup.js";
 import { getThemesDir } from "../../packages/coding-agent/src/config.js";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { areExperimentalFeaturesEnabled } from "../../packages/coding-agent/src/core/experimental.js";
@@ -59,6 +62,9 @@ import {
 	removeTempDirectory,
 	writeTextSync,
 } from "../helpers/runtime.js";
+
+// As in a session, which loads the redaction of startup reports as it starts: without it, a report shows fixed words.
+beforeAll(() => loadStartupFailureRedaction());
 
 const tempDirs: string[] = [];
 

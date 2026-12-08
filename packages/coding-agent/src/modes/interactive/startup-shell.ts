@@ -317,7 +317,15 @@ class StartupShell {
 			return stdoutWrite.apply(process.stdout, args);
 		}) as typeof process.stdout.write;
 		process.stdout.write = stdoutWrapper;
-		process.on("uncaughtExceptionMonitor", abort);
+		// A failure nothing catches ends Atomic while startup's handlers of failures are installed: the early editor ends
+		// as for that, without the startup input capture, whose own handler would throw the failure again before
+		// Atomic has reported it.
+		const abortForFailure = () => {
+			if (guarded === undefined || (guarded.state !== "painting" && guarded.state !== "holding")) return;
+			if (releaseStartupFailures !== undefined) endStartupShellForExit();
+			else abortStartupShell();
+		};
+		process.on("uncaughtExceptionMonitor", abortForFailure);
 		const signals: NodeJS.Signals[] =
 			process.platform === "win32" ? ["SIGINT", "SIGTERM"] : ["SIGINT", "SIGTERM", "SIGHUP"];
 		// Until the session's own handlers take signals over (`releaseStartupShellSignals`): the terminal is given back,
@@ -341,7 +349,7 @@ class StartupShell {
 				if (console[name] === wrappers[index]) console[name] = originals[index]!;
 			if (process.stderr.write === stderrWrapper) process.stderr.write = stderrWrite;
 			if (process.stdout.write === stdoutWrapper) process.stdout.write = stdoutWrite;
-			process.off("uncaughtExceptionMonitor", abort);
+			process.off("uncaughtExceptionMonitor", abortForFailure);
 		};
 	}
 }

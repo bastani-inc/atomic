@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { inspect } from "node:util";
 import { saveSnapshotAtSessionEnd } from "../../core/agent-session-snapshots.js";
 import { findExtensionStackMatches } from "../../core/crash-log.ts";
 import { markEventLoopShutdown } from "../../core/event-loop-monitor.ts";
 import { quitAsInteractiveApp } from "../../core/interactive-quit.js";
 import { killSupervisedProcessTrees } from "../../core/tasks/supervisor.js";
+import { redactCredentialShapes } from "../../utils/credential-redaction.ts";
 import { exitWithStatus } from "../../utils/process-exit-status.js";
 import { suspendCurrentProcessGroup } from "../../utils/process-group-signal.js";
 import { hasUnhandledRejectionOwner, shouldThrowUnhandledRejection } from "../../utils/unhandled-rejections.ts";
@@ -496,7 +498,8 @@ InteractiveModeBase.prototype.uncaughtCrash = function (this: InteractiveModeBas
 		this.ui.stop();
 	} catch {}
 	console.error(`${APP_TITLE} exiting due to uncaughtException:`);
-	console.error(error);
+	// Redacted as a failed startup's report is: an exception can quote a credential (#8016).
+	console.error(redactCredentialShapes(inspect(error)));
 	const extensionHint = this.getCrashExtensionHint(error);
 	if (extensionHint) console.error(`\n${extensionHint}`);
 	process.exit(1);

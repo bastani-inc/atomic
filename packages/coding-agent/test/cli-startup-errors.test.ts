@@ -1,9 +1,17 @@
-import { expect, it, vi } from "vitest";
-import { exitOnDecisionConfigError, exitOnStartupFailure, type StartupFailureIo } from "../src/cli/settings-startup.ts";
+import { beforeAll, expect, it, vi } from "vitest";
+import {
+	exitOnDecisionConfigError,
+	exitOnStartupFailure,
+	loadStartupFailureRedaction,
+	type StartupFailureIo,
+} from "../src/cli/settings-startup.ts";
 import { SessionAlreadyOpenError } from "../src/core/session-manager-errors.ts";
 import { StorageConfigError, StorageUnavailableError } from "../src/core/storage/errors.ts";
 import { SessionConflictError } from "../src/core/storage/session/errors.ts";
 import { rpcTransportError } from "../src/modes/rpc/rpc-transport-error.ts";
+
+// As in a session, which loads the redaction of startup reports as it starts.
+beforeAll(() => loadStartupFailureRedaction());
 
 it("reports an engine startup failure with its named extension diagnostic, without rethrowing the transport stack", () => {
 	const printed: string[] = [];
@@ -128,10 +136,13 @@ it("prints a thrown value that is not an error, and exits 1 (#8016)", async () =
 	expect(printed).toEqual([expect.stringContaining("Error: the engine closed its pipe")]);
 });
 
+/** A token-shaped fixture, built at run time so no token-shaped literal is in the source. */
+const CAUSE_TOKEN = ["ghp", "0123456789abcdefghijCAUSETOKEN"].join("_");
+
 /** A failure whose message, wrapped error and stack each hold a password or a token, none of them in a URL. */
 function failureWithCredentials(): Error {
 	const failure = new Error("THE FAILURE password=MESSAGE-PASSWORD", {
-		cause: new Error("the pool closed: token: ghp_0123456789abcdefghijCAUSETOKEN"),
+		cause: new Error(`the pool closed: token: ${CAUSE_TOKEN}`),
 	});
 	failure.stack = "Error: THE FAILURE password=MESSAGE-PASSWORD\n    at connect (dbPassword=STACK-PASSWORD)";
 	return failure;
@@ -147,29 +158,43 @@ it("prints an unknown startup failure with every credential redacted, in its mes
 	expect(text).not.toMatch(/MESSAGE-PASSWORD|CAUSETOKEN|STACK-PASSWORD/);
 });
 
-it("prints only the error's name and message, redacted, when the full redaction cannot load, and says what it withheld (#8016)", async () => {
+it("prints only fixed words, and the advice of Atomic's own reason, when the full redaction cannot load (#8016)", async () => {
 	vi.resetModules();
 	vi.doMock("../src/utils/credential-redaction.ts", () => {
 		throw new Error("the redaction module could not load");
 	});
 	try {
 		const { exitOnUnhandledStartupFailure } = await import("../src/cli/settings-startup.ts");
-		const printed: string[] = [];
-		const exited = await exitOnUnhandledStartupFailure(failureWithCredentials(), {
-			error: (text) => printed.push(text),
-			exit: (code) => {
-				throw new Exited(code);
-			},
-		}).catch((caught: unknown) => caught);
+		const report = async (error: unknown) => {
+			const printed: string[] = [];
+			const exited = await exitOnUnhandledStartupFailure(error, {
+				error: (text) => printed.push(text),
+				exit: (code) => {
+					throw new Exited(code);
+				},
+			}).catch((caught: unknown) => caught);
+			expect(exited).toBeInstanceOf(Exited);
+			expect((exited as Exited).code).toBe(1);
+			expect(printed).toHaveLength(1);
+			return printed[0] ?? "";
+		};
+		const withheld =
+			"Its details are not shown: they could not be checked for credentials. Start Atomic again to see them; if it fails the same way, install it again.";
 
-		expect(exited).toBeInstanceOf(Exited);
-		expect((exited as Exited).code).toBe(1);
-		expect(printed).toEqual([
-			expect.stringContaining(
-				"Error: THE FAILURE password=[redacted]\nIts stack and the errors it wraps are not shown: they could not be checked for credentials.",
-			),
-		]);
-		expect(printed[0]).not.toMatch(/MESSAGE-PASSWORD|CAUSETOKEN|STACK-PASSWORD|pool closed|connect/);
+		// Credentials in shapes a partial redaction misses: a scheme in an authorization field's value.
+		const unknown = failureWithCredentials();
+		unknown.message = `THE FAILURE Authorization: ${["Bearer", "opaque0123456789SECRET"].join(" ")} token=${["Basic", "dXNlcjpwYXNzSECRET"].join(" ")}`;
+		expect(await report(unknown)).toBe(`Error: Atomic failed to start.\n${withheld}`);
+
+		const config = new StorageUnavailableError(
+			{ adapter: "postgres", location: "db.example.com/atomic" },
+			new StorageConfigError("sdk", "privileges", "missing-privilege", "permission denied (opaque0123456789SECRET)"),
+		);
+		const text = await report(config);
+		expect(text).toBe(
+			`Error: Atomic failed to start.\nThe database role lacks a privilege it needs: grant it, or run \`atomic storage migrate\` as the owner role (see "Set up the database" in docs/storage/postgres.md).\n${withheld}`,
+		);
+		expect(text).not.toMatch(/SECRET|THE FAILURE|permission denied/);
 	} finally {
 		vi.doUnmock("../src/utils/credential-redaction.ts");
 		vi.resetModules();

@@ -68,27 +68,29 @@ function unexpectedStartupFailure(error: unknown): StartupFailureReport {
 const REDACTION_WAIT_MS = 2_000;
 
 /**
- * The credential shapes the safe diagnostic removes without the full redaction: the user info of URLs, values of
- * password, secret, token and key fields, bearer and basic credentials, and well-known token prefixes.
+ * The safe diagnostic's advice for a reason of Atomic's own storage configuration errors: words from this file only,
+ * chosen by the reason, never taken from the error.
  */
-const FALLBACK_REDACTIONS: readonly (readonly [RegExp, string])[] = [
-	[/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/giu, "$1"],
-	[
-		/\b((?:[a-z0-9]*[-_]?)?(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?|authorization)["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/giu,
-		"$1[redacted]",
-	],
-	[/\b(bearer|basic)\s+[a-z0-9._~+/=-]{8,}/giu, "$1 [redacted]"],
-	[
-		/\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|sk-[a-z0-9_-]{20,}|xox[abprs]-[a-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9a-z_-]{35}|glpat-[a-z0-9_-]{20,})\b/giu,
-		"[redacted]",
-	],
-];
+const SAFE_DIAGNOSTIC_ADVICE: Readonly<Record<string, string>> = {
+	"missing-privilege":
+		'The database role lacks a privilege it needs: grant it, or run `atomic storage migrate` as the owner role (see "Set up the database" in docs/storage/postgres.md).',
+};
 
-function fallbackRedaction(text: string): string {
-	return FALLBACK_REDACTIONS.reduce(
-		(redacted, [pattern, replacement]) => redacted.replace(pattern, replacement),
-		text,
-	);
+/**
+ * What a failed startup prints when the full redaction could not load: fixed words, and nothing of the error but the
+ * advice its reason selects, so no credential it holds can show, whatever its shape (#8016).
+ */
+function safeDiagnostic(error: unknown): string {
+	const reason = (storageConfigErrorIn(error) as { readonly reason?: unknown } | undefined)?.reason;
+	const advice =
+		typeof reason === "string" && Object.hasOwn(SAFE_DIAGNOSTIC_ADVICE, reason)
+			? SAFE_DIAGNOSTIC_ADVICE[reason]
+			: undefined;
+	return [
+		"Error: Atomic failed to start.",
+		...(advice === undefined ? [] : [advice]),
+		"Its details are not shown: they could not be checked for credentials. Start Atomic again to see them; if it fails the same way, install it again.",
+	].join("\n");
 }
 
 /** Every credential shape Atomic redacts elsewhere, once {@link loadStartupFailureRedaction} has loaded it. */
@@ -165,9 +167,8 @@ export function exitOnUnhandledStartupFailure(error: unknown, io: StartupFailure
 
 /**
  * Prints the report of `error` and exits with its status: every startup report ends here. With the full redaction,
- * the whole report is printed redacted: each error of the chain, its message, hint and stack. Without it, the safe
- * diagnostic: a report Atomic wrote itself, or the error's name and message, with the fallback's credential shapes
- * removed, and a line saying what was withheld (#8016).
+ * the whole report is printed redacted: each error of the chain, its message, hint and stack. Without it, only the
+ * safe diagnostic (#8016).
  */
 function printAndExit(
 	error: unknown,
@@ -180,15 +181,7 @@ function printAndExit(
 	try {
 		const known = refused ?? knownStartupFailure(error);
 		code = known?.code ?? 1;
-		if (redact !== undefined) text = redact((known ?? unexpectedStartupFailure(error)).text);
-		else if (known !== undefined) text = fallbackRedaction(known.text);
-		else {
-			const heading =
-				error instanceof Error
-					? `${error.name}: ${error.message}`
-					: `Error: ${typeof error === "string" ? error : typeof error}`;
-			text = `${fallbackRedaction(heading)}\nIts stack and the errors it wraps are not shown: they could not be checked for credentials.`;
-		}
+		text = redact === undefined ? safeDiagnostic(error) : redact((known ?? unexpectedStartupFailure(error)).text);
 	} catch {
 		text = "Error: Atomic failed to start, and the failure could not be read.";
 	}
