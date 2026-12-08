@@ -136,8 +136,12 @@ describe("git trusts a restored snapshot worktree for the session's own commands
 	});
 
 	test("normalizes paths with long internal slash runs in linear time", () => {
-		const forward = `a${"/".repeat(80_000)}b`;
-		const backward = `a${"\\".repeat(80_000)}b`;
+		// A linear scan of these paths takes milliseconds; the backtracking regular expression it replaced took tens of
+		// seconds. The budget leaves a loaded CI runner generous headroom, far below that.
+		const runLength = 250_000;
+		const budgetMs = 2_000;
+		const forward = `a${"/".repeat(runLength)}b`;
+		const backward = `a${"\\".repeat(runLength)}b`;
 		const start = performance.now();
 		const resForward = withSnapshotWorktreeTrustedByGit({}, forward);
 		const resBackward = withSnapshotWorktreeTrustedByGit({}, backward);
@@ -145,6 +149,6 @@ describe("git trusts a restored snapshot worktree for the session's own commands
 
 		assert.equal(resForward.GIT_CONFIG_VALUE_0, forward);
 		assert.equal(resBackward.GIT_CONFIG_VALUE_0, forward);
-		assert.ok(elapsedMs < 250, `Expected linear-time normalization, took ${elapsedMs.toFixed(1)} ms`);
+		assert.ok(elapsedMs < budgetMs, `Expected linear-time normalization, took ${elapsedMs.toFixed(1)} ms`);
 	});
 });

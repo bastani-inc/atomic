@@ -35,6 +35,13 @@ const { SnapshotError } = await import("../../packages/coding-agent/src/core/sna
 
 const STOPPED =
 	"Stopped by SIGTERM before it finished. Any checkpoint it held was released and nothing was reported as done; if it got as far as updating the chain head, `atomic snapshots head` shows it.";
+/**
+ * Prefixes in the messages the linear-time test rewrites: rewriting them takes milliseconds, while the backtracking
+ * regular expressions this rewrite replaced took tens of seconds on them.
+ */
+const REPEATED_PREFIXES = 60_000;
+/** Generous headroom for a loaded CI runner, far below the backtracking cost. */
+const LINEAR_REWRITE_BUDGET_MS = 2_000;
 const failed = (message: string) => ({
 	saved: false,
 	omitted: [],
@@ -311,15 +318,18 @@ describe("atomic snapshots words its messages for the command line", () => {
 		]);
 
 		for (const repeated of [
-			" or pass --force (force: true) to ".repeat(10_000),
-			" or pass --force (force: true in the SDK) to ".repeat(10_000),
-			"Pass --force (force: true) to ".repeat(10_000),
+			" or pass --force (force: true) to ".repeat(REPEATED_PREFIXES),
+			" or pass --force (force: true in the SDK) to ".repeat(REPEATED_PREFIXES),
+			"Pass --force (force: true) to ".repeat(REPEATED_PREFIXES),
 		]) {
 			const start = performance.now();
 			const err = await forkSays(repeated);
 			const elapsedMs = performance.now() - start;
 			assert.deepEqual(err, [`Error (io): ${repeated}`]);
-			assert.ok(elapsedMs < 250, `Expected linear-time rewrite, took ${elapsedMs.toFixed(1)} ms`);
+			assert.ok(
+				elapsedMs < LINEAR_REWRITE_BUDGET_MS,
+				`Expected linear-time rewrite, took ${elapsedMs.toFixed(1)} ms`,
+			);
 		}
 	});
 });

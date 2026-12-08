@@ -1493,12 +1493,15 @@ describe("worktree images on Windows", () => {
 		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "C:\\wt\\repo").includes("$target = 'C:\\wt\\repo';"));
 		assert.ok(windowsAttachmentScript("C:\\img.vhdx", "\\\\\\").includes("$target = '';"));
 
-		const adversarial = `C:\\${"\\".repeat(80_000)}x`;
+		// A linear trim of this path takes milliseconds; the backtracking regular expression it replaced took tens of
+		// seconds. The budget leaves a loaded CI runner generous headroom, far below that.
+		const budgetMs = 2_000;
+		const adversarial = `C:\\${"\\".repeat(320_000)}x`;
 		const start = performance.now();
 		const script = windowsAttachmentScript("C:\\img.vhdx", adversarial);
 		const elapsedMs = performance.now() - start;
 		assert.ok(script.includes(`$target = '${adversarial}';`));
-		assert.ok(elapsedMs < 250, `Expected linear-time backslash trimming, took ${elapsedMs.toFixed(1)} ms`);
+		assert.ok(elapsedMs < budgetMs, `Expected linear-time backslash trimming, took ${elapsedMs.toFixed(1)} ms`);
 	});
 
 	test.skipIf(powershell === undefined)(

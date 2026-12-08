@@ -23,6 +23,14 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
 const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
 
+/**
+ * Prefixes in the messages the linear-time tests rewrite: rewriting them takes milliseconds, while the backtracking
+ * regular expressions this rewrite replaced took tens of seconds on them.
+ */
+const REPEATED_PREFIXES = 40_000;
+/** Generous headroom for a loaded CI runner, far below the backtracking cost. */
+const LINEAR_REWRITE_BUDGET_MS = 2_000;
+
 let root: string;
 
 beforeEach(async () => {
@@ -127,12 +135,15 @@ describe("fork --new-chain on a busy worktree", () => {
 			`Error (busy): ${unclosedSentence}`,
 		]);
 
-		const repeatedSentence = "To detach anyway, run `atomic snapshots save --force`: ".repeat(10_000);
+		const repeatedSentence = "To detach anyway, run `atomic snapshots save --force`: ".repeat(REPEATED_PREFIXES);
 		const start = performance.now();
 		const res = await fork(["fork", "--new-chain", "--worktree", worktree], root, repeatedSentence);
 		const elapsedMs = performance.now() - start;
 		assert.deepEqual(res.err, [`Error (busy): ${repeatedSentence}`]);
-		assert.ok(elapsedMs < 250, `Expected linear-time rewrite for sentence prefix, took ${elapsedMs.toFixed(1)} ms`);
+		assert.ok(
+			elapsedMs < LINEAR_REWRITE_BUDGET_MS,
+			`Expected linear-time rewrite for sentence prefix, took ${elapsedMs.toFixed(1)} ms`,
+		);
 	});
 
 	test("keeps unclosed save --force parenthetical intact and handles repeated parenthetical prefixes in linear time", async () => {
@@ -142,13 +153,13 @@ describe("fork --new-chain on a busy worktree", () => {
 			`Error (busy): ${unclosedParen}`,
 		]);
 
-		const repeatedParen = "; to detach anyway, run `atomic snapshots save --force` (".repeat(10_000);
+		const repeatedParen = "; to detach anyway, run `atomic snapshots save --force` (".repeat(REPEATED_PREFIXES);
 		const start = performance.now();
 		const res = await fork(["fork", "--new-chain", "--worktree", worktree], root, repeatedParen);
 		const elapsedMs = performance.now() - start;
 		assert.deepEqual(res.err, [`Error (busy): ${repeatedParen}`]);
 		assert.ok(
-			elapsedMs < 250,
+			elapsedMs < LINEAR_REWRITE_BUDGET_MS,
 			`Expected linear-time rewrite for parenthetical prefix, took ${elapsedMs.toFixed(1)} ms`,
 		);
 	});
