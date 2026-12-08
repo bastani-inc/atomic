@@ -4,7 +4,13 @@ sidebarTitle: "RPC client examples"
 description: "Connect to Atomic RPC mode using the typed RpcClient in TypeScript or a standalone Node.js script."
 ---
 
-This guide is for JavaScript and TypeScript developers driving an `atomic --mode rpc` subprocess. By the end of this page, you can launch Atomic through `@bastani/atomic`'s typed `RpcClient`, wait reliably for turns to settle, answer extension UI requests, catch rehydrated typed errors, or write a dependency-free Node.js client with strict JSON Lines (JSONL) framing.
+This guide is for JavaScript and TypeScript developers driving an `atomic --mode rpc` subprocess. With this page, you can do these tasks:
+
+- Launch Atomic through the typed `RpcClient` of `@bastani/atomic`.
+- Wait reliably for turns to settle.
+- Answer extension UI requests.
+- Catch rehydrated typed errors.
+- Write a dependency-free Node.js client with strict JSON Lines (JSONL) framing.
 
 For startup flags, concurrency lanes, Remote Procedure Call (RPC) framing rules, and a Python client, see [Drive Atomic over RPC](/rpc). If you prefer to run sessions in-process without a child process, see [Use the TypeScript SDK](/sdk).
 
@@ -25,7 +31,7 @@ Before you run these examples, confirm that you have:
 By default, `RpcClient` launches `bun dist/cli.js`, which fails under Node.js or npm installs. Always pass `runtimeExecutable: process.execPath` with `cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry"))` in Node.js apps, or `runtimeExecutable: "atomic"` with `cliPath: ""` to drive an installed `atomic` binary on `PATH`.
 </Warning>
 
-`@bastani/atomic/rpc-entry` is a dedicated RPC entry script that sets `process.title = "atomic-rpc"`, suppresses Node.js runtime warnings so stderr stays clean, and inserts `--mode rpc` before any `--` terminator so caller `--mode` flags can't switch away from RPC mode.
+`@bastani/atomic/rpc-entry` is a dedicated RPC entry script. It sets `process.title = "atomic-rpc"`, and suppresses Node.js runtime warnings, so that stderr stays clean. It inserts `--mode rpc` before a `--` terminator, so that caller `--mode` flags cannot change away from RPC mode.
 
 ### Configure `RpcClientOptions`
 
@@ -45,14 +51,32 @@ The following table lists the options accepted by `new RpcClient(options?)`:
 
 Keep these timing rules in mind:
 
-- **Request timeout exemptions:** `requestTimeoutMs` (default `30_000` ms) applies only to short metadata and control requests such as `get_state`, `get_available_models`, `set_model`, `get_entries`, and `list_sessions`. Long-lived or interaction-gated commands (`prompt`, `steer`, `follow_up`, `resume_queued_messages`, `bash`, `user_bash`, `compact`, `login_provider`, `fork`, `clone`, `switch_session`, `new_session`, `import_session`, `navigate_tree`, `invoke_shortcut`, `start_pending_recovery`, `start_pending_recovery_restore`) and cooperative cancellation commands (`abort`, `abort_bash`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `cancel_login_provider`) are exempt and never time out on the client timer. If the child exits or the transport breaks, pending requests reject immediately.
+- **Request timeout exemptions:** `requestTimeoutMs` (default `30_000` ms) applies only to short metadata and control requests such as `get_state`, `get_available_models`, `set_model`, `get_entries`, and `list_sessions`. These commands are exempt, and never time out on the client timer:
+  - Long-lived or interaction-gated commands: `prompt`, `steer`, `follow_up`, `resume_queued_messages`, `bash`, `user_bash`, `compact`, `login_provider`, `fork`, `clone`, `switch_session`, `new_session`, `import_session`, `navigate_tree`, `invoke_shortcut`, `start_pending_recovery`, and `start_pending_recovery_restore`.
+  - Cooperative cancellation commands: `abort`, `abort_bash`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, and `cancel_login_provider`.
+
+  If the child exits or the transport breaks, pending requests reject immediately.
 - **Startup and shutdown lifecycle:** In standalone mode, `client.start()` waits 100 ms after spawning the subprocess. `client.stop()` terminates the subprocess with `SIGTERM` and a 250 ms grace period before escalating to `SIGKILL` (on Windows, `SIGTERM` terminates immediately). Wait for `agent_settled` and any pending writes before calling `stop()`.
 
 ### Send a prompt and wait for it to settle
 
-`waitForIdle()` and `collectEvents()` wait for the next `agent_settled` event rather than `agent_end`, so they stay pending through automatic retries (`retryPending: true`), post-compaction continuations, and follow-up turns already attached to the active run, and leave the session idle for an immediate follow-up `prompt()`. `promptAndWait()` follows the same `agent_settled` boundary after `prompt` responds with `disposition: "started"`, returns early with collected events when `prompt` responds with `disposition: "handled"`, and rejects if `prompt` responds with `disposition: "queued"` (for example when the queue is paused or compaction is running)—in that case the message is already queued and shouldn't be resent. All three helpers reject promptly after stdout drains if the child process exits before settling.
+`waitForIdle()` and `collectEvents()` wait for the next `agent_settled` event, not for `agent_end`. As a result, they stay pending through these steps, and then leave the session idle for an immediate follow-up `prompt()`:
 
-To stream text deltas during a run, attach `client.onEvent()` before calling `promptAndWait()`. For prompts that might be handled without starting a turn, use `promptAndWait()`, or subscribe to `client.onEvent()` before calling `client.prompt()` so you can unsubscribe when `disposition === "handled"` (`waitForIdle()` has no cancellation method). For future prompts that might be queued while the queue is paused or compaction is running, call `client.prompt()`, inspect the returned disposition, and track queue state rather than assuming the next `agent_settled` belongs to the queued message.
+- Automatic retries (`retryPending: true`).
+- Post-compaction continuations.
+- Follow-up turns already attached to the active run.
+
+`promptAndWait()` acts on the `disposition` of the `prompt` response:
+
+- `"started"`: it follows the same `agent_settled` boundary.
+- `"handled"`: it returns early with collected events.
+- `"queued"`: it rejects. This occurs, for example, when the queue is paused or compaction runs. The message is then already queued. Do not send it again.
+
+If the child process exits before it settles, all three helpers reject immediately after stdout drains.
+
+To stream text deltas during a run, attach `client.onEvent()` before calling `promptAndWait()`. Some prompts can be handled without a turn. For them, use `promptAndWait()`. Or subscribe to `client.onEvent()` before you call `client.prompt()`, so that you can unsubscribe when `disposition === "handled"`. `waitForIdle()` has no cancellation method.
+
+Some future prompts can be queued while the queue is paused or compaction runs. For them, call `client.prompt()`, examine the returned disposition, and track queue state. Do not assume that the next `agent_settled` belongs to the queued message.
 
 The following example streams text deltas, sends one prompt through `promptAndWait()`, and stops the child in `finally`:
 
@@ -93,13 +117,13 @@ Confirm that the script streams the assistant's reply to stdout and exits cleanl
 `RpcClient` provides typed wrappers for common commands—including `importFromJsonl()`, `reload()`, `setCompactionModel()`, `setDecisionModel()`, `listUsageAccounts()`, `getUsage()`, `getTools()`, `setDebug()`, `startPendingRecovery()`, and `startPendingRecoveryRestore()`—plus these lower-level helpers:
 
 - **`client.requestInternal<T>(command)`:** Sends any [`RpcCommand`](/rpc/protocol#commands) and unwraps its response `data`. Use this for commands without a dedicated typed wrapper (`set_scoped_models`, `pause_queued_messages`, `resume_queued_messages`, `abort_compaction`, `abort_branch_summary`, `navigate_tree`, `set_label`, `get_shortcuts`, `invoke_shortcut`, `stop_all_background`, and OAuth `login_provider` with `authType: "oauth"`).
-- **`client.userBashWithUpdates(command, onUpdate, options?)`:** Streams correlated `stdout` and `stderr` deltas and supports `excludeFromContext` and `onRequestId` (by contrast, `client.bash(command)` doesn't expose `excludeFromContext`).
+- **`client.userBashWithUpdates(command, onUpdate, options?)`:** Streams correlated `stdout` and `stderr` deltas and supports `excludeFromContext` and `onRequestId` (by contrast, `client.bash(command)` does not expose `excludeFromContext`).
 - **`client.getEntries({ windowOnly: true })`:** Sends `get_context_window` instead of `get_entries`.
 - **`client.findQueuedMessages(query)`:** Checks which queued message IDs were committed to session storage after a sequence number.
 - **`client.getStderr()`:** Returns bounded stderr text captured from the child process for diagnostics.
 
 <Warning>
-Don't call `client.loginProvider(provider)` in standalone RPC mode: it omits `authType` (defaulting to `"api_key"`), which requires Atomic's interactive input host and fails in standalone `atomic --mode rpc`. Save API keys with `await client.saveProviderCredential(provider, { type: "api_key", key })`, or start OAuth sign-in with `await client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })`.
+Do not call `client.loginProvider(provider)` in standalone RPC mode: it omits `authType` (defaulting to `"api_key"`), which requires Atomic's interactive input host and fails in standalone `atomic --mode rpc`. Save API keys with `await client.saveProviderCredential(provider, { type: "api_key", key })`, or start OAuth sign-in with `await client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })`.
 </Warning>
 
 ### Handle extension UI and questionnaires
@@ -143,7 +167,7 @@ More TypeScript examples live in the repository under [`examples/rpc-client.ts`]
 
 ### Isolate subprocess session storage
 
-To give an RPC subprocess its own session storage without editing user settings, pass `--storage-file`, `--session-store`, or `ATOMIC_STORAGE` in `RpcClientOptions` (see [Selecting storage per process](/storage#selecting-storage-per-process) and [Configure session storage](/sdk/storage)):
+To give an RPC subprocess its own session storage without a change to user settings, give `--storage-file`, `--session-store`, or `ATOMIC_STORAGE` in `RpcClientOptions`. See [Selecting storage per process](/storage#selecting-storage-per-process) and [Configure session storage](/sdk/storage):
 
 ```typescript
 import { fileURLToPath } from "node:url";
@@ -224,7 +248,12 @@ Replace the following:
 
 ## Write a standalone Node.js client
 
-If you don't want to import `@bastani/atomic`, use the following ECMAScript Modules (ESM) script to spawn an installed `atomic --mode rpc` binary. It parses stdout with strict line feed (LF) JSONL framing (avoiding Node.js's `readline`, which splits on `U+2028` and `U+2029`), checks `disposition` on the `prompt` response, aborts on `SIGINT`, and closes stdin cleanly after `agent_settled` arrives:
+If you do not want to import `@bastani/atomic`, use the following ECMAScript Modules (ESM) script to spawn an installed `atomic --mode rpc` binary. The script does these steps:
+
+- It parses stdout with strict line feed (LF) JSONL framing. It does not use the `readline` of Node.js, which splits on `U+2028` and `U+2029`.
+- It checks `disposition` on the `prompt` response.
+- It aborts on `SIGINT`.
+- It closes stdin cleanly after `agent_settled` arrives.
 
 ```javascript
 import { spawn } from "node:child_process";
@@ -316,9 +345,9 @@ Use the following table to resolve common RPC client errors:
     Implement dialogs, questionnaires, widgets, and interactive OAuth prompts.
   </Card>
   <Card title="RPC protocol reference" href="/rpc/protocol">
-    Look up every command, streamed event, and structured error code.
+    Find all commands, streamed events, and structured error codes.
   </Card>
   <Card title="Use the TypeScript SDK" href="/sdk">
-    Embed `AgentSession` directly in-process when you don't need subprocess isolation.
+    Embed `AgentSession` directly in-process when you do not need subprocess isolation.
   </Card>
 </Columns>

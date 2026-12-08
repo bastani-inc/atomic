@@ -4,7 +4,7 @@ sidebarTitle: "Add OAuth Login"
 description: "Implement OAuth login callbacks, token refresh, rejected-login errors, and dynamic model catalog refresh."
 ---
 
-Use this guide to add interactive browser sign-in, device-code flows, or manual token entry to a custom provider extension so you and your team can authenticate with `/login`. Atomic handles credential storage in `auth.json`, cross-session refresh locking, and automatic retries after token refresh.
+Use this guide to add interactive browser sign-in, device-code flows, or manual token entry to a custom provider extension. Then you and your team can authenticate with `/login`. Atomic handles credential storage in `auth.json`, cross-session refresh locking, and automatic retries after token refresh.
 
 ## Before you begin
 
@@ -117,7 +117,7 @@ To add OAuth sign-in to a custom provider:
 For full callback and credential definitions, see [`OAuthLoginCallbacks`](/custom-provider/api-reference#oauthlogincallbacks) and [`OAuthCredentials`](/custom-provider/api-reference#oauthcredentials).
 
 <Note>
-Shell [`atomic auth login`](/reference/cli#credential-commands) doesn't load extensions. Sign in to extension-registered providers inside an interactive session with `/login PROVIDER_ID`.
+Shell [`atomic auth login`](/reference/cli#credential-commands) does not load extensions. Sign in to extension-registered providers inside an interactive session with `/login PROVIDER_ID`.
 </Note>
 
 ## Refresh timing, callbacks, and lifecycle
@@ -133,7 +133,7 @@ Atomic coordinates token refreshes across concurrent sessions with these budgets
 - **Caller wait budgets.** Chat requests wait up to 15 seconds for pre-request authentication preparation; catalog refreshes wait up to 60 seconds.
 
 <Warning>
-Pass `signal` to your network call in `refreshToken()`, and don't add a shorter abort timeout of your own. Atomic never aborts `signal` on a caller wait timeout because the upstream server might have already rotated the refresh token; a late response still persists, and normal exit waits up to 3 seconds for it to finish.
+Pass `signal` to your network call in `refreshToken()`, and do not add a shorter abort timeout of your own. Atomic never aborts `signal` on a caller wait timeout, because the upstream server can already have rotated the refresh token. Atomic still saves a late response. Normal exit waits a maximum of 3 seconds for it to finish.
 </Warning>
 
 ### Callbacks, dialogs, and cancellation
@@ -143,10 +143,16 @@ Follow these rules when implementing interactive sign-in flows:
 - **Use callbacks, never stdin or stdout.** Always prompt and notify callers through `callbacks`, because sign-in flows might run in an isolated background process.
 - **Dialog customization.** Set `loginLabel` to customize the sign-in dialog title. Set `usesCallbackServer: true` when your sign-in flow listens on a local callback server and also accepts a pasted redirect URL as fallback.
 - **Device-code confirmation.** In `/login`, pressing **Enter** on a device-code prompt opens the verification URL and copies `userCode` by default. Pass `openBrowserOnConfirm: false` or `copyCodeOnConfirm: false` in `onDeviceCode()` to disable either behavior.
-- **Save and cancellation behavior.** Successful sign-in persists credentials before refreshing the model catalog; catalog-refresh errors appear in `/model` without rolling back the saved sign-in. `/logout` deletes stored credentials without calling `refreshModels()`. Pressing `Escape` or `Ctrl+C` cancels quietly (`AbortError` or an aborted `signal` stays quiet) and leaves prior credentials untouched, while provider denials, timeouts, network failures, malformed responses, and storage errors appear in the UI. Later registrations override earlier ones with the same provider ID.
+- **Save and cancellation behavior.**
+  - A successful sign-in saves credentials before it refreshes the model catalog. Catalog-refresh errors appear in `/model`, and do not roll back the saved sign-in.
+  - `/logout` deletes stored credentials, and does not call `refreshModels()`.
+  - `Escape` or `Ctrl+C` cancels quietly, and does not change prior credentials. `AbortError` or an aborted `signal` stays quiet.
+  - Provider denials, timeouts, network failures, malformed responses, and storage errors appear in the UI.
+
+  Later registrations override earlier ones with the same provider ID.
 
 <Note>
-**Native `Provider` registrations:** When using `atomic.registerProvider(provider)` instead of a config object, Atomic reads `provider.auth.oauth.usesCallbackServer` to decide whether to show the manual redirect-URL fallback alongside a local callback server. Built-in Anthropic, OpenAI, OpenAI Codex, and OpenRouter OAuth implementations already set this flag—preserve it when wrapping them, or set `false` for a replacement flow without a callback server. See [Native `Provider` registration](/custom-provider/api-reference#native-provider-registration).
+**Native `Provider` registrations:** When you use `atomic.registerProvider(provider)` and not a config object, Atomic reads `provider.auth.oauth.usesCallbackServer`. With it, Atomic decides if it shows the manual redirect-URL fallback next to a local callback server. The built-in Anthropic, OpenAI, OpenAI Codex, and OpenRouter OAuth implementations already set this flag. Keep it when you wrap them. Set it to `false` for a replacement flow without a callback server. See [Native `Provider` registration](/custom-provider/api-reference#native-provider-registration).
 </Note>
 
 ## Rejected logins
@@ -197,14 +203,14 @@ to sign in again.
 
 The message includes only the provider ID, error code (or `HTTP STATUS`), and safe description. Pass stored secrets as the third argument so Atomic strips any description that echoes a token, contains a URL, or exceeds length limits.
 
-Atomic also recognizes rejected sign-ins thrown as ordinary errors (or wrapped in `cause`) when they carry `HTTP 401` or any standard rejection code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, `refresh_token_invalidated`):
+Atomic also recognizes rejected sign-ins thrown as ordinary errors, or wrapped in `cause`. They must have `HTTP 401`, or a standard rejection code: `invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, or `refresh_token_invalidated`:
 
 - Errors with `error` or `code` set to a rejected-login code (`error_description` supplies the description).
 - Errors whose `body`, `data`, `response.data`, or `response.body` carries a rejected-login code in `error`, `error.code`, or `code` (object or JSON string).
 - Errors with `status`, `statusCode`, `response.status`, or `response.statusCode` equal to `401`.
 - Error messages containing one of the rejected-login codes.
 
-Other failures (`HTTP 5xx`, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for PROVIDER_ID` (with the underlying error on `cause`) without prompting you to sign in again.
+Other failures report `OAuth refresh failed for PROVIDER_ID`, with the underlying error on `cause`. They do not ask you to sign in again. These failures are `HTTP 5xx`, network errors, or OAuth errors such as `invalid_client`, `invalid_request`, or `server_error`.
 
 ## Dynamic model catalog refresh
 
@@ -237,11 +243,11 @@ The existing catalog remains selectable while a refresh runs. Each provider sett
 
 ## Troubleshoot custom OAuth {#troubleshooting}
 
-Use these checks when a custom OAuth flow doesn't behave as expected:
+Use these checks when a custom OAuth flow does not behave as expected:
 
-- **`atomic auth login` prints `Unknown provider "PROVIDER_ID".`:** Shell `atomic auth login` doesn't load extensions. Start an interactive session and sign in with `/login PROVIDER_ID`.
-- **Refresh tokens rotate on the server but aren't saved:** Remove any custom short timeout inside `refreshToken()` and pass Atomic's `signal` directly to `fetch()`.
-- **Rejected refresh doesn't prompt for `/login`:** Throw `OAuthRefreshRejectedError` with the provider error code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, or `refresh_token_invalidated`) or `HTTP 401`.
+- **`atomic auth login` prints `Unknown provider "PROVIDER_ID".`:** Shell `atomic auth login` does not load extensions. Start an interactive session and sign in with `/login PROVIDER_ID`.
+- **Refresh tokens rotate on the server but are not saved:** Remove any custom short timeout inside `refreshToken()` and pass Atomic's `signal` directly to `fetch()`.
+- **Rejected refresh does not prompt for `/login`:** Throw `OAuthRefreshRejectedError` with the provider error code (`invalid_grant`, `refresh_token_expired`, `refresh_token_reused`, or `refresh_token_invalidated`) or `HTTP 401`.
 
 ## Next steps
 
@@ -250,6 +256,6 @@ Use these checks when a custom OAuth flow doesn't behave as expected:
     Build a custom `streamSimple` handler if your provider uses a non-standard streaming protocol.
   </Card>
   <Card title="Custom provider API reference" href="/custom-provider/api-reference">
-    Look up `OAuthLoginCallbacks`, `OAuthCredentials`, and `RefreshModelsContext`.
+    Find `OAuthLoginCallbacks`, `OAuthCredentials`, and `RefreshModelsContext`.
   </Card>
 </Columns>

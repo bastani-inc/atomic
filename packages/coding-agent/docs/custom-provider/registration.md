@@ -4,7 +4,7 @@ sidebarTitle: "Register a Provider"
 description: "Register custom providers with static or discovered models, pick a streaming API, create multi-account aliases, and unregister providers."
 ---
 
-Use this guide to register a custom provider from an Atomic extension when you need dynamic model discovery at startup, custom handlers or authentication, or multiple accounts for the same provider. For static configuration with no TypeScript code, use [`~/.atomic/agent/models.json`](/models) instead.
+Use this guide to register a custom provider from an Atomic extension. Do this when you need dynamic model discovery at startup, custom handlers or authentication, or many accounts for the same provider. For static configuration with no TypeScript code, use [`~/.atomic/agent/models.json`](/models) instead.
 
 ## Before you begin
 
@@ -89,7 +89,13 @@ Replace the following:
 
 Confirm that registration succeeded by starting Atomic and opening `/model` to verify that your models appear.
 
-Providing `models` replaces all existing chat, image, classifier, and compactor models for that provider. Omitting `type` registers a chat model; image and classifier models require `type: "image"` or `type: "classifier"` plus matching handlers in `images` or `classifiers`; compactor models use `type: "compactor"` (`ProviderCompactorModelConfig`, see [Compactor request contract](/compaction/reference#compactor-request-contract)). See the [mixed-operation provider example](/custom-provider#mixed-operation-providers).
+Providing `models` replaces all existing chat, image, classifier, and compactor models for that provider. These rules apply to `type`:
+
+- Without `type`, Atomic registers a chat model.
+- Image and classifier models need `type: "image"` or `type: "classifier"`, and matching handlers in `images` or `classifiers`.
+- Compactor models use `type: "compactor"` (`ProviderCompactorModelConfig`). See [Compactor request contract](/compaction/reference#compactor-request-contract).
+
+See the [mixed-operation provider example](/custom-provider#mixed-operation-providers).
 
 Registered providers appear in `/login` alongside built-in providers: `/login acme-llm` prompts for an API key, saves it in `auth.json`, and displays configured status (such as `✓ env: ACME_LLM_API_KEY`). After you configure credentials, `/model` lists the provider's models; selecting a model without credentials reports `No API key found for acme-llm` with a `/login` hint. See [Credential resolution order](/providers/reference#resolution-order).
 
@@ -178,7 +184,7 @@ Replace the following:
 - `API_HOST`: the hostname of your API endpoint, for example `api.example.com`.
 - `CUSTOM_API_KEY`: the environment variable name holding your API key (keep the leading `$`).
 
-If `authHeader: true` is set and no API key resolves (for example, `CUSTOM_API_KEY` is unset and no key is saved in `auth.json`), requests fail with a missing API key error.
+`authHeader: true` can be set while no API key resolves. For example, `CUSTOM_API_KEY` is unset, and no key is saved in `auth.json`. Then requests fail with a missing API key error.
 
 ## Multiple accounts for one provider
 
@@ -200,25 +206,26 @@ Use `atomic.registerProviderAlias()` to reuse an existing provider's models, OAu
    }
    ```
 
-2. Start Atomic and run `/login openai-1`. Choose **Use a subscription** (for ChatGPT sign-in on OpenAI's Responses API) or **Use an API key**, then repeat for each alias.
-3. Open `/model` and select an `openai-1` model to confirm that requests authenticate with that alias's saved credential.
+2. Start Atomic, and run `/login openai-1`. Choose **Use a subscription** (for ChatGPT sign-in on the Responses API of OpenAI) or **Use an API key**.
+3. Do step 2 again for each alias.
+4. Open `/model` and select an `openai-1` model to confirm that requests authenticate with that alias's saved credential.
 
 <Note>
-Confirm the intended account in your browser during sign-in. An alias isolates stored credentials in `auth.json`—it doesn't select an account automatically or increase provider quota.
+Confirm the intended account in your browser during sign-in. An alias isolates stored credentials in `auth.json`—it does not select an account automatically or increase provider quota.
 </Note>
 
 Aliases follow these runtime rules:
 
 - **Isolated credentials.** Each alias stores and refreshes its own credentials without borrowing the source's stored sign-in or ambient environment keys. Keeping the same alias ID preserves saved credentials.
-- **Main-chat fallback.** Separate alias names don't make a shared key or Codex account independent. If aliases use the same account at the same endpoint, Atomic skips them together after a rejected credential or exhausted quota, and after a rate-limit wait beyond the retry cap while a fallback on another account remains. Use a separate account with its own quota for a backup. See [`fallbackModels`](/settings#fallbackmodels).
+- **Main-chat fallback.** Separate alias names do not make a shared key or Codex account independent. Aliases can use the same account at the same endpoint. Then Atomic skips them together after a rejected credential or exhausted quota. It also skips them after a rate-limit wait longer than the retry limit, while a fallback on a different account remains. Use a separate account with its own quota for a backup. See [`fallbackModels`](/settings#fallbackmodels).
 - **Supported authentication types.** Aliases work with OAuth sign-ins and non-empty stored API keys. For ambient-only authentication (such as an AWS profile or environment-based service account), use the original provider or register a full custom provider instead.
-- **Inherited configuration.** Aliases inherit the source's endpoint, shared headers, models, derived Fast variants, OAuth callbacks, and request handling. Don't hard-code account secrets in source headers; supply per-account credentials through `/login`. Saved messages and callbacks keep the alias ID.
-- **Catalog updates.** Source catalog updates are shared across aliases while availability filters run per alias credential. Aliases don't run separate catalog discovery, except `github-copilot` aliases, which refresh their own account's model list independently.
+- **Inherited configuration.** Aliases inherit the source's endpoint, shared headers, models, derived Fast variants, OAuth callbacks, and request handling. Do not hard-code account secrets in source headers; supply per-account credentials through `/login`. Saved messages and callbacks keep the alias ID.
+- **Catalog updates.** Source catalog updates are shared across aliases while availability filters run per alias credential. Aliases do not run separate catalog discovery, except `github-copilot` aliases, which refresh their own account's model list independently.
 
 `registerProviderAlias()` enforces the following validation rules:
 
 - `id` and `provider` must be distinct, non-empty strings.
-- `id` can't match any built-in provider, `models.json` provider, or existing non-alias extension provider.
+- `id` cannot match any built-in provider, `models.json` provider, or existing non-alias extension provider.
 - `provider` must already be registered and must point directly to a source provider, never to another alias.
 - `registerProviderAlias({ id, name, provider })` is shorthand for `registerProvider(id, { aliasOf: provider, name })`. Only `aliasOf` and optional `name` are allowed on an alias; configure endpoints, headers, and `models.json` overrides on the source provider instead.
 - Calling `await atomic.unregisterProvider("openai-1")` removes the alias without deleting its saved credentials in `auth.json`.
@@ -254,7 +261,7 @@ Replace the following:
 - `API_HOST`: the hostname of your provider API, for example `api.acme-llm.example.com`.
 - `ACME_LLM_API_KEY`: the environment variable name holding your provider API key (keep the leading `$`).
 
-Unregistering removes the provider's dynamic models, API key fallback, OAuth registration, and custom stream handlers, restoring any built-in provider it overrode. Calls made after startup take effect immediately without `/reload`, and if the active session is using a model from the removed provider, Atomic refreshes the active model right away. Calling `unregisterProvider()` for an unknown provider is a safe no-op.
+Unregistering removes the provider's dynamic models, API key fallback, OAuth registration, and custom stream handlers, restoring any built-in provider it overrode. Calls made after startup apply immediately, without `/reload`. If the active session uses a model from the removed provider, Atomic refreshes the active model immediately. Calling `unregisterProvider()` for an unknown provider is a safe no-op.
 
 ## Next steps
 
