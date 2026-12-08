@@ -76,7 +76,7 @@ test(
 		});
 		assert.ok(crashedB !== undefined, "crashed broker b lease exists");
 		await shared.run(
-			"UPDATE mn_intercom_leases SET renewed_at = renewed_at - ? WHERE kind = 'broker' AND key = ?",
+			"UPDATE mn_intercom_leases SET renewed_at = renewed_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE kind = 'broker' AND key = ?",
 			2 * BROKER_LEASE_RENEW_INTERVAL_MS,
 			crashedB.key,
 		);

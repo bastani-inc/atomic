@@ -62,7 +62,7 @@ async function settle(): Promise<void> {
 /** Ages the maintenance lease, as if its holder stopped `ageMs` ago. */
 async function ageMaintenanceLease(node: Node, ageMs: number): Promise<void> {
 	await node.database.run(
-		"UPDATE mn_intercom_leases SET renewed_at = renewed_at - ? WHERE kind = 'maintenance'",
+		"UPDATE mn_intercom_leases SET renewed_at = renewed_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE kind = 'maintenance'",
 		ageMs,
 	);
 }

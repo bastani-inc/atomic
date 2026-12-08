@@ -26,3 +26,9 @@ export const ROUTE_UNAVAILABLE_REASON =
  * answered, or its route expired. Final, unlike {@link ROUTE_UNAVAILABLE_REASON}: no reply to that ask can be delivered.
  */
 export const UNAUTHORIZED_REPLY_REASON = "Pending question route does not authorize this public reply";
+
+/**
+ * Why a reply is not delivered when another reply to the same ask, or the failure of that ask, decides its
+ * outcome. Final: the ask has one answer.
+ */
+export const REPLY_ROUTE_CLAIM_LOST_REASON = "Another reply already answers this ask, or the ask has ended; this reply was not delivered";

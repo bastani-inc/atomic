@@ -1,8 +1,19 @@
-import { dialectOf, fencedPath, type SqliteRow, validateStoragePrefix } from "@bastani/atomic/storage";
+import {
+	dialectOf,
+	fencedPath,
+	type SqliteExecutor,
+	type SqliteRow,
+	type SqliteStatement,
+	type StorageDialect,
+	type StorageDialectName,
+	storageMigrationTable,
+	validateStoragePrefix,
+} from "@bastani/atomic/storage";
 import type {
 	IntercomBrokerStateOptions,
 	InvalidStateInput,
 	PendingAsk,
+	HeldReplyClaim,
 	PendingAskClearResult,
 	PendingAskListResult,
 	PendingAskMarkResult,
@@ -13,19 +24,30 @@ import type {
 	PendingAskRebindResult,
 	PendingAskRecordResult,
 	PendingAskStore,
+	PendingAskSweepClaimsResult,
 	PendingAskTakeResult,
+	ReplyHandoffResult,
 	ReplyRoute,
+	ReplyRouteClaimRequest,
 	StateStoreInvalidReason,
 } from "./multinode-state-store.js";
 import {
 	BROKER_LEASE_STALE_AFTER_MS,
 	LOST_SWEEP_MAINTENANCE,
 	LOST_SWEEP_STALE_AFTER_MS,
+	replyClaimValue,
 	SETTLED_ASK_RETENTION_MS,
 } from "./multinode-state-store.js";
 import { addMissingColumns } from "./sql-add-column.js";
 import { storeNow } from "./sql-retention.js";
-import { brokerSchemaCurrent, ensureBrokerSchema, RETRY_UNAPPLIED, withBrokerSchemaCatalog } from "./sql-schema.js";
+import { UPGRADED_STORAGE_MESSAGE } from "./sql-write-fence.js";
+import {
+	brokerSchemaCurrent,
+	ensureBrokerSchema,
+	queueBrokerSqliteSetup,
+	RETRY_UNAPPLIED,
+	withBrokerSchemaCatalog,
+} from "./sql-schema.js";
 
 type AskRow = SqliteRow & { sender_session_id: string; target_session_id: string; message_id: string };
 
@@ -34,6 +56,12 @@ const toAsk = (row: AskRow): PendingAsk => ({
 	targetSessionId: row.target_session_id,
 	messageId: row.message_id,
 });
+
+type OrderedAskRow = AskRow & { order: number | bigint };
+
+/** Rows a write returned, which come back in no particular order, in insertion order. */
+const inOrder = (rows: readonly OrderedAskRow[]): OrderedAskRow[] =>
+	[...rows].sort((left, right) => Number(left.order) - Number(right.order));
 
 const invalid = (reason: StateStoreInvalidReason): InvalidStateInput => ({ status: "invalid", reason });
 
@@ -65,30 +93,36 @@ async function openPendingAskStoreInCatalog({
 	database,
 	prefix,
 }: IntercomBrokerStateOptions): Promise<PendingAskStore> {
-	const { name, types, nowMs } = dialectOf(database);
+	const dialect = dialectOf(database);
+	const { name, types, nowMs } = dialect;
 	const storagePrefix = validateStoragePrefix(prefix, name);
-	const table = `${storagePrefix}intercom_pending_asks`;
+	/** The routes of earlier releases, which upgraded brokers retire (`retireLegacyRoutes`) and never use again. */
+	const legacy = `${storagePrefix}intercom_pending_asks`;
+	const legacySettled = `${storagePrefix}intercom_settled_asks`;
+	const table = `${storagePrefix}intercom_reply_routes`;
 	/**
 	 * Its transactions read and write this table and the settled asks alone, which no other store touches, so they
-	 * exclude one another, not every writer of the database (#6560).
+	 * exclude one another, not every writer of the database (#6560). A reply's claim is written beside them, in
+	 * the transaction that queues the reply (`replyClaimStatement`), and a handoff in one statement (`beginHandoff`);
+	 * every write here that a claim could race re-checks `replied` in its own statement.
 	 */
 	const serial = { ...RETRY_UNAPPLIED, concurrency: { kind: "serial", domain: table } } as const;
 	await ensureBrokerSchema(database, prefix, "pending-asks", (tx) =>
 		tx.exec(`
-			CREATE TABLE IF NOT EXISTS ${table}(
+			CREATE TABLE IF NOT EXISTS ${legacy}(
 				"order" ${types.serialKey},
 				sender_session_id TEXT NOT NULL,
 				target_session_id TEXT NOT NULL,
 				message_id TEXT NOT NULL,
 				UNIQUE(sender_session_id, target_session_id, message_id)
 			);
-			CREATE INDEX IF NOT EXISTS ${table}_target ON ${table}(target_session_id, "order");
+			CREATE INDEX IF NOT EXISTS ${legacy}_target ON ${legacy}(target_session_id, "order");
 		`),
 	);
 	// #4386: added later; a table from an older broker gets the columns, and an older broker ignores them.
 	// #4992: `replied` is set once a reply to the ask is queued; an older broker ignores it.
 	// #4992: `ended_at` is set, by store clock, once the target ended and its askers are owed a failure.
-	await addMissingColumns(database, table, {
+	await addMissingColumns(database, legacy, {
 		park_owner: types.text,
 		park_key: types.text,
 		replied: types.int,
@@ -96,20 +130,48 @@ async function openPendingAskStoreInCatalog({
 	});
 	/** The database clock, read once per statement: a column compared with it is answered by its index. */
 	const now = storeNow(database);
-	// #4997: asks answered or failed, remembered so a stopped broker's copy of one is not recorded again.
-	const settled = `${validateStoragePrefix(prefix)}intercom_settled_asks`;
 	await ensureBrokerSchema(database, prefix, "settled-asks", (tx) =>
 		tx.exec(`
-			CREATE TABLE IF NOT EXISTS ${settled}(
+			CREATE TABLE IF NOT EXISTS ${legacySettled}(
 				sender_session_id TEXT NOT NULL,
 				target_session_id TEXT NOT NULL,
 				message_id TEXT NOT NULL,
 				settled_at ${types.int} NOT NULL,
 				PRIMARY KEY(sender_session_id, target_session_id, message_id)
 			);
-			CREATE INDEX IF NOT EXISTS ${settled}_at ON ${settled}(settled_at);
+			CREATE INDEX IF NOT EXISTS ${legacySettled}_at ON ${legacySettled}(settled_at);
 		`),
 	);
+	// #4997: asks answered or failed, remembered so a stopped broker's copy of one is not recorded again.
+	const settled = `${storagePrefix}intercom_reply_settled`;
+	await ensureBrokerSchema(database, prefix, "reply-routes", (tx) => tx.exec(replyRoutesSchema(dialect, table, settled)));
+	// One script, run once: on SQLite it joins the open's single write transaction as the other setups do (#6709).
+	const outboxTable = `${storagePrefix}intercom_outbox`;
+	const knownTable = `${storagePrefix}intercom_known_sessions`;
+	const cutover = (present: (table: string) => boolean) =>
+		retireLegacyRoutes(dialect, {
+			legacy,
+			legacySettled,
+			routes: table,
+			settled,
+			...(present(outboxTable) ? { outbox: outboxTable } : {}),
+			...(present(knownTable) ? { known: knownTable } : {}),
+		});
+	if (
+		!(await brokerSchemaCurrent(database, prefix, "reply-routes-cutover")) &&
+		!queueBrokerSqliteSetup(database, prefix ?? "", {
+			stamp: { ledger: storageMigrationTable(prefix), domain: "intercom-reply-routes-cutover", revision: 1 },
+			run: (ctx) => ctx.enqueue(cutover((name) => ctx.tableExisted(name) || ctx.createdTable(name))),
+		})
+	)
+		await ensureBrokerSchema(database, prefix, "reply-routes-cutover", async (tx) => {
+			const found = new Set<string>();
+			for (const name of [outboxTable, knownTable]) {
+				const probe = dialect.tableExists(name);
+				if ((await tx.get(probe.sql, ...probe.params)) !== undefined) found.add(name);
+			}
+			await tx.exec(cutover((name) => found.has(name)));
+		});
 	const parkedBy = (ownerSessionId: string, reservationKey: string | undefined) =>
 		reservationKey === undefined
 			? { where: "park_owner = ?", params: [ownerSessionId] }
@@ -118,7 +180,17 @@ async function openPendingAskStoreInCatalog({
 	const reverseParams = (route: ReplyRoute) =>
 		[route.replyTargetSessionId, route.replySenderSessionId, route.replyTo] as const;
 	const leases = `${storagePrefix}intercom_leases`;
+	const outbox = `${storagePrefix}intercom_outbox`;
 	let addressColumns: Promise<boolean> | undefined;
+	/** The ask is settled: remembered, so a stopped broker's copy of its route is not recorded again (#4997). */
+	const remember = async (tx: SqliteExecutor, route: ReplyRoute): Promise<void> => {
+		await tx.run(
+			`INSERT INTO ${settled}(sender_session_id, target_session_id, message_id, settled_at) VALUES (?, ?, ?, ${nowMs})
+			 ON CONFLICT DO NOTHING`,
+			...reverseParams(route),
+		);
+		await tx.run(`DELETE FROM ${settled} WHERE settled_at < ${now} - ?`, SETTLED_ASK_RETENTION_MS);
+	};
 
 	return {
 		...(name === "postgres" ? { coordinatesLostSweep: true as const } : {}),
@@ -130,8 +202,8 @@ async function openPendingAskStoreInCatalog({
 				const done = await tx.get(`SELECT 1 AS found FROM ${settled} WHERE ${reverseRoute}`, ...params);
 				if (done !== undefined) return { status: "settled" } as const;
 				if (options?.advanceGeneration === true && name === "postgres") {
-					// On PostgreSQL, bump `"order"` in place so row locks serialize against concurrent autocommit
-					// `markReplied`/`unmarkEnded`/`endLost` writes instead of overwriting flags via DELETE+INSERT.
+					// On PostgreSQL, bump `"order"` in place so row locks serialize against concurrent reply claims and
+					// `unmarkEnded`/`endLost` writes instead of overwriting them via DELETE+INSERT.
 					const bumped = await tx.get<SqliteRow & { order: number | bigint }>(
 						`UPDATE ${table} SET "order" = DEFAULT WHERE ${reverseRoute} RETURNING "order"`,
 						...params,
@@ -142,19 +214,26 @@ async function openPendingAskStoreInCatalog({
 						SqliteRow & {
 							park_owner: string | null;
 							park_key: string | null;
-							replied: number | null;
+							replied: number | bigint | null;
+							reply_id: string | null;
 							ended_at: number | bigint | null;
 						}
-					>(`SELECT park_owner, park_key, replied, ended_at FROM ${table} WHERE ${reverseRoute}`, ...params);
+					>(
+						`SELECT park_owner, park_key, replied, reply_id, ended_at FROM ${table} WHERE ${reverseRoute}`,
+						...params,
+					);
 					if (existing !== undefined) {
 						await tx.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...params);
 						await tx.run(
-							`INSERT INTO ${table}(sender_session_id, target_session_id, message_id, park_owner, park_key, replied, ended_at)
-							 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+							`INSERT INTO ${table}(sender_session_id, target_session_id, message_id, park_owner, park_key, replied,
+								reply_id, ended_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 							...params,
 							existing.park_owner,
 							existing.park_key,
-							existing.replied,
+							// The generation advances; a reply's claim on the route stays exactly as it was.
+							existing.replied === null ? null : Number(existing.replied),
+							existing.reply_id,
 							existing.ended_at === null ? null : Number(existing.ended_at),
 						);
 						const bumped = await tx.get<SqliteRow & { order: number | bigint }>(
@@ -195,20 +274,33 @@ async function openPendingAskStoreInCatalog({
 		async matchesReply(route): Promise<PendingAskMatchResult> {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
-			const row = await database.get(`SELECT 1 AS found FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
-			return row === undefined ? { status: "no-match" } : { status: "match" };
+			const row = await database.get<SqliteRow & { status: "match" | "claimed" | "ended" }>(
+				`SELECT CASE
+					WHEN ended_at IS NOT NULL THEN 'ended'
+					WHEN replied IS NOT NULL THEN 'claimed'
+					ELSE 'match'
+				 END AS status
+				 FROM ${table}
+				 WHERE ${reverseRoute}`,
+				...reverseParams(route),
+			);
+			if (row === undefined) return { status: "no-match" };
+			return { status: row.status };
 		},
 		async clearReply(route): Promise<PendingAskClearResult> {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			return database.transaction(async (tx) => {
-				const { changes } = await tx.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
-				await tx.run(
-					`INSERT INTO ${settled}(sender_session_id, target_session_id, message_id, settled_at) VALUES (?, ?, ?, ${nowMs})
-					 ON CONFLICT DO NOTHING`,
+				const { changes } = await tx.run(
+					`DELETE FROM ${table} WHERE ${reverseRoute} AND replied IS NULL`,
 					...reverseParams(route),
 				);
-				await tx.run(`DELETE FROM ${settled} WHERE settled_at < ${now} - ?`, SETTLED_ASK_RETENTION_MS);
+				// a route a reply holds stays as it is, and the ask is not remembered settled: that reply settles it.
+				if (Number(changes) === 0) {
+					const held = await tx.get(`SELECT 1 AS found FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
+					if (held !== undefined) return { status: "no-match" } as const;
+				}
+				await remember(tx, route);
 				return changes === 0 ? ({ status: "no-match" } as const) : ({ status: "cleared" } as const);
 			}, serial);
 		},
@@ -221,49 +313,174 @@ async function openPendingAskStoreInCatalog({
 			if (bad !== undefined) return bad;
 			const { changes } =
 				expectedOrder === undefined
-					? await database.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route))
+					? await database.run(`DELETE FROM ${table} WHERE ${reverseRoute} AND replied IS NULL`, ...reverseParams(route))
 					: await database.run(
-							`DELETE FROM ${table} WHERE ${reverseRoute} AND "order" = ?`,
+							`DELETE FROM ${table} WHERE ${reverseRoute} AND "order" = ? AND replied IS NULL`,
 							...reverseParams(route),
 							expectedOrder,
 						);
 			return changes === 0 ? { status: "no-match" } : { status: "cleared" };
 		},
-		async markReplied(route): Promise<PendingAskMarkResult> {
+		async heldClaim(route): Promise<HeldReplyClaim | undefined> {
+			if (invalidRoute(route) !== undefined) return undefined;
+			const row = await database.get<SqliteRow & { replied: number | bigint | null; reply_id: string | null }>(
+				`SELECT replied, reply_id FROM ${table} WHERE ${reverseRoute}`,
+				...reverseParams(route),
+			);
+			if (row === undefined || row.replied === null || row.reply_id === null) return undefined;
+			const value = Math.abs(Number(row.replied));
+			return value >= 2 ? { sequence: value - 1, replyId: row.reply_id } : undefined;
+		},
+		async beginHandoff({ route, sequence, delivery }): Promise<ReplyHandoffResult> {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			const claimed = replyClaimValue(sequence, false);
+			const handedOff = replyClaimValue(sequence, true);
+			// One statement: the outbox row must still be claimed for delivery by exactly this claim, read under a share
+			// lock on PostgreSQL, so a takeover, settlement or release of that row waits for this write, or this write
+			// for it, and finds the claim the other way round.
+			const { changes } = await database.run(
+				`WITH live AS ${name === "postgres" ? "MATERIALIZED " : ""}(
+					SELECT 1 AS found FROM ${outbox}
+					WHERE sequence = ? AND message_id = ? AND state = 'claimed' AND claimant_id = ? AND claim_token = ?
+					${name === "postgres" ? "FOR SHARE" : ""}
+				)
+				UPDATE ${table} SET replied = ?
+				WHERE ${reverseRoute} AND reply_id = ? AND replied IN (?, ?) AND EXISTS (SELECT 1 FROM live)`,
+				sequence,
+				delivery.messageId,
+				delivery.claimantId,
+				delivery.token,
+				handedOff,
+				...reverseParams(route),
+				delivery.messageId,
+				claimed,
+				handedOff,
+			);
+			return Number(changes) === 0 ? { status: "refused" } : { status: "handed" };
+		},
+		async settleClaim({ route, sequence, replyId }): Promise<PendingAskClearResult> {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			return database.transaction(async (tx) => {
+				const { changes } = await tx.run(
+					`DELETE FROM ${table} WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
+					...reverseParams(route),
+					replyId,
+					replyClaimValue(sequence, true),
+				);
+				// Remembered only by the claim that settled it: a stale or foreign settlement leaves nothing behind.
+				if (Number(changes) === 0) return { status: "no-match" } as const;
+				await remember(tx, route);
+				return { status: "cleared" } as const;
+			}, serial);
+		},
+		async reopenClaim({ route, sequence, replyId }): Promise<PendingAskMarkResult> {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const { changes } = await database.run(
-				`UPDATE ${table} SET replied = 1 WHERE ${reverseRoute}`,
+				`UPDATE ${table} SET replied = NULL, reply_id = NULL WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
 				...reverseParams(route),
+				replyId,
+				replyClaimValue(sequence, false),
 			);
-			return changes === 0 ? { status: "no-match" } : { status: "marked" };
+			return Number(changes) === 0 ? { status: "no-match" } : { status: "marked" };
+		},
+		async settleTerminalClaims(): Promise<PendingAskSweepClaimsResult> {
+			const outboxProbe = dialect.tableExists(outbox);
+			if ((await database.get(outboxProbe.sql, ...outboxProbe.params)) === undefined) {
+				return { status: "settled", settled: 0, reopened: 0 };
+			}
+			const candidates = await database.all<
+				AskRow & { replied: number | bigint; reply_id: string; outbox_state: string }
+			>(
+				`SELECT r.sender_session_id, r.target_session_id, r.message_id, r.replied, r.reply_id, o.state AS outbox_state
+				 FROM ${table} r
+				 JOIN ${outbox} o ON o.sequence = ABS(r.replied) - 1 AND o.message_id = r.reply_id
+				 WHERE r.replied IS NOT NULL AND o.state IN ('delivered', 'failed')
+				 ORDER BY r."order"
+				 LIMIT 500`,
+			);
+			if (candidates.length === 0) return { status: "settled", settled: 0, reopened: 0 };
+			let settledCount = 0;
+			let reopenedCount = 0;
+			for (const row of candidates) {
+				const claimed = Number(row.replied);
+				const route: ReplyRoute = {
+					replySenderSessionId: row.target_session_id,
+					replyTargetSessionId: row.sender_session_id,
+					replyTo: row.message_id,
+				};
+				if (row.outbox_state === "failed" && claimed > 0) {
+					// Pre-handoff (+C) failure: never written to the recipient -> reopen by exact claim CAS.
+					const { changes } = await database.run(
+						`UPDATE ${table} SET replied = NULL, reply_id = NULL WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
+						...reverseParams(route),
+						row.reply_id,
+						claimed,
+					);
+					if (Number(changes) === 1) reopenedCount++;
+					continue;
+				}
+				// Delivered (any claim) OR failed after possible handoff (-C): delete by exact claim CAS and tombstone ONLY then.
+				const cleared = await database.transaction(async (tx) => {
+					const { changes } = await tx.run(
+						`DELETE FROM ${table} WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
+						...reverseParams(route),
+						row.reply_id,
+						claimed,
+					);
+					if (Number(changes) === 0) return false;
+					await remember(tx, route);
+					return true;
+				}, serial);
+				if (cleared) settledCount++;
+			}
+			return { status: "settled", settled: settledCount, reopened: reopenedCount };
 		},
 		async pruneSender(senderSessionId): Promise<PendingAskPruneResult> {
 			if (senderSessionId.length === 0) return invalid("empty-session-id");
-			const { changes } = await database.run(`DELETE FROM ${table} WHERE sender_session_id = ?`, senderSessionId);
+			const { changes } = await database.run(
+				`DELETE FROM ${table} WHERE sender_session_id = ? AND replied IS NULL`,
+				senderSessionId,
+			);
 			return { status: "pruned", removed: changes };
+		},
+		async takeOpenForSender(senderSessionId): Promise<PendingAskTakeResult> {
+			if (senderSessionId.length === 0) return invalid("empty-session-id");
+			const rows = await database.transaction(
+				(tx) =>
+					tx.all<OrderedAskRow>(
+						`DELETE FROM ${table} WHERE sender_session_id = ? AND replied IS NULL AND ended_at IS NULL
+						 RETURNING "order", sender_session_id, target_session_id, message_id`,
+						senderSessionId,
+					),
+				serial,
+			);
+			return { status: "taken", asks: inOrder(rows).map(toAsk) };
 		},
 		async listForSender(senderSessionId): Promise<PendingAskListResult> {
 			if (senderSessionId.length === 0) return invalid("empty-session-id");
 			const rows = await database.all<AskRow>(
 				`SELECT sender_session_id, target_session_id, message_id FROM ${table}
-				 WHERE sender_session_id = ? ORDER BY "order"`,
+				 WHERE sender_session_id = ? AND replied IS NULL ORDER BY "order"`,
 				senderSessionId,
 			);
 			return { status: "listed", asks: rows.map(toAsk) };
 		},
 		async takeForTarget(targetSessionId): Promise<PendingAskTakeResult> {
 			if (targetSessionId.length === 0) return invalid("empty-session-id");
-			const rows = await database.transaction(async (tx) => {
-				const taken = await tx.all<AskRow>(
-					`SELECT sender_session_id, target_session_id, message_id FROM ${table}
-					 WHERE target_session_id = ? ORDER BY "order"`,
-					targetSessionId,
-				);
-				await tx.run(`DELETE FROM ${table} WHERE target_session_id = ?`, targetSessionId);
-				return taken;
-			}, serial);
-			return { status: "taken", asks: rows.map(toAsk) };
+			// One statement that re-checks each row: a route a reply holds stays, and that reply settles it.
+			const rows = await database.transaction(
+				(tx) =>
+					tx.all<OrderedAskRow>(
+						`DELETE FROM ${table} WHERE target_session_id = ? AND replied IS NULL
+						 RETURNING "order", sender_session_id, target_session_id, message_id`,
+						targetSessionId,
+					),
+				serial,
+			);
+			return { status: "taken", asks: inOrder(rows).map(toAsk) };
 		},
 		async listForTarget(targetSessionId): Promise<PendingAskListResult> {
 			if (targetSessionId.length === 0) return invalid("empty-session-id");
@@ -292,18 +509,21 @@ async function openPendingAskStoreInCatalog({
 			if (bad !== undefined) return bad;
 			const parked = parkedBy(park.ownerSessionId, park.reservationKey);
 			const rows = await database.transaction(async (tx) => {
-				// #4992: an ask that ended with its owner stays ended: it is failed, not taken up again.
-				const found = await tx.all<AskRow>(
-					`SELECT sender_session_id, target_session_id, message_id FROM ${table}
-					 WHERE ${parked.where} AND ended_at IS NULL ORDER BY "order"`,
+				// #4992: an ask that ended with its owner stays ended: it is failed, not taken up again. a route a
+				// reply holds stays where that reply's claim names it. The rows are locked as they are read on PostgreSQL,
+				// so a claim either committed first, and the read skips the row, or waits, and finds it moved.
+				const found = await tx.all<OrderedAskRow>(
+					`SELECT "order", sender_session_id, target_session_id, message_id FROM ${table}
+					 WHERE ${parked.where} AND ended_at IS NULL AND replied IS NULL ORDER BY "order"${dialect.lockClause("update")}`,
 					...parked.params,
 				);
-				await tx.run(
-					`UPDATE ${table} SET target_session_id = ?, park_owner = NULL, park_key = NULL
-					 WHERE ${parked.where} AND ended_at IS NULL`,
-					targetSessionId,
-					...parked.params,
-				);
+				for (const row of found) {
+					await tx.run(
+						`UPDATE ${table} SET target_session_id = ?, park_owner = NULL, park_key = NULL WHERE "order" = ?`,
+						targetSessionId,
+						row.order,
+					);
+				}
 				return found;
 			}, serial);
 			return {
@@ -319,15 +539,17 @@ async function openPendingAskStoreInCatalog({
 			if (ownerSessionId.length === 0) return invalid("empty-session-id");
 			if (reservationKey !== undefined && reservationKey.length === 0) return invalid("empty-reservation-key");
 			const parked = parkedBy(ownerSessionId, reservationKey);
-			const rows = await database.transaction(async (tx) => {
-				const taken = await tx.all<AskRow>(
-					`SELECT sender_session_id, target_session_id, message_id FROM ${table} WHERE ${parked.where} ORDER BY "order"`,
-					...parked.params,
-				);
-				await tx.run(`DELETE FROM ${table} WHERE ${parked.where}`, ...parked.params);
-				return taken;
-			}, serial);
-			return { status: "taken", asks: rows.map(toAsk) };
+			// One statement that re-checks each row: a route a reply holds stays, and that reply settles it.
+			const rows = await database.transaction(
+				(tx) =>
+					tx.all<OrderedAskRow>(
+						`DELETE FROM ${table} WHERE ${parked.where} AND replied IS NULL
+						 RETURNING "order", sender_session_id, target_session_id, message_id`,
+						...parked.params,
+					),
+				serial,
+			);
+			return { status: "taken", asks: inOrder(rows).map(toAsk) };
 		},
 		async listParked(ownerSessionId, reservationKey): Promise<PendingAskListResult> {
 			if (ownerSessionId.length === 0) return invalid("empty-session-id");
@@ -434,7 +656,7 @@ async function openPendingAskStoreInCatalog({
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const { changes } = await database.run(
-				`UPDATE ${table} SET ended_at = NULL WHERE ${reverseRoute}`,
+				`UPDATE ${table} SET ended_at = NULL WHERE ${reverseRoute} AND replied IS NULL`,
 				...reverseParams(route),
 			);
 			return changes === 0 ? { status: "no-match" } : { status: "marked" };
@@ -456,4 +678,186 @@ async function openPendingAskStoreInCatalog({
 		}, serial);
 		return { status: "listed", asks: rows.map(toAsk) };
 	}
+}
+
+/**
+ * What a broker of an earlier release reads when it writes the routes of asks, or remembers them settled, after an
+ * upgraded broker retired them: every such write fails with it.
+ */
+export const RETIRED_ROUTES_MESSAGE = UPGRADED_STORAGE_MESSAGE;
+
+/** The routes table of shared ask routes and their reply claims. */
+export function replyRoutesTable(prefix: string | undefined, dialect: StorageDialectName): string {
+	return `${validateStoragePrefix(prefix, dialect)}intercom_reply_routes`;
+}
+
+/**
+ * The claim `claim` takes on its route for the reply queued as outbox row `sequence` with message id `replyId`, in the
+ * transaction that inserts that row: one statement that changes one row only while the route is in the state the
+ * claim's kind needs. A transaction whose claim changed no row must not commit its row.
+ */
+export function replyClaimStatement(
+	routes: string,
+	claim: ReplyRouteClaimRequest,
+	sequence: number,
+	replyId: string,
+): SqliteStatement {
+	const { route, kind } = claim;
+	return {
+		sql: `UPDATE ${routes} SET replied = ?, reply_id = ?
+			WHERE sender_session_id = ? AND target_session_id = ? AND message_id = ? AND replied IS NULL
+				AND ended_at IS ${kind === "reply" ? "" : "NOT "}NULL`,
+		params: [
+			replyClaimValue(sequence, false),
+			replyId,
+			route.replyTargetSessionId,
+			route.replySenderSessionId,
+			route.replyTo,
+		],
+	};
+}
+
+/** The shared ask routes and the asks remembered settled: created, and created again if dropped. */
+function replyRoutesSchema(dialect: StorageDialect, routes: string, settled: string): string {
+	const { types } = dialect;
+	return `
+		CREATE TABLE IF NOT EXISTS ${routes}(
+			"order" ${types.serialKey},
+			sender_session_id TEXT NOT NULL,
+			target_session_id TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			park_owner TEXT,
+			park_key TEXT,
+			replied ${types.int},
+			reply_id TEXT,
+			ended_at ${types.int},
+			UNIQUE(sender_session_id, target_session_id, message_id)
+		);
+		CREATE INDEX IF NOT EXISTS ${routes}_target ON ${routes}(target_session_id, "order");
+		CREATE INDEX IF NOT EXISTS ${routes}_ended ON ${routes}(ended_at) WHERE ended_at IS NOT NULL AND replied IS NULL;
+		CREATE INDEX IF NOT EXISTS ${routes}_claims ON ${routes}(replied) WHERE replied IS NOT NULL;
+		CREATE TABLE IF NOT EXISTS ${settled}(
+			sender_session_id TEXT NOT NULL,
+			target_session_id TEXT NOT NULL,
+			message_id TEXT NOT NULL,
+			settled_at ${types.int} NOT NULL,
+			PRIMARY KEY(sender_session_id, target_session_id, message_id)
+		);
+		CREATE INDEX IF NOT EXISTS ${settled}_at ON ${settled}(settled_at);
+	`;
+}
+
+/**
+ * The routes of earlier releases move to `routes`, once, in one transaction, and the tables they lived in stop taking
+ * writes. A broker of an earlier release, still running or started later (its own schema is recorded as current, so
+ * it creates nothing again), then finds no route to authorize a reply by, and every route or settlement it writes
+ * fails with `RETIRED_ROUTES_MESSAGE`: it cannot answer, mark, end or settle an ask an upgraded broker holds.
+ *
+ * Every decision that release made moves with it, and nothing it may still hand over is ever answered twice. Its
+ * replies (or failures) to an ask in `outbox` are the rows of the ask's replier answering the ask's id, and only those
+ * sent to the asker's own address (`known`, by its session id) are the asker's; where `known` cannot tell, none is
+ * assumed to be another's. A broker of that release may hold a row it claimed, and hand it over without any further
+ * write, so such a row may already be written to its recipient. In this order:
+ * - one of the asker's delivered: the ask is answered, whatever its route says, and is remembered as settled;
+ * - one of the asker's failed after it was taken, or rows that cannot be told the asker's, or more than one of the
+ *   asker's taken and still to settle: the route moves held by that release (`replied = 1`), so no upgraded broker
+ *   answers it, and none of those rows is handed over again;
+ * - one of the asker's taken and still to settle: the route moves claimed by it, as handed over (never reopened);
+ * - rows of the asker's never taken: the route moves claimed by the earliest, not handed over yet;
+ * - none: a route that release answered (`replied`) is remembered as settled, and any other moves as it was.
+ */
+function retireLegacyRoutes(
+	dialect: StorageDialect,
+	names: {
+		readonly legacy: string;
+		readonly legacySettled: string;
+		readonly routes: string;
+		readonly settled: string;
+		/** The outbox, when it exists. */
+		readonly outbox?: string;
+		/** The known sessions, when they exist. */
+		readonly known?: string;
+	},
+): string {
+	const { legacy, legacySettled, routes, settled, outbox, known } = names;
+	const postgres = dialect.name === "postgres";
+	const raise = postgres ? `RAISE EXCEPTION '${RETIRED_ROUTES_MESSAGE}'` : `SELECT RAISE(ABORT, '${RETIRED_ROUTES_MESSAGE}')`;
+	const triggers = [legacy, legacySettled].flatMap((retired) =>
+		(["INSERT", "UPDATE"] as const).map((event) =>
+			dialect.renderTrigger({
+				name: `${retired}_retired_${event.toLowerCase()}`,
+				table: retired,
+				timing: "BEFORE",
+				event,
+				statements: [raise],
+			}),
+		),
+	);
+	/** The legacy route `p`'s outcome as it moves: the claim it moves with (`replied`, `reply_id`), or none. */
+	let replied = "NULL";
+	let replyId = "NULL";
+	/** `p` moves (held or claimed by that release's work), whatever its own mark says. */
+	let moved = "FALSE";
+	/** That release delivered a reply of the asker's: the ask is answered, whatever its route says. */
+	let answered = "FALSE";
+	if (outbox !== undefined) {
+		const rows = `FROM ${outbox} o WHERE ${dialect.jsonText("o.frame_json", "message", "replyTo")} = p.message_id
+			AND ${dialect.jsonText("o.frame_json", "from", "id")} = p.target_session_id`;
+		const pendingRows = `${rows} AND o.state IN ('queued', 'claimed')`;
+		/** The asker's address is known, so its rows can be told from another recipient's. */
+		const told =
+			known === undefined
+				? "FALSE"
+				: `EXISTS (SELECT 1 FROM ${known} k WHERE k.intercom_session_id = p.sender_session_id)`;
+		const asker =
+			known === undefined
+				? "FALSE"
+				: `o.target_identity IN (SELECT k.target_identity FROM ${known} k WHERE k.intercom_session_id = p.sender_session_id)`;
+		/** Taken for delivery at least once: a broker of that release may have written it. */
+		const taken = "(o.state = 'claimed' OR o.claim_attempts > 0)";
+		const deliveredMine = `EXISTS (SELECT 1 ${rows} AND o.state = 'delivered' AND ${asker})`;
+		const failedTakenMine = `EXISTS (SELECT 1 ${rows} AND o.state = 'failed' AND o.claim_attempts > 0 AND ${asker})`;
+		const takenCount = `(SELECT COUNT(*) ${pendingRows} AND ${taken} AND ${asker})`;
+		const takenMine = (column: string) =>
+			`(SELECT ${column} ${pendingRows} AND ${taken} AND ${asker} ORDER BY o.sequence LIMIT 1)`;
+		const fresh = (column: string) =>
+			`(SELECT ${column} ${pendingRows} AND NOT ${taken} AND ${asker} ORDER BY o.sequence LIMIT 1)`;
+		answered = `(${told} AND ${deliveredMine})`;
+		const open = `(${told} AND NOT ${deliveredMine} AND NOT ${failedTakenMine})`;
+		const held = `((NOT ${told} AND EXISTS (SELECT 1 ${rows})) OR (${open} AND ${takenCount} > 1)
+			OR (${told} AND NOT ${deliveredMine} AND ${failedTakenMine}))`;
+		const claimedTaken = `(${open} AND ${takenCount} = 1)`;
+		const claimedFresh = `(${open} AND ${takenCount} = 0 AND ${fresh("o.sequence")} IS NOT NULL)`;
+		replied = `CASE
+			WHEN ${held} THEN 1
+			WHEN ${claimedTaken} THEN -(${takenMine("o.sequence")} + 1)
+			WHEN ${claimedFresh} THEN ${fresh("o.sequence")} + 1
+			END`;
+		replyId = `CASE
+			WHEN ${held} THEN NULL
+			WHEN ${claimedTaken} THEN ${takenMine("o.message_id")}
+			WHEN ${claimedFresh} THEN ${fresh("o.message_id")}
+			END`;
+		moved = `(${held} OR ${claimedTaken} OR ${claimedFresh})`;
+	}
+	return [
+		// A legacy write that started first commits before the rows are read; any later one waits, then meets the triggers.
+		...(postgres ? [`LOCK TABLE ${legacy}, ${legacySettled} IN EXCLUSIVE MODE;`] : []),
+		...triggers,
+		`INSERT INTO ${routes}(sender_session_id, target_session_id, message_id, park_owner, park_key, ended_at,
+				replied, reply_id)
+			SELECT p.sender_session_id, p.target_session_id, p.message_id, p.park_owner, p.park_key, p.ended_at,
+				${replied}, ${replyId}
+			FROM ${legacy} p WHERE NOT ${answered} AND (p.replied IS NULL OR ${moved}) ORDER BY p."order"
+			ON CONFLICT DO NOTHING;`,
+		`INSERT INTO ${settled}(sender_session_id, target_session_id, message_id, settled_at)
+			SELECT sender_session_id, target_session_id, message_id, settled_at FROM ${legacySettled} WHERE 1 = 1
+			ON CONFLICT DO NOTHING;`,
+		`INSERT INTO ${settled}(sender_session_id, target_session_id, message_id, settled_at)
+			SELECT p.sender_session_id, p.target_session_id, p.message_id, ${dialect.nowMs} FROM ${legacy} p
+			WHERE ${answered} OR (p.replied IS NOT NULL AND NOT ${moved})
+			ON CONFLICT DO NOTHING;`,
+		`DELETE FROM ${legacy};`,
+		`DELETE FROM ${legacySettled};`,
+	].join("\n");
 }

@@ -23,7 +23,7 @@ const RESTART_TEST_TIMEOUT_MS = 120_000;
 const WAIT = { timeout: 15_000, interval: 25 };
 /** How long a failure that must not arrive twice is given to show up. */
 const SETTLE_MS = 1_500;
-const PENDING_ASKS_TABLE = `${TWO_BROKER_STORAGE_PREFIX}intercom_pending_asks`;
+const PENDING_ASKS_TABLE = `${TWO_BROKER_STORAGE_PREFIX}intercom_reply_routes`;
 
 let harness: TwoBrokerHarness;
 
@@ -53,11 +53,13 @@ function watchFailures(asker: TwoBrokerClient, askId: string, failures: string[]
 	});
 }
 
-async function sharedRoute(askId: string): Promise<{ park_owner: string | null } | undefined> {
+async function sharedRoute(
+	askId: string,
+): Promise<{ park_owner: string | null; replied: number | null; ended_at: number | null } | undefined> {
 	const database = await harness.openSharedStorage("a");
 	try {
-		return await database.get<{ park_owner: string | null }>(
-			`SELECT park_owner FROM ${PENDING_ASKS_TABLE} WHERE message_id = ?`,
+		return await database.get<{ park_owner: string | null; replied: number | null; ended_at: number | null }>(
+			`SELECT park_owner, replied, ended_at FROM ${PENDING_ASKS_TABLE} WHERE message_id = ?`,
 			askId,
 		);
 	} finally {
@@ -158,7 +160,10 @@ test(
 		const askerId = asker.sessionId;
 		await leave(asker, { resumable: true });
 		await leave(scene.owner);
-		await vi.waitFor(async () => assert.equal(await sharedRoute(scene.askId), undefined), WAIT);
+		await vi.waitFor(async () => {
+			const row = await sharedRoute(scene.askId);
+			assert.ok(row !== undefined && row.ended_at !== null && row.replied !== null, "failure claimed ended route");
+		}, WAIT);
 		const back = await harness.connect("a", asker.name, {
 			group: asker.group,
 			returnAddress: asker.returnAddress,
@@ -167,6 +172,7 @@ test(
 		});
 		await exactlyOneFailure(scene);
 		assert.match(scene.failures[0]!, /^message:Session ".+" ended before replying$/);
+		await vi.waitFor(async () => assert.equal(await sharedRoute(scene.askId), undefined), WAIT);
 
 		await harness.shutdownBroker("a");
 		await harness.shutdownBroker("b");

@@ -32,10 +32,10 @@ test(
 		// Crashes before the move drops the copy here (the database answers every call 250 ms late).
 		await harness.stopBroker("b", "SIGKILL");
 		const shared = await harness.openSharedStorage("a");
-		if ((await shared.all("SELECT 1 FROM mn_intercom_pending_asks WHERE message_id = ?", askId)).length === 0) {
+		if ((await shared.all("SELECT 1 FROM mn_intercom_reply_routes WHERE message_id = ?", askId)).length === 0) {
 			// The move's shared write committed before the crash.
 			await shared.run(
-				"INSERT INTO mn_intercom_pending_asks(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)",
+				"INSERT INTO mn_intercom_reply_routes(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)",
 				ids.asker,
 				ids.recipient,
 				askId,

@@ -254,6 +254,25 @@ async function flushImmediate(turns = 12): Promise<void> {
 	}
 }
 
+/**
+ * Advances the fake clocks `stepMs` at a time until `target` received `expected`, failing as soon as what it received
+ * is not a prefix of it: a send that overtook an earlier one.
+ */
+async function advanceUntilReceived(
+	target: BrokerConnectedSession,
+	expected: readonly string[],
+	stepMs: number,
+): Promise<void> {
+	for (let step = 0; step < 200; step++) {
+		const received = receivedTexts(target);
+		assert.deepEqual(received, expected.slice(0, received.length), "delivered out of order");
+		if (received.length === expected.length) return;
+		await vi.advanceTimersByTimeAsync(stepMs);
+		await storeWorkSettled();
+	}
+	assert.deepEqual(receivedTexts(target), expected);
+}
+
 /** Poll via `setImmediate` (without advancing fake timers) up to a real-clock safety cap. */
 async function waitImmediate(check: () => void | Promise<void>, maxRealMs = WAIT_MS): Promise<void> {
 	const deadline = process.hrtime.bigint() + BigInt(maxRealMs) * 1_000_000n;
@@ -1385,7 +1404,7 @@ test("when m1 re-enters into a hung remote lookup after m2 already started waiti
 	});
 });
 
-test("a correlated reply still adopts its shared route when the local asker reconnects on the same broker mid-lookup", async () => {
+test("a correlated reply still answers through its shared route when the local asker reconnects on the same broker mid-lookup", async () => {
 	const { nodes } = await cluster(1);
 	const a = nodes[0]!;
 	const askerReturn = randomUUID();
@@ -1430,7 +1449,9 @@ test("a correlated reply still adopts its shared route when the local asker reco
 		timeout: WAIT_MS,
 		interval: 15,
 	});
-	// The replier hears "delivered" once the broker has saved the delivery, which can be a moment after the asker reads it.
+	// A reply only the shared route authorizes goes through the outbox, as from another broker: the asker's receipt
+	// settles it, and the replier hears "delivered" once the broker has saved that.
+	assert.equal(a.router.received(askerNew, reply.id), true);
 	await vi.waitFor(() => assert.equal(outcomeOf(replier, reply.id)?.type, "delivered"), {
 		timeout: WAIT_MS,
 		interval: 15,
@@ -1835,32 +1856,27 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 			messageId: ask2,
 		});
 
-		// Inject healthy 90ms per shared-DB reply step (< 300ms per step, but 5 serialized steps including clearReply = 450ms > 300ms).
-		const pendingAsks = a.opened.state.pendingAsks;
+		// Inject healthy 90ms per shared-DB reply step (< 300ms per step, but each reply's serialized steps, route lookups
+		// and its claimed enqueue, together exceed 300ms).
+		const state = a.opened.state;
+		const pendingAsks = state.pendingAsks;
 		const origMatches = pendingAsks.matchesReply.bind(pendingAsks);
-		const origRelease = pendingAsks.releaseRoute.bind(pendingAsks);
-		const origClearReply = pendingAsks.clearReply.bind(pendingAsks);
+		const origEnqueue = state.reserveAndEnqueue!.bind(state);
 		const stepMs = 90;
-		const stepsStarted = [deferred(), deferred(), deferred(), deferred(), deferred()];
-		let stepIndex = 0;
 		const runStep = async <T>(op: () => Promise<T>): Promise<T> => {
 			const res = await op();
-			const gate = stepsStarted[stepIndex++];
-			gate?.resolve();
 			await new Promise((resolve) => setTimeout(resolve, stepMs));
 			return res;
 		};
 		Object.assign(pendingAsks, {
 			matchesReply: (...args: Parameters<typeof origMatches>) => runStep(() => origMatches(...args)),
-			releaseRoute: (...args: Parameters<typeof origRelease>) => runStep(() => origRelease(...args)),
-			clearReply: (...args: Parameters<typeof origClearReply>) => runStep(() => origClearReply(...args)),
+		});
+		Object.assign(state, {
+			reserveAndEnqueue: (...args: Parameters<typeof origEnqueue>) => runStep(() => origEnqueue(...args)),
 		});
 		cleanups.push(async () => {
-			Object.assign(pendingAsks, {
-				matchesReply: origMatches,
-				releaseRoute: origRelease,
-				clearReply: origClearReply,
-			});
+			Object.assign(pendingAsks, { matchesReply: origMatches });
+			Object.assign(state, { reserveAndEnqueue: origEnqueue });
 		});
 
 		const expected: string[] = [];
@@ -1882,15 +1898,9 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 			}
 		}
 
-		// Step deterministically through all 5 serialized DB steps so fake timers never outrun SQLite I/O under load:
-		// Step 1 (seq-0 matchesReply, 90ms), Step 2 (seq-0 releaseRoute, 180ms -> seq-0..4 deliver + clearReply starts),
-		// Step 3 (seq-0 clearReply awaited by seq-5 settling, 270ms), Step 4 (seq-5 matchesReply, 360ms > 300ms bound!),
-		// Step 5 (seq-5 releaseRoute, 450ms -> seq-5..15 deliver in strict FIFO!).
-		for (let step = 0; step < 5; step++) {
-			await stepsStarted[step]!.promise;
-			await vi.advanceTimersByTimeAsync(stepMs);
-		}
-		await waitImmediate(() => assert.deepEqual(receivedTexts(target), expected));
+		// Step through the serialized store steps, waiting for the store's work at each, so fake timers never outrun SQLite
+		// I/O under load: every send arrives, and none overtakes an earlier one.
+		await advanceUntilReceived(target, expected, stepMs);
 	});
 });
 
@@ -1910,14 +1920,14 @@ test("a single shared-route local reply spanning multiple healthy 120ms store st
 
 		const replyMsg = makeMessage("slow-healthy-reply", { replyTo: askId });
 		const plainMsg = makeMessage("plain-after-reply");
-		const { outbox, pendingAsks } = a.opened.state;
+		const state = a.opened.state;
+		const { outbox, pendingAsks } = state;
 		const origRead = outbox.read.bind(outbox);
 		const origMatches = pendingAsks.matchesReply.bind(pendingAsks);
-		const origRelease = pendingAsks.releaseRoute.bind(pendingAsks);
+		const origEnqueue = state.reserveAndEnqueue!.bind(state);
 		const rttMs = 120;
 		const readStarted = deferred();
 		const matchesStarted = deferred();
-		const releaseStarted = deferred();
 		Object.assign(outbox, {
 			read: async (id: string) => {
 				const res = await origRead(id);
@@ -1935,19 +1945,21 @@ test("a single shared-route local reply spanning multiple healthy 120ms store st
 				await new Promise((resolve) => setTimeout(resolve, rttMs));
 				return res;
 			},
-			releaseRoute: async (...args: Parameters<typeof origRelease>) => {
-				const res = await origRelease(...args);
-				releaseStarted.resolve();
+		});
+		Object.assign(state, {
+			reserveAndEnqueue: async (...args: Parameters<typeof origEnqueue>) => {
+				const res = await origEnqueue(...args);
 				await new Promise((resolve) => setTimeout(resolve, rttMs));
 				return res;
 			},
 		});
 		cleanups.push(async () => {
 			Object.assign(outbox, { read: origRead });
-			Object.assign(pendingAsks, { matchesReply: origMatches, releaseRoute: origRelease });
+			Object.assign(pendingAsks, { matchesReply: origMatches });
+			Object.assign(state, { reserveAndEnqueue: origEnqueue });
 		});
 
-		// Reply takes 3 * 120ms = 360ms (> 300ms), while plain's outbox.read finishes immediately!
+		// Each of the reply's store steps takes 120ms, past 300ms together, while plain's outbox.read finishes at once!
 		a.send(sender, target.info.id, replyMsg, { requirePendingReply: true, expectedRecipientId: target.info.id });
 		a.send(sender, target.info.id, plainMsg);
 
@@ -1955,14 +1967,12 @@ test("a single shared-route local reply spanning multiple healthy 120ms store st
 		await vi.advanceTimersByTimeAsync(rttMs); // t = 120ms
 		await matchesStarted.promise;
 		await vi.advanceTimersByTimeAsync(rttMs); // t = 240ms
-		await releaseStarted.promise;
-		// Cross plainMsg's initial 300ms bound while reply's releaseRoute is still in flight (last progress at 240ms).
+		// Cross plainMsg's initial 300ms bound while the reply's store steps are still in flight.
 		await vi.advanceTimersByTimeAsync(60); // t = 300ms
 		await flushImmediate();
 		assert.deepEqual(receivedTexts(target), [], "plain send must not skip progressing reply at 300ms");
 
-		await vi.advanceTimersByTimeAsync(60); // t = 360ms
-		await waitImmediate(() => assert.deepEqual(receivedTexts(target), ["slow-healthy-reply", "plain-after-reply"]));
+		await advanceUntilReceived(target, ["slow-healthy-reply", "plain-after-reply"], 60);
 	});
 });
 
@@ -2103,15 +2113,15 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 		});
 
 		// Simulate a single healthy-but-contended SQLite write (450 ms > 300 ms LOCAL_RETRY_LOOKUP_BOUND_MS) on ask2's
-		// route release while the shared store is alive and answering other reads.
-		const pendingAsks = a.opened.state.pendingAsks;
-		const origRelease = pendingAsks.releaseRoute.bind(pendingAsks);
+		// reply, as it claims the route and is queued, while the shared store is alive and answering other reads.
+		const state = a.opened.state;
+		const origEnqueue = state.reserveAndEnqueue!.bind(state);
 		const slowStepMs = LOCAL_RETRY_LOOKUP_BOUND_MS + 150;
 		const ask2ReleaseStarted = deferred();
 		const ask2ReleaseDone = deferred();
-		Object.assign(pendingAsks, {
-			releaseRoute: async (...args: Parameters<typeof origRelease>) => {
-				if (args[0].replyTo === ask2) {
+		Object.assign(state, {
+			reserveAndEnqueue: async (...args: Parameters<typeof origEnqueue>) => {
+				if (args[1].routeClaim?.route.replyTo === ask2) {
 					ask2ReleaseStarted.resolve();
 					const timer = setTimeout(() => ask2ReleaseDone.resolve(), slowStepMs);
 					try {
@@ -2120,12 +2130,12 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 						clearTimeout(timer);
 					}
 				}
-				return origRelease(...args);
+				return origEnqueue(...args);
 			},
 		});
 		cleanups.push(async () => {
 			ask2ReleaseDone.resolve();
-			Object.assign(pendingAsks, { releaseRoute: origRelease });
+			Object.assign(state, { reserveAndEnqueue: origEnqueue });
 		});
 
 		const expected: string[] = [];
@@ -2148,7 +2158,7 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 		}
 
 		await ask2ReleaseStarted.promise;
-		// Advance past LOCAL_RETRY_LOOKUP_BOUND_MS while ask2's releaseRoute is still finishing: local-seq-6..15 must NOT overtake local-seq-5!
+		// Advance past LOCAL_RETRY_LOOKUP_BOUND_MS while ask2's reply is still being queued: local-seq-6..15 must NOT overtake local-seq-5!
 		await vi.advanceTimersByTimeAsync(LOCAL_RETRY_LOOKUP_BOUND_MS + 50);
 		// Each delivery waits for its record's sync, made on a thread of its own on the real clock: once every record
 		// written so far is durable, a send that could overtake local-seq-5 would have been delivered.
@@ -2160,8 +2170,7 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 			"plain sends must wait for an active local requirePendingReply reply on a responding store",
 		);
 
-		await vi.advanceTimersByTimeAsync(slowStepMs);
-		await waitImmediate(() => assert.deepEqual(receivedTexts(target), expected));
+		await advanceUntilReceived(target, expected, slowStepMs);
 	});
 });
 

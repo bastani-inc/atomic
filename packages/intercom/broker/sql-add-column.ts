@@ -78,7 +78,7 @@ function matchesColumnAlreadyExists(text: string): boolean {
  * Whether adding a column failed because it is already there: SQLite's "duplicate column name", Postgres's
  * `column "…" of relation "…" already exists` (SQLSTATE 42701), in the error's message or its cause.
  */
-function isDuplicateColumn(error: unknown): boolean {
+export function isDuplicateColumn(error: unknown): boolean {
 	const text = error instanceof Error ? `${error.message} ${String(error.cause ?? "")}` : "";
 	return /duplicate column/i.test(text) || matchesColumnAlreadyExists(text);
 }

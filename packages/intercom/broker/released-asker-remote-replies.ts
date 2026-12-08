@@ -264,15 +264,24 @@ export async function releasedReplyHandoffRefusal(
  * pruned, so a reply after it was released still reaches it (the local path keeps its own questions likewise).
  */
 export async function keepReleasedAsks(
-	state: Pick<IntercomBrokerStateStore, "pendingAsks" | "releasedAsks">,
+	state: Pick<IntercomBrokerStateStore, "pendingAsks" | "releasedAsks" | "moveOpenAsksToOwner">,
 	asker: { readonly info: SessionInfo; readonly supervisorId?: string; readonly registrationName?: string },
 ): Promise<void> {
 	const { registrationName: childName, supervisorId: ownerSessionId } = asker;
 	if (ownerSessionId === undefined || childName === undefined) return;
-	const listed = await state.pendingAsks.listForSender(asker.info.id);
-	if (listed.status !== "listed" || listed.asks.length === 0) return;
+	// Moved, not copied: a route still open goes to the owner in the write that removes it, so it has one owner at every
+	// moment; one a reply holds stays for that reply. #4852: an ask has no expiry (#4751): its question is kept as long
+	// as an away session's asks are.
+	if (state.moveOpenAsksToOwner !== undefined) {
+		await state.moveOpenAsksToOwner(asker.info.id, { childName, ownerSessionId }, AWAY_ASK_RETENTION_MS);
+		return;
+	}
+	// A store without one write for both: taken, then kept. A broker that stops between them loses the taken routes, as
+	// a lost local route is lost: the subagent then wakes at its reply deadline.
+	const taken = await state.pendingAsks.takeOpenForSender(asker.info.id);
+	if (taken.status !== "taken" || taken.asks.length === 0) return;
 	await state.releasedAsks.keep(
-		listed.asks.map((ask) => ({
+		taken.asks.map((ask) => ({
 			questionId: ask.messageId,
 			askerSessionId: ask.senderSessionId,
 			replierSessionId: ask.targetSessionId,

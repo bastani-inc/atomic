@@ -76,12 +76,13 @@ afterEach(async () => {
 });
 
 async function cluster(): Promise<Cluster> {
+	const replyRoutes = await memory.openMemoryReplyRouteFixtures();
 	const fixtures = {
 		leases: await memory.openMemoryLeaseStoreFixture(),
-		outbox: await memory.openMemoryOutboxFixture(),
+		outbox: replyRoutes.outbox,
 		heldSends: await memory.openMemoryHeldSendFixture(),
 		reservations: await memory.openMemoryRestoringReservationFixture(),
-		pendingAsks: await memory.openMemoryPendingAskFixture(),
+		pendingAsks: replyRoutes.pendingAsks,
 		releasedAsks: await memory.openMemoryReleasedAskFixture(),
 		sentMessages: await memory.openMemorySentMessageFixture(),
 		knownSessions: await memory.openMemoryKnownSessionFixture(),
@@ -2380,7 +2381,25 @@ describe("an ask to a subagent that is then released keeps waiting for it across
 				replyTargetSessionId: asker.info.id,
 				replyTo: questionId,
 			}),
-			{ status: "no-match" },
+			{ status: "ended" },
+		);
+		const failure = await vi.waitFor(() => {
+			const frame = framesOf(asker).find((item) => item.type === "message" && item.message.replyTo === questionId);
+			assert.ok(frame?.type === "message");
+			return frame;
+		}, waitFor);
+		a.router.received(asker, failure.message.id);
+		await vi.waitFor(
+			async () =>
+				assert.deepEqual(
+					await a.state.pendingAsks.matchesReply({
+						replySenderSessionId: child.info.id,
+						replyTargetSessionId: asker.info.id,
+						replyTo: questionId,
+					}),
+					{ status: "no-match" },
+				),
+			waitFor,
 		);
 	});
 });

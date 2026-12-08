@@ -75,8 +75,9 @@ async function setupRestartPair() {
 	const nodeIdB = "node-b";
 	const hostIdB = "host-b";
 	await shared.run(
-		`INSERT INTO mn_intercom_leases(kind, key, holder_id, fencing_token, last_token, subject_json, renewed_at, first_acquired_order)
-		 VALUES ('broker', ?, ?, 1, 1, ?, ?, 1)`,
+		`INSERT INTO mn_intercom_leases(kind, key, holder_id, fencing_token, last_token, subject_json, renewed_at, first_acquired_order,
+			write_mark)
+		 VALUES ('broker', ?, ?, 1, 1, ?, ?, 1, 1)`,
 		oldBrokerId,
 		oldBrokerId,
 		JSON.stringify({
@@ -458,10 +459,10 @@ test("healthy peer refuses reply as retryable route_unavailable after a one-off 
 	assert.deepEqual(messageFrames(asker, forged.id), []);
 });
 
-test("runtime local answer of a restored ask retries failed shared-route clearReply until settled in shared state (#4997)", async () => {
+test("runtime answer of a restored ask settles via the shared claim path and recovers failed settleClaim via terminal sweep (#4997)", async () => {
 	const [a, b] = await cluster(2);
-	const asker = await a!.connect("asker");
-	const replier = await a!.connect("replier");
+	const asker = await b!.connect("asker");
+	const replier = await b!.connect("replier");
 	const askId = randomUUID();
 	const question = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: askId };
 	const route = {
@@ -474,67 +475,63 @@ test("runtime local answer of a restored ask retries failed shared-route clearRe
 	await b!.router.publishAwayRoutes([question]);
 	b!.pendingQuestions.record(question.senderSessionId, question.targetSessionId, question.messageId);
 	b!.router.settleRestoredRoutes([question]);
-	await vi.waitFor(async () => assert.equal((await routes.matchesReply(route)).status, "no-match"), {
-		timeout: CROSS_NODE_WAIT_MS,
-		interval: 10,
-	});
+	await vi.waitFor(
+		async () => {
+			assert.equal(b!.pendingQuestions.isRestoredFenced(replier.info.id, asker.info.id, askId), false);
+			assert.equal(b!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, askId), false);
+			assert.equal((await routes.matchesReply(route)).status, "match");
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 10 },
+	);
 
-	const origClear = routes.clearReply.bind(routes);
-	let clearAttempts = 0;
-	const secondAttemptStarted = Promise.withResolvers<void>();
-	const releaseSecondAttempt = Promise.withResolvers<void>();
+	// First settleClaim throws transiently after delivery: route stays claimed (refusing duplicates) until sweep settles it.
+	const origSettle = routes.settleClaim.bind(routes);
+	let settleAttempts = 0;
 	Object.assign(routes, {
-		clearReply: async (r: Parameters<typeof origClear>[0]) => {
-			if (r.replyTo === askId) {
-				clearAttempts++;
-				if (clearAttempts === 1) throw new Error("transient clearReply error");
-				if (clearAttempts === 2) {
-					secondAttemptStarted.resolve();
-					await releaseSecondAttempt.promise;
-				}
+		settleClaim: async (claim: Parameters<typeof origSettle>[0]) => {
+			if (claim.route.replyTo === askId && settleAttempts++ === 0) {
+				throw new Error("transient settleClaim error");
 			}
-			return origClear(r);
+			return origSettle(claim);
 		},
 	});
 
-	try {
-		// Answering locally fires answeredHere -> clearReply fails once -> persisted in away store and retried until settled.
-		assert.equal(b!.pendingQuestions.clearReply(replier.info.id, asker.info.id, askId), true);
-		await vi.waitFor(() => assert.equal(clearAttempts, 1), { timeout: CROSS_NODE_WAIT_MS, interval: 10 });
-		assert.equal(b!.pendingQuestions.pendingSharedSettlements().length, 1);
+	const answer = message({ replyTo: askId, content: { text: "restored-shared-answer" } });
+	b!.send(replier, asker.info.id, answer, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	await waitFor(() => messageFrames(asker, answer.id)[0]);
+	b!.router.received(asker, answer.id);
+	await vi.waitFor(() => assert.equal(settleAttempts, 1), { timeout: CROSS_NODE_WAIT_MS, interval: 10 });
+	assert.equal((await routes.matchesReply(route)).status, "claimed");
 
-		// While clearReply is still blocked/retrying (before settled_asks commits), peer broker a must NOT authorize a duplicate reply.
-		await secondAttemptStarted.promise;
-		const dupWhileBlocked = message({ replyTo: askId, content: { text: "duplicate-while-clear-blocked" } });
-		a!.send(replier, asker.info.id, dupWhileBlocked, {
-			requirePendingReply: true,
-			expectedRecipientId: asker.info.id,
-		});
-		const refusedWhileBlocked = await waitFor(() => outcomeOf(replier, dupWhileBlocked.id));
-		assert.equal(refusedWhileBlocked.type, "delivery_failed");
-		assert.deepEqual(messageFrames(asker, dupWhileBlocked.id), []);
+	// While settleClaim failed and before sweep runs, a duplicate reply is refused (never delivered).
+	const dupWhileClaimed = message({ replyTo: askId, content: { text: "duplicate-while-claimed" } });
+	b!.send(replier, asker.info.id, dupWhileClaimed, {
+		requirePendingReply: true,
+		expectedRecipientId: asker.info.id,
+	});
+	const refusedWhileClaimed = await waitFor(() => outcomeOf(replier, dupWhileClaimed.id));
+	assert.equal(refusedWhileClaimed.type, "delivery_failed");
+	assert.deepEqual(messageFrames(asker, dupWhileClaimed.id), []);
 
-		releaseSecondAttempt.resolve();
-		await vi.waitFor(
-			async () => {
-				assert.equal(await routes.isSettled(route), true, "failed clearReply must be retried until settled");
-				assert.equal(b!.pendingQuestions.pendingSharedSettlements().length, 0);
-			},
-			{ timeout: CROSS_NODE_WAIT_MS, interval: 50 },
-		);
+	// Terminal claim sweep settles the delivered outbox row and tombstones the ask.
+	assert.deepEqual(await routes.settleTerminalClaims?.(), { status: "settled", settled: 1, reopened: 0 });
+	assert.equal(await routes.isSettled(route), true);
+	assert.equal((await routes.record(question)).status, "settled");
 
-		// A stale copy cannot re-record the settled ask, and a duplicate reply on peer broker a is permanently refused.
-		assert.equal((await routes.record(question)).status, "settled");
-		const duplicate = message({ replyTo: askId, content: { text: "duplicate-after-local-answer" } });
-		a!.send(replier, asker.info.id, duplicate, { requirePendingReply: true, expectedRecipientId: asker.info.id });
-		const refused = await waitFor(() => outcomeOf(replier, duplicate.id));
-		assert.equal(refused.type, "delivery_failed");
-		assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
-		assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
-		assert.deepEqual(messageFrames(asker, duplicate.id), []);
-	} finally {
-		releaseSecondAttempt.resolve();
-	}
+	// Duplicate reply after settlement is permanently refused after the replier moves to peer broker a.
+	b!.sessions.delete(replier.info.id);
+	b!.router.sessionLeft(replier, undefined, false);
+	const peerReplier = await a!.connect("replier", {
+		returnAddress: replier.registrationReturnAddress!,
+		id: replier.info.id,
+	});
+	const duplicate = message({ replyTo: askId, content: { text: "duplicate-after-settlement" } });
+	a!.send(peerReplier, asker.info.id, duplicate, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const refused = await waitFor(() => outcomeOf(peerReplier, duplicate.id));
+	assert.equal(refused.type, "delivery_failed");
+	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
+	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, duplicate.id), []);
 });
 
 test("persisted local clear settlement survives restart and blocks lease advertisement until reconciled in shared state (#4997)", async () => {
@@ -712,24 +709,13 @@ test("publication finishing between a valid reply's route lookup and lease read 
 	}
 });
 
-test("a failed or delayed withdrawal never deletes a newer republication of the same still-open ask (#4997)", async () => {
+test("a failed restore promotion or stale releaseRoute never deletes a newer republication of the same still-open ask (#4997)", async () => {
 	const [a, b] = await cluster(2);
 	const asker = await a!.connect("asker-on-peer");
 	const replier = await a!.connect("replier-on-peer");
 	const ask = message({ content: { text: "legitimate ask now back on its original broker" } });
 	const question = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: ask.id };
 	const routes = b!.opened.state.pendingAsks;
-	const origRelease = routes.releaseRoute.bind(routes);
-	let releaseFailed = false;
-	Object.assign(routes, {
-		releaseRoute: async (...args: Parameters<typeof origRelease>) => {
-			if (args[0].replyTo === ask.id && !releaseFailed) {
-				releaseFailed = true;
-				throw new Error("one-off withdrawal error");
-			}
-			return origRelease(...args);
-		},
-	});
 	b!.pendingQuestions.keepDormant([question], asker.registrationReturnAddress, () => true);
 	await b!.router.publishAwayRoutes([question]);
 	const route = {
@@ -739,11 +725,23 @@ test("a failed or delayed withdrawal never deletes a newer republication of the 
 	};
 	const firstMatch = await routes.matchesReply(route);
 	assert.equal(firstMatch.status, "match");
+
+	const origRecord = routes.record.bind(routes);
+	let promoteFailed = false;
+	Object.assign(routes, {
+		record: async (...args: Parameters<typeof origRecord>) => {
+			if (args[0].messageId === ask.id && args[1]?.advanceGeneration !== true && !promoteFailed) {
+				promoteFailed = true;
+				throw new Error("one-off promote error");
+			}
+			return origRecord(...args);
+		},
+	});
 	b!.pendingQuestions.record(question.senderSessionId, question.targetSessionId, question.messageId);
 	b!.router.settleRestoredRoutes([question]);
-	await vi.waitFor(() => assert.equal(releaseFailed, true), { timeout: CROSS_NODE_WAIT_MS, interval: 10 });
+	await vi.waitFor(() => assert.equal(promoteFailed, true), { timeout: CROSS_NODE_WAIT_MS, interval: 10 });
 
-	// Asker leaves again before the failed withdrawal retries: ask republishes through the conflict path.
+	// Asker leaves again before the failed promotion retries: ask republishes through the conflict path.
 	const moved = b!.pendingQuestions.takeForSender(asker.info.id, { keepLiveRecords: true });
 	assert.deepEqual(moved, [question]);
 	b!.pendingQuestions.keepDormant(moved, asker.registrationReturnAddress, () => true);
@@ -751,12 +749,12 @@ test("a failed or delayed withdrawal never deletes a newer republication of the 
 	assert.equal(b!.pendingQuestions.isDormant(question), false);
 	assert.equal((await routes.matchesReply(route)).status, "match", "route visible after republication");
 
-	// Even after waiting past the bounded retry backoff (1 s), any stale withdrawal must NOT remove the newer row.
+	// Even after waiting past the bounded retry backoff (1 s), promotion never deletes the shared row.
 	await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_400));
 	assert.equal(
 		(await routes.matchesReply(route)).status,
 		"match",
-		"stale withdrawal must not delete the republished route",
+		"restore promotion must not delete the republished route",
 	);
 
 	// Also verify cross-broker generation fencing: an older delayed `releaseRoute(route, oldOrder)` from another
@@ -899,48 +897,52 @@ test("a delayed withdrawal cannot lazily read and delete a peer's newer publicat
 		"peer's newer generation must survive A's withdrawal",
 	);
 
-	// Case 2: Broker A published generation 1, queues withdrawal pinned to generation 1, Broker B republishes
-	// generation 2 while A's releaseRoute is paused, and A's delayed releaseRoute deletes 0 rows leaving generation 2 intact.
+	// Case 2: Broker A published generation 1, pauses settleRestoredRoutes promotion, Broker B republishes
+	// generation 2 meanwhile: A never calls releaseRoute and drops its local copy leaving generation 2 intact;
+	// a direct stale-generation releaseRoute(route2, oldOrder) also deletes 0 rows.
 	const ask2 = { senderSessionId: asker.info.id, targetSessionId: recipient.info.id, messageId: message().id };
 	const route2 = {
 		replySenderSessionId: recipient.info.id,
 		replyTargetSessionId: asker.info.id,
 		replyTo: ask2.messageId,
 	};
-	a!.pendingQuestions.keepDormant([ask2], asker.registrationReturnAddress, () => true);
-	await a!.router.publishAwayRoutes([ask2]);
+	const firstGen = await reader.record(ask2, { advanceGeneration: true });
+	assert.ok(firstGen.status === "recorded" && firstGen.order !== undefined);
 
-	const releaseStarted = Promise.withResolvers<void>();
-	const allowRelease = Promise.withResolvers<void>();
-	const releaseFinished = Promise.withResolvers<void>();
-	const origRelease = reader.releaseRoute.bind(reader);
+	const promoteStarted = Promise.withResolvers<void>();
+	const allowPromote = Promise.withResolvers<void>();
+	const promoteFinished = Promise.withResolvers<void>();
+	const origRecord = reader.record.bind(reader);
 	Object.assign(reader, {
-		releaseRoute: async (...args: Parameters<typeof origRelease>) => {
-			if (args[0].replyTo === ask2.messageId) {
-				releaseStarted.resolve();
-				await allowRelease.promise;
-				const result = await origRelease(...args);
-				releaseFinished.resolve();
+		record: async (...args: Parameters<typeof origRecord>) => {
+			if (args[0].messageId === ask2.messageId) {
+				promoteStarted.resolve();
+				await allowPromote.promise;
+				const result = await origRecord(...args);
+				promoteFinished.resolve();
 				return result;
 			}
-			return origRelease(...args);
+			return origRecord(...args);
 		},
 	});
 	a!.pendingQuestions.record(ask2.senderSessionId, ask2.targetSessionId, ask2.messageId);
 	a!.router.settleRestoredRoutes([ask2]);
 	try {
-		await releaseStarted.promise;
+		await promoteStarted.promise;
 		b!.pendingQuestions.keepDormant([ask2], asker.registrationReturnAddress, () => true);
 		await b!.router.publishAwayRoutes([ask2]);
-		allowRelease.resolve();
-		await releaseFinished.promise;
-		assert.equal(
-			(await writer.matchesReply(route2)).status,
-			"match",
+		allowPromote.resolve();
+		await promoteFinished.promise;
+		assert.equal((await writer.matchesReply(route2)).status, "match", "restore promotion must not delete gen 2");
+		assert.equal(a!.pendingQuestions.matchesReply(recipient.info.id, asker.info.id, ask2.messageId), false);
+		assert.deepEqual(
+			await reader.releaseRoute(route2, firstGen.order),
+			{ status: "no-match" },
 			"delayed withdrawal of gen 1 must not delete gen 2",
 		);
+		assert.equal((await writer.matchesReply(route2)).status, "match");
 	} finally {
-		allowRelease.resolve();
+		allowPromote.resolve();
 	}
 });
 
@@ -1192,7 +1194,7 @@ test("publishAwayRoutes resolves settling promise and retries when local isDorma
 	);
 });
 
-test("settleRestoredRoutes tracks confirmed-answer settlement even when this broker did not publish the shared generation (#4997)", async () => {
+test("settleRestoredRoutes defers unknown shared generations to the shared claim path and still settles exclusively owned local routes when local journaling fails (#4997)", async () => {
 	const [a, b] = await cluster(2);
 	const asker = await a!.connect("asker");
 	const replier = await a!.connect("replier");
@@ -1207,21 +1209,25 @@ test("settleRestoredRoutes tracks confirmed-answer settlement even when this bro
 	b!.pendingQuestions.record(ask.senderSessionId, ask.targetSessionId, ask.messageId);
 	b!.router.settleRestoredRoutes([ask]);
 
-	// No blind withdrawal happens on restore (peer's shared route stays intact until answered).
-	await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-	assert.equal((await a!.opened.state.pendingAsks.matchesReply(route)).status, "match");
-
-	// Answering locally on broker b must still clear and settle the shared route via answeredHere.
-	assert.equal(b!.pendingQuestions.clearReply(replier.info.id, asker.info.id, ask.messageId), true);
+	// No blind withdrawal happens on restore; broker b keeps it fenced and drops its local copy so replies use the
+	// shared claim path instead of dual-authorizing locally.
+	assert.equal(b!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, ask.messageId), false);
 	await vi.waitFor(
 		async () => {
-			assert.equal((await a!.opened.state.pendingAsks.matchesReply(route)).status, "no-match");
-			assert.equal(await a!.opened.state.pendingAsks.isSettled(route), true);
+			assert.equal(b!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, ask.messageId), false);
+			assert.equal((await a!.opened.state.pendingAsks.matchesReply(route)).status, "match");
 		},
-		{ timeout: CROSS_NODE_WAIT_MS, interval: 20 },
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 15 },
 	);
 
-	// Duplicate reply on peer broker a is permanently refused.
+	// Replying through broker a claims and settles the shared route once; a duplicate reply is permanently refused.
+	const answer = message({ replyTo: ask.messageId, content: { text: "shared-claim-answer" } });
+	a!.send(replier, asker.info.id, answer, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	await waitFor(() => messageFrames(asker, answer.id)[0]);
+	a!.router.received(asker, answer.id);
+	assert.equal((await waitFor(() => outcomeOf(replier, answer.id))).type, "delivered");
+	assert.equal(await a!.opened.state.pendingAsks.isSettled(route), true);
+
 	const dup = message({ replyTo: ask.messageId, content: { text: "duplicate-after-restore-answer" } });
 	a!.send(replier, asker.info.id, dup, { requirePendingReply: true, expectedRecipientId: asker.info.id });
 	const refused = await waitFor(() => outcomeOf(replier, dup.id));
@@ -1230,30 +1236,28 @@ test("settleRestoredRoutes tracks confirmed-answer settlement even when this bro
 	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
 	assert.deepEqual(messageFrames(asker, dup.id), []);
 
-	// Also verify local journaling failure (`recordPendingSharedSettlement` throwing) never suppresses shared `clearReply`.
+	// Also verify a restored local-only ask (absent from shared storage) promotes to shared storage rather than
+	// unfencing locally, and resolves through the shared claim path.
 	const ask2 = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
 	const route2 = {
 		replySenderSessionId: replier.info.id,
 		replyTargetSessionId: asker.info.id,
 		replyTo: ask2.messageId,
 	};
-	await a!.opened.state.pendingAsks.record(ask2);
 	b!.pendingQuestions.record(ask2.senderSessionId, ask2.targetSessionId, ask2.messageId);
 	b!.router.settleRestoredRoutes([ask2]);
-	const origRecordPending = b!.pendingQuestions.recordPendingSharedSettlement.bind(b!.pendingQuestions);
-	b!.pendingQuestions.recordPendingSharedSettlement = () => {
-		throw new Error("local away-asks journal write failed");
-	};
-	try {
-		assert.equal(b!.pendingQuestions.clearReply(replier.info.id, asker.info.id, ask2.messageId), true);
-		await vi.waitFor(
-			async () => {
-				assert.equal((await a!.opened.state.pendingAsks.matchesReply(route2)).status, "no-match");
-				assert.equal(await a!.opened.state.pendingAsks.isSettled(route2), true);
-			},
-			{ timeout: CROSS_NODE_WAIT_MS, interval: 20 },
-		);
-	} finally {
-		b!.pendingQuestions.recordPendingSharedSettlement = origRecordPending;
-	}
+	await vi.waitFor(
+		async () => {
+			assert.equal(b!.pendingQuestions.isRestoredFenced(replier.info.id, asker.info.id, ask2.messageId), false);
+			assert.equal(b!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, ask2.messageId), false);
+			assert.equal((await a!.opened.state.pendingAsks.matchesReply(route2)).status, "match");
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 15 },
+	);
+	const answer2 = message({ replyTo: ask2.messageId, content: { text: "promoted-local-only-answer" } });
+	a!.send(replier, asker.info.id, answer2, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	await waitFor(() => messageFrames(asker, answer2.id)[0]);
+	a!.router.received(asker, answer2.id);
+	assert.equal((await waitFor(() => outcomeOf(replier, answer2.id))).type, "delivered");
+	assert.equal(await a!.opened.state.pendingAsks.isSettled(route2), true);
 });

@@ -590,7 +590,10 @@ for (const route of postgresRoutes) {
 						assert.equal(r2.status === "found" && r2.row.claimAttempts, 2);
 
 						// Explicit floor-0 check: claim_attempts = 0 released with unwritten: true stays at 0.
-						await direct.run("UPDATE intercom_outbox SET claim_attempts = 0 WHERE message_id = ?", "rel-4");
+						await direct.run(
+							"UPDATE intercom_outbox SET claim_attempts = 0, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?",
+							"rel-4",
+						);
 						trips.take();
 						const floored = await state.outbox.releaseClaims!([claims[3]!], { unwritten: true });
 						assert.equal(trips.take(), 1);
@@ -613,7 +616,7 @@ for (const route of postgresRoutes) {
 						});
 						const settler = direct.transaction(async (tx) => {
 							await tx.get(
-								"UPDATE intercom_outbox SET state = 'delivered', failure_reason = NULL, settled_at = 1, claimant_id = NULL, claim_token = NULL, claim_renewed_at = NULL, saving_at = NULL WHERE message_id = ? RETURNING message_id",
+								"UPDATE intercom_outbox SET state = 'delivered', failure_reason = NULL, settled_at = 1, claimant_id = NULL, claim_token = NULL, claim_renewed_at = NULL, saving_at = NULL, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ? RETURNING message_id",
 								"rel-3",
 							);
 							locked();
@@ -698,8 +701,8 @@ async function withStallingPolls(
 			const control = await openAs(false);
 			await openBroker(false);
 			await control.exec(`
-				INSERT INTO intercom_outbox (message_id, target_identity, origin_broker_id, digest, frame_json, state)
-				VALUES ('sentinel', 'target-a', 'broker-test', 'sentinel', '{}', 'queued');
+				INSERT INTO intercom_outbox (message_id, target_identity, origin_broker_id, digest, frame_json, state, write_mark)
+				VALUES ('sentinel', 'target-a', 'broker-test', 'sentinel', '{}', 'queued', 1);
 				CREATE FUNCTION atomic_test_claim_stall(id text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
 				BEGIN
 					IF current_setting('atomic_test.stall', true) IS DISTINCT FROM 'on' THEN

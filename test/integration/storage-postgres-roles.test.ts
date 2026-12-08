@@ -347,6 +347,67 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 					`${name} in ${indexes.map((row) => row.name).join(", ")}`,
 				);
 			const broker = await openIntercomBrokerState({ prefix: PREFIX, openDatabase: open });
+			// Verify `atomic storage migrate` created the reply-route tables as the owner role and the runtime role can
+			// record, claim, hand off, and settle a reply route with zero DDL.
+			const routeTables = await (await roles.open("owner")).all<{ name: string }>(
+				"SELECT c.relname AS name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname IN (?, ?) ORDER BY c.relname",
+				`${PREFIX}intercom_reply_routes`,
+				`${PREFIX}intercom_reply_settled`,
+			);
+			assert.deepEqual(
+				routeTables.map((row) => row.name),
+				[`${PREFIX}intercom_reply_routes`, `${PREFIX}intercom_reply_settled`],
+			);
+			const ask = { senderSessionId: "rt-asker", targetSessionId: "rt-replier", messageId: "rt-q1" };
+			const route = { replySenderSessionId: "rt-replier", replyTargetSessionId: "rt-asker", replyTo: "rt-q1" };
+			assert.deepEqual(await broker.state.pendingAsks.record(ask), { status: "recorded" });
+			const enqueued = await broker.state.outbox.enqueue({
+				targetIdentity: "rt-asker-target",
+				originBrokerId: "rt-broker",
+				digest: "rt-reply-digest",
+				frame: {
+					type: "message",
+					from: {
+						id: "rt-replier",
+						name: "rt-replier",
+						cwd: "/work",
+						model: "m",
+						pid: 1,
+						startedAt: 1,
+						lastActivity: 1,
+						group: "default",
+						groups: ["default"],
+					},
+					replyClaim: { askerSessionId: "rt-asker" },
+					message: { id: "rt-reply-1", timestamp: 1, replyTo: "rt-q1", content: { text: "ok" } },
+				},
+				routeClaim: { route, kind: "reply" },
+			});
+			assert.equal(enqueued.status, "inserted");
+			const claimed = await broker.state.outbox.claim({
+				claimantId: "rt-broker",
+				targetIdentity: "rt-asker-target",
+				staleAfterMs: 60_000,
+			});
+			assert.ok(claimed.status === "claimed" && claimed.rows.length === 1);
+			assert.deepEqual(
+				await broker.state.pendingAsks.beginHandoff({
+					route,
+					sequence: enqueued.row.sequence,
+					delivery: claimed.rows[0]!.claim,
+				}),
+				{ status: "handed" },
+			);
+			assert.equal((await broker.state.outbox.markDelivered(claimed.rows[0]!.claim)).status, "delivered");
+			assert.deepEqual(
+				await broker.state.pendingAsks.settleClaim({
+					route,
+					sequence: enqueued.row.sequence,
+					replyId: "rt-reply-1",
+				}),
+				{ status: "cleared" },
+			);
+			assert.equal(await broker.state.pendingAsks.isSettled(route), true);
 			// #6560: the ended-child queue, which a broker opens only when a subagent ends, finds its tables too.
 			const queue = await broker.state.openEndedChildQueue!({ home: "runtime-home", holder: "runtime-broker" });
 			await queue.close();

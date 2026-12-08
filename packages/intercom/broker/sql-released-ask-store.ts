@@ -2,6 +2,7 @@ import {
 	dialectOf,
 	type SqliteExecutor,
 	type SqliteRow,
+	type SqliteStatement,
 	type SqliteValue,
 	validateStoragePrefix,
 } from "@bastani/atomic/storage";
@@ -119,17 +120,8 @@ async function openReleasedAskStoreInCatalog({ database, prefix }: IntercomBroke
 			const kept = await database.transaction(async (tx) => {
 				let inserted = 0;
 				for (const ask of asks) {
-					const { changes } = await tx.run(
-						`INSERT INTO ${table}(question_id, replier_session_id, asker_session_id, child_name, owner_session_id, state,
-							expires_at)
-						 VALUES (?, ?, ?, ?, ?, 'open', ${nowMs} + ?) ON CONFLICT DO NOTHING`,
-						ask.questionId,
-						ask.replierSessionId,
-						ask.askerSessionId,
-						ask.childName,
-						ask.ownerSessionId,
-						ttlMs,
-					);
+					const keep = releasedAskKeepStatement(table, nowMs, ask, ttlMs);
+					const { changes } = await tx.run(keep.sql, ...keep.params);
 					inserted += changes;
 				}
 				return inserted;
@@ -233,4 +225,17 @@ async function openReleasedAskStoreInCatalog({ database, prefix }: IntercomBroke
 			return { status: "settled" } as const;
 		}, serial);
 	}
+}
+
+/**
+ * Keeps `ask` open in the released asks `table` for `ttlMs` of store time (`nowMs`, the dialect's clock); an ask kept
+ * before is left as it is.
+ */
+export function releasedAskKeepStatement(table: string, nowMs: string, ask: ReleasedAsk, ttlMs: number): SqliteStatement {
+	return {
+		sql: `INSERT INTO ${table}(question_id, replier_session_id, asker_session_id, child_name, owner_session_id, state,
+				expires_at)
+			 VALUES (?, ?, ?, ?, ?, 'open', ${nowMs} + ?) ON CONFLICT DO NOTHING`,
+		params: [ask.questionId, ask.replierSessionId, ask.askerSessionId, ask.childName, ask.ownerSessionId, ttlMs],
+	};
 }

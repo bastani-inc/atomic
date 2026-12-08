@@ -479,7 +479,9 @@ test("rows an older broker queued without their frame size still count toward th
 	for (let index = 0; index < 3; index++)
 		assert.equal((await enqueueFrame(a!, `big-${index}`, big)).status, "inserted");
 	// An older broker records no frame size.
-	await a!.database.run("UPDATE mn_intercom_outbox SET frame_bytes = NULL");
+	await a!.database.run(
+		"UPDATE mn_intercom_outbox SET frame_bytes = NULL, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END",
+	);
 	assert.equal((await enqueueFrame(a!, "big-3", big)).status, "full");
 	assert.equal((await enqueueFrame(a!, "small", "fits")).status, "inserted");
 });
@@ -500,12 +502,12 @@ test(
 			assert.equal((await sendAndSettle(a!, sender, "away", recent)).type, "queued");
 			// The clock moves past the retention for the older row only.
 			await a!.database.run(
-				"UPDATE mn_intercom_outbox SET queued_at = queued_at - ? WHERE message_id = ?",
+				"UPDATE mn_intercom_outbox SET queued_at = queued_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?",
 				KNOWN_SESSION_RETENTION_MS + 60_000,
 				old.id,
 			);
 			await a!.database.run(
-				"UPDATE mn_intercom_outbox SET queued_at = queued_at - ? WHERE message_id = ?",
+				"UPDATE mn_intercom_outbox SET queued_at = queued_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?",
 				KNOWN_SESSION_RETENTION_MS - 60_000,
 				recent.id,
 			);
@@ -568,7 +570,8 @@ async function sweptAfterQueuedFailure(beforeSweep: (node: Node, askId: string) 
 		const recipient = await b!.connect("recipient");
 		const ask = await savedAsk(a!, asker, b!, recipient);
 		const stopped = () => Promise.reject(new Error("broker b stopped"));
-		Object.assign(b!.opened.state.pendingAsks, { clearReply: stopped, unmarkEnded: stopped });
+		const origPublish = b!.opened.bus.publish.bind(b!.opened.bus);
+		b!.opened.bus.publish = (hint) => (hint.reason === "outbox" ? stopped() : origPublish(hint));
 		b!.leave(recipient);
 		const queued = await vi.waitFor(
 			async () => {
@@ -579,23 +582,32 @@ async function sweptAfterQueuedFailure(beforeSweep: (node: Node, askId: string) 
 			{ timeout: CROSS_NODE_WAIT_MS },
 		);
 		assert.ok(queued.status === "found" && queued.row.state === "queued");
-		const ended = async () => {
-			const listed = await a!.opened.state.pendingAsks.listEnded(0);
-			return listed.status === "listed" && listed.asks.some((pending) => pending.messageId === ask.id);
+		const route = {
+			replySenderSessionId: recipient.info.id,
+			replyTargetSessionId: asker.info.id,
+			replyTo: ask.id,
 		};
-		assert.equal(await ended(), true, "the ask is still marked ended");
+		assert.deepEqual(
+			await a!.opened.state.pendingAsks.matchesReply(route),
+			{ status: "ended" },
+			"the ask is ended and claimed by its queued failure",
+		);
 
 		await beforeSweep(a!, ask.id);
 		await a!.database.run(
-			"UPDATE mn_intercom_pending_asks SET ended_at = ended_at - ? WHERE message_id = ?",
+			"UPDATE mn_intercom_reply_routes SET ended_at = ended_at - ? WHERE message_id = ?",
 			OUTBOX_CLAIM_STALE_AFTER_MS + 60_000,
 			ask.id,
 		);
 		vi.advanceTimersByTime(OUTBOX_BACKUP_POLL_INTERVAL_MS);
-		await vi.waitFor(async () => assert.equal(await ended(), false, "the ended ask is not swept yet"), {
-			timeout: CROSS_NODE_WAIT_MS,
-		});
 		await waitFor(() => (failuresOf(asker, ask.id).length > 0 ? true : undefined));
+		const [deliveredFailure] = failuresOf(asker, ask.id);
+		assert.ok(deliveredFailure?.type === "message");
+		a!.router.received(asker, deliveredFailure.message.id);
+		await vi.waitFor(
+			async () => assert.deepEqual(await a!.opened.state.pendingAsks.matchesReply(route), { status: "no-match" }),
+			{ timeout: CROSS_NODE_WAIT_MS },
+		);
 		vi.advanceTimersByTime(OUTBOX_BACKUP_POLL_INTERVAL_MS);
 		await new Promise((resolve) => setTimeout(resolve, 10 * BUS_POLL_INTERVAL_MS));
 		return {
@@ -733,7 +745,32 @@ test(
 		assert.equal((await filler("one-too-many")).status, "full");
 
 		b!.leave(recipient);
-		// The ask's route ends only once its failure is queued.
+		// The failure claims the ended ask immediately (even when the asker's queue is full) and clears it on receipt.
+		await vi.waitFor(
+			async () => {
+				const row = await b!.opened.state.outbox.read(`ended:${ask.id}`);
+				assert.equal(row.status === "found" && row.row.targetIdentity, deliveryTargetIdentity(asker));
+			},
+			{ timeout: CROSS_NODE_WAIT_MS },
+		);
+		assert.deepEqual(
+			await a!.opened.state.pendingAsks.matchesReply({
+				replySenderSessionId: recipient.info.id,
+				replyTargetSessionId: asker.info.id,
+				replyTo: ask.id,
+			}),
+			{ status: "ended" },
+		);
+		const back = await a!.connect("asker", { returnAddress, id: asker.info.id });
+		await waitFor(() => (failuresOf(back, ask.id).length > 0 ? true : undefined), 3 * CROSS_NODE_WAIT_MS);
+		const delivered = framesOf(back).flatMap((frame) => (frame.type === "message" ? [frame.message.id] : []));
+		assert.deepEqual(
+			delivered.filter((id) => id.startsWith("filler-")),
+			queued,
+			"every queued message is still delivered",
+		);
+		assert.equal(failuresOf(back, ask.id).length, 1);
+		a!.router.received(back, `ended:${ask.id}`);
 		await vi.waitFor(
 			async () =>
 				assert.deepEqual(
@@ -746,15 +783,6 @@ test(
 				),
 			{ timeout: CROSS_NODE_WAIT_MS },
 		);
-		const back = await a!.connect("asker", { returnAddress, id: asker.info.id });
-		await waitFor(() => (failuresOf(back, ask.id).length > 0 ? true : undefined), 3 * CROSS_NODE_WAIT_MS);
-		const delivered = framesOf(back).flatMap((frame) => (frame.type === "message" ? [frame.message.id] : []));
-		assert.deepEqual(
-			delivered.filter((id) => id.startsWith("filler-")),
-			queued,
-			"every queued message is still delivered",
-		);
-		assert.equal(failuresOf(back, ask.id).length, 1);
 	},
 	FULL_QUEUE_BUDGET_MS,
 );
@@ -952,7 +980,8 @@ test("a cross-node send whose routing queries make slow progress past 18 s keeps
 	const sender = await a!.connect("sender");
 	const recipient = await b!.connect("recipient");
 	// Create an open ask so the reply walks leases.listLive -> knownSessions.binding -> outbox.read ->
-	// pendingAsks.matchesReply -> reserveAndEnqueue -> pendingAsks.markReplied (6 sequential store steps).
+	// pendingAsks.matchesReply -> reserveAndEnqueue, which claims the ask's route as it queues the reply (5 sequential
+	// store steps).
 	const ask = await savedAsk(a!, sender, b!, recipient);
 	const state = b!.opened.state;
 	const leases = state.leases;
@@ -965,9 +994,8 @@ test("a cross-node send whose routing queries make slow progress past 18 s keeps
 	const binding = known.binding.bind(known);
 	const readOutbox = outbox.read.bind(outbox);
 	const matchesReply = pendingAsks.matchesReply.bind(pendingAsks);
-	const markReplied = pendingAsks.markReplied.bind(pendingAsks);
 	const reserveAndEnqueue = state.reserveAndEnqueue!.bind(state);
-	const STEP_MS = 3_500;
+	const STEP_MS = 4_300;
 	let mode: "slow-21s" | "hung" | "fast-then-hang" | "mid-hang" | "off" = "slow-21s";
 	const unblocks: Array<() => void> = [];
 	const stepPause = () =>
@@ -1006,15 +1034,11 @@ test("a cross-node send whose routing queries make slow progress past 18 s keeps
 		return matchesReply(route);
 	});
 	const enqueueSpy = vi.spyOn(state, "reserveAndEnqueue").mockImplementation(async (reservation, req) => {
-		if (mode === "slow-21s") await stepPause();
-		return reserveAndEnqueue(reservation, req);
-	});
-	const markSpy = vi.spyOn(pendingAsks, "markReplied").mockImplementation(async (route) => {
 		if (mode === "slow-21s") {
 			await stepPause();
 			mode = "off";
 		}
-		return markReplied(route);
+		return reserveAndEnqueue(reservation, req);
 	});
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
 	const now = performance.now.bind(performance);
@@ -1022,7 +1046,7 @@ test("a cross-node send whose routing queries make slow progress past 18 s keeps
 	const baseDate = Date.now();
 	const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => basePerf + (Date.now() - baseDate));
 	try {
-		// Part 1: 6 steps * 3.5 s = 21 s (> 18 s) of continuous routing progress; simulate legacy (shrinking) client.
+		// Part 1: 5 steps * 4.3 s = 21.5 s (> 18 s) of continuous routing progress; simulate legacy (shrinking) client.
 		const slow = message({ replyTo: ask.id, content: { text: "slow-reply" } });
 		let legacyClientDeadline = Date.now() + SEND_RESPONSE_TIMEOUT_MS;
 		let seenHolds = 0;
@@ -1066,7 +1090,7 @@ test("a cross-node send whose routing queries make slow progress past 18 s keeps
 			"a fast step 1 followed by a hang must not extend past main's 10 s bound",
 		);
 
-		// Part 4: slow step 1 (3.5 s) then hang emits at most one hold and stops extending without new progress.
+		// Part 4: slow step 1 (4.3 s) then hang emits at most one hold and stops extending without new progress.
 		mode = "mid-hang";
 		const midHung = message();
 		b!.send(recipient, sender.info.id, midHung);
@@ -1078,7 +1102,6 @@ test("a cross-node send whose routing queries make slow progress past 18 s keeps
 		mode = "off";
 		for (const release of unblocks.splice(0)) release();
 		perfSpy.mockRestore();
-		markSpy.mockRestore();
 		enqueueSpy.mockRestore();
 		matchSpy.mockRestore();
 		outboxSpy.mockRestore();
@@ -1345,9 +1368,8 @@ test("two concurrent slow replies in the same sender reply lane both extend past
 	const binding = known.binding.bind(known);
 	const readOutbox = outbox.read.bind(outbox);
 	const matchesReply = pendingAsks.matchesReply.bind(pendingAsks);
-	const markReplied = pendingAsks.markReplied.bind(pendingAsks);
 	const reserveAndEnqueue = state.reserveAndEnqueue!.bind(state);
-	const STEP_MS = 2_000;
+	const STEP_MS = 2_400;
 	let mode: "slow" | "hung" | "off" = "slow";
 	const unblocks: Array<() => void> = [];
 	const pause = () =>
@@ -1384,10 +1406,6 @@ test("two concurrent slow replies in the same sender reply lane both extend past
 	const enqueueSpy = vi.spyOn(state, "reserveAndEnqueue").mockImplementation(async (reservation, req) => {
 		if (mode === "slow") await pause();
 		return reserveAndEnqueue(reservation, req);
-	});
-	const markSpy = vi.spyOn(pendingAsks, "markReplied").mockImplementation(async (route) => {
-		if (mode === "slow") await pause();
-		return markReplied(route);
 	});
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], shouldAdvanceTime: true });
 	const now = performance.now.bind(performance);
@@ -1458,7 +1476,6 @@ test("two concurrent slow replies in the same sender reply lane both extend past
 		mode = "off";
 		for (const release of unblocks.splice(0)) release();
 		perfSpy.mockRestore();
-		markSpy.mockRestore();
 		enqueueSpy.mockRestore();
 		matchSpy.mockRestore();
 		outboxSpy.mockRestore();

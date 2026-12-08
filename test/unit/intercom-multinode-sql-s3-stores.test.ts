@@ -16,12 +16,14 @@ import { openSqlSentMessageAuthority } from "../../packages/intercom/broker/sql-
 import { useFixtureStorageAdapter } from "../helpers/fixture-storage-adapter.js";
 import {
 	type OpenSharedStoreFixture,
+	type ReplyRouteStores,
 	type ReturningSessionStores,
 	registerCrossNodeHeldRoundTripConformance,
 	registerCrossNodeRoundTripConformance,
 	registerHeldSendStoreConformance,
 	registerPendingAskStoreConformance,
 	registerReleasedAskStoreConformance,
+	registerReplyRouteClaimConformance,
 	registerRestoringReservationStoreConformance,
 	registerReturningSessionConformance,
 	registerSentMessageAuthorityConformance,
@@ -60,6 +62,12 @@ function sharedFileFixture<Store>(
 
 const fixtureAdapter = useFixtureStorageAdapter();
 
+/** The outbox and the ask routes its replies claim, in the order a broker opens them. */
+const openReplyRouteStores: OpenStore<ReplyRouteStores> = async (options) => ({
+	outbox: await openSqlOutboxStore(options),
+	pendingAsks: await openSqlPendingAskStore(options),
+});
+
 /** The stores in the order a broker opens them, then its wake-up bus on the same connection (#5607). */
 const openReturningSessionStores: OpenStore<ReturningSessionStores> = async (options) => ({
 	leases: await openSqlBrokerLeaseStore(options),
@@ -84,6 +92,7 @@ for (const [name, openConnection, prefix] of [
 	["SQL on the module-selected adapter", moduleSelectedAdapter, "team_"],
 ] as const) {
 	registerPendingAskStoreConformance(test, name, sharedFileFixture(openConnection, openSqlPendingAskStore, prefix));
+	registerReplyRouteClaimConformance(test, name, sharedFileFixture(openConnection, openReplyRouteStores, prefix));
 	registerReleasedAskStoreConformance(test, name, sharedFileFixture(openConnection, openSqlReleasedAskStore, prefix));
 	registerSentMessageAuthorityConformance(
 		test,

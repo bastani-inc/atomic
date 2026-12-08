@@ -271,7 +271,10 @@ test("releaseClaims with unwritten: true floors claim_attempts at 0 when already
 		const claimed = await outbox.claim({ claimantId: "broker-b", targetIdentity: "r", staleAfterMs: 30_000 });
 		assert.equal(claimed.status, "claimed");
 		if (claimed.status !== "claimed") return;
-		await database.run("UPDATE intercom_outbox SET claim_attempts = 0 WHERE message_id = ?", "m-floor");
+		await database.run(
+			"UPDATE intercom_outbox SET claim_attempts = 0, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?",
+			"m-floor",
+		);
 		assert.deepEqual(await outbox.releaseClaims!([claimed.rows[0]!.claim], { unwritten: true }), [
 			{ status: "released" },
 		]);

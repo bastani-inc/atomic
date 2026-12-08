@@ -65,13 +65,15 @@ async function restorePresenceUntilNextOutboxInsert(shared: SqliteDatabase, leas
 		 WHEN NEW.target_identity = '${lease.key}'
 		 BEGIN
 		   UPDATE ${SHARED_LEASES_TABLE}
-		   SET holder_id = NULL, fencing_token = NULL, subject_json = NULL, renewed_at = NULL
+		   SET holder_id = NULL, fencing_token = NULL, subject_json = NULL, renewed_at = NULL,
+		     write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END
 		   WHERE kind = 'presence' AND key = NEW.target_identity;
 		 END`,
 	);
 	await shared.run(
 		`UPDATE ${SHARED_LEASES_TABLE}
-		 SET holder_id = ?, fencing_token = ?, subject_json = ?, renewed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		 SET holder_id = ?, fencing_token = ?, subject_json = ?, renewed_at = CAST(unixepoch('subsec') * 1000 AS INTEGER),
+		   write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END
 		 WHERE kind = 'presence' AND key = ?`,
 		lease.holder_id,
 		lease.fencing_token,

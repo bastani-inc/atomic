@@ -88,11 +88,11 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom outbox indexes on Po
 				await explainer.query("SET search_path TO atomic");
 				// A swarm's outbox: mostly rows settled within the retention, for many recipients, and a few still queued.
 				await explainer.query(`INSERT INTO intercom_outbox(message_id, target_identity, origin_broker_id, digest, frame_json,
-						state, queued_at, frame_bytes, settled_at)
+						state, queued_at, frame_bytes, settled_at, write_mark)
 					SELECT 'old-' || n, 'target-' || (n % 200), 'broker-x', 'd', '{}',
 						CASE WHEN n % 50 = 0 THEN 'queued' WHEN n % 7 = 0 THEN 'failed' ELSE 'delivered' END,
 						(extract(epoch from now()) * 1000)::bigint - n, 2,
-						CASE WHEN n % 50 = 0 THEN NULL ELSE (extract(epoch from now()) * 1000)::bigint - n END
+						CASE WHEN n % 50 = 0 THEN NULL ELSE (extract(epoch from now()) * 1000)::bigint - n END, 1
 					FROM generate_series(1, 20000) AS n`);
 				await explainer.query("ANALYZE intercom_outbox");
 
@@ -190,10 +190,10 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom outbox indexes on Po
 				await explainer.query(`INSERT INTO intercom_released_asks(question_id, replier_session_id, asker_session_id, child_name,
 						owner_session_id, state, expires_at)
 					SELECT 'q-' || n, 'r', 'a', 'c', 'o', 'open', ${now} + n FROM generate_series(1, 20000) AS n`);
-				await explainer.query(`INSERT INTO intercom_pending_asks(sender_session_id, target_session_id, message_id)
+				await explainer.query(`INSERT INTO intercom_reply_routes(sender_session_id, target_session_id, message_id)
 					SELECT 'a', 't-' || n, 'm-' || n FROM generate_series(1, 20000) AS n`);
 				for (const table of [
-					"intercom_pending_asks",
+					"intercom_reply_routes",
 					"intercom_sent_messages",
 					"intercom_known_sessions",
 					"intercom_session_bindings",

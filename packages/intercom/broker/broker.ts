@@ -1303,8 +1303,12 @@ class IntercomBroker {
           const receiptFrames =
             rejoined?.acknowledgesReceipt === true ? this.receipts.framesFor(deliveryTargetIdentity(rejoined)) : [];
           // #4751: a session back under its id takes up the asks it sent or was sent before it went away.
-          const restored = this.pendingQuestions.restoreDormant(id, rejoined?.registrationReturnAddress, (sessionId, returnAddress) =>
-            this.isConnectedAs(sessionId, returnAddress),
+          // When multi-node routing is enabled, restored routes start fenced until shared withdrawal resolves.
+          const restored = this.pendingQuestions.restoreDormant(
+            id,
+            rejoined?.registrationReturnAddress,
+            (sessionId, returnAddress) => this.isConnectedAs(sessionId, returnAddress),
+            { fence: this.multiNode !== undefined },
           );
           const returnAddress = rejoined?.registrationReturnAddress;
           const heldForAsker = this.pendingQuestions.heldForAsker(returnAddress);

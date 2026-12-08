@@ -81,7 +81,7 @@ async function releaseAsker(): Promise<ReleasedAsker> {
 	// The asker's broker drops the asker's shared ask routes as the last step of its departure.
 	await vi.waitFor(async () => {
 		const row = await shared.get<{ n: number }>(
-			"SELECT COUNT(*) AS n FROM mn_intercom_pending_asks WHERE sender_session_id = ?",
+			"SELECT COUNT(*) AS n FROM mn_intercom_reply_routes WHERE sender_session_id = ?",
 			childSessionId,
 		);
 		assert.equal(Number(row?.n), 0);
