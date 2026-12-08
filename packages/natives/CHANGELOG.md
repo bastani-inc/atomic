@@ -5,6 +5,9 @@
 ### Added
 
 - Added `monotonicClockMs()`, which returns milliseconds on the system's monotonic clock (Linux `CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`, Windows interrupt time). It counts from boot, keeps counting while the machine sleeps, never steps when the wall clock is set, and is the same in every process of this boot. ([#7187](https://github.com/bastani-inc/atomic/pull/7187))
+- `mountLinuxLoopVerified()` (internal Linux helper; returns `ENOSYS` with `fallbackEligible: true` off Linux) attaches a verified disk image by open file descriptor using `LOOP_CONFIGURE` with `LO_FLAGS_AUTOCLEAR`, `offset = 0`, `sizelimit = 0`, and read-write access (falling back to `LOOP_SET_FD` + `LOOP_SET_STATUS64` with verified `LOOP_CLR_FD` cleanup on kernels older than 5.8, or reusing a single verified compatible whole-image read-write autoclear loop already holding the image), validates `/dev/loop-control` and `/dev/loopN` device identities, mounts directly from `/proc/self/fd/<lfd>` onto `/proc/self/fd/<dir_fd>`, and confirms the live mount's `st_dev`, `mnt_id`, read-write options, and byte-level `/proc/self/mountinfo` entry while the loop descriptor stays open.
+- `startHostProcessAsync()` starts a host process as `startHostProcess()` does, on a thread of the pool instead of the JavaScript thread, and resolves with the process or with the code and message the synchronous start throws with. On Windows the new process inherits its streams from a helper process that never runs, so a process started at the same time elsewhere in the host cannot inherit them; it resolves with `ENOHOST` when that helper cannot be started, and refuses a detached start with `ENOTSUP`.
+- Added `taskSpoolProvenance(task)` on `TaskSupervisor` to read a Unix background command's exact output spool filename and `(dev, ino)` directly from that task's open output-store handle. ([#7939](https://github.com/bastani-inc/atomic/pull/7939))
 
 ## [0.11.0] - 2026-12-07
 
