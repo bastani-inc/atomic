@@ -6,6 +6,10 @@ import pg from "pg";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import {
+	openSessionKeepingReadHold,
+	releaseSessionReadHold,
+} from "../../packages/coding-agent/src/core/session-manager-core.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import {
 	acquireSessionOpenMarker,
@@ -969,6 +973,39 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 			} finally {
 				store.openMarkers.put = origPut;
 			}
+			await store.close();
+		});
+	});
+
+	test("a read that keeps its open mark for the admission skips a trim in the gap, and the admission takes the mark over", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "kept");
+			const manager = await openSessionKeepingReadHold(store, "kept", agentDir, undefined, { history: "tail" });
+			assert.match(textOf(manager.getEntries().find((entry) => entry.id === "kept-long")!), /MIDDLEWORD/);
+			assert.equal((await store.openMarkers.list("kept")).length, 1, "the read's mark stays");
+
+			// A trim in the gap between the read and the admission sees the mark and skips the session.
+			const trimDb = await scope.open();
+			const gap = await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
+			assert.equal(gap.count, 0);
+			assert.equal(gap.inUse, 1);
+
+			const release = await admitSessionManagerOpen(manager, agentDir);
+			try {
+				assert.match(textOf(manager.getEntries().find((entry) => entry.id === "kept-long")!), /MIDDLEWORD/);
+				assert.equal((await store.openMarkers.list("kept")).length, 1, "the admission holds the same mark");
+				assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).inUse, 1);
+			} finally {
+				await release();
+			}
+			assert.deepEqual(await store.openMarkers.list("kept"), [], "closing the session removes the mark");
+
+			// A resume that stops before the admission removes the mark before its store closes.
+			const stopped = await openSessionKeepingReadHold(store, "kept", agentDir, undefined, { history: "tail" });
+			assert.equal((await store.openMarkers.list("kept")).length, 1);
+			await releaseSessionReadHold(stopped);
+			assert.deepEqual(await store.openMarkers.list("kept"), []);
 			await store.close();
 		});
 	});

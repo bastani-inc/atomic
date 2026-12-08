@@ -1447,6 +1447,8 @@ export async function main(argv: string[], options?: MainOptions) {
 				engineEnv.child === "1" && engineEnv.hostPid !== undefined ? Number(engineEnv.hostPid) : undefined,
 			progress: startupProgress,
 			storeOpensLater: appMode === "interactive" && engineEnv.child !== "1",
+			// This process creates the session's runtime, whose admission takes the read's open mark over.
+			keepReadHold: true,
 		});
 		stopAnnouncingWaits?.();
 		if (opened === "cancelled") {
