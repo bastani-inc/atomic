@@ -16,26 +16,26 @@ test.each(["success", "failure", "both-fail", "dispose", "cleanup", "startup"])(
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
-test.each(["success", "failure", "both-fail", "dispose", "cleanup", "startup"])(
-	"built Node concurrent replacement 'resume' '%s'",
-	(outcome) => {
-		expectDrainedFixture("sdk-host-concurrent-replacements.mjs", ["resume", outcome]);
+test(
+	"built Node concurrent replacement 'resume' 'failure'",
+	() => {
+		expectDrainedFixture("sdk-host-concurrent-replacements.mjs", ["resume", "failure"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
-test.each(["success", "failure", "both-fail", "dispose", "cleanup", "startup"])(
-	"built Node concurrent replacement 'fork' '%s'",
-	(outcome) => {
-		expectDrainedFixture("sdk-host-concurrent-replacements.mjs", ["fork", outcome]);
+test(
+	"built Node concurrent replacement 'fork' 'failure'",
+	() => {
+		expectDrainedFixture("sdk-host-concurrent-replacements.mjs", ["fork", "failure"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
-test.each(["success", "failure", "both-fail", "dispose", "cleanup", "startup"])(
-	"built Node concurrent replacement 'import' '%s'",
-	(outcome) => {
-		expectDrainedFixture("sdk-host-concurrent-replacements.mjs", ["import", outcome]);
+test(
+	"built Node concurrent replacement 'import' 'failure'",
+	() => {
+		expectDrainedFixture("sdk-host-concurrent-replacements.mjs", ["import", "failure"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );

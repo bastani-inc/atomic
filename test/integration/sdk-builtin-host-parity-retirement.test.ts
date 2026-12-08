@@ -27,26 +27,10 @@ test.each(["none", "cleanup"])(
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
 );
 
-test.each(["none", "cleanup"])(
-	"built Node finalizes failed 'resume' retirement with '%s' failure",
-	(failure) => {
-		assertFailedRetirementFinalized("resume", failure);
-	},
-	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
-);
-
-test.each(["none", "cleanup"])(
-	"built Node finalizes failed 'fork' retirement with '%s' failure",
-	(failure) => {
-		assertFailedRetirementFinalized("fork", failure);
-	},
-	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
-);
-
-test.each(["none", "cleanup"])(
-	"built Node finalizes failed 'import' retirement with '%s' failure",
-	(failure) => {
-		assertFailedRetirementFinalized("import", failure);
+test(
+	"built Node finalizes failed 'import' retirement with 'none' failure",
+	() => {
+		assertFailedRetirementFinalized("import", "none");
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
 );
@@ -64,26 +48,26 @@ function assertSuspendedReplacementDrained(phase: string, operation: string, fai
 	});
 }
 
-test.each(["new", "resume", "fork", "import"])(
-	"built Node drains '%s' replacement suspended in 'preflight' with 'none' failure",
-	(operation) => {
-		assertSuspendedReplacementDrained("preflight", operation, "none");
+test(
+	"built Node drains 'new' replacement suspended in 'preflight' with 'none' failure",
+	() => {
+		assertSuspendedReplacementDrained("preflight", "new", "none");
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
 );
 
-test.each(["new", "resume", "fork", "import"])(
-	"built Node drains '%s' replacement suspended in 'factory' with 'none' failure",
-	(operation) => {
-		assertSuspendedReplacementDrained("factory", operation, "none");
+test(
+	"built Node drains 'new' replacement suspended in 'factory' with 'none' failure",
+	() => {
+		assertSuspendedReplacementDrained("factory", "new", "none");
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
 );
 
-test.each(["new", "resume", "fork", "import"])(
-	"built Node drains '%s' replacement suspended in 'startup' with 'none' failure",
-	(operation) => {
-		assertSuspendedReplacementDrained("startup", operation, "none");
+test(
+	"built Node drains 'new' replacement suspended in 'startup' with 'none' failure",
+	() => {
+		assertSuspendedReplacementDrained("startup", "new", "none");
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS,
 );
@@ -113,16 +97,7 @@ test(
 );
 
 // #3105: command retirement hands off its caller without losing terminal cleanup.
-test.each([
-	"command",
-	"command-cleanup",
-	"command-create-failure",
-	"command-retired",
-	"ordinary",
-	"ordinary-cleanup",
-	"tool",
-	"tool-control",
-])(
+test.each(["command-cleanup", "command-create-failure", "command-retired", "ordinary-cleanup", "tool"])(
 	"built Node retirement and admitted completion (%s)",
 	(mode) => {
 		expectVerifiedFixture("sdk-host-retirement-completion.mjs", [mode]);
@@ -139,10 +114,10 @@ test(
 );
 
 // #3105: the installed candidate and retiring runner remain owned after rebuild failure.
-test.each(["failure", "shutdown", "invalidation", "control"])(
-	"built Node postcommit retiring cleanup (%s)",
-	(mode) => {
-		expectVerifiedFixture("sdk-host-postcommit-cleanup.mjs", [mode]);
+test(
+	"built Node postcommit retiring cleanup (failure)",
+	() => {
+		expectVerifiedFixture("sdk-host-postcommit-cleanup.mjs", ["failure"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );

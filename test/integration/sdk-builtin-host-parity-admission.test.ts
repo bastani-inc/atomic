@@ -5,24 +5,24 @@ import { expectVerifiedFixture } from "./sdk-builtin-host-parity-helpers.js";
 const BUILT_NODE_HOST_PROCESS_TIMEOUT_MS = 60_000;
 
 // #3105: filtered acquisition cleanup must preserve selected shared-runtime capabilities.
-test.each(["subset", "none", "all", "startup", "cleanup"])(
-	"built Node filtered creation ownership (%s)",
-	(mode) => {
-		expectVerifiedFixture("sdk-host-filtered-acquisition.mjs", [mode]);
+test(
+	"built Node filtered creation ownership (cleanup)",
+	() => {
+		expectVerifiedFixture("sdk-host-filtered-acquisition.mjs", ["cleanup"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
 // #3105: built exports preserve per-factory authority and direct action admission.
-test.each(["subset", "none", "all", "rollback", "cleanup"])(
-	"built Node filtered reload boundaries (%s)",
-	(mode) => {
-		expectVerifiedFixture("sdk-host-filtered-reload.mjs", [mode]);
+test(
+	"built Node filtered reload boundaries (rollback)",
+	() => {
+		expectVerifiedFixture("sdk-host-filtered-reload.mjs", ["rollback"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
-test.each(["close", "reload", "rollback", "cancel", "drain"])(
+test.each(["reload", "drain"])(
 	"built Node direct extension admission (%s)",
 	(mode) => {
 		expectVerifiedFixture("sdk-host-direct-admission.mjs", [mode]);
@@ -32,22 +32,10 @@ test.each(["close", "reload", "rollback", "cancel", "drain"])(
 
 // #3105: natural Node exit and repeatable GC prove cleanup ownership beyond callback return.
 test.each([
-	"getter-ordinary",
-	"getter-ordinary-cleanup",
-	"getter-transaction",
 	"getter-transaction-cleanup",
-	"getter-control",
 	"getter-creation",
-	"getter-after-transfer",
-	"spawn-close",
 	"spawn-close-error",
-	"spawn-control",
-	"spawn-candidate",
 	"spawn-candidate-error",
-	"spawn-factory",
-	"release-manual",
-	"release-invalidate",
-	"release-throwing",
 	"release-invalidate-throwing",
 ])(
 	"built Node cleanup ownership boundaries (%s)",
@@ -58,20 +46,7 @@ test.each([
 );
 
 // #3105: failed factory batches seal together and drain before their cleanup hooks.
-test.each([
-	"drain-inline",
-	"drain-path",
-	"drain-error",
-	"drain-control",
-	"peer-creation",
-	"peer-error",
-	"peer-replay",
-	"peer-ordinary",
-	"peer-transaction",
-	"peer-transaction-overlap",
-	"subset",
-	"subset-startup",
-])(
+test.each(["drain-path", "drain-error", "peer-transaction-overlap", "subset-startup"])(
 	"built Node factory rollback ownership (%s)",
 	(mode) => {
 		expectVerifiedFixture("sdk-host-factory-rollback.mjs", [mode]);

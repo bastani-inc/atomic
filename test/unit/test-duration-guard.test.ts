@@ -315,12 +315,12 @@ test("built Node MCP ownership is scored against its declared timeout expression
 test("built Node table cases retain their existing structural budgets", () => {
 	const cases = [
 		[
-			"built Node shared-subclass sibling reload and disposal preserve the other listener and exit naturally",
+			"built Node shared-facade sibling reload and disposal preserve the other listener and exit naturally",
 			28_140,
 			60_000,
 		],
-		["built Node MCP diagnostics are quiet withoutSink=false", 23_414, 65_000],
-		["built Node MCP diagnostics are quiet withoutSink=true", 23_328, 65_000],
+		["built Node concurrent replacement 'new' 'success'", 23_414, 65_000],
+		["built Node concurrent replacement 'new' 'cleanup'", 23_328, 65_000],
 	] as const;
 	const scored = evaluateDurations(
 		report([
@@ -329,7 +329,7 @@ test("built Node table cases retain their existing structural budgets", () => {
 				tests: [{ title: cases[0][0], duration: cases[0][1], status: "passed" }],
 			},
 			{
-				file: "test/integration/sdk-builtin-host-parity-mcp-web.test.ts",
+				file: "test/integration/sdk-builtin-host-parity-concurrency.test.ts",
 				tests: cases.slice(1).map(([title, duration]) => ({ title, duration, status: "passed" })),
 			},
 		]),
