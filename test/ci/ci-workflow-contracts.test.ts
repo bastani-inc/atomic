@@ -562,7 +562,11 @@ type GithubContext = {
 };
 
 /** Evaluates a workflow value such as `x-${{ a && b || c }}` with GitHub's operators, for the contexts these tests set. */
-function evaluateWorkflowValue(value: unknown, github: GithubContext): unknown {
+function evaluateWorkflowValue(
+	value: unknown,
+	github: GithubContext,
+	needs: Record<string, { result: string }> = {},
+): unknown {
 	if (typeof value !== "string") return value;
 	const parts = value.split(/(\$\{\{[\s\S]*?\}\})/u).filter((part) => part !== "");
 	const values = parts.map((part) => {
@@ -570,16 +574,18 @@ function evaluateWorkflowValue(value: unknown, github: GithubContext): unknown {
 		if (!match) return part;
 		const source = match[1]
 			.replace(/'((?:[^']|'')*)'/gu, (_all, text: string) => JSON.stringify(text.replaceAll("''", "'")))
-			.replace(/\b(?:github|matrix)(?:\.[A-Za-z_][\w-]*)+/gu, (path) => path.replaceAll(".", "?."))
+			.replace(/\b(?:github|matrix|needs)(?:\.[A-Za-z_][\w-]*)+/gu, (path) => path.replaceAll(".", "?."))
 			.replace(/!=/gu, "!==")
 			.replace(/([^!=])==(?!=)/gu, "$1===");
 		const format = (template: string, ...args: unknown[]) =>
 			template.replace(/\{(\d+)\}/gu, (_all, index: string) => String(args[Number(index)]));
-		return new Function("github", "matrix", "format", "always", `return (${source});`)(
+		return new Function("github", "matrix", "needs", "format", "always", "cancelled", `return (${source});`)(
 			github,
 			{},
+			needs,
 			format,
 			() => true,
+			() => false,
 		);
 	});
 	return values.length === 1 ? values[0] : values.map((part) => String(part ?? "")).join("");
@@ -587,6 +593,7 @@ function evaluateWorkflowValue(value: unknown, github: GithubContext): unknown {
 
 type TestWorkflow = {
 	on: Record<string, unknown>;
+	permissions?: Record<string, string>;
 	concurrency: { group: string; "cancel-in-progress": string };
 	jobs: Record<
 		string,
@@ -594,9 +601,10 @@ type TestWorkflow = {
 			name?: string;
 			if?: string;
 			needs?: string | string[];
+			permissions?: Record<string, string>;
 			"runs-on"?: string;
 			strategy?: { matrix?: { include?: { runner?: string }[] } };
-			steps?: unknown[];
+			steps?: { uses?: string; with?: Record<string, string>; env?: Record<string, string>; run?: string }[];
 		}
 	>;
 };
@@ -642,46 +650,93 @@ test("every push to main and every merge queue entry runs in its own group; only
 	for (const github of [...pushes, ...queue]) assert.ok(!prGroups.has(group(github)), github.ref);
 });
 
-test("a merge queue run runs every work job and reports test (all platforms) for the commit main gets", async () => {
+test("a merge queue run runs exact-head approvals plus every work job and reports test (all platforms)", async () => {
 	const workflow = parse(await readText(join(root, ".github/workflows/test.yml"))) as TestWorkflow;
 	assert.ok("merge_group" in workflow.on, "test.yml runs for merge queue entries");
 	const queue = event.mergeGroup(7001, "c".repeat(40));
 	const ready = event.pullRequest(7001, "e".repeat(40));
-	const runs = (github: GithubContext) =>
+	const push = event.push("a".repeat(40));
+	const runs = (github: GithubContext, needs: Record<string, { result: string }>) =>
 		Object.entries(workflow.jobs)
-			.filter(([, job]) => evaluateWorkflowValue(job.if ?? "true", github) !== false)
+			.filter(([, job]) => evaluateWorkflowValue(job.if ?? "true", github, needs) !== false)
 			.map(([id]) => id)
 			.sort();
-	assert.deepEqual(runs(queue), runs(ready), "a queue entry runs the same jobs as a ready pull request");
+	assert.deepEqual(
+		runs(queue, { approvals: { result: "success" } }),
+		["approvals", ...runs(ready, { approvals: { result: "skipped" } })].sort(),
+		"a queue entry runs approvals plus every work job of a ready pull request",
+	);
+	assert.equal(
+		evaluateWorkflowValue(workflow.jobs["model-data"].if, queue, { approvals: { result: "failure" } }),
+		false,
+		"unapproved merge_group entries skip model-data and downstream work jobs",
+	);
+	assert.equal(
+		evaluateWorkflowValue(workflow.jobs["model-data"].if, queue, { approvals: { result: "skipped" } }),
+		false,
+		"skipped approvals on merge_group must not run model-data",
+	);
+	assert.equal(
+		evaluateWorkflowValue(workflow.jobs["model-data"].if, ready, { approvals: { result: "skipped" } }),
+		true,
+		"ready pull requests run model-data while approvals is skipped",
+	);
+	assert.equal(
+		evaluateWorkflowValue(workflow.jobs["model-data"].if, push, { approvals: { result: "skipped" } }),
+		true,
+		"pushes to main run model-data while approvals is skipped",
+	);
 	const gates = Object.values(workflow.jobs).filter(
 		(job) => evaluateWorkflowValue(job.name, queue) === "test (all platforms)",
 	);
 	assert.equal(gates.length, 1, "a queue run reports test (all platforms)");
 });
 
-test("the approvals check runs for pull requests, their reviews and merge queue entries, with its rule from the base branch", async () => {
-	const workflow = parse(await readText(join(root, ".github/workflows/approvals.yml"))) as {
-		on: Record<string, { types?: string[] }>;
-		permissions: Record<string, string>;
-		jobs: Record<string, { name?: string; steps?: { uses?: string; with?: Record<string, string>; run?: string }[] }>;
-	};
-	assert.ok(workflow.on.merge_group, "a queue entry is checked");
-	assert.ok(workflow.on.pull_request_review?.types?.includes("submitted"), "a new review re-checks the pull request");
-	assert.ok(
-		workflow.on.pull_request_review?.types?.includes("dismissed"),
-		"a dismissed review re-checks the pull request",
+test("exact-head approvals runs only on merge_group inside test.yml with base_sha checkout and gates test (all platforms)", async () => {
+	assert.equal(
+		fileExistsSync(join(root, ".github/workflows/approvals.yml")),
+		false,
+		"separate PR approvals.yml workflow must be absent so PRs never show a red approvals check",
 	);
-	for (const scope of Object.values(workflow.permissions)) assert.notEqual(scope, "write");
-	const jobs = Object.values(workflow.jobs);
-	assert.equal(jobs.length, 1);
-	assert.equal(jobs[0].name, "approvals (exact head)");
-	const checkout = jobs[0].steps?.find((step) => step.uses?.startsWith("actions/checkout@"));
+	const workflow = parse(await readText(join(root, ".github/workflows/test.yml"))) as TestWorkflow;
+	assert.deepEqual(workflow.permissions, { contents: "read" }, "workflow-level permissions stay contents: read");
+	const approvals = workflow.jobs.approvals;
+	assert.ok(approvals, "test.yml defines the approvals job");
+	assert.equal(approvals.name, "approvals (exact head)");
+	assert.equal(evaluateWorkflowValue(approvals.if, event.mergeGroup(7001, "c".repeat(40))), true);
+	assert.equal(evaluateWorkflowValue(approvals.if, event.pullRequest(7001, "e".repeat(40), false)), false);
+	assert.equal(evaluateWorkflowValue(approvals.if, event.pullRequest(7001, "e".repeat(40), true)), false);
+	assert.equal(evaluateWorkflowValue(approvals.if, event.push("a".repeat(40))), false);
+	assert.deepEqual(approvals.permissions, { contents: "read", "pull-requests": "read" });
+	const checkout = approvals.steps?.find((step) => step.uses?.startsWith("actions/checkout@"));
 	assert.equal(
 		checkout?.with?.ref,
-		["$", "{{ github.event.merge_group.base_sha || github.event.pull_request.base.sha }}"].join(""),
-		"the rule is read from the base branch, not from the pull request it judges",
+		["$", "{{ github.event.merge_group.base_sha }}"].join(""),
+		"the rule is read strictly from merge_group.base_sha, never from the queued commit",
 	);
-	assert.match(jobs[0].steps?.at(-1)?.run ?? "", /^node scripts\/exact-head-approvals\.mjs$/u);
+	assert.equal(checkout?.with?.["sparse-checkout"], "scripts/exact-head-approvals.mjs");
+	assert.match(approvals.steps?.at(-1)?.run ?? "", /^node scripts\/exact-head-approvals\.mjs$/u);
+
+	const gate = workflow.jobs.test;
+	const gateNeeds = Array.isArray(gate.needs) ? gate.needs : [gate.needs ?? ""];
+	assert.ok(gateNeeds.includes("approvals"), "test (all platforms) waits on approvals");
+	const gateScript = gate.steps?.[0]?.run ?? "";
+	const runGate = (eventName: string, approvalsResult: string, workResults: string) =>
+		spawnSyncCollect(["bash", "-c", gateScript], {
+			env: { ...process.env, EVENT_NAME: eventName, APPROVALS_RESULT: approvalsResult, WORK_RESULTS: workResults },
+		}).exitCode;
+	const allOk = "success,success,success,success,success,success,success,success,success";
+	const allSkipped = "skipped,skipped,skipped,skipped,skipped,skipped,skipped,skipped,skipped";
+	assert.equal(runGate("merge_group", "success", allOk), 0, "merge_group with approval + green work jobs passes");
+	assert.notEqual(runGate("merge_group", "failure", allSkipped), 0, "unapproved merge_group fails fast");
+	assert.notEqual(runGate("merge_group", "skipped", allOk), 0, "skipped approvals on merge_group fails closed");
+	assert.equal(runGate("pull_request", "skipped", allOk), 0, "pull_request accepts skipped approvals");
+	assert.equal(runGate("push", "skipped", allOk), 0, "push accepts skipped approvals");
+	assert.notEqual(
+		runGate("pull_request", "skipped", "success,skipped,success,success,success,success,success,success,success"),
+		0,
+		"skipped work job still fails pull_request",
+	);
 });
 
 test("Mintlify's dependencies wait out the same release age as the lockfile's", async () => {

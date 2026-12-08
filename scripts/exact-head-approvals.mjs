@@ -1,7 +1,8 @@
-// The `approvals (exact head)` report: whether a pull request has an approval of its exact head commit, and, when it is
-// in security review scope, a clean security verdict on that same commit. It runs for pull requests and merge queue
-// entries and reads reviews with the workflow's own read-only token. It is not a required check; maintainers check it
-// before queueing. See docs/ci.md ("Merge queue").
+// The `approvals (exact head)` check: whether a pull request has an approval of its exact head commit, and, when it is
+// in security review scope, a clean security verdict on that same commit. In CI it runs only on merge queue entries
+// (`merge_group` inside `.github/workflows/test.yml`), reading reviews with a read-only token so pull requests never
+// show a red approvals check while awaiting review. Maintainers can also run it locally with `--pr <number>` before
+// queueing. See docs/ci.md ("Merge queue").
 //
 // A verdict is a review whose first line starts with a verdict heading: `**Code review: APPROVE**` or
 // `**Code review: Changes requested**` (code review), or `**Security review: Clean**` or
@@ -9,7 +10,7 @@
 // `**Changes requested**` and `Security review: **Clean**` still count. It counts only when it was posted on the exact
 // head commit and its first line names that commit's full SHA. The latest verdict of each kind decides. A pull request
 // is in security review scope when it carries the `security` label, has any security verdict, or changes a file under
-// `.github/` (or GitHub's comparison doesn't list all its changed files).
+// `.github/` or `scripts/exact-head-approvals.mjs` (or GitHub's comparison doesn't list all its changed files).
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -305,25 +306,28 @@ export function decide({ head, labels, reviews, files = [] }) {
 		}
 	}
 	const security = latest(reviews, SECURITY);
-	// A change under .github/ changes what the repository's checks run, so it always needs a security review. When the
-	// changed files couldn't all be listed, one of them may be there.
-	const workflowFile = files?.find((file) => file.startsWith(".github/"));
+	// A change under .github/ or to scripts/exact-head-approvals.mjs changes what the repository's checks or approval
+	// gate run, so it always needs a security review. When the changed files couldn't all be listed, one of them may be
+	// there.
+	const gateFile = files?.find((file) => file.startsWith(".github/") || file === "scripts/exact-head-approvals.mjs");
 	const scopeReason =
 		files === null
-			? "GitHub's comparison didn't list all its changed files (a change under .github/ can't be ruled out)"
-			: workflowFile
-				? `changes ${sanitizeInline(workflowFile, 256)}`
+			? "GitHub's comparison didn't list all its changed files (a change under .github/ or scripts/exact-head-approvals.mjs can't be ruled out)"
+			: gateFile
+				? `changes ${sanitizeInline(gateFile, 256)}`
 				: labels.includes(SECURITY_LABEL)
 					? `is labelled ${SECURITY_LABEL}`
 					: undefined;
 	const summaryScopeReason =
 		files === null
-			? "GitHub's comparison didn't list all its changed files (a change under .github/ can't be ruled out)"
-			: workflowFile
-				? "changes a file under .github/"
-				: labels.includes(SECURITY_LABEL)
-					? `is labelled ${SECURITY_LABEL}`
-					: undefined;
+			? "GitHub's comparison didn't list all its changed files (a change under .github/ or scripts/exact-head-approvals.mjs can't be ruled out)"
+			: gateFile === "scripts/exact-head-approvals.mjs"
+				? "changes scripts/exact-head-approvals.mjs"
+				: gateFile
+					? "changes a file under .github/"
+					: labels.includes(SECURITY_LABEL)
+						? `is labelled ${SECURITY_LABEL}`
+						: undefined;
 	const securityScope = scopeReason !== undefined || security !== undefined;
 	if (securityScope) {
 		let failure;
@@ -433,17 +437,51 @@ export async function fetchGithubJson(path, token, fetchImpl = fetch) {
 	return response.json();
 }
 
+export function parseCliArgs(argv, envRepo) {
+	if (!Array.isArray(argv) || argv.length === 0) {
+		return { mode: "event" };
+	}
+	let number;
+	let repo = envRepo ?? "bastani-inc/atomic";
+	for (let i = 0; i < argv.length; i += 1) {
+		const arg = argv[i];
+		if (arg === "--pr") {
+			if (i + 1 >= argv.length) throw new Error("missing value for --pr");
+			number = parsePullNumber(argv[++i], "pull request number");
+		} else if (arg === "--repo") {
+			if (i + 1 >= argv.length) throw new Error("missing value for --repo");
+			repo = parseRepository(argv[++i]);
+		} else {
+			throw new Error(`unexpected argument: ${sanitizeInline(String(arg), 64)}`);
+		}
+	}
+	if (number === undefined) throw new Error("missing --pr <number>");
+	return { mode: "pr", number, repo: parseRepository(repo) };
+}
+
 async function main() {
+	const cli = parseCliArgs(process.argv.slice(2), process.env.GITHUB_REPOSITORY);
 	const {
 		GITHUB_REPOSITORY: rawRepo,
 		GITHUB_EVENT_NAME: eventName,
 		GITHUB_EVENT_PATH: eventPath,
 		GH_TOKEN: token,
 	} = process.env;
-	const repo = parseRepository(rawRepo);
 	if (!token) throw new Error("missing GH_TOKEN");
-	const event = readEventFile(eventPath);
-	const { number, head: eventHead, base } = subject(eventName, event);
+	let repo;
+	let number;
+	let eventHead;
+	let base;
+	if (cli.mode === "pr") {
+		repo = cli.repo;
+		number = cli.number;
+		eventHead = null;
+		base = null;
+	} else {
+		repo = parseRepository(rawRepo);
+		const event = readEventFile(eventPath);
+		({ number, head: eventHead, base } = subject(eventName, event));
+	}
 	const reviews = [];
 	for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
 		const batch = await fetchGithubJson(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
@@ -454,9 +492,10 @@ async function main() {
 	}
 	const pull = await fetchGithubJson(`/repos/${repo}/pulls/${number}`, token);
 	const head = eventHead ?? parseCommitSha(pull?.head?.sha, "pull request head");
+	const compareBase = base ?? parseCommitSha(pull?.base?.sha, "pull request base");
 	// The changed files of exactly this head: a comparison of two commits, not the pull request's current file list,
 	// which a push can change while this runs.
-	const comparison = await fetchGithubJson(`/repos/${repo}/compare/${base}...${head}`, token);
+	const comparison = await fetchGithubJson(`/repos/${repo}/compare/${compareBase}...${head}`, token);
 	const labels = Array.isArray(pull?.labels)
 		? pull.labels.map((label) => label?.name).filter((name) => typeof name === "string")
 		: [];

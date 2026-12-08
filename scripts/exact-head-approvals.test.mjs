@@ -28,6 +28,7 @@ import {
 	fetchGithubJson,
 	formatStepSummary,
 	formatSummary,
+	parseCliArgs,
 	parseCommitSha,
 	parsePullNumber,
 	parseRepository,
@@ -211,6 +212,51 @@ test("a pull request that changes a file under .github/ needs a clean security v
 	const unlisted = decide({ head: HEAD, labels: [], reviews: [approve()], files: null });
 	assert.equal(unlisted.ok, false, "changed files that couldn't all be listed may include .github/");
 	assert.match(unlisted.reasons.join("\n"), /didn't list all its changed files/u);
+});
+
+test("a pull request that changes scripts/exact-head-approvals.mjs needs a clean security verdict on the exact head", () => {
+	const clean = review(`**Security review: Clean** at \`${HEAD}\`.`);
+	const gateScript = ["docs/ci.md", "scripts/exact-head-approvals.mjs"];
+	const missing = decide({ head: HEAD, labels: [], reviews: [approve()], files: gateScript });
+	assert.equal(missing.ok, false);
+	assert.equal(missing.securityScope, true);
+	assert.match(missing.reasons.join("\n"), /changes scripts\/exact-head-approvals\.mjs, .*no security verdict/u);
+	assert.match(missing.summaryReasons.join("\n"), /changes scripts\/exact-head-approvals\.mjs/u);
+	assert.equal(decide({ head: HEAD, labels: [], reviews: [approve(), clean], files: gateScript }).ok, true);
+	const stale = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [approve(), review(`**Security review: Clean** at \`${OLD}\`.`, OLD)],
+		files: gateScript,
+	});
+	assert.equal(stale.ok, false);
+	assert.match(stale.reasons.join("\n"), /posted on bbbbbbbbbb/u);
+	const renamed = changedPaths([
+		{ filename: "scripts/moved.mjs", previous_filename: "scripts/exact-head-approvals.mjs" },
+	]);
+	assert.equal(decide({ head: HEAD, labels: [], reviews: [approve()], files: renamed }).ok, false);
+});
+
+test("parseCliArgs accepts GitHub event mode (no args) and local --pr pre-queue mode, and rejects malformed flags", () => {
+	assert.deepEqual(parseCliArgs([]), { mode: "event" });
+	assert.deepEqual(parseCliArgs(["--pr", "8015"]), { mode: "pr", number: 8015, repo: "bastani-inc/atomic" });
+	assert.deepEqual(parseCliArgs(["--pr", "8015", "--repo", "owner/repo"]), {
+		mode: "pr",
+		number: 8015,
+		repo: "owner/repo",
+	});
+	assert.deepEqual(parseCliArgs(["--pr", "42"], "acme/app"), { mode: "pr", number: 42, repo: "acme/app" });
+	for (const bad of [
+		["--pr"],
+		["--pr", "0"],
+		["--pr", "8015/../../x"],
+		["--repo", "bastani-inc/atomic"],
+		["--pr", "8015", "--repo"],
+		["--pr", "8015", "--repo", "../bad"],
+		["--unknown"],
+	]) {
+		assert.throws(() => parseCliArgs(bad), `expected ${JSON.stringify(bad)} to throw`);
+	}
 });
 
 test("subject rejects invalid pull request numbers, non-40-hex SHAs, and unexpected event names", () => {
