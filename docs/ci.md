@@ -198,15 +198,19 @@ The test suites use `8x16` profiles on Linux and Windows and `6x14` on macOS. Sm
 
 ### Checkout and cache trust model
 
-Use `actions/checkout`, not the Namespace git mirror. CI and release jobs use separate cache volumes. Only `main` can persist updates to the CI volumes. PRs can read them, but their changes are discarded. In `test.yml`, each job that mounts a cache volume also gets the `nscloud-cache-exp-do-not-commit` label when the run is not a push to `main`. Thus the workflow itself shows that pull request runs and merge queue runs do not write a volume back. Release consumers with `nscloud-cache-exp-do-not-commit` do not write back, including on recovery dispatches.
+Use `actions/checkout`, not the Namespace git mirror. CI and release jobs use separate cache volumes. Only `main` can persist updates to the CI volumes. PRs can read them, but their changes are discarded.
+
+In `test.yml`, each job that mounts a cache volume also gets the `nscloud-cache-exp-do-not-commit` label when the run is not a push to `main`. As a result, the workflow itself shows that pull request runs and merge queue runs do not write a volume back. Release consumers with `nscloud-cache-exp-do-not-commit` do not write back, including on recovery dispatches.
 
 [Namespace cache volumes](https://namespace.so/docs/architecture/storage/cache-volumes#cache-hits-and-misses) are local to each node and replicate in the background. A job can land on a node with an older copy or no copy, even after a warmer succeeds. Jobs must repopulate missing data locally and proceed without a cache hit. Jobs that install npm dependencies still run `npm ci --ignore-scripts` on a cache hit.
 
 ### Vitest module cache
 
-The `test.yml` jobs that run Vitest keep the modules that Vitest transforms between runs. Each of these jobs sets `VITEST_FS_MODULE_CACHE_PATH` to a `modules` folder on the job's Namespace cache volume, outside the checkout. Vitest keeps its module cache (`fsModuleCache`) in that folder. Thus a run transforms only the files that changed since the last saved run.
+The `test.yml` jobs that run Vitest keep the modules that Vitest transforms between runs. Each of these jobs sets `VITEST_FS_MODULE_CACHE_PATH` to a `modules` folder on the job's Namespace cache volume, outside the checkout. Vitest keeps its module cache (`fsModuleCache`) in that folder. As a result, a run transforms only the files that changed since the last saved run.
 
-The volume follows the [checkout and cache trust model](#checkout-and-cache-trust-model): only a push to `main` saves it. Vitest makes the key of each cached module from the module's path and content and from the Vitest configuration. The `tsconfigCacheKey` plugin of [`test/helpers/tsconfig-cache-key.ts`](../test/helpers/tsconfig-cache-key.ts) adds the TypeScript settings of the module to the key, also for JavaScript and JSX modules. It gets the settings from `resolveTsconfig`, the function that Vite's transform uses, after `extends` and `references`. Each Vitest configuration in the repository uses this plugin, and [`test/unit/tsconfig-cache-key.test.ts`](../test/unit/tsconfig-cache-key.test.ts) checks that. When `package-lock.json` changes, Vitest removes the folder and makes a new one, so the folder does not grow without a limit. The folder is one level below the mount of the volume, because Vitest removes the folder itself.
+The volume follows the [checkout and cache trust model](#checkout-and-cache-trust-model): only a push to `main` saves it. Vitest makes the key of each cached module from the module's path and content and from the Vitest configuration. The `tsconfigCacheKey` plugin of [`test/helpers/tsconfig-cache-key.ts`](../test/helpers/tsconfig-cache-key.ts) adds the TypeScript settings of the module to the key, also for JavaScript and JSX modules. It gets the settings from `resolveTsconfig`, the function that Vite's transform uses, after `extends` and `references`. Each Vitest configuration in the repository uses this plugin, and [`test/unit/tsconfig-cache-key.test.ts`](../test/unit/tsconfig-cache-key.test.ts) checks that.
+
+When `package-lock.json` changes, Vitest removes the folder and makes a new one, so the folder does not grow without a limit. The folder is one level below the mount of the volume, because Vitest removes the folder itself.
 
 ### Approving fork workflow runs
 
