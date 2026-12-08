@@ -41,6 +41,7 @@ import {
 	assertFewStalls,
 	CPU_CLOCK_STEP_MS,
 	cpuMs,
+	measurableTurnLimitMs,
 	turnBlockedMs,
 	type WatchedTurns,
 	watchEventLoopTurns,
@@ -65,9 +66,11 @@ const SLOW_WRITE_ENTRIES = 400;
 /** How long each slow index write keeps SQLite busy: well past the longest turn the watcher allows. */
 const SLOW_WRITE_MS = 200;
 const TURN_LIMIT_MS = 10;
+const MEASURED_TURN_LIMIT_MS = measurableTurnLimitMs(TURN_LIMIT_MS);
 const PACED_SESSIONS = 40;
 const SLOW_INDEX_QUERY_MS = 4;
 const PACED_TURN_LIMIT_MS = 3 * SLOW_INDEX_QUERY_MS;
+const MEASURED_PACED_TURN_LIMIT_MS = measurableTurnLimitMs(PACED_TURN_LIMIT_MS);
 /** The lowest limit a watched turn is checked against here. */
 const WATCHED_TURN_LIMIT_MS = Math.min(TURN_LIMIT_MS, PACED_TURN_LIMIT_MS);
 const LONG_SESSION_ENTRIES = 3000;
@@ -1078,7 +1081,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					} as never,
 				]);
 				const { router, read, request } = historyOver(store);
-				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
+				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, MEASURED_TURN_LIMIT_MS);
 				let turns: WatchedTurns;
 				try {
 					const page = await read("history://sessions/big:1-1");
@@ -1091,7 +1094,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				} finally {
 					turns = await stopWatching();
 				}
-				assertFewStalls(turns, TURN_LIMIT_MS, "reading and searching a 25 MB entry");
+				assertFewStalls(turns, MEASURED_TURN_LIMIT_MS, "reading and searching a 25 MB entry");
 			} finally {
 				await close();
 			}
@@ -2337,7 +2340,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 					header("long"),
 					numbered(INDEX_BUILD_ENTRIES, () => Array.from({ length: 240 }, word).join(" ")),
 				);
-				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
+				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, MEASURED_TURN_LIMIT_MS);
 				let turns: WatchedTurns;
 				try {
 					assert.equal((await indexSessionHistory(store, "long")).outcome, "complete");
@@ -2346,7 +2349,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				}
 				const coverage = await store.searchIndex?.coverage("long", HISTORY_TEXT_FORMAT);
 				assert.equal(coverage?.indexedSeq, INDEX_BUILD_ENTRIES, "the indexer indexed the whole session");
-				assertFewStalls(turns, TURN_LIMIT_MS, "indexing");
+				assertFewStalls(turns, MEASURED_TURN_LIMIT_MS, "indexing");
 			} finally {
 				await store.close();
 				await database.close();
@@ -2372,7 +2375,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				await database.exec(
 					`CREATE TRIGGER slow_index_progress AFTER UPDATE OF indexed_seq ON session_search_state WHEN NEW.indexed_seq <> OLD.indexed_seq BEGIN SELECT count(*) FROM (${countingRows(rows)}); END`,
 				);
-				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
+				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, MEASURED_TURN_LIMIT_MS);
 				let turns: WatchedTurns;
 				try {
 					assert.equal((await indexSessionHistory(store, "slow")).outcome, "complete");
@@ -2381,7 +2384,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				}
 				const coverage = await store.searchIndex?.coverage("slow", HISTORY_TEXT_FORMAT);
 				assert.equal(coverage?.indexedSeq, SLOW_WRITE_ENTRIES, "the indexer indexed the whole session");
-				assertFewStalls(turns, TURN_LIMIT_MS, "indexing with slow writes");
+				assertFewStalls(turns, MEASURED_TURN_LIMIT_MS, "indexing with slow writes");
 			} finally {
 				await store.close();
 				await database.close();
@@ -2555,6 +2558,55 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 		assert.equal(getPriority(), before);
 	});
 
+	it("does not spin the main thread while watched work waits off-thread, and still catches stalls that start from idle (#5250)", async () => {
+		const stopIdle = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
+		let idleTurns: WatchedTurns;
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 200));
+		} finally {
+			idleTurns = await stopIdle();
+		}
+		assert.ok(
+			idleTurns.window.threadCpuMs < idleTurns.window.wallMs * 0.25,
+			`idle watcher burned ${idleTurns.window.threadCpuMs.toFixed(1)} ms CPU in ${idleTurns.window.wallMs.toFixed(1)} ms wall (${idleTurns.count} turns)`,
+		);
+		assertFewStalls(idleTurns, TURN_LIMIT_MS, "an idle wait");
+
+		const stopBlocking = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
+		let blockingTurns: WatchedTurns;
+		try {
+			for (let stall = 0; stall < 4; stall++) {
+				await new Promise((resolve) => setTimeout(resolve, 30));
+				busyFor(25, cpuMs, CPU_CLOCK_STEP_MS);
+			}
+		} finally {
+			blockingTurns = await stopBlocking();
+		}
+		assert.throws(
+			() => assertFewStalls(blockingTurns, TURN_LIMIT_MS, "blocking after idle"),
+			/blocking after idle held the event loop for more than 10 ms ([4-9]|\d{2,}) times/,
+		);
+	});
+
+	it("excludes event-loop poll-wait idle time from a turn's blocking while still counting active work after sleep (#5250)", () => {
+		const windowsTick = 15.625;
+		const mostlyIdle = { start: 0, end: 15.625, cpu: windowsTick, idle: 15.0 };
+		assert.ok(
+			turnBlockedMs(mostlyIdle, [], windowsTick) <= 1,
+			"15 ms sleeping in poll wait charged a Windows tick must not count as blocking",
+		);
+		const busyAfterSleep = { start: 0, end: 30, cpu: 25, idle: 5 };
+		assert.ok(
+			turnBlockedMs(busyAfterSleep, [], 0.001) > TURN_LIMIT_MS,
+			"25 ms of active work after 5 ms idle sleep still counts as blocking",
+		);
+		const busyAroundGcAfterSleep = { start: 0, end: 57.6, cpu: 2 * windowsTick, idle: 5 };
+		assert.ok(
+			turnBlockedMs(busyAroundGcAfterSleep, [{ start: 15, end: 46.3 }], windowsTick) > TURN_LIMIT_MS,
+			"21.3 ms of active work around a 31.3 ms collection after 5 ms idle sleep still counts as blocking",
+		);
+	});
+
 	it("yields the event loop between the sessions and index queries of a multi-session search (#5250)", async () => {
 		const { store, close } = await openSql(dir);
 		try {
@@ -2572,7 +2624,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 			assert.equal(paged.queries(), 0);
 			const slow = withSlowIndexQueries(listingEverySession(store));
 			const { router, request } = historyOver(slow.store, { timeMs: 60_000 });
-			const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, PACED_TURN_LIMIT_MS);
+			const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, MEASURED_PACED_TURN_LIMIT_MS);
 			let found: string;
 			let turns: WatchedTurns;
 			try {
@@ -2582,7 +2634,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 			}
 			assert.equal(found, "", "the search covered every session without stopping");
 			assert.ok(slow.queries() >= 2 * PACED_SESSIONS, `the search made ${slow.queries()} index queries`);
-			assertFewStalls(turns, PACED_TURN_LIMIT_MS, "the search");
+			assertFewStalls(turns, MEASURED_PACED_TURN_LIMIT_MS, "the search");
 		} finally {
 			await close();
 		}
@@ -2596,7 +2648,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				const entries = numbered(6000, (seq) => `${seq} ${"lorem ipsum dolor sit amet ".repeat(150)}`);
 				await store.create(header("big"), entries);
 				const { router, request } = historyOver(store, { timeMs: 60_000, rows: 10_000_000 });
-				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS);
+				const stopWatching = watchEventLoopTurns(WATCHED_TURN_LIMIT_MS, MEASURED_TURN_LIMIT_MS);
 				let turns: WatchedTurns;
 				try {
 					for (const pattern of ["no such text anywhere", "(?:x|y)z+ no"])
@@ -2605,7 +2657,7 @@ describe("history:// stays bounded on very large sessions (#5250)", () => {
 				} finally {
 					turns = await stopWatching();
 				}
-				assertFewStalls(turns, TURN_LIMIT_MS, "searching and reading a large session");
+				assertFewStalls(turns, MEASURED_TURN_LIMIT_MS, "searching and reading a large session");
 			} finally {
 				await close();
 			}

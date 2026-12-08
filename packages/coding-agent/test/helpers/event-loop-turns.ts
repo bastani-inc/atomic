@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { Session } from "node:inspector";
 import { availableParallelism, getPriority, constants as osConstants, setPriority } from "node:os";
-import { PerformanceObserver } from "node:perf_hooks";
+import { PerformanceObserver, performance } from "node:perf_hooks";
 
 /** A watched run may pass its limit this many times: a collection or the scheduler can stretch a few turns. */
 const STALLS_ALLOWED = 3;
@@ -17,6 +17,12 @@ const STACK_SAMPLING_INTERVAL_US = 1000;
 const STACK_FRAMES_SHOWN = 8;
 /** Stalled turns a failure describes, longest first. */
 const STALLS_DESCRIBED = 8;
+/** Active event-loop work in a turn that keeps the watcher on `setImmediate` instead of sleeping on a timer. */
+const ACTIVE_WORK_MS = 0.1;
+/** Consecutive empty `setImmediate` turns before switching to an idle timer poll. */
+const EMPTY_TURNS_BEFORE_IDLE = 2;
+/** Timer interval while off-thread work runs and the main thread is idle. */
+const IDLE_POLL_MS = 1;
 
 /** Whether this thread's CPU clock must be brought up to date before it is read; see `cpuMs`. */
 const LAZY_THREAD_CLOCK = process.platform === "linux" && typeof process.threadCpuUsage === "function";
@@ -75,6 +81,8 @@ export interface Interval {
 
 export interface WatchedTurn extends Interval {
 	readonly cpu: number;
+	/** Time the event loop spent sleeping in its poll wait during this interval (excluded from active blocking). */
+	readonly idle?: number;
 }
 
 /** A turn the watcher kept, and what it was made of, so a failure can say why the turn counted. */
@@ -125,11 +133,12 @@ function overlapMs(turn: Interval, pauses: readonly Interval[]): number {
 
 /**
  * If the CPU clock didn't advance, work shorter than a clock step is indistinguishable from time spent off the CPU.
- * Otherwise count wall time up to the CPU time plus one step the clock may not have charged yet. Collection pauses
- * come off wall time only: a pause can include time spent off the CPU, which CPU time never counted.
+ * Otherwise count active wall time (excluding poll-wait idle sleep and garbage-collection pauses) up to the CPU time
+ * plus one step the clock may not have charged yet. Collection pauses come off wall time only: a pause can include
+ * time spent off the CPU, which CPU time never counted.
  */
 export function turnBlockedMs(turn: WatchedTurn, collections: readonly Interval[], cpuClockStepMs: number): number {
-	return blockedMs(turn.end - turn.start - overlapMs(turn, collections), turn.cpu, cpuClockStepMs);
+	return blockedMs(turn.end - turn.start - (turn.idle ?? 0) - overlapMs(turn, collections), turn.cpu, cpuClockStepMs);
 }
 
 /** The rule of turnBlockedMs, which the watcher also keeps turns by before it knows their collections. */
@@ -277,29 +286,64 @@ export function watchEventLoopTurns(keepOverMs: number, failOverMs = keepOverMs)
 		}
 	};
 	let watching = true;
+	let pendingImmediate: ReturnType<typeof setImmediate> | undefined;
+	let pendingTimer: ReturnType<typeof setTimeout> | undefined;
+	let emptyTurns = 0;
+	const clearPending = () => {
+		if (pendingImmediate !== undefined) {
+			clearImmediate(pendingImmediate);
+			pendingImmediate = undefined;
+		}
+		if (pendingTimer !== undefined) {
+			clearTimeout(pendingTimer);
+			pendingTimer = undefined;
+		}
+	};
 	const startedAt = performance.now();
 	const startedThreadCpu = cpuMs();
 	const startedProcessCpu = process.cpuUsage();
-	let last = startedAt;
 	let lastCpu = startedThreadCpu;
+	let last = startedAt;
+	let lastElu = performance.eventLoopUtilization();
 	const turn = () => {
+		pendingImmediate = undefined;
+		pendingTimer = undefined;
 		const now = performance.now();
+		const elu = performance.eventLoopUtilization(lastElu);
 		const cpu = cpuMs();
 		count++;
 		if (judged < turns.length) judge();
+		const wallMs = now - last;
+		const idleMs = Math.max(0, Math.min(wallMs, elu.idle));
+		const activeWallMs = Math.max(0, wallMs - idleMs);
+		const usedCpuMs = cpu - lastCpu;
 		// Only retain a turn that could fail an assertion, even before subtracting collection pauses. A worker can
-		// leave millions of idle turns here; retaining each one makes the measurement itself allocate and stall.
-		if (blockedMs(now - last, cpu - lastCpu, CPU_CLOCK_STEP_MS) > keepOverMs)
-			turns.push({ start: last, end: now, cpu: cpu - lastCpu });
-		if (watching) setImmediate(turn);
+		// leave many idle turns here; retaining each one makes the measurement itself allocate and stall.
+		if (blockedMs(activeWallMs, usedCpuMs, CPU_CLOCK_STEP_MS) > keepOverMs)
+			turns.push({ start: last, end: now, cpu: usedCpuMs, ...(idleMs > 0 ? { idle: idleMs } : {}) });
+		if (watching) {
+			if (elu.active >= ACTIVE_WORK_MS) {
+				emptyTurns = 0;
+				pendingImmediate = setImmediate(turn);
+			} else {
+				emptyTurns++;
+				if (emptyTurns >= EMPTY_TURNS_BEFORE_IDLE) {
+					pendingTimer = setTimeout(turn, IDLE_POLL_MS);
+				} else {
+					pendingImmediate = setImmediate(turn);
+				}
+			}
+		}
 		// The collector's own allocation and scheduling, and starting the sampler, are not work done by history://.
-		last = performance.now();
 		lastCpu = cpuMs();
+		last = performance.now();
+		lastElu = performance.eventLoopUtilization();
 	};
-	setImmediate(turn);
+	pendingImmediate = setImmediate(turn);
 	return async () => {
 		try {
 			watching = false;
+			clearPending();
 			turn();
 			const wallMs = performance.now() - startedAt;
 			const threadCpuMs = cpuMs() - startedThreadCpu;
@@ -331,6 +375,8 @@ export function watchEventLoopTurns(keepOverMs: number, failOverMs = keepOverMs)
 				},
 			};
 		} finally {
+			watching = false;
+			clearPending();
 			restorePriority();
 		}
 	};
