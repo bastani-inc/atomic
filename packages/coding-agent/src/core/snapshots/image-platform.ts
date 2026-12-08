@@ -3211,17 +3211,26 @@ async function isLinuxSysfsLoopUnbound(entry: string): Promise<boolean> {
 }
 
 /**
- * Whether an undescribed `/sys/block/<entry>` loop device should block confirmation. When `skipMissingDevNodes` is true
- * (mounted-worktree release in a selected-device container), a host loop whose `/dev/<entry>` node is `ENOENT` in this
- * namespace cannot be opened or mounted here and is skipped; any existing node (including masked `/dev/null`) or
- * non-`ENOENT` stat error still requires `isLinuxSysfsLoopUnbound`.
+ * Whether an undescribed `/sys/block/<entry>` loop device should block confirmation.
+ * When `skipMissingDevNodesForBasename` is set (normal-release original-loop absent/zero scan only, never rebound or
+ * already-detached scans), a host loop whose `/dev/<entry>` node is `ENOENT` in this container namespace is skipped
+ * ONLY if its sysfs `loop/backing_file` is readable and names a different basename than our image; a matching basename
+ * or unreadable `backing_file` still fails closed. Any existing `/dev/<entry>` node (including masked `/dev/null`) or
+ * non-`ENOENT` stat error always requires `isLinuxSysfsLoopUnbound`.
  */
-async function isUndescribedLoopBlocking(entry: string, skipMissingDevNodes: boolean): Promise<boolean> {
-	if (skipMissingDevNodes) {
+async function isUndescribedLoopBlocking(entry: string, skipMissingDevNodesForBasename?: string): Promise<boolean> {
+	if (skipMissingDevNodesForBasename !== undefined) {
 		const node = await lstat(`/dev/${entry}`).catch((error: unknown) =>
 			errorCodeOf(error) === "ENOENT" ? null : undefined,
 		);
-		if (node === null) return false;
+		if (node === null) {
+			const backing = await readLinuxLoopSysfsRecord(`/sys/block/${entry}`, "loop/backing_file");
+			if (backing.kind === "missing") return !(await isLinuxSysfsLoopUnbound(entry));
+			if (backing.kind !== "value") return true;
+			const cleaned = backing.text.trim().replace(/ \(deleted\)$/u, "");
+			if (cleaned === "" || basename(cleaned) === skipMissingDevNodesForBasename) return true;
+			return false;
+		}
 	}
 	return !(await isLinuxSysfsLoopUnbound(entry));
 }
@@ -3230,10 +3239,10 @@ async function isUndescribedLoopBlocking(entry: string, skipMissingDevNodes: boo
  * Scans all accessible Linux loop devices in the kernel via `losetup` + `/sys/block` to check whether any loop device
  * still holds `image`'s `(dev, ino)` at any offset.
  * - `"attached"`: at least one loop device holds `(image.dev, image.ino)` at any offset.
- * - `"detached"`: no listed loop device holds `(image.dev, image.ino)` and every accessible `/sys/block/loop*` device
- *   not described by that listing is confirmed unbound (`loop/backing_file` missing AND `size` missing or `"0"`).
- * - `"unknown"`: `losetup` failed/timed out or an accessible undescribed `/sys/block/loop*` device is in use,
- *   mid-transition, or unreadable.
+ * - `"detached"`: no listed loop device holds `(image.dev, image.ino)` and every undescribed `/sys/block/loop*` device
+ *   is confirmed unbound (or, on the normal-release fast path when `/dev/loopN` is `ENOENT`, has a readable sysfs
+ *   `backing_file` naming a different basename).
+ * - `"unknown"`: `losetup` failed/timed out or an undescribed `/sys/block/loop*` device is in use, mid-transition, or unreadable.
  */
 async function linuxImageLoopAttachment(
 	image: {
@@ -3241,7 +3250,7 @@ async function linuxImageLoopAttachment(
 		readonly ino: bigint;
 	},
 	signal?: AbortSignal,
-	options?: { readonly skipMissingDevNodes?: boolean },
+	options?: { readonly skipMissingDevNodesForBasename?: string },
 ): Promise<"attached" | "detached" | "unknown"> {
 	const listed = await runLinuxSystemTool(
 		"losetup",
@@ -3268,10 +3277,10 @@ async function linuxImageLoopAttachment(
 	}
 	const blockDevices = await readdir("/sys/block").catch(() => undefined);
 	if (blockDevices === undefined) return "unknown";
-	const skipMissingDevNodes = options?.skipMissingDevNodes === true;
+	const skipBasename = options?.skipMissingDevNodesForBasename;
 	for (const entry of blockDevices) {
 		if (!/^loop\d+$/u.test(entry) || described.has(entry)) continue;
-		if (await isUndescribedLoopBlocking(entry, skipMissingDevNodes)) return "unknown";
+		if (await isUndescribedLoopBlocking(entry, skipBasename)) return "unknown";
 	}
 	return "detached";
 }
@@ -3348,7 +3357,7 @@ async function linuxLoopDeviceBinding(
 	if (blockDevices === undefined) return undefined;
 	for (const entry of blockDevices) {
 		if (!/^loop\d+$/u.test(entry) || described.has(entry)) continue;
-		if (await isUndescribedLoopBlocking(entry, true)) return undefined;
+		if (await isUndescribedLoopBlocking(entry)) return undefined;
 	}
 	return "other";
 }
@@ -3364,9 +3373,11 @@ async function linuxLoopDeviceBinding(
 export async function linuxLoopDeviceLetGo(
 	device: bigint,
 	image: { readonly dev: bigint; readonly ino: bigint },
+	imagePath?: string,
 ): Promise<boolean | undefined> {
 	const { major, minor } = deviceNumbers(device);
 	const record = `/sys/dev/block/${major}:${minor}`;
+	const skipBasename = imagePath !== undefined && imagePath !== "" ? basename(imagePath) : undefined;
 	const deadline = performance.now() + LINUX_LOOP_LET_GO_WAIT_MS;
 	let nextLosetupAt = 0;
 	let unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
@@ -3393,7 +3404,11 @@ export async function linuxLoopDeviceLetGo(
 				if (now < deadline && (now >= nextLosetupAt || lastCheckedKey !== "<empty>")) {
 					if (lastCheckedKey !== "<empty>") unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
 					const attachment = await runBounded((sig) =>
-						linuxImageLoopAttachment(image, sig, { skipMissingDevNodes: true }),
+						linuxImageLoopAttachment(
+							image,
+							sig,
+							skipBasename !== undefined ? { skipMissingDevNodesForBasename: skipBasename } : undefined,
+						),
 					);
 					lastCheckedKey = "<empty>";
 					if (attachment === "detached") return true;
@@ -6052,10 +6067,33 @@ export async function verifyMountedLinuxLoopIdentity(
 	}
 }
 
+/** Reads the kernel mount ID (`mnt_id:`) of an open file descriptor from `/proc/self/fdinfo/<fd>`. */
+async function readMountIdOfFd(fd: number): Promise<string | undefined> {
+	const info = await readFile(`/proc/self/fdinfo/${fd}`, "utf8").catch(() => undefined);
+	if (info === undefined) return undefined;
+	return /^mnt_id:[ \t]+(\d+)$/mu.exec(info)?.[1];
+}
+
+/** Reads the mount ID of the topmost mount currently covering `mountPoint` in `/proc/self/mountinfo`. */
+async function topMountIdAt(mountPoint: string): Promise<string | undefined> {
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => undefined);
+	if (mountInfo === undefined) return undefined;
+	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
+	let mountId: string | undefined;
+	for (const line of mountInfo.split("\n")) {
+		const fields = line.split(" ");
+		if (mountInfoPath(fields[4] ?? "") === target && fields[0] !== undefined && /^\d+$/u.test(fields[0])) {
+			mountId = fields[0];
+		}
+	}
+	return mountId;
+}
+
 /**
- * Holds `mountPoint` open (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`) through kernel verification; on mismatch or
- * timeout, checks that `mountPoint` still shows the exact observed `st_dev` before unmounting, confirms detachment,
- * and never reports "left detached" if rollback `umount` fails or the mount changed.
+ * Holds `mountPoint` open (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`) through kernel verification and confirms the mount
+ * instance via kernel `mnt_id` (`/proc/self/fdinfo/<fd>` vs `/proc/self/mountinfo`) on BOTH success and rollback.
+ * On mismatch or timeout, unmounts ONLY when `/proc/self/mountinfo` still shows that exact mount ID at `mountPoint`
+ * and confirms detachment via strict `lstat` + `/proc/self/mountinfo` (never treating read errors as detached).
  */
 async function verifyOrRollbackMountedLinuxLoop(
 	imagePath: string,
@@ -6068,7 +6106,7 @@ async function verifyOrRollbackMountedLinuxLoop(
 		fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
 	).catch(() => undefined);
 	if (root === undefined) {
-		throw unverifiedMountRemainedError(imagePath, mountPoint, "could not open the mount point to verify it");
+		throw unverifiedMountChangedError(imagePath, mountPoint, "could not open the mount point to verify it");
 	}
 	let closed = false;
 	const closeRoot = async () => {
@@ -6077,24 +6115,21 @@ async function verifyOrRollbackMountedLinuxLoop(
 		await root.close().catch(() => {});
 	};
 	try {
-		const check = await inspectOpenLinuxMountLoopIdentity(root, expectedIdentity, signal);
-		if (check.verified) return;
+		const [rootMountId, check] = await Promise.all([
+			readMountIdOfFd(root.fd),
+			inspectOpenLinuxMountLoopIdentity(root, expectedIdentity, signal),
+		]);
+		const liveMountId = await topMountIdAt(mountPoint);
+		const sameMountInstance = rootMountId !== undefined && liveMountId !== undefined && liveMountId === rootMountId;
+		if (check.verified && sameMountInstance) return;
 		const { shownDev, devPath } = check;
-		if (shownDev === undefined) {
-			throw unverifiedMountRemainedError(
-				imagePath,
-				mountPoint,
-				"could not confirm which device was mounted at the mount point",
-				devPath,
-			);
-		}
-		// While `root` is still held, confirm `mountPoint` has not been replaced by another mount before unmounting by path.
 		const liveMount = await lstat(mountPoint, { bigint: true }).catch(() => undefined);
-		const stillSameMount = liveMount !== undefined && liveMount.dev === shownDev;
+		const stillSameTarget =
+			sameMountInstance && shownDev !== undefined && liveMount !== undefined && liveMount.dev === shownDev;
 		// Release our own open directory fd before calling `umount` so our handle cannot cause EBUSY.
 		await closeRoot();
-		if (!stillSameMount) {
-			throw unverifiedMountRemainedError(
+		if (!stillSameTarget) {
+			throw unverifiedMountChangedError(
 				imagePath,
 				mountPoint,
 				"the mount point changed before rollback, so Atomic did not unmount it",
@@ -6118,8 +6153,13 @@ async function verifyOrRollbackMountedLinuxLoop(
 			umountTimeout.clear();
 		}
 		const afterMount = await lstat(mountPoint, { bigint: true }).catch(() => undefined);
-		const stillListed = await isLinuxMountPointMounted(mountPoint).catch(() => true);
-		if (umountRes.exitCode === 0 && afterMount?.dev !== shownDev && !stillListed) {
+		const stillMountedOrUnreadable = await linuxWorktreeMountedForDetach(mountPoint).catch(() => true);
+		if (
+			umountRes.exitCode === 0 &&
+			afterMount !== undefined &&
+			afterMount.dev !== shownDev &&
+			!stillMountedOrUnreadable
+		) {
 			throw imageIdentityChangedError(imagePath, mountPoint);
 		}
 		const detail =
@@ -10285,6 +10325,25 @@ function unverifiedMountRemainedError(
 	return error;
 }
 
+function unverifiedMountChangedError(
+	imagePath: string,
+	mountPoint: string,
+	detail: string,
+	devicePath?: string,
+): SnapshotError {
+	const deviceNote = devicePath !== undefined ? ` on ${devicePath}` : "";
+	const error = new SnapshotError({
+		code: "io",
+		message:
+			`The worktree image "${imagePath}" could not be verified after mounting at "${mountPoint}"${deviceNote} ` +
+			`(${detail}). Inspect what is currently mounted at "${mountPoint}" and verify the image file before ` +
+			"running the command again.",
+		retryable: false,
+	});
+	unverifiedMountRemainedErrors.add(error);
+	return error;
+}
+
 async function openVerifiedLinuxImage(
 	imagePath: string,
 	expected: FileIdentity,
@@ -10449,7 +10508,7 @@ async function detachForDiff(
 		// can still change it. Mounting the worktree again then takes the loop device that still holds the image (`mount -o
 		// loop` uses it, not a second one), so the file system is never mounted twice.
 		if (flushed !== undefined) {
-			const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image);
+			const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image, context.imagePath);
 			if (letGo !== true) {
 				const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
 				const refusal = mountedElsewhereError(

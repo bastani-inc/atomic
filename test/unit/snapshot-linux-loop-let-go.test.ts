@@ -326,7 +326,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.ok(state.nowMs >= 11_000);
 	});
 
-	test("normal release in a selected-device container ignores host sysfs loops without /dev nodes", async () => {
+	test("selected-device container skips missing-/dev host loops with different backing basename, fails closed on matching/unreadable basename and on rebound branch", async () => {
 		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
 		state.readDefault.set(SIZE_PATH, "0\n");
 		state.readdirMap.set("/sys/block", ["loop0", "loop3"]);
@@ -335,8 +335,49 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.readDefault.set("/sys/block/loop0/size", "131072\n");
 		state.losetupDefault = { exitCode: 0, stdout: "" };
 
-		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		// Different basename ("core22.snap" !== "worktree.img") -> not ours -> succeeds immediately!
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE), true);
 		assert.equal(state.sleepCalls.length, 0);
+
+		// Matching basename ("worktree.img") on a host loop with no /dev node -> potential holder -> fails closed!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/host/shared/worktree.img\n");
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE),
+			undefined,
+			"matching basename on missing-/dev loop must fail closed",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// Unreadable backing_file on a missing-/dev loop -> fails closed!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set(
+			"/sys/block/loop0/loop/backing_file",
+			errnoError("EACCES", "/sys/block/loop0/loop/backing_file"),
+		);
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE),
+			undefined,
+			"unreadable backing_file on missing-/dev loop must fail closed",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// Rebound-to-another-image proof stays strict even when host loop has a different basename!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/var/lib/snapd/snaps/core22.snap\n");
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE),
+			undefined,
+			"rebound branch never skips missing-/dev active host loops",
+		);
+		assert.ok(state.nowMs >= 11_000);
 	});
 
 	test("retries transient ENODEV and ENXIO on backing_file and size until sysfs settles", async () => {
@@ -641,7 +682,9 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			generation: 2,
 			baseId: "base-1",
 		};
-		const setupCommon = () => {
+		const setupCommon = (
+			mountInfoAfterMount = `21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		) => {
 			state.nowMs = 1_000;
 			state.sleepCalls = [];
 			state.timeoutDeadlines = [];
@@ -650,7 +693,9 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.umountCalls = [];
 			state.mkdirMocked.add(mnt);
 			state.readdirMap.set(imgDir, []);
-			state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+			state.readQueue.set("/proc/self/mountinfo", ["21 1 8:1 / / rw - ext4 /dev/sda1 rw\n", mountInfoAfterMount]);
+			state.readDefault.set("/proc/self/mountinfo", mountInfoAfterMount);
+			state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t500\n");
 			state.readDefault.set("/proc/self/status", "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n");
 			state.lstatMap.set("/dev/loop-control", { isBlockDevice: false, rdev: 0n });
 			state.openMap.set(IMAGE_FILE, { fd: 77, isFile: true, dev: IMAGE_DEV, ino: IMAGE_INO });
@@ -679,16 +724,67 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.match(busyResult.message, /sudo umount/u, "gives safe manual unmount guidance");
 		assert.ok(state.timeoutDeadlines.length >= 2, "bounded post-mount verification with its own timeout");
 
-		// Case 2: mountpoint swapped to another device (7:9) before rollback -> must NOT call umount by path!
-		setupCommon();
-		state.lstatMap.set(mnt, { isDirectory: true, dev: makeDev(7n, 9n), ino: 999n });
+		// Case 2: mountpoint replaced by a different mount ID (same st_dev 7:3, mnt_id 501 vs 500) -> must NOT call umount!
+		setupCommon(
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n501 500 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		);
+		state.lstatMap.set(mnt, { isDirectory: true, dev: LOOP_DEV, ino: 128n });
 		state.umountDefault = { exitCode: 0, stdout: "" };
 		const swappedResult = await remountAfterFailedRelease(controller, context, origErr, {
 			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
 		});
-		assert.equal(state.umountCalls.length, 0, "never unmounts a newer unrelated mount by path");
+		assert.equal(state.umountCalls.length, 0, "never unmounts a newer stacked/swapped mount ID by path");
 		assert.doesNotMatch(swappedResult.message, /left the worktree detached/u, "must not falsely claim detached");
+		assert.doesNotMatch(
+			swappedResult.message,
+			/sudo umount/u,
+			"must not instruct user to blindly umount a changed/unknown target",
+		);
 		assert.match(swappedResult.message, /\/dev\/loop3/u, "names the unverified loop device");
 		assert.match(swappedResult.message, /changed before rollback/u, "explains why path umount was skipped");
+
+		// Case 3: rollback umount exits 0, but post-umount mountinfo is unreadable -> must NOT report detached!
+		setupCommon();
+		state.readQueue.set("/proc/self/mountinfo", [
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			errnoError("EACCES", "/proc/self/mountinfo"),
+		]);
+		state.readDefault.set("/proc/self/mountinfo", errnoError("EACCES", "/proc/self/mountinfo"));
+		state.lstatQueue.set(mnt, [
+			{ isDirectory: true, dev: LOOP_DEV, ino: 128n },
+			{ isDirectory: true, dev: makeDev(8n, 1n), ino: 10n },
+		]);
+		state.umountDefault = { exitCode: 0, stdout: "" };
+		const unreadableResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.umountCalls.length, 1, "attempted rollback umount");
+		assert.doesNotMatch(
+			unreadableResult.message,
+			/left the worktree detached/u,
+			"unreadable mountinfo after umount must fail closed, never claim detached",
+		);
+		assert.match(unreadableResult.message, /could not be confirmed detached/u);
+
+		// Case 4: rollback umount exits 0, mountinfo is empty, but post-umount lstat throws -> must NOT report detached!
+		setupCommon();
+		state.readQueue.set("/proc/self/mountinfo", [
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+		]);
+		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+		state.lstatQueue.set(mnt, [{ isDirectory: true, dev: LOOP_DEV, ino: 128n }, errnoError("EACCES", mnt)]);
+		state.umountDefault = { exitCode: 0, stdout: "" };
+		const lstatErrResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.umountCalls.length, 1);
+		assert.doesNotMatch(
+			lstatErrResult.message,
+			/left the worktree detached/u,
+			"failed lstat after umount must fail closed, never claim detached",
+		);
 	});
 });
