@@ -1490,4 +1490,64 @@ describe("ChatMessageEntry & LiveChatEntriesController notice grouping", () => {
 			host.dispose();
 		}
 	});
+
+	test("embedded ChatSessionHost keeps header under pointer when holding at first visible row does not paint a pinned prompt", () => {
+		for (const height of [6, 7]) {
+			const host = new ChatSessionHost({
+				style: themedChatHostStyle(),
+				editorTheme: getEditorTheme(),
+				getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+			});
+			const width = 100;
+			const render = () => host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+			try {
+				for (let i = 1; i < 13; i += 1) {
+					host.applyAgentEvent({
+						type: "message_start",
+						message: { role: "user", content: `Historical prompt ${i}`, timestamp: i },
+					});
+				}
+				for (let i = 1; i <= 4; i += 1) {
+					host.applyAgentEvent({ type: "message_start", message: doneMsg(i, `no-pin-member-${i}`) });
+				}
+				host.applyAgentEvent({
+					type: "message_start",
+					message: fauxAssistantMessage([fauxText("Subsequent answer")]),
+				});
+				const before = render();
+				const y = before.findIndex((row) => row.includes("▸ 4 finished"));
+				assert.equal(y, height - 3, `height=${height} header has two rows below:\n${before.join("\n")}`);
+
+				const click = host.handleBodyClick({
+					type: "click",
+					button: "left",
+					clicks: 1,
+					x: 4,
+					y,
+					screenX: 4,
+					screenY: y,
+					width,
+					height,
+					shift: false,
+					alt: false,
+					ctrl: false,
+				});
+				assert.ok(click?.handled && click.whenSingleClick);
+				click.whenSingleClick();
+
+				const after = render();
+				assert.equal(
+					after.findIndex((row) => row.includes("▾ 4 finished")),
+					y,
+					`height=${height} header stays under pointer:\n${after.join("\n")}`,
+				);
+				assert.ok(
+					after[y + 1]?.includes("no-pin-member-1"),
+					`height=${height} first member appears below header above jump pill:\n${after.join("\n")}`,
+				);
+			} finally {
+				host.dispose();
+			}
+		}
+	});
 });

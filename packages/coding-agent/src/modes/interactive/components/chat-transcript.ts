@@ -1095,6 +1095,21 @@ export class ScrollableComponentViewport implements Component {
 	}
 
 	/**
+	 * Visible content rows this viewport will paint when scrolled away from the bottom at stack row `start`,
+	 * using the same jump-indicator and pinned-prompt rules as `render()`.
+	 */
+	scrolledContentRowsAt(start: number): number {
+		const rows = this.lastPaint?.rows ?? this.visibleRows;
+		const indicatorRows = rows > 1 && this.options.followIndicator !== undefined ? 1 : 0;
+		const hasPin =
+			start > 0 &&
+			rows - indicatorRows > 2 &&
+			this.options.pinnedPrompt !== undefined &&
+			this.pinnedPromptRow(this.measureComponentRows(this.lastWidth), start) !== undefined;
+		return Math.max(1, rows - indicatorRows - (hasPin ? 1 : 0));
+	}
+
+	/**
 	 * The stack rows the last frame drew, for a fullscreen text selection: a selection holds stack rows, so it stays on
 	 * the text it selected as the viewport scrolls. The pinned prompt and the jump-to-latest row are no stack rows.
 	 * Undefined before a frame was drawn, and while a host owns the position (the host then knows the rows).

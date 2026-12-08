@@ -272,8 +272,10 @@ export interface ExpandRevealInput {
 	 * rows) rather than overlaying the first and last stack rows.
 	 */
 	readonly insetOverlays?: boolean;
-	/** Actual painted content row count for `insetOverlays` viewports when already scrolled up. */
-	readonly contentRows?: number;
+	/** Painted content row count if `scrollTop` is held away from the bottom (for `insetOverlays` viewports). */
+	readonly heldContentRows?: number;
+	/** Painted content row count after scrolling down toward `anchorRow` (for `insetOverlays` viewports). */
+	readonly scrolledContentRows?: number;
 }
 
 export type ExpandRevealAction =
@@ -299,20 +301,17 @@ export function computeExpandRevealAction(input: ExpandRevealInput): ExpandRevea
 		growth,
 		wasFollowingEnd,
 		insetOverlays = false,
-		contentRows,
+		heldContentRows,
+		scrolledContentRows,
 	} = input;
 	if (viewportHeight <= 0) {
 		return wasFollowingEnd ? { kind: "hold", targetTop: scrollTop } : { kind: "none" };
 	}
 	const indicatorRows = viewportHeight > 1 ? 1 : 0;
-	const scrolledInsetContent = Math.max(1, viewportHeight - indicatorRows - (viewportHeight > 3 ? 1 : 0));
-	const heldInsetContent = Math.max(
-		1,
-		viewportHeight - indicatorRows - (scrollTop > 0 && viewportHeight - indicatorRows > 2 ? 1 : 0),
-	);
+	const defaultScrolledInset = Math.max(1, viewportHeight - indicatorRows - (viewportHeight > 3 ? 1 : 0));
+	const effectiveHeldInset = Math.max(1, heldContentRows ?? defaultScrolledInset);
 	const rowsBelowIfHeld = insetOverlays
-		? (wasFollowingEnd ? scrollTop + heldInsetContent - 1 : scrollTop + (contentRows ?? scrolledInsetContent) - 1) -
-			anchorRow
+		? scrollTop + effectiveHeldInset - 1 - anchorRow
 		: scrollTop + viewportHeight - 2 - anchorRow;
 	if (rowsBelowIfHeld >= 1) {
 		return wasFollowingEnd ? { kind: "hold", targetTop: scrollTop } : { kind: "none" };
@@ -328,7 +327,7 @@ export function computeExpandRevealAction(input: ExpandRevealInput): ExpandRevea
 		};
 	}
 	const revealedEnd = anchorRow + Math.max(1, beforeBodyRows) + safeGrowth;
-	const visibleSpan = insetOverlays ? scrolledInsetContent : viewportHeight - 1;
+	const visibleSpan = insetOverlays ? Math.max(1, scrolledContentRows ?? effectiveHeldInset) : viewportHeight - 1;
 	const targetTop = Math.max(scrollTop, Math.min(revealedEnd - visibleSpan, anchorRow - topReserve));
 	return targetTop > scrollTop ? { kind: "scroll", targetTop, disableFollow: false } : { kind: "none" };
 }

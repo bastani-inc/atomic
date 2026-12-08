@@ -928,13 +928,12 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 			const wasFollowingEnd = state.bodyViewport.getScrollFromBottom() === 0;
 			const offsetToHeader = isMemberRow ? 0 : Math.max(0, clicked.bodyRow - areaStart);
 			const anchorRow = Math.max(0, hit.stackRow - offsetToHeader);
-			const indicatorRows = viewportHeight > 1 ? 1 : 0;
-			const heldContentRows = wasFollowingEnd
-				? Math.max(
-						1,
-						viewportHeight - indicatorRows - ((first ?? 0) > 0 && viewportHeight - indicatorRows > 2 ? 1 : 0),
-					)
-				: hit.contentRows;
+			const heldContentRows =
+				first === undefined
+					? hit.contentRows
+					: wasFollowingEnd
+						? state.bodyViewport.scrolledContentRowsAt(first)
+						: hit.contentRows;
 			const rowsBelowIfHeld = first === undefined ? 0 : first + heldContentRows - 1 - anchorRow;
 			if (first === undefined || viewportHeight <= 0 || rowsBelowIfHeld >= 1) {
 				mutate();
@@ -947,6 +946,7 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 			mutate();
 			const afterTotal = state.transcriptComponent.rowCount(width);
 			const beforeBodyRows = isMemberRow ? 1 : Math.max(1, clicked.bodyHeight - areaStart);
+			const scrolledContentRows = state.bodyViewport.scrolledContentRowsAt(anchorRow);
 			const action = computeExpandRevealAction({
 				viewportHeight,
 				scrollTop: first,
@@ -955,7 +955,8 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 				growth: Math.max(0, afterTotal - beforeTotal),
 				wasFollowingEnd,
 				insetOverlays: true,
-				contentRows: hit.contentRows,
+				heldContentRows,
+				scrolledContentRows,
 			});
 			if (action.kind === "hold" || action.kind === "scroll") {
 				state.bodyViewport.scrollTo(action.targetTop);
