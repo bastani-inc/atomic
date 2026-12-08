@@ -4,7 +4,10 @@ import {
 	ensureStorageSchema,
 	type SqliteDatabase,
 	type SqliteExecutor,
+	type SqliteRow,
 	type SqliteStatement,
+	StorageConfigError,
+	type StorageDialect,
 	storageMigrationTable,
 } from "@bastani/atomic/storage";
 
@@ -362,4 +365,45 @@ export async function catalogHasColumns(
  */
 export async function openCatalogOf(database: SqliteDatabase): Promise<storage.StorageSchemaCatalog | undefined> {
 	return catalogApi.schemaCatalogOf?.(database);
+}
+
+/**
+ * The `StorageConfigError` reason of an Intercom setup that a role refused before sending it, because only the owner of
+ * the tables it changes may make it (#8016).
+ */
+export const MIGRATE_REQUIRED = "migrate-required";
+
+/**
+ * Throws, on PostgreSQL (`dialect`), where this role does not own each of `tables` that exists, directly or through
+ * a role it belongs to: a setup that changes them is the owner's, as `atomic storage migrate` runs it, so a runtime
+ * role is refused before it sends any DDL or `LOCK TABLE`, whose lock would hold up other brokers' writes before the
+ * change failed (#8016). One catalog read; tables that are not there yet pass, as for the role that creates them.
+ */
+export async function refuseUnlessOwner(
+	dialect: StorageDialect,
+	executor: SqliteDatabase | SqliteExecutor,
+	...tables: string[]
+): Promise<void> {
+	if (dialect.name !== "postgres") return;
+	// A host whose storage API predates identifier hashing names every table as given.
+	const names = tables.map((table) => (dialect as Partial<StorageDialect>).identifier?.(table) ?? table);
+	const rows = await executor.all<SqliteRow & { name: string; owned: boolean | number; role: string; schema: string }>(
+		`SELECT c.relname AS name, pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned,
+			current_user AS role, current_schema() AS schema
+		FROM pg_catalog.pg_class c
+		WHERE c.relnamespace = current_schema()::regnamespace AND c.relname IN (${names.map(() => "?").join(", ")})`,
+		...names,
+	);
+	const index = names.findIndex((name) =>
+		rows.some((row) => row.name === name && !(row.owned === true || Number(row.owned) === 1)),
+	);
+	if (index < 0) return;
+	const table = tables[index]!;
+	const refused = rows[0]!;
+	throw new StorageConfigError(
+		"sdk",
+		"schema",
+		MIGRATE_REQUIRED,
+		`Intercom's tables are behind this version of Atomic, and role "${refused.role}" may not bring them up to date: it does not own ${table}. Run \`atomic storage migrate\` as the owner role (the role that owns schema ${refused.schema}), then start again. Until then, Intercom routes no messages between machines through this database. See "Before you run migrate" in docs/storage/postgres.md`,
+	);
 }

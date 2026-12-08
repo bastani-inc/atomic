@@ -2,8 +2,10 @@ import { dialectOf, type SqliteDatabase } from "@bastani/atomic/storage";
 import {
 	catalogHasColumns,
 	foundInCatalogAgain,
+	MIGRATE_REQUIRED,
 	queueBrokerSqliteSetup,
 	RETRY_UNAPPLIED,
+	refuseUnlessOwner,
 	setUpBrokerSchemaOnce,
 } from "./sql-schema.js";
 
@@ -85,12 +87,14 @@ export function isDuplicateColumn(error: unknown): boolean {
 
 /**
  * A statement the database refused for a privilege the role lacks: the PostgreSQL adapter's `missing-privilege`, which
- * the database facade reports as the cause of its `StorageUnavailableError`.
+ * the database facade reports as the cause of its `StorageUnavailableError`, or a change only the tables' owner may
+ * make, refused before it was sent (`MIGRATE_REQUIRED`).
  */
 export function isMissingPrivilege(error: unknown): boolean {
 	let at = error;
 	for (let depth = 0; depth < 4 && typeof at === "object" && at !== null; depth++) {
-		if ((at as { reason?: unknown }).reason === "missing-privilege") return true;
+		const reason = (at as { reason?: unknown }).reason;
+		if (reason === "missing-privilege" || reason === MIGRATE_REQUIRED) return true;
 		at = (at as { cause?: unknown }).cause;
 	}
 	return false;
@@ -156,8 +160,9 @@ export async function addMissingColumns(
 			`${table}:columns`,
 			() => foundInCatalogAgain(database, (catalog) => names.every((column) => catalog.hasColumn(table, column))),
 			async (tx) => {
-				// The probes go out together, then each column they found missing is added.
+				// The probes go out together, then each column they found missing is added, by the table's owner only.
 				const found = await Promise.all(probes.map((probe) => tx.all(probe.sql, ...probe.params)));
+				if (found.some((rows) => rows.length === 0)) await refuseUnlessOwner(dialect, tx, table);
 				for (const [index, [column, definition]] of Object.entries(columns).entries()) {
 					if (found[index]!.length > 0) continue;
 					await tx.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
@@ -176,6 +181,7 @@ export async function addMissingColumns(
 		try {
 			await database.transaction(async (tx) => {
 				if ((await tx.all(probe.sql, ...probe.params)).length > 0) return;
+				await refuseUnlessOwner(dialect, tx, table);
 				await tx.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 				if (withColumn !== undefined) await tx.exec(withColumn);
 			}, RETRY_UNAPPLIED);

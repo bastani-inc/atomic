@@ -5,7 +5,7 @@ import {
 	storageMigrationTable,
 } from "@bastani/atomic/storage";
 import { isDuplicateColumn } from "./sql-add-column.js";
-import { brokerSchemaCurrent, ensureBrokerSchema, queueBrokerSqliteSetup } from "./sql-schema.js";
+import { brokerSchemaCurrent, ensureBrokerSchema, queueBrokerSqliteSetup, refuseUnlessOwner } from "./sql-schema.js";
 
 /**
  * What a broker of an earlier release reads when it writes the shared state after an upgraded broker fenced it: every
@@ -61,7 +61,9 @@ function fenceTriggers(dialect: StorageDialect, table: string): string[] {
  * Fences `table` against brokers of earlier releases, once per database (schema step `intercom-<step>`): adds the
  * write mark and the triggers that refuse writes without it. On PostgreSQL the table is locked first, so a write of an
  * earlier release already under way commits before, and every later one meets the triggers. On SQLite it joins the
- * open's single write transaction (#6709). A role that may not change the schema leaves it to `atomic storage migrate`.
+ * open's single write transaction (#6709). Only the table's owner may fence it: a runtime role with DML privileges only
+ * is refused before any DDL or lock, with the `atomic storage migrate` it needs (#8016). The broker then keeps
+ * delivering on this machine and retries the shared storage, as it does whenever that is unavailable.
  */
 export async function ensureWriteFence(
 	database: SqliteDatabase,
@@ -87,6 +89,7 @@ export async function ensureWriteFence(
 		})
 	)
 		return;
+	await refuseUnlessOwner(dialect, database, table);
 	await ensureBrokerSchema(database, prefix, step, async (tx) => {
 		if (dialect.name === "postgres") {
 			await tx.exec(

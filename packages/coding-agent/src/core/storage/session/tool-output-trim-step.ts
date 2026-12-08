@@ -8,6 +8,7 @@ import { sessionForkTables } from "./fork-schema.js";
 import { inJsonList } from "./json-list.js";
 import {
 	hasActiveSessionOpenTrimFence,
+	postgresRoleMayAlter,
 	postgresSessionOpenExclusiveLock,
 	renderSessionOpenTrimFenceTrigger,
 } from "./session-open-fence.js";
@@ -536,6 +537,9 @@ async function assertPostgresTrimCompatible(executor: SqliteExecutor, place: Tri
 async function ensurePostgresOpenTrimFence(database: SqliteDatabase, place: TrimPlace): Promise<void> {
 	if (!(await tableExists(database, place.dialect, place.tables.open))) return;
 	if (await hasActiveSessionOpenTrimFence(database, place.dialect, place.tables.open)) return;
+	// Only the table's owner may install it: a runtime role is refused before any DDL (#8016).
+	if (!(await postgresRoleMayAlter(database, place.dialect, place.tables.open)))
+		throw new ToolOutputTrimRefusedError("missing-fence", openTrimFenceMissingMessage(place.tables.open));
 	try {
 		await database.transaction(
 			async (tx) => {

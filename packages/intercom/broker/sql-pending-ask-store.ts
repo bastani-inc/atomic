@@ -47,6 +47,7 @@ import {
 	ensureBrokerSchema,
 	queueBrokerSqliteSetup,
 	RETRY_UNAPPLIED,
+	refuseUnlessOwner,
 	withBrokerSchemaCatalog,
 } from "./sql-schema.js";
 
@@ -145,6 +146,15 @@ async function openPendingAskStoreInCatalog({
 	);
 	// #4997: asks answered or failed, remembered so a stopped broker's copy of one is not recorded again.
 	const settled = `${storagePrefix}intercom_reply_settled`;
+	// The route tables and the cutover that retires the legacy ones are the owner's to set up, each step in a transaction
+	// of its own with its ledger record, so a migrate that stopped part way finishes when it runs again. Until both are
+	// recorded, a role that does not own the legacy tables is refused before it sends any DDL or `LOCK TABLE` (#8016).
+	if (
+		dialect.name === "postgres" &&
+		!((await brokerSchemaCurrent(database, prefix, "reply-routes")) &&
+			(await brokerSchemaCurrent(database, prefix, "reply-routes-cutover")))
+	)
+		await refuseUnlessOwner(dialect, database, legacy, legacySettled);
 	await ensureBrokerSchema(database, prefix, "reply-routes", (tx) => tx.exec(replyRoutesSchema(dialect, table, settled)));
 	// Added after `intercom_reply_routes`: tables opened by earlier commits get `held_at` before cutover/sweep run,
 	// conservatively starting the staleness window for any pre-existing `replied = 1` held rows in the same write.
