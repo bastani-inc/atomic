@@ -1,9 +1,10 @@
 // Decides whether a `test.yml` run includes the release gate tests: the tests that build, pack, install and update
 // Atomic. `test/helpers/release-gate-tests.json` lists the tests and the paths that make a pull request run them.
 //
-// Usage: printf '%s\n' CHANGED_PATHS | node scripts/release-gate-tests.mjs decide --event EVENT --head-ref HEAD_REF
+// Usage: git diff --name-only -z BASE HEAD | node scripts/release-gate-tests.mjs decide -z --event EVENT --head-ref HEAD_REF
 //
-// It prints `run` or `skip` and gives the reason on stderr. See docs/ci.md ("Release gate tests").
+// Standard input holds the changed paths, one a line, or separated by NUL bytes with -z. It prints `run` or `skip`
+// and gives the reason on stderr. See docs/ci.md ("Release gate tests").
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -69,10 +70,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 		);
 		process.exit(2);
 	}
-	const changedPaths = readFileSync(0, "utf8")
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter((line) => line !== "");
+	const input = readFileSync(0, "utf8");
+	const changedPaths = (
+		args.includes("-z") ? input.split("\0") : input.split(/\r?\n/).map((line) => line.trim())
+	).filter((path) => path !== "");
 	const decision = decide({ event: option(args, "--event"), headRef: option(args, "--head-ref"), changedPaths });
 	console.error(`Release gate tests ${decision.run ? "run" : "skipped"}: ${decision.reason}.`);
 	console.log(decision.run ? "run" : "skip");

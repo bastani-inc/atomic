@@ -1,7 +1,17 @@
 // Checks the release gate decision and that the manifest names only files that exist.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -87,7 +97,8 @@ test("each helper or fixture that a release gate test reads directly is a trigge
 
 test("a renamed file counts at its old path and its new path", () => {
 	const workflow = readFileSync(join(root, ".github/workflows/test.yml"), "utf8");
-	assert.match(workflow, /git diff --name-only --no-renames HEAD\^1 HEAD/);
+	assert.match(workflow, /git diff --name-only --no-renames -z HEAD\^1 HEAD/);
+	assert.match(workflow, /release-gate-tests\.mjs decide -z /);
 	assert.equal(
 		decide({ event: "pull_request", headRef: "fix/x", changedPaths: ["install.sh", "installer.sh"] }).run,
 		true,
@@ -114,4 +125,49 @@ test("the command prints run or skip from the changed paths on standard input", 
 	assert.match(included.stderr, /package-lock\.json matches the trigger package-lock\.json/);
 	assert.equal(run("", "--event", "push", "--head-ref", "").stdout, "run\n");
 	assert.equal(spawnSync(process.execPath, [script], { encoding: "utf8" }).status, 2);
+});
+
+test("with -z, a path that git would quote still matches its trigger", (t) => {
+	const repository = mkdtempSync(join(tmpdir(), "atomic-release-gate-"));
+	t.after(() => rmSync(repository, { recursive: true, force: true }));
+	const git = (...args) => {
+		const result = spawnSync(
+			"git",
+			["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args],
+			{
+				cwd: repository,
+				encoding: "utf8",
+			},
+		);
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout;
+	};
+	git("init", "-q");
+	writeFileSync(join(repository, "README.md"), "base\n");
+	git("add", ".");
+	git("commit", "-q", "-m", "base");
+	const nonAscii = "packages/coding-agent/src/utils/größe-update.ts";
+	const quoteInName = 'scripts/a"b.mjs';
+	for (const path of [nonAscii, quoteInName]) {
+		mkdirSync(join(repository, dirname(path)), { recursive: true });
+		writeFileSync(join(repository, path), "export {};\n");
+	}
+	git("add", ".");
+	git("commit", "-q", "-m", "change");
+	assert.match(git("diff", "--name-only", "HEAD^1", "HEAD"), /\\303\\266/, "without -z, git quotes the path");
+	const changed = spawnSync("git", ["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"], {
+		cwd: repository,
+	}).stdout;
+	assert.deepEqual(changed.toString("utf8").split("\0").filter(Boolean).sort(), [nonAscii, quoteInName].sort());
+	for (const path of [nonAscii, quoteInName]) {
+		const decided = spawnSync(
+			process.execPath,
+			[script, "decide", "-z", "--event", "pull_request", "--head-ref", "fix/x"],
+			{
+				input: `${path}\0`,
+				encoding: "utf8",
+			},
+		);
+		assert.equal(decided.stdout, "run\n", path);
+	}
 });
