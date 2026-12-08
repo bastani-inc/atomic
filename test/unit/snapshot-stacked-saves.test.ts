@@ -878,25 +878,47 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const first = await t.a.save(wt, "release-late-ro");
 		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
 		const imagePath = marker.imagePath;
-		const imgStat = statSync(imagePath, { bigint: true });
-		const imgMajor = ((imgStat.dev >> 8n) & 0xfffn) | ((imgStat.dev >> 32n) & ~0xfffn);
-		const imgMinor = (imgStat.dev & 0xffn) | ((imgStat.dev >> 12n) & ~0xffn);
-		const imgIdentity = `${imgMajor}:${imgMinor} ${imgStat.ino}`;
 		writeFileSync(join(wt, "b.txt"), "b\n");
-		let roLoopDev = "";
+		// Hold the RO loop open with fd 4 + autoclear armed in one process so closing stdin drops fd 4 and releases
+		// strictly our own attachment (zero separate detach-by-number subprocess).
+		let roHolder: ReturnType<typeof spawn> | undefined;
+		let roHolderClosed: Promise<number | null> | undefined;
 		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
 			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
 			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
 			return Object.assign(store, {
 				putIfAbsent: async () => {
-					if (roLoopDev === "") {
-						const attached = spawnSync(
+					if (roHolder === undefined) {
+						const child = spawn(
 							systemProgram("sudo"),
-							["-n", systemProgram("losetup"), "--read-only", "--find", "--show", "--", imagePath],
-							{ stdio: ["ignore", "pipe", "pipe"] },
+							[
+								"-n",
+								systemProgram("sh"),
+								"-c",
+								'dev=$("$0" --read-only --find --show -- "$1") || exit 1; command exec 4<"$dev" || exit 1; "$0" --detach "$dev" || { exec 4<&-; exit 1; }; echo "$dev"; read line; exec 4<&-',
+								systemProgram("losetup"),
+								imagePath,
+							],
+							{ stdio: ["pipe", "pipe", "pipe"] },
 						);
-						assert.equal(attached.status, 0, `attach RO loop: ${attached.stderr?.toString()}`);
-						roLoopDev = attached.stdout.toString().trim();
+						roHolder = child;
+						roHolderClosed = new Promise<number | null>((resolve) =>
+							child.once("close", (code) => resolve(code)),
+						);
+						await new Promise<void>((resolve, reject) => {
+							let out = "";
+							let err = "";
+							child.stdout.on("data", (d: Buffer) => {
+								out += d.toString();
+								if (out.includes("\n")) resolve();
+							});
+							child.stderr.on("data", (d: Buffer) => {
+								err += d.toString();
+							});
+							child.once("close", (code) => {
+								if (!out.includes("\n")) reject(new Error(`RO loop holder exited ${code}: ${err}`));
+							});
+						});
 					}
 					throw new Error("simulated upload failure while RO loop holds image");
 				},
@@ -910,7 +932,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				...t.a.common,
 			});
 			assert.equal(refused.saved, false, "save fails on upload error");
-			assert.ok(roLoopDev !== "", "attached RO loop device before recovery remount");
+			assert.ok(roHolder !== undefined, "attached RO loop device before recovery remount");
 			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
 			assert.equal(
 				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
@@ -923,35 +945,10 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal((await t.store.getHead("release-late-ro"))?.head.snapshotId, first.snapshotId);
 		} finally {
 			unregister();
-			if (roLoopDev !== "") {
-				const check = spawnSync(
-					systemProgram("sudo"),
-					[
-						"-n",
-						systemProgram("losetup"),
-						"--list",
-						"--noheadings",
-						"--raw",
-						"--output",
-						"BACK-MAJ:MIN,BACK-INO",
-						roLoopDev,
-					],
-					{ stdio: ["ignore", "pipe", "pipe"] },
-				);
-				if (
-					check.status === 0 &&
-					check.stdout
-						.toString()
-						.trim()
-						.replace(/[ \t]+/gu, " ") === imgIdentity
-				) {
-					const detached = spawnSync(
-						systemProgram("sudo"),
-						["-n", systemProgram("losetup"), "--detach", roLoopDev],
-						{ stdio: ["ignore", "pipe", "pipe"] },
-					);
-					assert.equal(detached.status, 0, `detach RO loop ${roLoopDev}: ${detached.stderr?.toString()}`);
-				}
+			if (roHolder !== undefined) {
+				roHolder.stdin?.end();
+				const code = await roHolderClosed;
+				assert.equal(code, 0, `RO loop holder exited cleanly (code=${code})`);
 			}
 		}
 	}, 180_000);
@@ -999,6 +996,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const imgB = join(loopDir, "b.img");
 		const mnt = join(loopDir, "mnt");
 		mkdirSync(mnt);
+		let safeToDelete = false;
 		try {
 			writeFileSync(imgA, Buffer.alloc(1024 * 1024));
 			writeFileSync(imgB, Buffer.alloc(1024 * 1024));
@@ -1030,8 +1028,59 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				.split("\n")
 				.some((line) => line.trim().replace(/[ \t]+/gu, " ") === imgBIdentity);
 			assert.equal(stillAttached, false, "autoclear freed the rejected loop device without leaking");
+
+			// Also verify that an existing RW loop holding the same inode with a non-zero offset is refused with `busy`
+			// (never mounted and never overlapped by a fresh whole-file loop).
+			const offsetHolder = spawn(
+				systemProgram("sudo"),
+				[
+					"-n",
+					systemProgram("sh"),
+					"-c",
+					'dev=$("$0" --offset 4096 --find --show -- "$1") || exit 1; command exec 4<"$dev" || exit 1; "$0" --detach "$dev" || { exec 4<&-; exit 1; }; echo "$dev"; read line; exec 4<&-',
+					systemProgram("losetup"),
+					imgA,
+				],
+				{ stdio: ["pipe", "pipe", "pipe"] },
+			);
+			const offsetClosed = new Promise<number | null>((resolve) =>
+				offsetHolder.once("close", (code) => resolve(code)),
+			);
+			try {
+				await new Promise<void>((resolve, reject) => {
+					let out = "";
+					let err = "";
+					offsetHolder.stdout.on("data", (d: Buffer) => {
+						out += d.toString();
+						if (out.includes("\n")) resolve();
+					});
+					offsetHolder.stderr.on("data", (d: Buffer) => {
+						err += d.toString();
+					});
+					offsetHolder.once("close", (code) => {
+						if (!out.includes("\n")) reject(new Error(`offset holder exited ${code}: ${err}`));
+					});
+				});
+				await assert.rejects(
+					() => mountVerifiedLinuxLoop(imgA, mnt, { dev: stA.dev, ino: stA.ino }),
+					(error: unknown) =>
+						isSnapshotError(error) &&
+						error.code === "busy" &&
+						/different offset, size limit, or read-only mode/u.test(error.message),
+				);
+				const mountInfoAfterOffset = readFileSync("/proc/self/mountinfo", "utf8");
+				assert.equal(
+					mountInfoAfterOffset.split("\n").some((line) => line.split(" ")[4] === mnt),
+					false,
+					"wrong-offset loop was never mounted",
+				);
+			} finally {
+				offsetHolder.stdin?.end();
+				assert.equal(await offsetClosed, 0, "offset loop holder released cleanly via autoclear");
+			}
+			safeToDelete = true;
 		} finally {
-			rmSync(loopDir, { recursive: true, force: true });
+			if (safeToDelete) rmSync(loopDir, { recursive: true, force: true });
 		}
 	}, 180_000);
 

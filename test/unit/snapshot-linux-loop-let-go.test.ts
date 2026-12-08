@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
+	assertNoReadOnlyCheckMounted,
 	createDefaultMountController,
 	imageMayBeAttached,
 	linuxLoopDeviceLetGo,
@@ -25,6 +26,7 @@ type LosetupOutcome = { readonly exitCode: number; readonly stdout: string; read
 const state = vi.hoisted(() => ({
 	nowMs: 1_000,
 	sleepCalls: [] as number[],
+	timeoutDeadlines: [] as number[],
 	readQueue: new Map<string, ReadOutcome[]>(),
 	readDefault: new Map<string, ReadOutcome>(),
 	statMap: new Map<string, StatOutcome>(),
@@ -40,6 +42,10 @@ vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
 	return {
 		...actual,
+		createTimeoutSignal: (ms: number) => {
+			state.timeoutDeadlines.push(ms);
+			return actual.createTimeoutSignal(ms);
+		},
 		sleepFor: async (delayMs: number) => {
 			state.sleepCalls.push(delayMs);
 			state.nowMs += delayMs;
@@ -168,12 +174,18 @@ function setupValidLoopNode(dev = LOOP_DEV, loopName = "loop3") {
 	state.realpathMap.set(`/sys/dev/block/${major}:${minor}`, `/sys/devices/virtual/block/${loopName}`);
 	state.lstatMap.set(`/dev/${loopName}`, { isBlockDevice: true, rdev: dev });
 	state.readdirMap.set("/sys/block", [loopName]);
+	state.readDefault.set(
+		`/sys/block/${loopName}/loop/backing_file`,
+		errnoError("ENOENT", `/sys/block/${loopName}/loop/backing_file`),
+	);
+	state.readDefault.set(`/sys/block/${loopName}/size`, "0\n");
 }
 
 describe.runIf(process.platform === "linux")("Linux loop-device release confirmation", () => {
 	beforeEach(() => {
 		state.nowMs = 1_000;
 		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
 		state.readQueue.clear();
 		state.readDefault.clear();
 		state.statMap.clear();
@@ -456,5 +468,59 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			errnoError("ENODEV", "/sys/block/loop9/loop/backing_file"),
 		);
 		await assert.rejects(() => controller.attachedDevices!(IMAGE_FILE), { code: "ENODEV" });
+	});
+
+	test("all-loop absence scan treats an undescribed loop with missing backing_file and non-zero size as indeterminate until it settles", async () => {
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		state.readDefault.set("/sys/block/loop3/size", "0\n");
+		state.readDefault.set(
+			"/sys/block/loop9/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop9/loop/backing_file"),
+		);
+		state.readQueue.set("/sys/block/loop9/size", ["655360\n", "0\n"]);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		assert.ok(state.sleepCalls.length >= 1, "waited for loop9 size to clear to 0 before confirming");
+
+		// Persistent non-zero size on an undescribed loop must fail closed at deadline.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readDefault.set("/sys/block/loop9/size", "655360\n");
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.ok(state.nowMs >= 11_000);
+		assert.ok(
+			state.losetupCalls.length <= 35,
+			`backed off repeated unknown losetup queries (ran ${state.losetupCalls.length} times across 10 s)`,
+		);
+		assert.ok(
+			state.timeoutDeadlines.length >= state.losetupCalls.length,
+			"every losetup query has a bounded timeout",
+		);
+		assert.ok(
+			state.timeoutDeadlines.every((ms) => ms > 0 && ms <= 10_000),
+			`timeouts stay within remaining 10 s budget (${JSON.stringify(state.timeoutDeadlines)})`,
+		);
+	});
+
+	test("assertNoReadOnlyCheckMounted still checks kernel RO loops for a pinned identity even when dirname(imagePath) is ENOENT", async () => {
+		const missingDir = "/nonexistent-worktree-dir-for-ro-guard";
+		state.readdirMap.set(missingDir, [] as readonly string[]);
+		// Override readdir to throw ENOENT for missingDir by removing it from readdirMap (real fs returns ENOENT).
+		state.readdirMap.delete(missingDir);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001 1\n" };
+		// Use a short aborted signal after first check? No, our mocked sleepFor advances state.nowMs fast!
+		await assert.rejects(
+			() =>
+				assertNoReadOnlyCheckMounted(`${missingDir}/worktree.img`, undefined, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			(error: unknown) => error instanceof Error && /read-only/u.test(error.message),
+		);
 	});
 });
