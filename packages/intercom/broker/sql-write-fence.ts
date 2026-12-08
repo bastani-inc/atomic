@@ -1,13 +1,11 @@
 import {
 	dialectOf,
 	type SqliteDatabase,
-	type SqliteRow,
-	StorageConfigError,
 	type StorageDialect,
 	storageMigrationTable,
 } from "@bastani/atomic/storage";
 import { isDuplicateColumn } from "./sql-add-column.js";
-import { brokerSchemaCurrent, ensureBrokerSchema, queueBrokerSqliteSetup } from "./sql-schema.js";
+import { brokerSchemaCurrent, ensureBrokerSchema, queueBrokerSqliteSetup, refuseUnlessOwner } from "./sql-schema.js";
 
 /**
  * What a broker of an earlier release reads when it writes the shared state after an upgraded broker fenced it: every
@@ -91,7 +89,7 @@ export async function ensureWriteFence(
 		})
 	)
 		return;
-	if (dialect.name === "postgres") await refuseUnlessOwner(database, table);
+	await refuseUnlessOwner(dialect, database, table);
 	await ensureBrokerSchema(database, prefix, step, async (tx) => {
 		if (dialect.name === "postgres") {
 			await tx.exec(
@@ -113,27 +111,4 @@ export async function ensureWriteFence(
 		}
 		await tx.exec(triggers.join("\n"));
 	});
-}
-
-/**
- * Throws the `atomic storage migrate` a role needs where it does not own `table`, directly or through a role it belongs
- * to: the fence's `LOCK TABLE` and `ALTER TABLE` need the owner, and the lock alone would hold up every other broker's
- * writes to the table before the change failed. One catalog read; a table that is not there yet passes.
- */
-async function refuseUnlessOwner(database: SqliteDatabase, table: string): Promise<void> {
-	// A host whose storage API predates identifier hashing names every table as given.
-	const name = (dialectOf(database) as Partial<StorageDialect>).identifier?.(table) ?? table;
-	const found = await database.get<SqliteRow & { owned: boolean | number; role: string; schema: string }>(
-		`SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned, current_user AS role,
-			current_schema() AS schema
-		FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?`,
-		name,
-	);
-	if (found === undefined || found.owned === true || Number(found.owned) === 1) return;
-	throw new StorageConfigError(
-		"sdk",
-		"privileges",
-		"missing-privilege",
-		`Role "${found.role}" does not own ${table}, and only its owner may fence it against Intercom brokers of earlier releases: the schema is behind this version of Atomic. Run \`atomic storage migrate\` as the owner role (the role that owns schema ${found.schema}), then start again. See "Set up the database" in docs/storage/postgres.md`,
-	);
 }

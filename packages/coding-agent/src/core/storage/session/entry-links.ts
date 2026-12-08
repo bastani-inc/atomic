@@ -2,10 +2,12 @@ import { sleepFor } from "@bastani/atomic-timers";
 import { storageSchemaCurrent } from "../added-exports.js";
 import type { SqliteDatabase, SqliteExecutor, SqliteRow, SqliteStatement } from "../database.js";
 import { dialectOf, type StorageDialect } from "../dialect.js";
+import { StorageConfigError } from "../errors.js";
 import { ensureStorageSchema } from "../migrations.js";
 import { renderStorageIdentifiers, storageMigrationTable, validateStoragePrefix } from "../prefix.js";
 import { schemaCatalogOf } from "../schema-catalog.js";
 import { queueSqliteSchemaSetup } from "../sqlite-open-batch.js";
+import { postgresRoleMayAlter } from "./session-open-fence.js";
 
 export interface SessionLinkTables {
 	readonly sessionLinks: string;
@@ -630,6 +632,26 @@ export async function buildHotSessionLinksIndex(
 }
 
 /**
+ * Throws the `atomic storage migrate` a PostgreSQL role needs where it does not own `entries` and would drop
+ * `legacyTrigger` from it: DROP TRIGGER takes the table's ACCESS EXCLUSIVE lock before the server refuses a role that is
+ * not the owner, so a runtime role is refused first (#8016).
+ */
+async function refuseLegacyTriggerDropUnlessOwner(
+	executor: SqliteExecutor,
+	dialect: StorageDialect,
+	entries: string,
+	legacyTrigger: string,
+): Promise<void> {
+	if (dialect.name !== "postgres" || (await postgresRoleMayAlter(executor, dialect, entries))) return;
+	throw new StorageConfigError(
+		"sdk",
+		"schema",
+		"migrate-required",
+		`The session tables still hold trigger ${legacyTrigger}, which a development build of Atomic installed, and only their owner may remove it. Run \`atomic storage migrate\` as the owner role, then start again. See "Before you run migrate" in docs/storage/postgres.md`,
+	);
+}
+
+/**
  * Sets up the non-snapshot entry-link index tables (`snapshot_session_links` and `snapshot_index_sources`)
  * and clean entry-link triggers for `SqlSessionStore`. Creates NO legacy snapshot blob or reference tables.
  */
@@ -653,6 +675,7 @@ export async function ensureSessionEntryLinksSchema(
 		triggerNames.every((name) => catalog.hasObject(name))
 	) {
 		if (catalog.hasObject(legacyTrigger)) {
+			await refuseLegacyTriggerDropUnlessOwner(database, dialect, entries, legacyTrigger);
 			await database.transaction(
 				async (tx) => {
 					await tx.exec(dialect.dropTrigger(legacyTrigger, entries, true));
@@ -744,6 +767,7 @@ export async function ensureSessionEntryLinksSchema(
 		);
 		const stmts = buildStatements(found, found);
 		if (found.has(legacyTrigger)) {
+			await refuseLegacyTriggerDropUnlessOwner(tx, dialect, entries, legacyTrigger);
 			stmts.push(dialect.dropTrigger(legacyTrigger, entries, true));
 		}
 		const createdLinks = !found.has(t.sessionLinks);

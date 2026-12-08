@@ -117,6 +117,7 @@ import {
 } from "./parent-links.js";
 import {
 	POSTGRES_SCOPED_LOCK_KEY_SQL,
+	postgresRoleMayAlter,
 	registerSqlSessionStoreOpenInfo,
 	renderSessionOpenTrimFenceTrigger,
 	sessionOpenLockDomain,
@@ -1145,7 +1146,8 @@ export class SqlSessionStore implements SessionStore {
 		if (catalog?.hasColumn(tables.sessions, "resume_index") === true || (await found())) return true;
 		if (database.readOnly === true) return false;
 		// Only the table's owner may add it: a runtime role leaves it to `atomic storage migrate` (#8016).
-		if (dialect.name === "postgres" && !(await SqlSessionStore.mayAlter(database, tables.sessions))) return false;
+		if (dialect.name === "postgres" && !(await postgresRoleMayAlter(database, dialect, tables.sessions)))
+			return false;
 		const exists = dialect.name === "postgres" ? "IF NOT EXISTS " : "";
 		try {
 			// One process at a time adds it; on PostgreSQL its table lock waits only briefly, so writers never queue long
@@ -1656,21 +1658,7 @@ export class SqlSessionStore implements SessionStore {
 			catalog.recordedVersion(SESSION_PRESENCE_DOMAIN) >= SESSION_PRESENCE_TRIM_FENCE_VERSION
 		)
 			return true;
-		return SqlSessionStore.mayAlter(database, open);
-	}
-
-	/**
-	 * Whether this PostgreSQL role may change `table`: it owns the table, directly or through a role it belongs to, or
-	 * there is no such table yet, which the role that creates it will own. One catalog read and no lock, so a runtime role
-	 * with DML privileges only can ask before a change only the owner may make (#8016).
-	 */
-	private static async mayAlter(database: SqliteDatabase, table: string): Promise<boolean> {
-		const owner = await database.get<SqliteRow & { owned: boolean | number }>(
-			`SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned
-			FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?`,
-			dialectOf(database).identifier(table),
-		);
-		return owner === undefined || owner.owned === true || Number(owner.owned) === 1;
+		return postgresRoleMayAlter(database, dialectOf(database), open);
 	}
 
 	/**

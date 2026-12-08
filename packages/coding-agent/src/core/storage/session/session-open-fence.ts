@@ -1,4 +1,4 @@
-import type { SqliteExecutor, SqliteStatement } from "../database.js";
+import type { SqliteExecutor, SqliteRow, SqliteStatement } from "../database.js";
 import type { StorageDialect } from "../dialect.js";
 import type { SessionStore } from "./types.js";
 
@@ -47,6 +47,24 @@ export function renderSessionOpenTrimFenceTrigger(dialect: StorageDialect, openT
 			`PERFORM pg_catalog.pg_advisory_xact_lock_shared(pg_catalog.hashtextextended((${POSTGRES_SCHEMA_PREFIX}) || '${literalOpenTable}:' || NEW.session_id, 0))`,
 		],
 	});
+}
+
+/**
+ * Whether this PostgreSQL role may change `table`: it owns the table, directly or through a role it belongs to, or there
+ * is no such table yet, which the role that creates it will own. One catalog read and no lock, so a runtime role with
+ * DML privileges only asks before a change only the owner may make, such as installing the trim fence (#8016).
+ */
+export async function postgresRoleMayAlter(
+	executor: SqliteExecutor,
+	dialect: StorageDialect,
+	table: string,
+): Promise<boolean> {
+	const owner = await executor.get<SqliteRow & { owned: boolean | number }>(
+		`SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned
+		FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?`,
+		dialect.identifier(table),
+	);
+	return owner === undefined || owner.owned === true || Number(owner.owned) === 1;
 }
 
 /** Whether PostgreSQL's open-marker trim fence trigger is installed and enabled on `openTable`. */

@@ -119,17 +119,17 @@ Running `atomic storage migrate` on an already up-to-date database is a no-op.
 
 ### Before you run migrate {#before-you-run-migrate}
 
-Only the owner role changes Atomic's tables. When a machine runs a newer Atomic than the tables were last migrated for, its runtime role makes no schema change and takes no table lock:
+Only the owner role changes Atomic's tables. When a machine runs a newer Atomic than the tables were last migrated for, its runtime role sends no DDL (such as `CREATE`, `ALTER`, or `DROP`) and runs no `LOCK TABLE`. The row and table locks that its ordinary reads and writes take are unaffected. The same holds after a `migrate` that stopped part way: each step commits together with its record in the migration ledger, and running `migrate` again finishes the remaining steps.
 
 - Atomic starts and opens sessions as before.
-- A feature that needs the newer tables, or a fence against older Atomic versions that share the database, waits for `atomic storage migrate`. It fails with `StorageConfigError` (`reason: "missing-privilege"`) and names the command to run. Other features keep working.
+- A feature that needs the newer tables, or a fence that keeps out older Atomic versions sharing the database, waits for `atomic storage migrate` and names the command to run. Other features keep working.
 
 In 0.11.x, these features wait for `migrate` when the tables come from 0.10.x:
 
-| Feature | Until you run `atomic storage migrate` as the owner role |
-| --- | --- |
-| Multi-node Intercom (brokers on different machines sharing the database) | Each broker delivers messages only between sessions on its own machine and tries the database again. `atomic storage status` on that machine shows `multi-node:  unavailable` with the error. Messages to sessions on other machines fail until then. |
-| `atomic storage cleanup --trim-tool-output` | Refuses with exit code `3` and changes nothing, because the open-session fence isn't installed. |
+| Feature | Until you run `atomic storage migrate` as the owner role | How it's reported |
+| --- | --- | --- |
+| Multi-node Intercom (brokers on different machines sharing the database) | Each broker delivers messages only between sessions on its own machine and tries the database again. Messages to sessions on other machines fail. | `StorageConfigError` with `reason: "migrate-required"`. `atomic storage status` shows it on the `multi-node:  unavailable` line. |
+| `atomic storage cleanup --trim-tool-output` | Refuses and changes nothing, because the open-session fence isn't installed. | The command exits with code `3` and says that the store is missing the open-session trim fence trigger. With `--json`, the report holds `kind: "refused"` and `reason: "missing-fence"`. |
 
 After you run `atomic storage migrate` as the owner role, each broker connects on its next try, within 30 seconds. Confirm that `atomic storage status` shows `multi-node:  on`.
 
@@ -583,7 +583,8 @@ WHERE backend_type = 'client backend';
 | `unsupported-auth` | Use `azure`, `aws`, or `gcp` (or `azure-entra`, `aws-iam`, `gcp-iam`). |
 | `adapter-not-installed` | Run `atomic install npm:@bastani/atomic-storage-postgres` as the Atomic user. |
 | `auth-unavailable` | Install the cloud SDK library named in the error and confirm the host has a valid cloud identity (not retried). |
-| `missing-privilege` (PG `42501` or `3F000`) | Run the named `GRANT` (see [Set up the database](#set-up-the-database)) or run `atomic storage migrate` as the owner role (see [Before you run migrate](#before-you-run-migrate)). |
+| `missing-privilege` (PG `42501` or `3F000`) | Run the named `GRANT` (see [Set up the database](#set-up-the-database)) or run `atomic storage migrate` as the owner role. |
+| `migrate-required` | The tables are behind this Atomic version and the role doesn't own them. Run `atomic storage migrate` as the owner role (see [Before you run migrate](#before-you-run-migrate)). |
 | `This database was upgraded since this process started` | `atomic storage migrate` moved tables from `public` to `atomic` while this process was open; restart the process. |
 | Password/token refused (PG `28P01`, or `28000` on Azure) | Check username, token expiry, or token format. On Azure, use `--auth azure` or request a token for `https://ossrdbms-aad.database.windows.net` (`az account get-access-token --resource-type oss-rdbms`). |
 | Could not open the database | Check credentials (`28P01`/`28000`), whether the database exists (`3D000`), and whether the server is PostgreSQL 16 or newer. |

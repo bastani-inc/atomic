@@ -11,6 +11,7 @@ import { copySessionBlobs } from "../../packages/coding-agent/src/core/session-t
 import { strayPostgresStorageTables } from "../../packages/coding-agent/src/core/storage/postgres-schema.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
+import { toolOutputTrimStep } from "../../packages/coding-agent/src/core/storage/session/tool-output-trim-step.js";
 import {
 	SESSION_FORMAT_VERSION,
 	type SessionRecordHeader,
@@ -247,13 +248,18 @@ const ddl = (sql: string): string[] =>
 		.map((statement) => statement.trim())
 		.filter((statement) => /^(CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|DO)\b/i.test(statement));
 
-/** The statements of `sql` that change the schema or lock a whole table, which only the owner role may need. */
+/**
+ * The statements of `sql` that change the schema or lock a whole table against writers, which only the owner role may
+ * need; the `ROW EXCLUSIVE` lock that writers take themselves is not one of them.
+ */
 const ownerOnly = (sql: string): string[] => [
 	...ddl(sql),
 	...sql
 		.split(";")
 		.map((statement) => statement.trim())
-		.filter((statement) => /^LOCK\b/i.test(statement)),
+		.filter((statement) =>
+			/^LOCK\b.*\bIN (SHARE( ROW EXCLUSIVE)?|EXCLUSIVE|ACCESS EXCLUSIVE) MODE\b/is.test(statement),
+		),
 ];
 
 /** The `StorageConfigError` that `error` is or was caused by. */
@@ -1572,7 +1578,7 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 		});
 	});
 
-	test("a runtime role opens sessions on a schema from before the open-marker trim fence without trying DDL, and migrate as the owner installs the fence (#8016)", async () => {
+	test("a runtime role opens sessions on a schema from before the open-marker trim fence without trying DDL, its trim refuses until migrate as the owner installs the fence (#8016)", async () => {
 		await withRoles(async (_scope, roles) => {
 			const migrated = await migrateAs(roles, "owner");
 			assert.equal(migrated.code, 0, migrated.err);
@@ -1629,16 +1635,35 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 				);
 				await sessions.close();
 			};
+			const trimAsRuntime = async (statements: string[]) =>
+				toolOutputTrimStep(90).run({
+					database: recording(await roles.open("runtime"), statements),
+					prefix: PREFIX,
+				});
 			const before: string[] = [];
 			await useSessions(before);
+			// The trim needs the fence against writers older than 0.11.0, which only migrate installs here.
+			await assert.rejects(
+				trimAsRuntime(before),
+				/missing the open-session trim fence trigger.*atomic storage migrate/,
+			);
 			assert.deepEqual(before.flatMap(ownerOnly), [], "the runtime role tried no DDL");
 			assert.deepEqual([await presence(), await fenced(), await resumeIndex()], [3, false, false]);
+			// The owner's trim still installs the fence it needs, and trims.
+			const repaired: string[] = [];
+			await toolOutputTrimStep(90).run({ database: recording(await roles.open("owner"), repaired), prefix: PREFIX });
+			assert.ok(
+				repaired.flatMap(ownerOnly).some((statement) => /\bTRIGGER\b/.test(statement)),
+				"the owner's trim installed the fence",
+			);
+			assert.deepEqual([await presence(), await fenced()], [3, true]);
 
 			const again = await migrateAs(roles, "owner");
 			assert.equal(again.code, 0, again.err);
 			assert.deepEqual([await presence(), await fenced(), await resumeIndex()], [4, true, true]);
 			const after: string[] = [];
 			await useSessions(after);
+			await trimAsRuntime(after);
 			assert.deepEqual(after.flatMap(ownerOnly), [], "the runtime role tried no DDL");
 		});
 	});
@@ -1667,7 +1692,7 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 				(error: unknown) => error,
 			);
 			const config = configErrorOf(refused);
-			assert.equal(config?.reason, "missing-privilege", inspect(refused));
+			assert.equal(config?.reason, "migrate-required", inspect(refused));
 			assert.match(
 				config?.message ?? "",
 				new RegExp(`does not own ${PREFIX}intercom_leases\\b.*\`atomic storage migrate\` as the owner role`),
@@ -1682,6 +1707,107 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 			await broker.bus.close();
 			await broker.state.close();
 			assert.deepEqual(statements.flatMap(ownerOnly), [], "the runtime role tried no DDL and locked no table");
+		});
+	});
+
+	test("a runtime role's Intercom broker after a migrate that stopped before the reply-route cutover is refused with the migrate it needs before any DDL or table lock, and migrate run again finishes it (#8016)", async () => {
+		await withRoles(async (_scope, roles) => {
+			const migrated = await migrateAs(roles, "owner");
+			assert.equal(migrated.code, 0, migrated.err);
+			const owner = await roles.open("owner");
+			const schema = await grantRuntime(owner, roles);
+			const ledger = `${schema}.${PREFIX}atomic_migrations`;
+			const steps = ["schema:intercom-reply-routes", "schema:intercom-reply-routes-cutover"];
+			const recorded = async () =>
+				(
+					await owner.all<{ domain: string }>(
+						`SELECT domain FROM ${ledger} WHERE domain IN (?, ?) ORDER BY domain`,
+						...steps,
+					)
+				).map((row) => String(row.domain));
+			// Each step commits with its ledger record, so a migrate can stop after the write fences and before the route
+			// tables, or after the route tables and before the cutover that retires the legacy ones.
+			for (const stoppedBefore of ["route tables", "cutover"] as const) {
+				assert.deepEqual(await recorded(), steps);
+				for (const retired of [`${PREFIX}intercom_pending_asks`, `${PREFIX}intercom_settled_asks`])
+					for (const event of ["insert", "update"]) {
+						await owner.exec(`DROP TRIGGER ${retired}_retired_${event} ON ${schema}.${retired}`);
+						await owner.exec(`DROP FUNCTION ${schema}.${retired}_retired_${event}_fn()`);
+					}
+				await owner.run(`DELETE FROM ${ledger} WHERE domain = ?`, steps[1]);
+				if (stoppedBefore === "route tables") {
+					await owner.exec(
+						`DROP TABLE ${schema}.${PREFIX}intercom_reply_routes, ${schema}.${PREFIX}intercom_reply_settled`,
+					);
+					await owner.run(`DELETE FROM ${ledger} WHERE domain = ?`, steps[0]);
+				}
+				const statements: string[] = [];
+				const open = async () => recording(await roles.open("runtime"), statements);
+				const refused = await openIntercomBrokerState({ prefix: PREFIX, openDatabase: open }).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				const config = configErrorOf(refused);
+				assert.equal(config?.reason, "migrate-required", `${stoppedBefore}: ${inspect(refused)}`);
+				assert.match(
+					config?.message ?? "",
+					new RegExp(
+						`does not own ${PREFIX}intercom_pending_asks\\b.*\`atomic storage migrate\` as the owner role`,
+					),
+				);
+				assert.deepEqual(statements.flatMap(ownerOnly), [], `${stoppedBefore}: the runtime role tried no DDL`);
+
+				const again = await migrateAs(roles, "owner");
+				assert.equal(again.code, 0, again.err);
+				assert.deepEqual(await recorded(), steps);
+				const broker = await openIntercomBrokerState({ prefix: PREFIX, openDatabase: open });
+				await broker.bus.close();
+				await broker.state.close();
+				assert.deepEqual(statements.flatMap(ownerOnly), [], `${stoppedBefore}: the runtime role tried no DDL`);
+			}
+		});
+	});
+
+	test("a runtime role is refused before it would drop a development build's fork-links trigger, which takes the entries table's ACCESS EXCLUSIVE lock, and migrate as the owner drops it (#8016)", async () => {
+		await withRoles(async (_scope, roles) => {
+			const migrated = await migrateAs(roles, "owner");
+			assert.equal(migrated.code, 0, migrated.err);
+			const owner = await roles.open("owner");
+			const schema = await grantRuntime(owner, roles);
+			const entries = `${schema}.${PREFIX}session_entries`;
+			const legacy = `${PREFIX}session_entries_fork_links_v1`;
+			await owner.exec(
+				`CREATE FUNCTION ${schema}.${legacy}_fn() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN RETURN NEW; END $fn$`,
+			);
+			await owner.exec(
+				`CREATE TRIGGER ${legacy} AFTER INSERT ON ${entries} FOR EACH ROW EXECUTE FUNCTION ${schema}.${legacy}_fn()`,
+			);
+			const present = async () =>
+				(await owner.get(
+					"SELECT 1 AS found FROM pg_catalog.pg_trigger WHERE tgrelid = to_regclass(?) AND tgname = ?",
+					entries,
+					legacy,
+				)) !== undefined;
+			const statements: string[] = [];
+			const refused = await SqlSessionStore.open(recording(await roles.open("runtime"), statements), {
+				prefix: PREFIX,
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const config = configErrorOf(refused);
+			assert.equal(config?.reason, "migrate-required", inspect(refused));
+			assert.match(config?.message ?? "", new RegExp(`${legacy}\\b.*\`atomic storage migrate\` as the owner role`));
+			assert.deepEqual(statements.flatMap(ownerOnly), [], "the runtime role tried no DDL");
+			assert.equal(await present(), true);
+
+			const again = await migrateAs(roles, "owner");
+			assert.equal(again.code, 0, again.err);
+			assert.equal(await present(), false);
+			await (
+				await SqlSessionStore.open(recording(await roles.open("runtime"), statements), { prefix: PREFIX })
+			).close();
+			assert.deepEqual(statements.flatMap(ownerOnly), [], "the runtime role tried no DDL");
 		});
 	});
 
