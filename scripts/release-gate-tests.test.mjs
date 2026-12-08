@@ -122,52 +122,64 @@ test("the command prints run or skip from the changed paths on standard input", 
 	assert.match(skipped.stderr, /none of the 2 changed paths matches a trigger/);
 	const included = run("docs/ci.md\r\npackage-lock.json\r\n", "--event", "pull_request", "--head-ref", "fix/x");
 	assert.equal(included.stdout, "run\n");
-	assert.match(included.stderr, /package-lock\.json matches the trigger package-lock\.json/);
+	assert.match(included.stderr, /"package-lock\.json" matches the trigger package-lock\.json/);
 	assert.equal(run("", "--event", "push", "--head-ref", "").stdout, "run\n");
 	assert.equal(spawnSync(process.execPath, [script], { encoding: "utf8" }).status, 2);
 });
 
-test("with -z, a path that git would quote still matches its trigger", (t) => {
+test("with -z, a path that git quotes still reaches the matcher unchanged", (t) => {
 	const repository = mkdtempSync(join(tmpdir(), "atomic-release-gate-"));
 	t.after(() => rmSync(repository, { recursive: true, force: true }));
-	const git = (...args) => {
-		const result = spawnSync(
-			"git",
-			["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args],
-			{
-				cwd: repository,
-				encoding: "utf8",
-			},
-		);
-		assert.equal(result.status, 0, result.stderr);
-		return result.stdout;
-	};
-	git("init", "-q");
+	const git = (...args) =>
+		spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], {
+			cwd: repository,
+		});
+	assert.equal(git("init", "-q").status, 0);
 	writeFileSync(join(repository, "README.md"), "base\n");
-	git("add", ".");
-	git("commit", "-q", "-m", "base");
-	const nonAscii = "packages/coding-agent/src/utils/größe-update.ts";
-	const quoteInName = 'scripts/a"b.mjs';
-	for (const path of [nonAscii, quoteInName]) {
-		mkdirSync(join(repository, dirname(path)), { recursive: true });
-		writeFileSync(join(repository, path), "export {};\n");
-	}
-	git("add", ".");
-	git("commit", "-q", "-m", "change");
-	assert.match(git("diff", "--name-only", "HEAD^1", "HEAD"), /\\303\\266/, "without -z, git quotes the path");
-	const changed = spawnSync("git", ["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"], {
-		cwd: repository,
-	}).stdout;
-	assert.deepEqual(changed.toString("utf8").split("\0").filter(Boolean).sort(), [nonAscii, quoteInName].sort());
-	for (const path of [nonAscii, quoteInName]) {
-		const decided = spawnSync(
-			process.execPath,
-			[script, "decide", "-z", "--event", "pull_request", "--head-ref", "fix/x"],
-			{
-				input: `${path}\0`,
-				encoding: "utf8",
-			},
-		);
-		assert.equal(decided.stdout, "run\n", path);
-	}
+	assert.equal(git("add", ".").status, 0);
+	assert.equal(git("commit", "-q", "-m", "base").status, 0);
+	const path = "packages/coding-agent/src/utils/größe-update.ts";
+	mkdirSync(join(repository, dirname(path)), { recursive: true });
+	writeFileSync(join(repository, path), "export {};\n");
+	assert.equal(git("add", ".").status, 0);
+	assert.equal(git("commit", "-q", "-m", "change").status, 0);
+	const quoted = git("-c", "core.quotePath=true", "diff", "--name-only", "HEAD^1", "HEAD").stdout.toString("utf8");
+	assert.equal(quoted, '"packages/coding-agent/src/utils/gr\\303\\266\\303\\237e-update.ts"\n');
+	const changed = git(
+		"-c",
+		"core.quotePath=true",
+		"diff",
+		"--name-only",
+		"--no-renames",
+		"-z",
+		"HEAD^1",
+		"HEAD",
+	).stdout;
+	assert.equal(changed.toString("utf8"), `${path}\0`);
+	const decided = spawnSync(
+		process.execPath,
+		[script, "decide", "-z", "--event", "pull_request", "--head-ref", "fix/x"],
+		{
+			input: changed,
+			encoding: "utf8",
+		},
+	);
+	assert.equal(decided.stdout, "run\n");
+});
+
+test("a path with a line break or another control character matches, and the reason escapes it", () => {
+	const path = "scripts/part-one\npart-two.mjs";
+	assert.equal(matchingTrigger(path), "scripts/**");
+	assert.equal(decide({ event: "pull_request", headRef: "fix/x", changedPaths: ["docs/a\nb.md"] }).run, false);
+	const decided = spawnSync(
+		process.execPath,
+		[script, "decide", "-z", "--event", "pull_request", "--head-ref", "fix/x"],
+		{
+			input: `docs/ci.md\0${path}\0`,
+			encoding: "utf8",
+		},
+	);
+	assert.equal(decided.stdout, "run\n");
+	assert.match(decided.stderr, /"scripts\/part-one\\npart-two\.mjs" matches the trigger scripts\/\*\*/);
+	assert.equal(decided.stderr.trimEnd().split("\n").length, 1);
 });

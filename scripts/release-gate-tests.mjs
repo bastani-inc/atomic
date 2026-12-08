@@ -16,7 +16,10 @@ export const releaseGateTests = manifest.tests;
 /** The path patterns that make a pull request run the release gate tests. A change to a release gate test does too. */
 export const releaseGateTriggers = [...manifest.tests, ...manifest.triggers];
 
-/** A pattern where `**` matches any number of folders, `*` any part of one name and `?` one character. */
+/**
+ * A pattern where `**` matches any number of folders, `*` any part of one name and `?` one character. A name can hold
+ * any character, also a line break, so the expression uses the `s` flag.
+ */
 export function globToRegExp(pattern) {
 	let source = "";
 	for (let index = 0; index < pattern.length; index++) {
@@ -33,7 +36,7 @@ export function globToRegExp(pattern) {
 			source += character.replace(/[.+^${}()|[\]\\]/g, "\\$&");
 		}
 	}
-	return new RegExp(`^${source}$`);
+	return new RegExp(`^${source}$`, "s");
 }
 
 /** The first trigger pattern that matches `path`, or undefined. */
@@ -52,7 +55,7 @@ export function decide({ event, headRef, changedPaths, triggers = releaseGateTri
 	if (changedPaths.length === 0) return { run: true, reason: "the changed paths of the pull request are unknown" };
 	for (const path of changedPaths) {
 		const trigger = matchingTrigger(path, triggers);
-		if (trigger !== undefined) return { run: true, reason: `${path} matches the trigger ${trigger}` };
+		if (trigger !== undefined) return { run: true, reason: `${JSON.stringify(path)} matches the trigger ${trigger}` };
 	}
 	return { run: false, reason: `none of the ${changedPaths.length} changed paths matches a trigger` };
 }
