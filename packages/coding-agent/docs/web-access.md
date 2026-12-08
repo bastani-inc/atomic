@@ -4,7 +4,7 @@ sidebarTitle: "Web access"
 description: "Search the web, fetch webpages, PDFs, GitHub repos, and videos, query public repos with DeepWiki, and configure ~/.atomic/web-search.json."
 ---
 
-For developers searching the web or extracting content from pages, PDFs, GitHub repositories, and videos in Atomic, this guide and reference covers the bundled web-access tools and `~/.atomic/web-search.json`. Atomic enables four tools by default—`web_search`, `fetch_content`, `get_search_content`, and `code_search`—and both `web_search` and `code_search` work with no API key setup. For local file and `read` URL fetching, see [Built-in tools](/tools#documents-and-urls).
+This guide and reference is for developers who search the web, or extract content from pages, PDFs, GitHub repositories, and videos in Atomic. It tells you about the bundled web-access tools and `~/.atomic/web-search.json`. By default, Atomic enables four tools: `web_search`, `fetch_content`, `get_search_content`, and `code_search`. `web_search` and `code_search` work with no API key setup. For local file and `read` URL fetching, see [Built-in tools](/tools#documents-and-urls).
 
 The following table summarizes Atomic's four bundled web-access tools:
 
@@ -15,13 +15,23 @@ The following table summarizes Atomic's four bundled web-access tools:
 | [`get_search_content`](#retrieve-stored-results) | Retrieves full stored content from a prior `fetch_content` or `web_search` call. | None. |
 | [`code_search`](#code_search) | Queries code and architecture of public GitHub repositories through DeepWiki. | None. |
 
-In interactive sessions, run `/websearch react useEffect cleanup` to search in your browser curator directly, `/curator on` to review search results before the agent reads them, or `/search` to inspect stored session results.
+In interactive sessions, you can run these commands:
+
+- `/websearch react useEffect cleanup`: search in your browser curator directly.
+- `/curator on`: examine search results before the agent reads them.
+- `/search`: examine stored session results.
 
 ## Search the web (`web_search`) {#search-the-web}
 
 Pass `query` for a single search, or `queries` (an array of 2 to 4 varied angles) for broader research. If you supply both, `queries` takes precedence and Atomic ignores `query`. Multiple queries run sequentially.
 
-Optional parameters are `numResults` (default `5`), `includeContent` (boolean; fetches full page text), `recencyFilter` (`"day"`, `"week"`, `"month"`, or `"year"`), `domainFilter` (array of domains; prefix with `-` to exclude), and `provider` (`"auto"`, `"exa"`, `"perplexity"`, or `"gemini"`).
+These parameters are optional:
+
+- `numResults`: default `5`.
+- `includeContent`: a boolean. It gets the full page text.
+- `recencyFilter`: `"day"`, `"week"`, `"month"`, or `"year"`.
+- `domainFilter`: an array of domains. To exclude a domain, put `-` before it.
+- `provider`: `"auto"`, `"exa"`, `"perplexity"`, or `"gemini"`.
 
 ### Provider order and parameter support
 
@@ -37,7 +47,7 @@ The following table compares timeouts, parameter support, and limits across prov
 | **Gemini API** | 60 s | Ignored | Ignored | Fetches full pages in the background | Uses `searchModel` (default `"gemini-3-flash-preview"`). |
 | **Gemini Web** | 60 s | Ignored | Added to search prompt | Fetches full pages in the background | Always uses `"gemini-3-flash-preview"` (ignores `searchModel`). Disabled by default; macOS and Linux only. |
 
-**Gemini Web browser cookies** stay off by default. To enable them, set `"allowBrowserCookies": true` in `~/.atomic/web-search.json` or export `ATOMIC_ALLOW_BROWSER_COOKIES=1` (exact string `1`; `true` doesn't enable it). On macOS, Atomic checks Helium, Chrome, and Arc in order; on Linux, Chromium and Chrome. Atomic doesn't support Gemini Web cookies on Windows and doesn't check Edge, Brave, Vivaldi, or Opera. Override the `"Default"` profile directory with `chromeProfile`.
+**Gemini Web browser cookies** stay off by default. To enable them, set `"allowBrowserCookies": true` in `~/.atomic/web-search.json`, or export `ATOMIC_ALLOW_BROWSER_COOKIES=1`. The value must be exactly `1`. `true` does not enable it. On macOS, Atomic examines Helium, Chrome, and Arc, in that order. On Linux, it examines Chromium and Chrome. Atomic does not support Gemini Web cookies on Windows. It does not examine Edge, Brave, Vivaldi, or Opera. Override the `"Default"` profile directory with `chromeProfile`.
 
 Environment variables override fields in `~/.atomic/web-search.json`. JSON keys use camelCase (`geminiApiKey`, not `GEMINI_API_KEY`).
 
@@ -68,11 +78,17 @@ When no provider can be reached, the error lists the relevant environment variab
 
 ### The search curator
 
-By default (`workflow: "none"`), `web_search` returns raw results. To review results in an interactive browser window and approve a summary draft before the agent sees them, run `/curator on` or `/curator summary-review` (or set `"workflow": "summary-review"` in `~/.atomic/web-search.json`). To return to raw results, run `/curator off` or `/curator none`, or run `/curator` alone to switch between them. Switching providers inside the curator saves `provider` and updates active search settings immediately.
+By default (`workflow: "none"`), `web_search` returns raw results.
+
+- To examine results in an interactive browser window, and approve a summary draft before the agent sees it, run `/curator on` or `/curator summary-review`. You can also set `"workflow": "summary-review"` in `~/.atomic/web-search.json`.
+- To go back to raw results, run `/curator off` or `/curator none`.
+- To change between the two modes, run `/curator` alone.
+
+When you change the provider in the curator, Atomic saves `provider` and updates the active search settings immediately.
 
 On macOS, if optional `glimpseui` is installed locally or globally, the curator opens in a native Glimpse window instead of your default browser. The curator's query-rewrite button uses the first available of `anthropic/claude-haiku-4-5`, `google/gemini-2.5-flash`, or `openai/gpt-4.1-mini`.
 
-The curator requires an interactive session with a browser. Subagents and non-interactive runs skip it and return raw results; on headless machines where a browser can't open, `web_search` falls back to raw results with a note pointing to `/curator off`.
+The curator needs an interactive session with a browser. Subagents and non-interactive runs skip it, and return raw results. On headless machines where a browser cannot open, `web_search` returns raw results with a note about `/curator off`.
 
 ## Fetch pages and media (`fetch_content`) {#fetch-pages-and-media}
 
@@ -106,11 +122,18 @@ Replace the following:
 
 - **Inline output versus batches:** Single-URL fetches return up to 30,000 characters inline and store full text for `get_search_content`. Multi-URL batches (fetched up to three concurrently) return titles and character counts inline only—read full text per URL with `get_search_content`.
 - **HTTP limits:** Direct fetches use a 30-second timeout, up to 20 redirects, a 5 MiB limit for HTML and text, and a 20 MiB limit for PDFs. `fetch_content` rejects binary MIME types (`application/octet-stream`, `image/*`, `audio/*`, `video/*`, `application/zip`). Non-HTML text responses return verbatim without a minimum character threshold.
-- **Public webpage fallbacks:** On HTML pages where Readability fails, `fetch_content` tries Next.js React Server Components (RSC) extraction first. When a direct fetch of a public URL fails or extracts fewer than 500 characters, `fetch_content` falls back to Jina Reader (`https://r.jina.ai/`), then Gemini URL Context API, then Gemini Web. `Unsupported content type` and `Response too large` errors never trigger fallbacks.
-- **Local and private URLs:** Unlike [`read`](/tools#documents-and-urls) (which blocks localhost and private IPs by default), `fetch_content` lets you fetch localhost and private-network HTTP URLs directly, while skipping third-party Jina Reader and Gemini fallbacks whenever the URL or any redirect hop is private, single-label, `.localhost`, `.local`, `.internal`, `.lan`, `.home.arpa`, or carries embedded credentials.
+- **Public webpage fallbacks:** On HTML pages where Readability fails, `fetch_content` tries Next.js React Server Components (RSC) extraction first. A direct fetch of a public URL can fail, or extract fewer than 500 characters. Then `fetch_content` tries Jina Reader (`https://r.jina.ai/`), then the Gemini URL Context API, then Gemini Web. `Unsupported content type` and `Response too large` errors never start fallbacks.
+- **Local and private URLs:** By default, [`read`](/tools#documents-and-urls) blocks localhost and private IPs. `fetch_content` lets you fetch localhost and private-network HTTP URLs directly. It skips the third-party Jina Reader and Gemini fallbacks when the URL or a redirect hop has one of these properties:
+  - It is private or single-label.
+  - It is `.localhost`, `.local`, `.internal`, `.lan`, or `.home.arpa`.
+  - It contains embedded credentials.
 
 <Note>
-**PDF side effect:** Fetching a PDF URL downloads up to 20 MiB, extracts up to 100 pages, writes the extracted Markdown into `~/Downloads` (never overwriting existing files—collisions append `-2.md`, `-3.md`, and incrementing numbers), and returns the saved file path, page count, and character count.
+**PDF side effect:** A fetch of a PDF URL does these actions:
+
+- It downloads a maximum of 20 MiB, and extracts a maximum of 100 pages.
+- It writes the extracted Markdown into `~/Downloads`. It never overwrites existing files. For a name collision, it adds `-2.md`, `-3.md`, and higher numbers.
+- It returns the saved file path, the page count, and the character count.
 </Note>
 
 ### GitHub repositories
@@ -120,16 +143,24 @@ Replace the following:
 - **Cloning versus GitHub API:** `fetch_content` shallow-clones code repository URLs unless the repository exceeds `githubClone.maxRepoSizeMB` (default `350` MB) or targets a full 40-character hexadecimal commit SHA URL:
   - **Oversized repos:** Uses the GitHub API by default; pass `forceClone: true` to force a shallow clone anyway.
   - **Full 40-hex commit SHA URLs:** Always use the GitHub API and never clone, even when `forceClone: true` is passed.
-  - **Private repos and `gh` CLI:** When an authenticated `gh` CLI is available, cloning and GitHub API access work on private repositories as well as public ones. Without `gh`, Atomic can't check repo size or call the GitHub API, so `maxRepoSizeMB` enforcement and API fallback don't run.
-  - **Non-code GitHub URLs:** Paths such as `issues`, `pull`, `discussions`, `releases`, `wiki`, `actions`, `commits`, and `compare` bypass repository cloning and go through standard HTTP extraction.
-- **Limits and cache cleanup:** Skips binary files and dependency or build directories (such as `node_modules`, `vendor`, `dist`, and `build`), caps inline files at 100,000 characters, and caps directory listings at 200 entries. Atomic clears every Atomic-marked clone directory created during the session on session start, branch switch (`/tree`), and session shutdown—including under a custom `githubClone.clonePath`.
+  - **Private repos and `gh` CLI:** When an authenticated `gh` CLI is available, cloning and GitHub API access work on private repositories as well as public ones. Without `gh`, Atomic cannot check the repository size or call the GitHub API. As a result, the `maxRepoSizeMB` limit and the API fallback do not run.
+  - **Non-code GitHub URLs:** Paths such as `issues`, `pull`, `discussions`, `releases`, `wiki`, `actions`, `commits`, and `compare` skip repository cloning, and use standard HTTP extraction.
+- **Limits and cache cleanup:**
+  - Skips binary files, and dependency or build directories, such as `node_modules`, `vendor`, `dist`, and `build`.
+  - Limits inline files to 100,000 characters, and directory listings to 200 entries.
+  - Atomic clears all clone directories that it marked during the session. It does this on session start, on a branch change (`/tree`), and on session shutdown. This also applies in a custom `githubClone.clonePath`.
 
 ### Videos and frame extraction
 
 Use `fetch_content` to analyze video content or extract frames from YouTube and local files:
 
-- **Local videos:** Accepts absolute paths (including Windows drive and Universal Naming Convention (UNC) paths—escape backslashes in JSON), `./` or `../` relative paths, and `file://` URLs for `.mp4`, `.mov`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.wmv`, `.flv`, `.3gp`, and `.3gpp`. Analysis tries Gemini API first, then Gemini Web (with browser cookies enabled). `video.maxSizeMB` (`50` by default) uses binary MiB. Setting `"video": { "enabled": false }` rejects local video paths for both analysis and frame extraction.
-- **YouTube videos:** Analysis tries Gemini Web first, then Gemini API, then Perplexity. `/playlist` URLs aren't treated as videos. Setting `"youtube": { "enabled": false }` disables both YouTube analysis and frame extraction.
+- **Local videos:** For `.mp4`, `.mov`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.wmv`, `.flv`, `.3gp`, and `.3gpp`, accepts these paths:
+  - Absolute paths, also Windows drive and Universal Naming Convention (UNC) paths. Escape backslashes in JSON.
+  - `./` or `../` relative paths.
+  - `file://` URLs.
+
+  Analysis tries the Gemini API first, then Gemini Web, with browser cookies enabled. `video.maxSizeMB` (`50` by default) uses binary MiB. Setting `"video": { "enabled": false }` rejects local video paths for both analysis and frame extraction.
+- **YouTube videos:** Analysis tries Gemini Web first, then Gemini API, then Perplexity. Atomic does not use `/playlist` URLs as videos. Setting `"youtube": { "enabled": false }` disables both YouTube analysis and frame extraction.
 - **Thumbnails, `prompt`, and `model`:** `prompt` and `model` apply only to video analysis (not webpages). Single-video analysis automatically attaches a thumbnail (`ffmpeg` frame at 1 second for local videos, or YouTube's thumbnail).
 - **Frame extraction (`frames` and `timestamp`):** Extracts images from YouTube or local videos only (omit both for text or transcripts). `frames` accepts `1`–`12`; `timestamp` accepts seconds (`"85"`), `MM:SS` (`"1:25"`), `H:MM:SS`, or a `start-end` range (`"1:25-2:00"`):
   - `frames` alone samples evenly across the whole video (requires `ffprobe` for local files).
@@ -148,7 +179,7 @@ Replace the following:
 - `VIDEO_PATH`: the path to your local video file.
 
 <Warning>
-**Fetch videos one URL at a time for frames.** Extracted frames and thumbnails attach only when `urls` contains a single entry. In a multi-URL batch (`urls` with 2 or more entries), `fetch_content` strips extracted frames and thumbnails, and `get_search_content` can't recover them.
+**Fetch videos one URL at a time for frames.** Extracted frames and thumbnails attach only when `urls` contains a single entry. In a multi-URL batch (`urls` with 2 or more entries), `fetch_content` removes extracted frames and thumbnails, and `get_search_content` cannot recover them.
 </Warning>
 
 ## Retrieve stored results (`get_search_content`) {#retrieve-stored-results}
@@ -173,7 +204,7 @@ The following table lists every `get_search_content` parameter:
 
 ## Query GitHub repositories (`code_search`) {#code_search}
 
-`code_search` asks DeepWiki (`https://mcp.deepwiki.com/mcp`) about code, architecture, and APIs in a public GitHub repository. It requires no API key or MCP setup and doesn't fall back to web search. Requests have a 60-second deadline. See [`code_search` in Built-in tools](/tools#code_search) for a call example.
+`code_search` asks DeepWiki (`https://mcp.deepwiki.com/mcp`) about code, architecture, and APIs in a public GitHub repository. It needs no API key or MCP setup, and it does not use web search as a fallback. Requests have a 60-second deadline. See [`code_search` in Built-in tools](/tools#code_search) for a call example.
 
 The following table lists every `code_search` parameter:
 
@@ -203,7 +234,7 @@ The following table lists keyboard shortcuts for web access (customize them unde
 
 ## Configure `web-search.json`
 
-All fields in `~/.atomic/web-search.json` are optional. If `~/.atomic/web-search.json` doesn't exist, Atomic falls back to `~/.pi/web-search.json` without merging the two files; interactive saves always write `~/.atomic/web-search.json`. (Legacy `searchProvider` is still accepted as a fallback for `provider`.)
+All fields in `~/.atomic/web-search.json` are optional. If `~/.atomic/web-search.json` does not exist, Atomic uses `~/.pi/web-search.json`. It does not merge the two files. Interactive saves always write `~/.atomic/web-search.json`. Atomic still accepts the legacy `searchProvider` as a fallback for `provider`.
 
 The following table lists every supported field in `web-search.json`:
 
@@ -284,10 +315,10 @@ const { session } = await createAgentSession({
 Use the following checks when web search, content fetching, or the curator fails:
 
 - **`fetch_content` fails argument validation:** Confirm the field is lowercase `urls`, its value is a non-empty string array, and no unknown fields are present.
-- **Every URL in a `fetch_content` batch failed:** Check the per-URL errors in the response and retry transient failures individually with `fetch_content({ urls: ["URL"] })`, or switch to an alternate URL or `web_search`. `get_search_content` can't recover failed fetches.
-- **`get_search_content` returns `No stored results` after resume:** Entries older than 1 hour aren't restored across session resume or branch switches. Rerun the search or fetch.
+- **All URLs in a `fetch_content` batch failed:** Examine the errors for each URL in the response. Try temporary failures again one at a time with `fetch_content({ urls: ["URL"] })`, or use a different URL or `web_search`. `get_search_content` cannot recover failed fetches.
+- **`get_search_content` returns `No stored results` after resume:** Atomic does not restore entries older than 1 hour across a session resume or a branch change. Run the search or fetch again.
 - **Video frames are missing:** Fetch videos one URL at a time, and confirm `ffmpeg`, `ffprobe` (for whole-video local sampling), and `yt-dlp` (for YouTube) are installed on `PATH`.
-- **Browser curator doesn't open on a remote or headless machine:** Run `/curator off` to keep raw search results without waiting for a browser window.
+- **The browser curator does not open on a remote or headless machine:** Run `/curator off`. Then you get raw search results, and Atomic does not wait for a browser window.
 
 ## Related docs
 

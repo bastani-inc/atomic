@@ -1,7 +1,7 @@
 ---
 title: "Reference index"
 sidebarTitle: "Reference index"
-description: "Look up Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, sessions and worktree snapshots, customization schemas, and APIs."
+description: "Find Atomic CLI flags, slash commands, settings, environment variables, keybindings, tools, sessions and worktree snapshots, customization schemas, and APIs."
 ---
 
 For developers and operators using or extending Atomic, this reference index maps every CLI flag, slash command, setting, tool contract, storage option, and API signature. For step-by-step walkthroughs, see [Task guides](/guides) or [Build with Atomic](/build).
@@ -32,7 +32,7 @@ The following pages specify provider resolution, model configuration, sessions a
 - [Compaction reference](/compaction/reference): parameters, compactor HTTP contract, saved boundaries, hooks, exports, branch summary format, settings, and historical formats.
 - [Worktree snapshots reference](/worktree-snapshots/reference): CLI/SDK/RPC mapping, SDK snapshot and base functions, mount-helper protocol, `SnapshotError` codes, Manifest v3 and v4 storage layout, and garbage collection.
 - [Worktree snapshots host integration](/worktree-snapshots/host-integration): `atomic snapshots host` commands, host SDK functions, sleep-and-wake state, and custom mount controllers.
-- [Storage](/storage): session storage selection, shared databases across machines, `atomic storage` commands, [session export and import](/storage/export-import), and [storage errors](/storage/errors); see adapter details on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), [custom adapters](/storage/custom-adapters), and [SDK session storage](/sdk/storage).
+- [Storage](/storage): session storage selection, shared databases across machines, `atomic storage` commands, [session export and import](/storage/export-import), and [storage errors](/storage/errors). For adapter details, see [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), [custom adapters](/storage/custom-adapters), and [SDK session storage](/sdk/storage).
 - [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml` and `atomic blueprint cache-key`.
 
 ## Customization reference
@@ -65,7 +65,7 @@ The following pages document programmatic interfaces for embedding and extending
 The following guides help you configure terminals, shells, operating systems, and multiplexers:
 
 - [Configure your terminal](/terminal-setup): modified keys, `Shift+Enter`, mouse and clipboard behavior, inline images, hyperlinks, and status reporting.
-- [Use your shell aliases, functions, and PATH](/shell-aliases): what Atomic loads from bash, zsh, and PowerShell startup files, how to turn it off, and how to fix a startup file that doesn't load.
+- [Use your shell aliases, functions, and PATH](/shell-aliases): the data that Atomic loads from bash, zsh, and PowerShell startup files. Also how to turn it off, and how to correct a startup file that does not load.
 - [Run Atomic on Windows](/windows): native PowerShell installation, Bash and PowerShell setup, terminal choices, and Windows or WSL troubleshooting.
 - [Run Atomic in tmux](/tmux): extended keys, Escape timing, hyperlinks, clipboard copy, mouse scrolling, and image paste inside tmux.
 - [Run Atomic in Herdr](/herdr): built-in Herdr status indicators, automatic session restore, troubleshooting, and privacy controls.
