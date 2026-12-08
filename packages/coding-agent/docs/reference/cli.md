@@ -4,7 +4,7 @@ sidebarTitle: "CLI"
 description: "Commands, flags, option-parsing rules, model matching, file arguments, subcommands, and exit codes for the atomic CLI."
 ---
 
-Use this reference to look up the syntax, options, output, and exit codes of the `atomic` command and its subcommands. To learn how to work in a session, see [Use interactive mode](/usage). To run Atomic from scripts and CI, see [Run non-interactively](/guides/non-interactive).
+Use this reference to find the syntax, options, output, and exit codes of the `atomic` command and its subcommands. To learn how to work in a session, see [Use interactive mode](/usage). To run Atomic from scripts and CI, see [Run non-interactively](/guides/non-interactive).
 
 Start a session with the following syntax:
 
@@ -37,7 +37,7 @@ Run `atomic <command> --help` to print a subcommand's full syntax and options.
 
 Atomic parses the command line by the following rules:
 
-- **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) isn't supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, and `atomic blueprint cache-key --format=...` accept `=`.
+- **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) is not supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, and `atomic blueprint cache-key --format=...` accept `=`.
 - **End-of-options terminator (`--`):** Use `--` when positional prompt text begins with `-`, `--`, or `@`. Every argument after `--` is treated as literal message text rather than an option or `@file` argument:
 
   ```bash
@@ -45,7 +45,7 @@ Atomic parses the command line by the following rules:
   ```
 
 - **Unknown flags:** Unknown `--flags` are forwarded to loaded extensions; if no extension registers them, startup fails with `Error: Unknown option: --<name>`. Unknown single-dash options (such as `-x`) always fail immediately with `Error: Unknown option: -x` and are never forwarded to extensions.
-- **Missing option values:** Passing a value-taking flag at the end of the command line without a value fails startup. `--mode`, `--name`, `--fallback-models`, `--use-theme`, `--session-dir`, `--session-store`, `--session-prefix`, `--storage`, and `--storage-file` print an explicit missing-value error; other value-taking built-in flags (such as `--model` or `-t`) fail with `Error: Unknown option`.
+- **Missing option values:** Passing a value-taking flag at the end of the command line without a value fails startup. These flags show an explicit missing-value error: `--mode`, `--name`, `--fallback-models`, `--use-theme`, `--session-dir`, `--session-store`, `--session-prefix`, `--storage`, and `--storage-file`. Other built-in flags that take a value, such as `--model` or `-t`, fail with `Error: Unknown option`.
 - **Validation and help:** Invalid `--mode` values or invalid CLI storage flags print `Error: ...` and exit `1`. Invalid `--thinking` values print a warning and continue with the default thinking level. `atomic --help` loads extensions (including `-e` extensions) so extension-registered CLI flags appear in the help text.
 
 ## Modes
@@ -59,9 +59,11 @@ The following flags choose how Atomic runs:
 | `--mode text\|json\|rpc` | Choose output or protocol mode (`json` streams JSON lines, see [JSON mode](/json); `rpc` runs stdin/stdout RPC, see [RPC mode](/rpc)). For TypeScript hosts, use the [SDK](/sdk) |
 | `--export <in> [out]` | Export a session `.jsonl` file to HTML (defaults to `atomic-session-<stem>.html` in the current working directory), print `Exported to: <path>`, and exit `0` |
 
-**`--mode text` and automatic print mode:** Passing `--mode text` alone in an interactive terminal still launches interactive mode; it selects plain-text output for print mode (or overrides an earlier `--mode json`). Conversely, if stdin or stdout isn't a TTY (such as piping into `atomic` or redirecting `atomic > out.txt`), Atomic automatically switches to print mode even without `-p`. Both print mode and `--mode json` automatically disable interactive question prompts (`ask_user_question`).
+**`--mode text` and automatic print mode:** Passing `--mode text` alone in an interactive terminal still launches interactive mode; it selects plain-text output for print mode (or overrides an earlier `--mode json`). If stdin or stdout is not a TTY, Atomic automatically changes to print mode, also without `-p`. Examples are a pipe into `atomic`, or a redirect such as `atomic > out.txt`. Both print mode and `--mode json` automatically disable interactive question prompts (`ask_user_question`).
 
-**Multiple prompts and piped stdin:** Passing multiple positional prompts (for example `atomic -p "step 1" "step 2"`) runs them sequentially in one session; plain-text print mode prints only the final prompt's answer to stdout, while `--mode json` streams every turn. In print mode, Atomic trims piped stdin and separates it from CLI prompt text or `@file` blocks with a blank line (`\n\n`) when adjacent text has no whitespace boundary:
+**Multiple prompts and piped stdin:** Many positional prompts, for example `atomic -p "step 1" "step 2"`, run one after the other in one session. Plain-text print mode writes only the answer to the last prompt to stdout. `--mode json` streams all turns.
+
+In print mode, Atomic trims piped stdin. When the adjacent text has no whitespace boundary, Atomic puts a blank line (`\n\n`) between stdin and the CLI prompt text or `@file` blocks:
 
 ```bash
 cat README.md | atomic -p "Summarize this text"
@@ -69,7 +71,7 @@ cat README.md | atomic -p "Summarize this text"
 
 After piped input starts arriving, Atomic waits until EOF. If a pipe sends nothing within 2 seconds, a run with a prompt argument or `@file` starts without stdin and warns if bytes arrive later. A run with no prompt argument keeps waiting and notes that on stderr. Set `ATOMIC_STDIN_TIMEOUT_MS` to adjust the wait, or `0` to always wait for piped EOF.
 
-**Structured-output termination:** When a tool configured to return a final structured JSON result completes during a print-mode turn (such as `final_decision`), Atomic exits immediately without another assistant turn and writes the JSON payload to stdout. Ordinary tool results aren't printed as the final response. See [Structured decisions](/sdk/structured-decisions).
+**Structured-output termination:** A tool can be configured to return a final structured JSON result, such as `final_decision`. When that tool is complete during a print-mode turn, Atomic writes the JSON payload to stdout. It then exits immediately, without a new assistant turn. Ordinary tool results are not printed as the final response. See [Structured decisions](/sdk/structured-decisions).
 
 **HTML export rendering (`--export`):** When the exported branch contains a single subagent launch, `atomic --export` renders it as an `Agent(...)` card showing its prompt, tool calls, and final answer. Parallel launches and other extension tools keep their normal export format.
 
@@ -77,7 +79,11 @@ For fullscreen interactive display settings, mouse selection, and exit behavior,
 
 ## Model options
 
-Set up provider sign-in and API keys in [Model providers](/providers), choose models daily in [Choose a model](/models/choose-a-model), or add custom models and overrides in [Configure custom models](/models).
+For related tasks, see these pages:
+
+- To configure provider sign-in and API keys, see [Model providers](/providers).
+- To choose models each day, see [Choose a model](/models/choose-a-model).
+- To add custom models and overrides, see [Configure custom models](/models).
 
 The following flags choose the model and thinking level for a run:
 
@@ -85,11 +91,11 @@ The following flags choose the model and thinking level for a run:
 | --- | --- |
 | `--provider <name>` | Provider to search for `--model`, such as `anthropic`, `openai`, or `google`; requires `--model` |
 | `--model <pattern>` | Model pattern or ID; supports `provider/id` and optional `:<thinking>` |
-| `--api-key <key>` | API key overriding environment variables for this run. Requires a model named with `--model`, `--provider` and `--model`, or `--models` (otherwise startup fails). Doesn't disambiguate providers that share a model |
+| `--api-key <key>` | API key overriding environment variables for this run. Requires a model named with `--model`, `--provider` and `--model`, or `--models` (otherwise startup fails). Does not disambiguate providers that share a model |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; model capability mapping still governs availability |
 | `--models <patterns>` | Comma-separated patterns for scoped model cycling (`Ctrl+P`) and initial model scope |
 | `--fallback-models <models>` | Comma-separated fallback models tried in order after retryable failures; replaces [`fallbackModels`](/settings#fallbackmodels) for this run |
-| `--no-fallback` | Never fall back to another model in this run; can't be combined with `--fallback-models` |
+| `--no-fallback` | Never fall back to another model in this run; cannot be combined with `--fallback-models` |
 | `--list-models [search]` | List authenticated/available models sorted by provider then model ID as tab-separated columns (`model`, `level`, `context`, `max-out`, `images`) and exit. `level` shows the default startup thinking level (blank for non-reasoning models). Optional `[search]` fuzzy-matches provider, model ID, and display name |
 
 ### How `--model`, `--models`, and `--fallback-models` match models
@@ -107,7 +113,7 @@ These three flags use different matching and credential rules:
 
 Key details for each flag:
 
-- **`--model <pattern>`:** Checks exact `provider/id` or raw `id` before substring matching on model `id` and display `name` (preferring non-dated aliases over `-YYYYMMDD` snapshots, then lexicographically newest). Full text is matched before splitting `:<thinking>` so model IDs containing colons (such as `qwen/qwen3-coder:exacto`) resolve intact. If `--provider <p>` or `<p>/<id>` names a known provider whose catalog omits `<id>`, Atomic warns and runs with a synthesized custom model inheriting that provider's defaults (enabling reasoning when a non-`off` `:<thinking>` suffix is given). Explicit `--thinking` always overrides a `:<thinking>` suffix.
+- **`--model <pattern>`:** Checks exact `provider/id` or raw `id` before substring matching on model `id` and display `name` (preferring non-dated aliases over `-YYYYMMDD` snapshots, then lexicographically newest). Full text is matched before splitting `:<thinking>` so model IDs containing colons (such as `qwen/qwen3-coder:exacto`) resolve intact. `--provider <p>` or `<p>/<id>` can name a known provider whose catalog does not include `<id>`. Then Atomic shows a warning, and runs with a synthesized custom model that uses the defaults of that provider. If you give a `:<thinking>` suffix that is not `off`, Atomic enables reasoning. Explicit `--thinking` always overrides a `:<thinking>` suffix.
 - **`--models <patterns>`:** Evaluates each comma-separated pattern in order: exact literal match, then glob match (`*`, `?`, `[`), then fuzzy substring match. Duplicate matches keep the first pattern's thinking level. On a new session without `--model`, Atomic starts on your saved default model if it is inside the scope, otherwise on the first scoped model. For how model scoping also affects `/model`, `/scoped-models`, and subagents, see [`enabledModels`](/settings#enabledmodels).
 - **`--fallback-models <models>`:** Accepts `provider/model[:thinking]`, bare IDs, or fuzzy matches, and requires configured credentials for each entry.
 
@@ -137,16 +143,16 @@ The following flags choose which session to open and where sessions are stored:
 
 Atomic resolves session flags by the following rules:
 
-- **Prefix disambiguation:** When an 8-hex prefix passed to `--session` or `--fork` matches both a regular session and internal subagent sessions launched around the same time, Atomic prefers non-internal sessions.
-- **Missing recorded directory:** Resuming a session whose recorded working directory no longer exists prompts in interactive mode to continue in the current directory or fork into it, and exits `1` in non-interactive modes.
-- **`--fork` with `--session-id`:** `--fork <src>` can be combined with `--session-id <new-id>` to assign an explicit ID to the forked session (exiting `1` if that ID already exists in the current directory). `--no-session` also accepts `--session-id`.
+- **Prefix disambiguation:** An 8-hex prefix that you give to `--session` or `--fork` can match a regular session and internal subagent sessions launched at approximately the same time. Then Atomic prefers the sessions that are not internal.
+- **Missing recorded directory:** The recorded working directory of a session can be gone when you resume it. In interactive mode, Atomic then asks if you want to continue in the current directory or fork into it. In non-interactive modes, it exits `1`.
+- **`--fork` with `--session-id`:** To give an explicit ID to the forked session, use `--fork <src>` with `--session-id <new-id>`. If that ID already exists in the current directory, Atomic exits `1`. `--no-session` also accepts `--session-id`.
 - **Flag conflicts:**
-  - `--import` can't combine with `--session`, `--fork`, `--session-id`, `--continue`, or `--resume` (it can combine with `--no-session` or `--session-dir`).
-  - `--fork` can't combine with `--session`, `--continue`, `--resume`, or `--no-session`.
-  - `--session-id` can't combine with `--session`, `--continue`, or `--resume`. IDs must start and end with an ASCII letter or digit and contain only ASCII letters, digits, `.`, `_`, or `-`.
-  - `--session-store` can't combine with `--session-dir` or `--no-session`; `--session-prefix` requires `--session-store`.
-  - `--storage` can't combine with `--storage-file`, and neither accepts `{ "dir": "..." }`.
-  - Combining `--storage` or `--storage-file` with a non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` fails startup with an invalid storage configuration error and exit code `1` (unset the variable or pass an explicit session flag; see [Storage and team variables](/environment-variables#storage-and-team-variables)).
+  - `--import` cannot combine with `--session`, `--fork`, `--session-id`, `--continue`, or `--resume` (it can combine with `--no-session` or `--session-dir`).
+  - `--fork` cannot combine with `--session`, `--continue`, `--resume`, or `--no-session`.
+  - `--session-id` cannot combine with `--session`, `--continue`, or `--resume`. IDs must start and end with an ASCII letter or digit and contain only ASCII letters, digits, `.`, `_`, or `-`.
+  - `--session-store` cannot combine with `--session-dir` or `--no-session`; `--session-prefix` requires `--session-store`.
+  - `--storage` cannot combine with `--storage-file`, and neither accepts `{ "dir": "..." }`.
+  - `--storage` or `--storage-file` with a non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` fails startup with an invalid storage configuration error and exit code `1`. Unset the variable, or give an explicit session flag. See [Storage and team variables](/environment-variables#storage-and-team-variables).
 
 See [Which selection wins](/storage#which-selection-wins) for full storage precedence rules.
 
@@ -163,15 +169,15 @@ The following flags choose which tools the model can call:
 
 Default built-in coding tools: `read`, `bash`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, plus `powershell` on native Windows when a PowerShell executable is available. `ls` remains available but is off by default.
 
-**Pattern matching rules:** Pattern matching in `--tools` and `--exclude-tools` is **case-sensitive** and supports **only `*` wildcards** (`?` and `[...]` are literal). Modifier entries (`+name`/`-name`) accept exact names only (no `*`) and can't mix with plain allowlist entries; use `--exclude-tools` for pattern exclusions.
+**Pattern matching rules:** Pattern matching in `--tools` and `--exclude-tools` is **case-sensitive** and supports **only `*` wildcards** (`?` and `[...]` are literal). Modifier entries (`+name`/`-name`) accept exact names only (no `*`) and cannot mix with plain allowlist entries; use `--exclude-tools` for pattern exclusions.
 
 `defaultTools` selects initial coding tools without narrowing extension or custom tools. `--tools` sets an explicit allowlist, and `--exclude-tools` subtracts from it. `--no-builtin-tools` suppresses coding defaults when no allowlist is given. Intercom stays loaded with `--no-extensions` and `--no-builtin-extensions`, but its tool follows allowlists, exclusions, and `--no-tools` like other extension tools. To skip loading the built-in extensions themselves, such as `codemode`, use `--no-builtin-extensions` (see [Resource options](#resource-options)).
 
-To remove [codemode](/tools#codemode) or add [tool search](/tools#tool_search) alongside defaults, pass `atomic --tools -codemode,+tool_search` for one run or set `"defaultTools": ["-codemode", "+tool_search"]`. On `/reload`, CLI modifiers still apply on top of the reloaded `defaultTools` setting. Modifiers don't narrow extension tools or filter MCP exposure, and `--no-tools` disables every tool.
+To remove [codemode](/tools#codemode) or add [tool search](/tools#tool_search) alongside defaults, pass `atomic --tools -codemode,+tool_search` for one run or set `"defaultTools": ["-codemode", "+tool_search"]`. On `/reload`, CLI modifiers still apply on top of the reloaded `defaultTools` setting. Modifiers do not narrow extension tools or filter MCP exposure, and `--no-tools` disables every tool.
 
 ### MCP tools
 
-`--tools read,codemode` keeps non-hidden MCP tools with `codemode` or `deferred` exposure callable from codemode scripts. MCP tools unmatched by the allowlist aren't declared directly, regardless of exposure. Unmatched direct-exposure tools stay registered but inactive. Only an enabled `tool_search` can load unmatched non-direct tools.
+`--tools read,codemode` keeps non-hidden MCP tools with `codemode` or `deferred` exposure callable from codemode scripts. MCP tools unmatched by the allowlist are not declared directly, regardless of exposure. Unmatched direct-exposure tools stay registered but inactive. Only an enabled `tool_search` can load unmatched non-direct tools.
 
 An entry starting with `mcp__` filters MCP tools too. For example, `atomic --tools read,codemode,'mcp__docs__*'` keeps only tools from the `docs` server. MCP resource tools count as MCP tools, and exclusions apply to both server and resource tools. Use `--no-mcp` to disable built-in MCP connections and resources.
 
@@ -186,7 +192,7 @@ The following flags decide, for one run, whether Atomic uses this project's file
 
 If both `--approve` and `--no-approve` are passed, the last flag wins. Project trust gates `.atomic` and legacy `.pi` project resources, project package settings, project-local context files, and `.agents` resources discovered from the project tree.
 
-Loading an extension source outside the current project with `-e` or `--extension` can trigger a separate prompt to trust that extension source's own `.atomic`, `.pi`, or `.agents` resources. In non-interactive modes (`-p`, `--mode json`, `--mode rpc`), untrusted projects with local settings don't prompt; Atomic writes a stderr warning advising `--approve` (`-a`) and skips project files. Manage saved trust decisions with `/trust`; see [Security](/security).
+When you load an extension source outside the current project with `-e` or `--extension`, Atomic can ask a separate question. It asks if you trust the own `.atomic`, `.pi`, or `.agents` resources of that extension source. In non-interactive modes (`-p`, `--mode json`, `--mode rpc`), untrusted projects with local settings do not ask. Atomic writes a stderr warning that recommends `--approve` (`-a`), and skips project files. Manage saved trust decisions with `/trust`; see [Security](/security).
 
 ## Resource options
 
@@ -208,7 +214,7 @@ The following flags load or skip extensions, skills, prompt templates, themes, a
 
 `--no-extensions` and `--no-builtin-extensions` are independent:
 
-- **`--no-extensions`:** Keeps Atomic's own capabilities and loads no extension that you or a project installed (useful when ruling out a custom extension). Package-declared MCP servers don't start either, though the built-in MCP client still connects servers in your `mcp.json` files (add `--no-mcp` to stop them). Atomic still resolves configured packages for skills, prompt templates, and themes, which can install missing packages and run their npm install scripts.
+- **`--no-extensions`:** Keeps Atomic's own capabilities and loads no extension that you or a project installed (useful when ruling out a custom extension). Package-declared MCP servers do not start either, though the built-in MCP client still connects servers in your `mcp.json` files (add `--no-mcp` to stop them). Atomic still resolves configured packages for skills, prompt templates, and themes, which can install missing packages and run their npm install scripts.
 - **`--no-builtin-extensions`:** Keeps your extensions and drops the optional built-ins. Together, both flags leave only the core tools and Intercom. Neither flag changes skills, prompt templates, themes, context files, or active tools (see [Tool options](#tool-options)).
 
 Combine `--no-*` with explicit flags to load only what you specify, ignoring settings. To load your extension alongside Atomic's built-in extensions, run:
@@ -229,7 +235,7 @@ To add back one built-in extension, name it with `-e`. For example, the followin
 atomic --no-builtin-extensions -e builtin:subagents
 ```
 
-`-e builtin:NAME` takes `codemode`, `intercom`, `llama.cpp`, `mcp`, `subagents`, `tool-search`, and `web-access`. `--no-mcp` still turns off MCP even when `-e builtin:mcp` names it.
+`-e builtin:NAME` takes `codemode`, `intercom`, `llama.cpp`, `mcp`, `subagents`, `tool-search`, and `web-access`. `--no-mcp` still disables MCP, also when `-e builtin:mcp` names it.
 
 ## Other options
 
@@ -256,7 +262,7 @@ atomic -p @screenshot.png "What's in this image?"
 atomic @code.ts @test.ts "Review these files"
 ```
 
-`@file` paths expand `~`, resolve relative to the current working directory, skip empty (0-byte) files silently, and exit `1` if missing or unreadable. UTF-8 text files (BOM stripped) are wrapped in `<file name="/abs/path">...</file>` blocks, and supported image files are attached as images. `@file` arguments aren't allowed in `--mode rpc` (exits `1`).
+`@file` paths expand `~`, resolve relative to the current working directory, skip empty (0-byte) files silently, and exit `1` if missing or unreadable. UTF-8 text files (BOM stripped) are wrapped in `<file name="/abs/path">...</file>` blocks, and supported image files are attached as images. `@file` arguments are not allowed in `--mode rpc` (exits `1`).
 
 ## Examples
 
@@ -299,7 +305,7 @@ atomic list [--json]             # List installed packages
 atomic config                    # Choose which resources to use
 ```
 
-Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project isn't trusted. `atomic config` opens an interactive picker, so it needs a terminal: without one, it exits `2` and names the settings to edit instead.
+Use `--local` (`-l`) with `install` or `remove` to change only this project's packages, or with `config` to open project settings first. Package commands ask whether to trust an untrusted project's settings when run in an interactive terminal and the project has settings that require trust. Pass `--approve` (`-a`) to trust them for the command or `--no-approve` (`-na`) to ignore them. `install --local`, `remove --local`, and `config --local` exit `1` if the project is not trusted. `atomic config` opens an interactive picker, so it needs a terminal: without one, it exits `2` and names the settings to edit instead.
 
 ### List packages as JSON
 
@@ -331,7 +337,7 @@ The following table describes each field of a package:
 | `source` | The source as your settings list it, the same text `atomic remove` and `atomic update` take. |
 | `scope` | `user` for `~/.atomic/agent/settings.json`, or `project` for `.atomic/settings.json`. |
 | `filtered` | `true` when the settings entry is an object that picks which of the package's resources load; `false` otherwise. |
-| `installedPath` | The folder the package is installed in, or `null` when it isn't installed yet. |
+| `installedPath` | The folder the package is installed in, or `null` when it is not installed yet. |
 
 With no packages installed, `packages` is an empty array.
 
@@ -342,12 +348,12 @@ The following table lists the exit codes of `install`, `remove`, `update`, `list
 | Exit | Meaning |
 | --- | --- |
 | `0` | The command succeeded. |
-| `1` | The command failed, or the project isn't trusted for a project-local change. |
+| `1` | The command failed, or the project is not trusted for a project-local change. |
 | `2` | An option or argument was invalid or missing, or `atomic config` has no terminal. Nothing was read or changed. |
 
 ### Update Atomic and packages
 
-Run `atomic update` to update Atomic itself. It prints a reminder that it didn't update any packages. Use `atomic --version` afterward to check which version new sessions use.
+Run `atomic update` to update Atomic itself. It prints a reminder that it did not update any packages. Use `atomic --version` afterward to check which version new sessions use.
 
 The following table lists what each form of `atomic update` updates:
 
@@ -357,11 +363,11 @@ The following table lists what each form of `atomic update` updates:
 | `atomic update --extensions` | All installed packages. A Git package pinned to a branch, tag, or commit is updated to that reference, not to a different one. |
 | `atomic update --all` | Atomic and all installed packages. |
 | `atomic update <source>` or `atomic update --extension <source>` | One installed package. Use the source shown by `atomic list`. |
-| `atomic update --models` | The list of models available from configured providers. It doesn't update Atomic or packages. |
+| `atomic update --models` | The list of models available from configured providers. It does not update Atomic or packages. |
 
 `--all` and `--models` each select what to update on their own. Passing `--self` and `--extensions` together is the same as `--all`. Pass `--extension` only once.
 
-When updating Atomic itself, add `--force` to reinstall even if you're already on the selected version. For [release archive installs](/getting-started/installation#update-a-release-archive-install), add `--version <release>` to switch to that exact version, including an older one, or `--prerelease` to include prereleases. Use only one of these two options. The release must have an archive for your platform. Exit and resume any open sessions to use the selected version.
+When updating Atomic itself, add `--force` to reinstall even if you are already on the selected version. For [release archive installs](/getting-started/installation#update-a-release-archive-install), add `--version <release>` to switch to that exact version, including an older one, or `--prerelease` to include prereleases. Use only one of these two options. The release must have an archive for your platform. Exit and resume any open sessions to use the selected version.
 
 On Windows, `atomic update` supports release archive, npm, and pnpm installs. For other Windows installs, use the tool that installed Atomic or [configure a custom update command](#custom-update-command). If the update warns about Intercom, see [Updating while Intercom is running](/getting-started/installation#updating-while-intercom-is-running).
 
@@ -375,7 +381,7 @@ If a wrapper or another package manager provides Atomic, set `ATOMIC_SELF_UPDATE
 export ATOMIC_SELF_UPDATE_COMMAND="mise use -g npm:{packageName}@{version}"
 ```
 
-`atomic update` runs this command only when a newer release exists, replacing `{packageName}`, `{version}`, and `{installSpec}` (`{packageName}@{version}`) with that release. It bypasses install-method detection, so it works for installs Atomic can't update itself.
+`atomic update` runs this command only when a newer release exists, replacing `{packageName}`, `{version}`, and `{installSpec}` (`{packageName}@{version}`) with that release. It bypasses install-method detection, so it works for installs Atomic cannot update itself.
 
 The environment value is split on spaces; `PI_SELF_UPDATE_COMMAND` works as a legacy alias. For arguments that contain spaces, set the global `selfUpdateCommand` array in `~/.atomic/agent/settings.json` instead (for example `["nix", "profile", "upgrade", "atomic"]`). Project settings are ignored for this key.
 
@@ -393,30 +399,40 @@ atomic auth print-api-key --model <model> [--provider <p>]
 atomic auth print-bearer-token --model <model> [--provider <p>] [--min-expiry <dur>]
 ```
 
-Passing `--help` or `-h` to `atomic auth` or any `auth` subcommand (before `--` and not as the value of a value-taking flag), or running bare `atomic auth` / `atomic auth help`, prints auth help to **stderr** and exits `0`. Any unknown subcommand exits `1` and lists all five valid commands. Help never writes to stdout, so raw credential export stdout is always a credential or empty.
+In these cases, Atomic writes auth help to **stderr**, and exits `0`:
+
+- You give `--help` or `-h` to `atomic auth` or an `auth` subcommand, before `--`, and not as the value of a flag that takes a value.
+- You run bare `atomic auth` or `atomic auth help`.
+
+An unknown subcommand exits `1`, and lists all five valid commands. Help never writes to stdout, so raw credential export stdout is always a credential or empty.
 
 ### `auth login` and `auth logout`
 
 `atomic auth login <provider>` signs in to a provider in an interactive terminal and exits without starting a session. It opens the browser for account sign-in like `/login <provider>`, or prints instructions for another sign-in method when available. Providers without account sign-in prompt for an API key. See [Subscriptions](/providers#subscriptions) and [Credential resolution order](/providers/reference#resolution-order).
 
-`atomic auth login` doesn't load extensions. For extension-registered providers (including bundled [`llama.cpp`](/llama-cpp)), sign in inside an interactive session with `/login <provider>`.
+`atomic auth login` does not load extensions. For extension-registered providers (including bundled [`llama.cpp`](/llama-cpp)), sign in inside an interactive session with `/login <provider>`.
 
-`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes that provider's model catalog (15-second timeout; if it fails or is interrupted with `Ctrl+C`, the sign-in stays saved and Atomic retries the refresh on next start).
+`<provider>` accepts a provider ID or display name such as `openai` or `OpenAI`. An ambiguous name is rejected with the matching IDs; an exact provider ID always matches. After sign-in, Atomic refreshes the model catalog of that provider, with a 15-second timeout. If the refresh fails, or you interrupt it with `Ctrl+C`, the sign-in stays saved. Atomic then tries the refresh again on the next start.
 
-`atomic auth login` exits `1`, with or without a terminal, when `--api-key` is passed for an OAuth-only provider, or when the provider has no sign-in to run and is configured outside Atomic (such as `openai-images`, which reads `OPENAI_API_KEY`). Otherwise, without an interactive terminal it exits `2` and says what to do instead:
+`atomic auth login` exits `1`, with or without a terminal, in these cases:
 
-- For a provider with a known API key variable, it names the variable to set, such as `OPENAI_API_KEY` for `openai`, and links to the [table of each provider's variable](/providers#environment-variables-or-auth-file).
-- For a provider with no known API key variable, such as `openai-codex`, which signs in only with an account, it tells you to run the command in a terminal.
-- In a process that started before an update replaced Atomic's files, it can't look up the variable, so it links to that table instead.
+- You give `--api-key` for an OAuth-only provider.
+- The provider has no sign-in to run, and you configure it outside Atomic. An example is `openai-images`, which reads `OPENAI_API_KEY`.
+
+In other cases, without an interactive terminal, it exits `2`, and tells you what to do:
+
+- For a provider with a known API key variable, it names the variable to set, such as `OPENAI_API_KEY` for `openai`. It also links to the [table of each provider's variable](/providers#environment-variables-or-auth-file).
+- For a provider with no known API key variable, it tells you to run the command in a terminal. An example is `openai-codex`, which signs in only with an account.
+- In a process that started before an update replaced the files of Atomic, it cannot find the variable. Then it links to that table.
 
 The following flags change how `atomic auth login` signs in:
 
 | Option | Description |
 | --- | --- |
-| `--api-key` | Save an API key instead of signing in with an account; input isn't echoed |
-| `--no-browser` | Skip opening a browser and use another sign-in method such as a device code, for example over SSH. Prompts if several methods exist. Can't be combined with `--api-key` |
+| `--api-key` | Save an API key instead of signing in with an account; input is not echoed |
+| `--no-browser` | Skip opening a browser and use another sign-in method such as a device code, for example over SSH. Prompts if several methods exist. Cannot be combined with `--api-key` |
 
-`atomic auth logout <provider>` removes credentials saved by `atomic auth login` or `/login` while leaving environment variables and `models.json` unchanged. For built-in or `models.json` providers, it exits `0` even when nothing is stored. Extensions aren't loaded; remove an extension provider's credentials by its provider ID (after none remain stored, that ID exits `1` as an unknown provider).
+`atomic auth logout <provider>` removes credentials saved by `atomic auth login` or `/login` while leaving environment variables and `models.json` unchanged. For built-in or `models.json` providers, it exits `0` even when nothing is stored. Extensions are not loaded; remove an extension provider's credentials by its provider ID (after none remain stored, that ID exits `1` as an unknown provider).
 
 ### `auth check`
 
@@ -432,7 +448,7 @@ With `--json`, the check prints one of the following objects:
 
 The `reason` field takes one of the following values:
 
-- `provider_not_found`: The requested provider isn't registered.
+- `provider_not_found`: The requested provider is not registered.
 - `credentials_not_configured`: No stored, environment, or config credential exists for the provider.
 - `credential_expired`: A stored OAuth token is expired and `--no-refresh` was passed.
 - `credential_not_available`: OAuth refresh or token derivation failed.
@@ -440,8 +456,8 @@ The `reason` field takes one of the following values:
 
 Credential export and read-only checks follow these rules:
 
-- `--credentials` opts in to exporting the resolved credential. It requires `--provider` or an exact `--model` target: a fuzzy model match on a ready provider returns `invalid` (exit `2`), while on a non-ready provider it stays `not_ready` (exit `1`). On a ready check, plain stdout contains only the credential and `--json` adds the `credentials` field. On a non-ready check, plain stdout stays empty while stderr reports the status, and `--json` omits `credentials`.
-- Checks refresh expired OAuth credentials by default through Atomic's locked `auth.json` update path. Pass `--no-refresh` for a read-only check that never creates, locks, or modifies `auth.json` (still resolving primary/legacy paths and `!command` API keys, while treating malformed `auth.json` as `invalid`). OAuth credential exports require at least 30 minutes of remaining lifetime; normal mode can refresh, while `--no-refresh` refuses shorter-lived tokens.
+- `--credentials` opts in to exporting the resolved credential. It needs `--provider` or an exact `--model` target. A fuzzy model match on a ready provider returns `invalid` (exit `2`). On a provider that is not ready, it stays `not_ready` (exit `1`). On a ready check, plain stdout contains only the credential and `--json` adds the `credentials` field. On a non-ready check, plain stdout stays empty while stderr reports the status, and `--json` omits `credentials`.
+- Checks refresh expired OAuth credentials by default through Atomic's locked `auth.json` update path. For a read-only check, give `--no-refresh`. It never makes, locks, or changes `auth.json`. It still resolves primary/legacy paths and `!command` API keys, and treats a malformed `auth.json` as `invalid`. OAuth credential exports need a minimum of 30 minutes of remaining lifetime. Normal mode can refresh, but `--no-refresh` refuses tokens with a shorter lifetime.
 
 ### `auth print-api-key` and `auth print-bearer-token`
 
@@ -449,7 +465,7 @@ The credential print commands emit one configured credential for an external cli
 
 - `--model` is required for both commands. Pass `--provider` when several configured providers offer the same model. Any flag outside `--provider` and `--model` (plus `--min-expiry` on `print-bearer-token`) is a usage error rather than an ignored flag.
 - `print-bearer-token` works only on OAuth providers and `print-api-key` only on API-key providers; requesting the wrong kind fails instead of falling back. When `--provider` is explicitly specified, requesting the wrong credential kind exits `4`; without `--provider`, it exits `2`.
-- When `--model` matches several eligible providers without `--provider`, Atomic resolves each candidate before detecting ambiguity, so an OAuth candidate might refresh and persist a rotated token before exiting `3`. Pass `--provider` when you want to avoid probing unrelated providers.
+- `--model` can match many eligible providers when you do not give `--provider`. Atomic resolves each candidate before it finds the ambiguity. As a result, an OAuth candidate can refresh and save a rotated token before Atomic exits `3`. Pass `--provider` when you want to avoid probing unrelated providers.
 - A bearer token with less than `--min-expiry` remaining (default `30m`, accepting `ms`, `s`, `m`, or `h`) is refreshed first. Both `--min-expiry 30m` and `--min-expiry=30m` work. Passing `--min-expiry` to `print-api-key` is a usage error, even after `--`.
 
 ### Credential exit codes
@@ -464,9 +480,9 @@ The following table lists the exit codes of `print-api-key`, `print-bearer-token
 | `3` | Several configured providers match; pass `--provider` |
 | `4` | That credential kind is unsupported for the explicitly specified `--provider` |
 | `5` | OAuth refresh failed before local persistence (stored credentials change only if the provider completes that refresh later) |
-| `6` | The provider can't mint a token that lives as long as `--min-expiry` |
-| `7` | The provider's OAuth credential couldn't be used; stored state isn't guaranteed unchanged |
-| `8` | The credential couldn't be written; nothing was emitted |
+| `6` | The provider cannot mint a token that lives as long as `--min-expiry` |
+| `7` | The provider's OAuth credential could not be used; stored state is not guaranteed unchanged |
+| `8` | The credential could not be written; nothing was emitted |
 | `9` | Only part of the credential was written; discard the output |
 
 The following table lists the exit codes of `atomic auth check`:
@@ -474,9 +490,9 @@ The following table lists the exit codes of `atomic auth check`:
 | Exit | Meaning |
 | --- | --- |
 | `0` | `ready` |
-| `1` | `not_ready`, including a fuzzy `--model` with `--credentials` when its resolved provider isn't ready |
+| `1` | `not_ready`, including a fuzzy `--model` with `--credentials` when its resolved provider is not ready |
 | `2` | `invalid`, including check usage errors or a fuzzy `--model` with `--credentials` when its resolved provider is otherwise ready |
-| `8` | With `--credentials`, the credential couldn't be written; nothing was emitted |
+| `8` | With `--credentials`, the credential could not be written; nothing was emitted |
 | `9` | With `--credentials`, only part of the credential was written; discard the output |
 
 <Warning>
@@ -504,7 +520,7 @@ atomic mcp login <server> [-l|--local] [--timeout <seconds>]
 atomic mcp logout <server> [-l|--local]
 ```
 
-Configure and check MCP servers and sign in to OAuth servers without starting a session. These commands read `~/.atomic/agent/mcp.json` and, in trusted projects, `.atomic/mcp.json`. `list`, `login`, and `logout` also see the servers that installed packages declare, read-only, without installing a package or loading extensions. `atomic mcp` commands have no `--approve` flag; in an untrusted project, `.atomic/mcp.json` is ignored with a note advising you to start `atomic` in the project to trust it.
+Configure and check MCP servers and sign in to OAuth servers without starting a session. These commands read `~/.atomic/agent/mcp.json` and, in trusted projects, `.atomic/mcp.json`. `list`, `login`, and `logout` also see the servers that installed packages declare, read-only, without installing a package or loading extensions. `atomic mcp` commands have no `--approve` flag. In an untrusted project, Atomic ignores `.atomic/mcp.json`, and shows a note. The note tells you to start `atomic` in the project to trust it.
 
 The following table describes each subcommand:
 
@@ -513,8 +529,8 @@ The following table describes each subcommand:
 | `add <server>` | Add or replace a server entry in `mcp.json`. `--` before `<command>` is optional (option parsing stops after `<server>` and `<command>`, forwarding later flags to the command). Mixing `--url` with a stdio command, or mixing HTTP-only and stdio-only options, exits `2` |
 | `remove <server>` | Remove a server entry from `mcp.json`. For a server that a package declares, exits `1` and names the package to remove, or the `mcp.json` entry that would take its place |
 | `list` | Connect to enabled servers, including those that installed packages declare, and print state, tools, and errors (exits `1` on config or connection failure) |
-| `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser can't reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
-| `logout <server>` | Delete the stored OAuth credentials first, then revoke the sign-in at the authorization server when it advertises token revocation (RFC 7009). Exits `0` after deletion; when the sign-in couldn't be revoked, prints why and how to end it on standard error (see [Sign out of an MCP server](/mcp-servers#sign-out-of-an-mcp-server)) |
+| `login <server>` | Sign in to an OAuth HTTP server through the browser (or paste the final redirect URL in an interactive terminal when the browser cannot reach the local callback port). Refuses servers backed by `auth.provider` (use `atomic auth login <provider>` instead) and rejects `-l`/`--local` if the server is defined globally |
+| `logout <server>` | Delete the stored OAuth credentials first, then revoke the sign-in at the authorization server when it advertises token revocation (RFC 7009). Exits `0` after deletion; when the sign-in could not be revoked, prints why and how to end it on standard error (see [Sign out of an MCP server](/mcp-servers#sign-out-of-an-mcp-server)) |
 
 The following table lists the options and the subcommands that take them:
 
@@ -537,15 +553,15 @@ The following table lists the options and the subcommands that take them:
 | `--json` | `list` | Print the server report as JSON |
 | `--timeout <seconds>` | `login` | Total sign-in timeout in seconds (default `300`) |
 
-Passing `--help` or `-h` after `--` (for example `atomic mcp add srv -- cmd --help`) or as the value of a value-taking flag passes through to the command or option instead of printing MCP help. See [MCP shell commands](/mcp-servers#shell-commands).
+`--help` or `-h` after `--`, for example `atomic mcp add srv -- cmd --help`, goes to the command. As the value of a flag that takes a value, it goes to that option. In these cases, Atomic does not show MCP help. See [MCP shell commands](/mcp-servers#shell-commands).
 
 The following table lists the exit codes of the `atomic mcp` subcommands:
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | The command succeeded. |
-| `1` | The command failed: a server didn't connect or sign in, isn't configured, or `mcp.json` couldn't be written. `list` also exits `1` when any enabled server fails or the configuration has an error. |
-| `2` | The subcommand, an option, or an argument was invalid or missing, such as an unknown option, a malformed `KEY=VALUE`, an HTTP-only option on a stdio server, or a `--local` that doesn't match where the server is defined (`--local` for a global server, or none for a project server). Nothing was written. |
+| `1` | The command failed: a server did not connect or sign in, is not configured, or `mcp.json` could not be written. `list` also exits `1` when any enabled server fails or the configuration has an error. |
+| `2` | The subcommand, an option, or an argument was invalid or missing, such as an unknown option, a malformed `KEY=VALUE`, an HTTP-only option on a stdio server, or a `--local` that does not match where the server is defined (`--local` for a global server, or none for a project server). Nothing was written. |
 
 ## Storage and Intercom commands
 
@@ -566,34 +582,68 @@ atomic intercom upgrade                                              # Replace a
 
 ### Storage commands
 
-Every `atomic storage` command exits `2` on a usage mistake, such as an unknown command or option, or a missing or malformed argument, after it prints what is wrong. A storage setting in the arguments that isn't valid, such as a URL with a password in it, exits `1`, as other failures do.
+All `atomic storage` commands exit `2` on a usage mistake, after they show what is wrong. Examples are an unknown command or option, or a missing or malformed argument. A storage setting in the arguments that is not valid, such as a URL with a password in it, exits `1`, as other failures do.
 
 The storage subcommands do the following:
 
-- **`atomic storage status [--json]`:** Reports the storage layout in effect (`individual`, `team`, `ci`, or `custom`; see [Team and CI setup](/guides/team-setup)), the Intercom group for the current folder, each domain's selected storage and source (environment variable, project settings, global settings, or default), any outranked selections, adapter load status, and `SELECT 1` connectivity. Modifies nothing and exits `1` if a selection is invalid, an adapter fails to load, or a database doesn't answer.
+- **`atomic storage status [--json]`:** Reports these items:
+  - The storage layout in effect: `individual`, `team`, `ci`, or `custom`. See [Team and CI setup](/guides/team-setup).
+  - The Intercom group for the current folder.
+  - The selected storage of each domain, and its source: an environment variable, project settings, global settings, or the default.
+  - Selections with a lower rank, adapter load status, and `SELECT 1` connectivity.
+
+  It changes nothing. It exits `1` if a selection is invalid, an adapter fails to load, or a database does not answer.
   - **Search index and broker:** For SQLite or PostgreSQL sessions, prints a `search index:` coverage line (`searchIndex` on the sessions domain in `--json`, with `sessions`, `completeSessions`, `entries`, `indexedEntries`, `percent`, and `backgroundIndexing`: `running`, `paused`, or `idle`). Also reports the running Intercom broker, its multi-node state, and peer brokers live in the shared database.
   - **`--json` and parse errors:** Sets `profile` to `{ profile, sessions, intercom }` (or `null` with `profileError` when invalid) and `projectGroup` to the Intercom group. An unreadable or unparseable settings file exits `1` with an error and no JSON.
-- **`atomic storage join <postgres-url> ...`:** Verifies the credential and connection (`SELECT 1` with a 15-second timeout) using `@bastani/atomic-storage-postgres` (for `postgres://` or `postgresql://` URLs), writes only the global `storage` setting, and reports any environment variables or settings that override it. Creates no tables and prints the install command if the adapter package is missing. Pass exactly one of `--password-file` (copied to a mode `600` `storage-token.<id>` file), `--token-file` (referenced in place and re-read on every new connection), or `--auth azure|aws|gcp`. Passwords in the URL are rejected.
-- **`atomic storage migrate ...`:** Creates or upgrades session and Intercom tables in the selected shared database (or `--db`). Run it as the database owner after joining or upgrading Atomic so runtime roles don't need schema-creation privileges (DDL).
+- **`atomic storage join <postgres-url> ...`:** Verifies the credential and connection (`SELECT 1` with a 15-second timeout) with `@bastani/atomic-storage-postgres`, for `postgres://` or `postgresql://` URLs. It writes only the global `storage` setting, and reports the environment variables or settings that override it. It makes no tables. If the adapter package is missing, it shows the install command. Give exactly one of these options:
+  - `--password-file`: Atomic copies it to a `storage-token.<id>` file with mode `600`.
+  - `--token-file`: Atomic refers to it in its location, and reads it again on each new connection.
+  - `--auth azure|aws|gcp`.
+
+  Atomic rejects passwords in the URL.
+- **`atomic storage migrate ...`:** Creates or upgrades session and Intercom tables in the selected shared database (or `--db`). Run it as the database owner after joining or upgrading Atomic so runtime roles do not need schema-creation privileges (DDL).
   - `--password-file`, `--token-file`, `--auth`, and `--prefix` are rejected unless `--db` is also passed.
   - When no shared adapter storage is configured (or local SQLite/JSONL is selected), `migrate` exits `0` with a no-op message.
-  - On PostgreSQL (when no explicit `schema` option is set), `migrate` moves legacy tables from `public` into schema `atomic` (older Atomic processes still using `public` are refused until upgraded), rebuilds the session entry-links index concurrently without blocking writes (6-hour statement timeout), creates lazy fork/chat/Intercom tables, tunes autovacuum and `lz4` compression, warns if `pg_trgm` is unavailable, and **exits `1`** if stray Atomic tables are found in `public` after the move.
-- **`atomic storage export <dir>` and `atomic storage import <dir>`:** Export writes sessions to `<dir>/sessions/<sessionId>.jsonl` (compatible with `atomic --import`), skipping identical files and deleting nothing; `--limit <n>` requires a positive integer (`>= 1`) and exports the `n` most recently modified sessions, while `--since <time>` requires a parseable date or timestamp (such as `2026-11-01` or `2026-11-01T09:30:00Z`). Import validates every file in `<dir>/sessions` before writing, then adds new sessions and newer entries for existing sessions; partial failures list what was and wasn't written so you can rerun safely.
+  - On PostgreSQL, when no explicit `schema` option is set, `migrate` does these steps:
+    - It moves legacy tables from `public` into schema `atomic`. Older Atomic processes that still use `public` are refused until you upgrade them.
+    - It rebuilds the session entry-links index concurrently, without blocking writes, with a 6-hour statement timeout.
+    - It makes lazy fork/chat/Intercom tables, and tunes autovacuum and `lz4` compression.
+    - It shows a warning if `pg_trgm` is not available.
+    - It **exits `1`** if it finds stray Atomic tables in `public` after the move.
+- **`atomic storage export <dir>` and `atomic storage import <dir>`:**
+  - Export writes sessions to `<dir>/sessions/<sessionId>.jsonl`, compatible with `atomic --import`. It skips identical files, and deletes nothing.
+  - `--limit <n>` needs a positive integer (`>= 1`), and exports the `n` most recently changed sessions.
+  - `--since <time>` needs a date or timestamp that Atomic can parse, such as `2026-11-01` or `2026-11-01T09:30:00Z`.
+  - Import validates all files in `<dir>/sessions` before it writes. Then it adds new sessions, and newer entries for existing sessions. Partial failures list what was written and what was not. As a result, you can run it again safely.
   - `--sessions` is an optional no-op compatibility flag (both commands always transfer sessions).
   - **Both** `export` and `import` refuse in-memory storage, and **both** refuse a selected shared PostgreSQL database unless you explicitly target it with `--storage <json>` or `--storage-file <path>`.
-- **`atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]`:** Shows how much of your history the [history search index](/sessions#history-search-index) covers, or indexes the rest, in the selected store or the one that `--storage` or `--storage-file` names (local SQLite or shared PostgreSQL). Counts include only sessions with more than one entry, because a search reads a one-entry session directly. JSONL and in-memory storage keep no index, so both forms say so and exit `0`.
+- **`atomic storage index [status] [--json] [--storage <json> | --storage-file <path>]`:** Shows how much of your history the [history search index](/sessions#history-search-index) covers, or indexes the rest. It uses the selected store, or the store that `--storage` or `--storage-file` names (local SQLite or shared PostgreSQL). Counts include only sessions with more than one entry, because a search reads a one-entry session directly. JSONL and in-memory storage keep no index, so both forms say so and exit `0`.
   - **`index status`:** Prints coverage (for example `Search index: 348 of 71,201 sessions complete, 2,060,590 of 19,036,033 entries indexed (10.8%).`) and whether an interactive session holds the indexing lease. `--json` prints `{"index": true, "sessions", "completeSessions", "entries", "indexedEntries", "percent", "backgroundIndexing"}`, where `backgroundIndexing` is `running`, `paused` (waiting for saves to slow down), `idle`, or `unknown` (custom store with no lease).
   - **`index` (catch-up run):** Indexes every uncovered session, most recently modified first, up to the last entry held when the command started, while sessions stay readable and writable. Interactive sessions index saves live; `-p`, RPC, and SDK sessions are indexed by background catch-up or this command.
   - **Progress, cancellation, and `--json`:** Progress writes to stderr at most every 10 seconds. `Ctrl+C` stops after the active write, keeps indexed data, and exits `130`. Unindexable sessions log to stderr and exit `1` after finishing the rest. `--json` prints `{"index": true, "indexedSessions", "indexedEntries", "stopped", "failedSessions", "coverage"}`.
-- **`atomic storage cleanup [-n | --dry-run] [--trim-tool-output <days> [--yes]] [--json]`:** Returns free space inside the selected session store (or `--storage` / `--storage-file`) to disk, ending with `This operation has freed approximately <size> of disk space.` Sessions stay intact. For snapshot storage, use [`atomic snapshots cleanup`](#snapshots-commands). Passing `--trim-tool-output <days>` also trims tool results older than `<days>` days to their first and last parts on SQLite and PostgreSQL (skips active sessions and live forks; irreversible; prompts on a terminal and requires `--yes` otherwise; see [Trim old tool output](/storage#trim-old-tool-output)).
-  - On SQLite, the first cleanup of an older store rewrites it once with `VACUUM` and switches it to incremental auto-vacuum mode; it says how long that might take before it starts, and Atomic can't open the store until it finishes. Later cleanups, and every cleanup of a store Atomic created, return free pages in small steps while sessions keep the store open.
+- **`atomic storage cleanup [-n | --dry-run] [--trim-tool-output <days> [--yes]] [--json]`:** Returns free space inside the selected session store (or `--storage` / `--storage-file`) to disk, ending with `This operation has freed approximately <size> of disk space.` Sessions stay intact. For snapshot storage, use [`atomic snapshots cleanup`](#snapshots-commands).
+  - **`--trim-tool-output <days>`:** Also trims tool results older than `<days>` days to their first and last parts, on SQLite and PostgreSQL. See [Trim old tool output](/storage#trim-old-tool-output). These rules apply:
+    - It skips active sessions and live forks.
+    - You cannot undo it.
+    - On a terminal, it asks for confirmation. If not on a terminal, it needs `--yes`.
+  - On SQLite, the first cleanup of an older store rewrites it one time with `VACUUM`, and changes it to incremental auto-vacuum mode. Before it starts, it tells you how long that can take. Atomic cannot open the store until it finishes. Later cleanups, and every cleanup of a store Atomic created, return free pages in small steps while sessions keep the store open.
   - On PostgreSQL it runs `VACUUM (ANALYZE, SKIP_LOCKED)` on Atomic's tables that your role can vacuum, and never `VACUUM FULL`.
   - **`--dry-run` (`-n`):** Reads the store without creating files and reports what cleanup would do, how much it would free, and whether planning detects a refusal.
-  - **`--json`:** Prints one JSON object with `kind`, `method`, `dryRun`, and `exitCode`, plus `freedBytes` (real run) or `wouldFreeBytes` (dry run). For an existing SQLite store, a dry run reports `kind: "would-refuse"` with `refusals` (`in-use`, `disk-short`, or `unsafe-folder`), or `kind: "planned"` with empty `refusals` (runtime conditions such as a concurrent writer can still refuse a real run). A missing store reports `kind: "missing"`.
-  - **Exit codes:** `0` done, nothing to do, or a dry run; `1` didn't finish (out of disk with rewrite undone, external reader holding old pages, or busy store with `remainingBytes` reported); `2` invalid arguments; `3` refused with nothing changed (unsafe folder permissions, other Atomic processes holding the store open, insufficient free disk, concurrent writer, or no file locks). See [Return free space to the disk](/storage#return-free-space-to-the-disk).
+  - **`--json`:** Prints one JSON object with `kind`, `method`, `dryRun`, and `exitCode`, plus `freedBytes` (real run) or `wouldFreeBytes` (dry run). For an existing SQLite store, a dry run reports one of these results:
+    - `kind: "would-refuse"`, with `refusals` (`in-use`, `disk-short`, or `unsafe-folder`).
+    - `kind: "planned"`, with empty `refusals`. Runtime conditions, such as a concurrent writer, can still refuse a real run.
+
+    A missing store reports `kind: "missing"`.
+  - **Exit codes:**
+    - `0`: done, nothing to do, or a dry run.
+    - `1`: did not finish. Examples are no more disk space with the rewrite undone, an external reader that holds old pages, or a busy store with `remainingBytes` reported.
+    - `2`: invalid arguments.
+    - `3`: refused with nothing changed. Examples are unsafe folder permissions, other Atomic processes that hold the store open, not sufficient free disk, a concurrent writer, or no file locks.
+
+    See [Return free space to the disk](/storage#return-free-space-to-the-disk).
 
 <Note>
-**libSQL:** Atomic 0.10.11 and later don't support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join` exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
+**libSQL:** Atomic 0.10.11 and later do not support libSQL (`libsql://`, `https://`, `http://`, `wss://`, `ws://`, or `file:` URLs in `storage join`). Passing a libSQL URL to `storage join` exits `1`. See [Moving off libSQL](/storage#moving-off-libsql).
 </Note>
 
 ### Intercom commands
@@ -603,13 +653,18 @@ The Intercom subcommands do the following:
 - **`atomic intercom status [--json]`:** Shows this machine's Intercom broker status and multi-node routing state. With `--json`, it prints the same object as the `broker` field of `atomic storage status --json`, described in the following list:
   - `state` is `running`, `stopped`, `legacy`, or `unknown`.
   - A running broker adds `pid`, `sessions`, `matchesCurrent`, `multiNode`, and `multiNodeLine`, plus `source` (`env` or `settings`) and `protocol` (`min` and `max`) when the broker reports them. `multiNode` holds `status`, and `reason`, `adapter`, `prefix`, and `peers` when the broker reports them.
-  - `state` is `stopped` when the broker socket doesn't exist or nothing listens on it.
-  - `state` is `legacy` when something accepts the connection but sends no status report, and the broker's `broker.pid` file doesn't name a process that has exited. A broker that an older Atomic started answers this way. `pid` is the process ID the file names, when it names one.
-  - `state` is `unknown`, with the reason in `error`, when the socket exists but this account can't open it (`EACCES` or `EPERM`), when Atomic can't load its Intercom package, or when the query fails. The command then exits `1`, and without `--json` it prints the reason as an error.
+  - `state` is `stopped` when the broker socket does not exist or nothing listens on it.
+  - `state` is `legacy` when something accepts the connection but sends no status report. Also, the `broker.pid` file of the broker does not name a process that has exited. A broker that an older Atomic started answers this way. `pid` is the process ID the file names, when it names one.
+  - `state` is `unknown`, with the reason in `error`, in these cases:
+    - The socket exists, but this account cannot open it (`EACCES` or `EPERM`).
+    - Atomic cannot load its Intercom package.
+    - The query fails.
+
+    The command then exits `1`, and without `--json` it prints the reason as an error.
 - **`atomic intercom restart`:** Stops the running broker, waits for it to exit, and waits for a reconnecting session to start a new broker. Without connected sessions, the next session that uses Intercom starts one.
 - **`atomic intercom upgrade`:** Replaces an older Atomic version's broker when safe. With no connected sessions, it stops the broker so the next session starts the new version. With connected sessions, it leaves the broker running so the next session of this version hands it over smoothly. Exits `1` only if stopping the broker fails. Installers and `atomic update` run it automatically. See [Upgrading Atomic with sessions running](/intercom/operations#upgrading-atomic-with-sessions-running).
 
-Every Intercom subcommand exits `2` when the subcommand or one of its arguments is invalid, and `1` when the broker socket exists but this account can't open it.
+All Intercom subcommands exit `2` when the subcommand or one of its arguments is invalid. They exit `1` when the broker socket exists but this account cannot open it.
 
 See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-shared-database) and [Running Intercom across machines](/intercom/operations#running-intercom-across-machines).
 
@@ -617,7 +672,7 @@ See [Joining a machine to a shared database](/storage#joining-a-machine-to-a-sha
 
 Session storage keeps conversations and small snapshot pointers. Snapshot storage keeps prepared repository bases, chunked disk-image diffs, manifests, and chain heads. Snapshot data never goes into session storage.
 
-Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. They are effectively on only when requested on and backed by valid `snapshots.storage`; otherwise no snapshot data is written anywhere and the session continues normally with one plain notice.
+Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. They are effectively on only when you request them on, and valid `snapshots.storage` supports them. If not, Atomic writes no snapshot data. The session continues normally, with one plain notice.
 
 The following syntax covers every `atomic snapshots` subcommand:
 
@@ -638,7 +693,7 @@ atomic snapshots remove --chain CHAIN_ID [--dry-run] [--yes] [--force] [--no-act
 atomic snapshots cleanup [-n | --dry-run] [--grace SECONDS] [--no-active-writers] [--storage URL] [--credential-file PATH] [--json]
 ```
 
-In every `atomic snapshots` subcommand, `--worktree DIR` names the worktree folder in place of the current directory; relative paths in other options (such as `--credential-file`, `--image`, and `--into`) still resolve from the current directory.
+In all `atomic snapshots` subcommands, `--worktree DIR` names the worktree folder, in place of the current directory. Relative paths in other options, such as `--credential-file`, `--image`, and `--into`, still resolve from the current directory.
 
 ### `atomic snapshots status`
 
@@ -651,11 +706,18 @@ Shows the snapshot state that you requested and the state that applies. Shows wh
 - The worktree state, a warning when the worktree is behind the head, the last snapshot, and the cache settings.
 
 - **Text output examples:** Prints lines such as `Requested: on (global settings: PATH) · Storage: not configured · Snapshots: off, nothing is being saved`, `Storage: invalid (...)`, or `Storage: unreachable · Snapshots: not saving until the storage answers` (with `--check`).
-- **`--json` schema:** Uses explicit `null` for absent values (never omitting keys). Reports `on` (requested), `active` (effective), `configError`, `imageInOtherFolder` (`imagePath`, `imageDir`, `chain`, `message`) when the image comes from another image folder than `snapshots.imageDir`, and `notMounted` (`imagePath`, `chain`, `message`) when a local worktree image isn't mounted (text prints a `This folder:` line with `atomic snapshots restore --chain CHAIN_ID --into DIR`).
-- **Quick-copy notes (Linux and macOS):** While snapshots are on and the image folder can't make quick copies, Linux prints `Image folder: DIR (FS_TYPE) can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#reflink-folders`. macOS prints `Image folder: DIR (FS_TYPE) can't clone files (ERROR_CODE), so there are no turn-end saves: snapshots are saved when the session sleeps or closes. Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves`.
+- **`--json` schema:** Uses explicit `null` for absent values (never omitting keys). Reports these fields:
+  - `on` (requested), `active` (effective), and `configError`.
+  - `imageInOtherFolder` (`imagePath`, `imageDir`, `chain`, `message`), when the image comes from an image folder that is not `snapshots.imageDir`.
+  - `notMounted` (`imagePath`, `chain`, `message`), when a local worktree image is not mounted. The text output then shows a `This folder:` line with `atomic snapshots restore --chain CHAIN_ID --into DIR`.
+- **Quick-copy notes (Linux and macOS):** While snapshots are on and the image folder cannot make quick copies, Linux prints `Image folder: DIR (FS_TYPE) can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#reflink-folders`. macOS prints `Image folder: DIR (FS_TYPE) can't clone files (ERROR_CODE), so there are no turn-end saves: snapshots are saved when the session sleeps or closes. Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves`.
 - **Quick-copy JSON fields:** `--json` reports `quickCopy` (`true`, `false`, or `null` on Windows or with a mount helper) and `quickCopyNote` (that line, or `null`).
-- **Leftover restore copies:** In a snapshot worktree, `status` detaches read-only copies left by a stopped file restore (as the next session does) and prints `Detached the read-only copy a stopped restore of files had left at "FOLDER".`, or explains why it couldn't detach safely with a recovery or inspection command. `--json` lists `leftoverCopies` (`folder`, `detached`, and `problem`; `[]` when none).
-- **Active check (`--check`):** Writes and reads back one `.atomic-probe` object (needing read and write only, never `list` or `delete`) and creates, mounts, detaches, and deletes a small sparse test image in `snapshots.imageDir` (skipped with `snapshots.mountHelper`; prints `Checking that this machine can mount a worktree image in "DIR"...` to stderr without `--json`, taking ~10 seconds on Windows). Deletes the test image only after confirming detach; otherwise fails, keeps the test folder, and prints the detach command.
+- **Leftover restore copies:** In a snapshot worktree, `status` detaches read-only copies that a stopped file restore left, as the next session does. It shows `Detached the read-only copy a stopped restore of files had left at "FOLDER".` If it could not detach safely, it tells you why, with a recovery or inspection command. `--json` lists `leftoverCopies` (`folder`, `detached`, and `problem`; `[]` when none).
+- **Active check (`--check`):** Does these steps:
+  - It writes one `.atomic-probe` object, and reads it back. It needs only read and write, never `list` or `delete`.
+  - It makes, mounts, detaches, and deletes a small sparse test image in `snapshots.imageDir`. It skips this step with `snapshots.mountHelper`. Without `--json`, it writes `Checking that this machine can mount a worktree image in "DIR"...` to stderr. This step takes approximately 10 seconds on Windows.
+
+  It deletes the test image only after it confirms the detach. If it cannot confirm, it fails, keeps the test folder, and shows the detach command.
 - **Check output and exit codes:** Prints `Storage check:`, `Mount check:`, and `Check: ok` / `Check: failed` / `Check: storage ok; mounting not checked` (`mountCheck` in `--json`: `ok`, `ms`, `message`, `code`). On `storage-not-found`, `request-rejected`, or refused credentials, sets `active: false` and `configError`. Exits `0` without `--check` even when unconfigured; `status --check` exits `1` if snapshots are on without valid storage or if either check fails.
 
 ### `atomic snapshots on`, `off`, and `storage`
@@ -669,11 +731,17 @@ These subcommands save snapshot settings in global `~/.atomic/agent/settings.jso
 
 ### `atomic snapshots base create`
 
-Prepares a content-addressed sparse repository base image (maximum 1 TiB, `1099511627776` bytes; larger images fail with `image-too-large`) and uploads it as a compact no-base `.bdiff` under `bases/BASE_ID.json`.
+Prepares a content-addressed sparse repository base image, and uploads it as a compact no-base `.bdiff` under `bases/BASE_ID.json`. The maximum size is 1 TiB (`1099511627776` bytes). Larger images fail with `image-too-large`.
 
-- **Inputs and reuse:** Builds from `--repo` (with optional `--ref` branch, tag, or commit SHA; `origin` omits embedded credentials; OS volume metadata directories are excluded; stderr prints each step unless `--json` is set) or packages `--source-image`. A repeat run for the same repo, commit, branch, `--size`, `--env-hash`, OS, and arch returns the existing base (`reused base BASE_ID, prepared before from commit COMMIT (...)`; `"reused": true` in `--json`) without hashing or uploading. Client-side encryption always builds a new base; byte-identical images still reuse their stored base (re-uploading if missing). On Linux, new bases use 4 KiB sectors.
-- **Without `--ref`:** Checks out the repository's default branch (`HEAD`) or detached `HEAD` commit (empty repos create an empty base). If `HEAD` points to a nonexistent branch, refuses with `io` and asks for `--ref` (naming an existing branch or tag when available). If the default branch disappears or rewinds mid-fetch, refuses with `io` (`retryable: true`); if it advances, checks out the fetched commit.
-- **`--rebuild`:** Builds a new base instead of reusing the stored one and replaces the source record so later creates return it (printing the replaced base, or `replacedBaseId` in `--json`; existing worktrees keep the old base). If a concurrent `create` updates the source record first, that record stays and no replaced base prints. Requires `--repo` (fails with exit `2` without `--repo` or with `--source-image`).
+- **Inputs and reuse:** Builds from `--repo`, or packages `--source-image`. With `--repo`, these rules apply:
+  - `--ref` is optional. It takes a branch, tag, or commit SHA.
+  - `origin` does not include embedded credentials.
+  - Atomic excludes OS volume metadata directories.
+  - stderr shows each step, unless `--json` is set.
+
+  A repeat run for the same repo, commit, branch, `--size`, `--env-hash`, OS, and arch returns the existing base. It does not hash or upload. It shows `reused base BASE_ID, prepared before from commit COMMIT (...)`, or `"reused": true` in `--json`. Client-side encryption always builds a new base; byte-identical images still reuse their stored base (re-uploading if missing). On Linux, new bases use 4 KiB sectors.
+- **Without `--ref`:** Uses the default branch of the repository (`HEAD`), or the detached `HEAD` commit. Empty repos make an empty base. If `HEAD` points to a nonexistent branch, refuses with `io` and asks for `--ref` (naming an existing branch or tag when available). If the default branch disappears or rewinds mid-fetch, refuses with `io` (`retryable: true`); if it advances, uses the fetched commit.
+- **`--rebuild`:** Builds a new base, and does not use the stored one again. It replaces the source record, so that later creates return the new base. It shows the replaced base, or `replacedBaseId` in `--json`. Existing worktrees keep the old base. If a concurrent `create` updates the source record first, that record stays and no replaced base prints. Requires `--repo` (fails with exit `2` without `--repo` or with `--source-image`).
 - **Replace a pre-release 512-byte base with a 4 KiB base:** Without `--rebuild`, `create` reuses a stored 512-byte base. Re-run with `--rebuild` to replace it:
 
   ```bash
@@ -694,72 +762,135 @@ Reflink-clones a verified prepared base into `snapshots.imageDir`, mounts it at 
 
 Quiesces the worktree image, uploads a chunked `.bdiff` durably, and advances the fenced chain head (`G` to `G + 1`). Exits `0` only after objects, manifest, and head are durable.
 
-- **Stacking and chunking:** Computes one `.bdiff` against the saved copy from the previous save and adds a layer to the head's stack. Starts a fresh single `.bdiff` against the prepared base when the stack already has 4 layers, exceeds twice one base diff or `snapshots.maxDiffBytes`, or has no prior copy (Windows, mount helper, SDK mount controller, first save, or after rollback; see [How saves stack](/worktree-snapshots#how-saves-stack)). Uploads in `snapshots.chunkSizeBytes` buckets (8 MiB default, or 64 MiB for thinly scattered layers).
-- **Chains, errors, and `--full`:** Fails with `not-mounted` outside a snapshot worktree (printing `base create` and `init` commands) and `no-space` when the disk fills (pointing to `atomic snapshots cleanup`). Without a configured chain, mints `chain-HEX` under `snapshots.imageDir` and prints `atomic snapshots restore --chain chain-HEX --into <empty-folder>`. Missing store heads refuse with `chain-conflict` (`head-missing`) until you pass `--new-chain` (never overwrites a live head). `--full` diffs against the base to start a fresh stack so `cleanup` can reclaim older layers (doesn't erase blocks itself; free space stays until trimmed, such as `sudo fstrim DIR` on Linux, and other chains keep their copies).
+- **Stacking and chunking:** Computes one `.bdiff` against the saved copy from the previous save and adds a layer to the head's stack. It starts a new single `.bdiff` against the prepared base in these cases:
+  - The stack already has 4 layers.
+  - The stack is larger than two times one base diff, or than `snapshots.maxDiffBytes`.
+  - There is no prior copy: on Windows, with a mount helper, with an SDK mount controller, on the first save, or after a rollback. See [How saves stack](/worktree-snapshots#how-saves-stack).
+
+  Uploads in `snapshots.chunkSizeBytes` buckets (8 MiB default, or 64 MiB for thinly scattered layers).
+- **Chains, errors, and `--full`:**
+  - Outside a snapshot worktree, it fails with `not-mounted`, and shows `base create` and `init` commands.
+  - When the disk is full, it fails with `no-space`, and points to `atomic snapshots cleanup`.
+  - Without a configured chain, it makes `chain-HEX` under `snapshots.imageDir`, and shows `atomic snapshots restore --chain chain-HEX --into <empty-folder>`.
+  - Missing store heads refuse with `chain-conflict` (`head-missing`) until you give `--new-chain`. It never overwrites a live head.
+  - `--full` diffs against the base to start a new stack, so that `cleanup` can reclaim older layers. It does not erase blocks itself. Free space stays until you trim it, for example with `sudo fstrim DIR` on Linux. Other chains keep their copies.
 - **Platform mount behavior:**
   - **macOS (APFS) and Windows (VSS):** macOS APFS clones the mounted image; elevated Windows with VSS on a local drive-letter NTFS/ReFS/Dev Drive uses a shadow copy. Both keep the worktree mounted without blocking programs inside it.
-  - **Linux without reflink (ext4, XFS `reflink=0`, tmpfs, no mount helper):** Detaches, saves, and remounts. While a process is inside the worktree, pauses it for up to 10 seconds to copy the image, failing with `busy` (listing `name (pid N)` and a `cd PARENT_DIR && ...` command) only if the copy can't finish in time or lacks space.
-  - **Detaching saves (Windows without VSS, non-APFS macOS, Linux fallback):** On Linux and macOS, the underlying folder turns read-only while detached, and any stray writes move to a private `.DIR.written-while-detached-XXXXXX` sibling (warned on stderr and reported as `writtenWhileDetached` in `--json`). On Windows, PowerShell inside the worktree succeeds when no other program holds handles; `cmd.exe`, Git Bash, editors, or servers fail with `busy` (naming holders via Windows Restart Manager or printing common holders).
-- **`--force` and unmounted `--image PATH`:** On Windows without VSS or non-APFS macOS, `--force` detaches anyway (open handles break, the saved image is crash-consistent, cut-off `name (pid N)` programs print on stderr, and `--json` sets `forcedWhileInUse`; `--force` has no effect on Linux). Saving an unmounted raw image directly via `--image PATH` (without a mount helper) pauses nothing; ensure nothing writes to the image during the save (Atomic checks file stat metadata before and after diffing and fails with `changed-during-save` if it changed).
+  - **Linux without reflink (ext4, XFS `reflink=0`, tmpfs, no mount helper):** Detaches, saves, and remounts. While a process is in the worktree, it pauses the process for a maximum of 10 seconds to copy the image. It fails with `busy` only if the copy cannot finish in time, or does not have sufficient space. The failure lists `name (pid N)` and a `cd PARENT_DIR && ...` command.
+  - **Detaching saves (Windows without VSS, non-APFS macOS, Linux fallback):**
+    - On Linux and macOS, the underlying folder becomes read-only while it is detached. Stray writes move to a private `.DIR.written-while-detached-XXXXXX` sibling. Atomic shows a warning on stderr, and reports `writtenWhileDetached` in `--json`.
+    - On Windows, PowerShell in the worktree is successful when no other program holds handles. `cmd.exe`, Git Bash, editors, or servers fail with `busy`. The error names the holders through Windows Restart Manager, or shows common holders.
+- **`--force` and unmounted `--image PATH`:**
+  - On Windows without VSS, or on non-APFS macOS, `--force` detaches anyway. Open handles break, and the saved image is crash-consistent. Atomic shows the cut-off `name (pid N)` programs on stderr, and `--json` sets `forcedWhileInUse`. `--force` has no effect on Linux.
+  - A save of an unmounted raw image directly with `--image PATH`, without a mount helper, pauses nothing. Make sure that nothing writes to the image during the save. Atomic checks file stat metadata before and after the diff. If it changed, the save fails with `changed-during-save`.
 
 ### `atomic snapshots restore`
 
-Verifies OS and format compatibility (`os-mismatch` refuses cross-OS restores before touching mounts), ensures the cached base, reassembles and applies the generation's layers onto a writable (`0600`) base copy, and mounts it. Claim-free on the latest head.
+Does these steps:
 
-- **Chain, generation, and fork flags:** An explicit `--generation N` or `--snapshot SNAPSHOT_ID` older than the head refuses with `generation-not-head` without changing the chain (suggesting `fork --from-chain ... --generation N --into DIR` or `rollback --generation N`; hosts can use `atomic snapshots host restore`). Pass `--from-chain SRC_CHAIN_ID --new-chain` to fork on restore. With `--chain` or `--into` on an empty or unknown chain, exits `1` with `no-chain` (pointing to `list` and `snapshots.storage`); without either, prints `no snapshots found` and exits `0`.
-- **Busy folders, non-empty targets, and unsaved edits:** Refuses with `busy` on Linux and macOS when detaching a mounted worktree your shell is inside (Windows PowerShell inside the worktree succeeds if no other program holds handles). Refuses with `target-not-empty` on non-empty folders and `mount-mismatch` on Windows when another worktree of the same chain is attached (use `fork` to attach both). Refuses to overwrite an existing image with unsaved edits or an unowned target without `--force` (suggesting `fork --new-chain` or `--force`). After mounting over your shell's folder on Linux or macOS, prints `cd 'DIR'`.
-- **Unmounted local images:** When Atomic's disk tools (built-in Linux, macOS, and Windows tools, or an SDK `mountController` with `isMounted` or `mountedImagePath`) confirm that a worktree's own image at the head generation isn't mounted (after a release save or stopped save), `restore` remounts it and exits `0` (`status: "current"`, `mountedAgain: { unsavedChanges }` in `--json`; prints `Mounted DIR again; its unsaved changes are kept (...)` when modified, as an opened session also does). If the head advanced elsewhere meanwhile, `restore` remounts the unmounted image with its unsaved changes before refusing with `head-advanced` so `fork --new-chain` can save them.
-- **SDK `mountController` without a file record:** When Atomic has no record of a `mountController` worktree's files, `restore` and `rollback` refuse with `chain-conflict` and change nothing while the controller reports it mounted or can't say, whichever generation is requested, until `--force`. When the controller reports it unmounted, `restore` and `rollback` remount it the same way or replace it when the controller's `imageDigest` proves it untouched; without a digest, both mount it again and refuse, saying why, until `--force`.
-- **`--image PATH` rules:** Must sit inside `snapshots.imageDir` (or directly in the mount helper's images folder) or fail with `invalid-setting` before any change. With Atomic's own disk tools (no mount helper or SDK `mountController`), `PATH` must also use the platform extension (`.img` on Linux, `.vhdx` on Windows, `.sparseimage` on macOS) on `init`, `restore`, `rollback`, and `fork --into`, or fail with `invalid-setting` naming the expected path.
+1. Verifies OS and format compatibility. `os-mismatch` refuses cross-OS restores before it touches mounts.
+2. Makes sure that the base is cached.
+3. Assembles the layers of the generation again, and applies them onto a writable (`0600`) copy of the base.
+4. Mounts the copy.
+
+On the latest head, it needs no claim.
+
+- **Chain, generation, and fork flags:** An explicit `--generation N` or `--snapshot SNAPSHOT_ID` older than the head refuses with `generation-not-head` without changing the chain (suggesting `fork --from-chain ... --generation N --into DIR` or `rollback --generation N`; hosts can use `atomic snapshots host restore`). Pass `--from-chain SRC_CHAIN_ID --new-chain` to fork on restore. With `--chain` or `--into` on an empty or unknown chain, it exits `1` with `no-chain`, and points to `list` and `snapshots.storage`. Without these flags, it shows `no snapshots found`, and exits `0`.
+- **Busy folders, non-empty targets, and unsaved edits:** On Linux and macOS, refuses with `busy` when it must detach a mounted worktree that your shell is in. Windows PowerShell in the worktree is successful if no other program holds handles. Refuses with `target-not-empty` on non-empty folders and `mount-mismatch` on Windows when another worktree of the same chain is attached (use `fork` to attach both). Refuses to overwrite an existing image with unsaved edits or an unowned target without `--force` (suggesting `fork --new-chain` or `--force`). After mounting over your shell's folder on Linux or macOS, prints `cd 'DIR'`.
+- **Unmounted local images:** The disk tools of Atomic can confirm that the own image of a worktree at the head generation is not mounted. An example is after a release save or a stopped save. The disk tools are the built-in Linux, macOS, and Windows tools, or an SDK `mountController` with `isMounted` or `mountedImagePath`.
+  - Then `restore` remounts the image, and exits `0` (`status: "current"`, `mountedAgain: { unsavedChanges }` in `--json`). If the image was changed, it shows `Mounted DIR again; its unsaved changes are kept (...)`, as an opened session also does.
+  - If the head advanced in a different location during that time, `restore` remounts the unmounted image with its unsaved changes. Then it refuses with `head-advanced`, so that `fork --new-chain` can save them.
+- **SDK `mountController` without a file record:** Atomic can have no record of the files of a `mountController` worktree.
+  - If the controller reports it mounted, or cannot tell, `restore` and `rollback` refuse with `chain-conflict`, and change nothing, until `--force`. This applies to all requested generations.
+  - If the controller reports it unmounted, `restore` and `rollback` remount it the same way. If the `imageDigest` of the controller proves that it is untouched, they replace it.
+  - Without a digest, both mount it again and refuse, with the reason, until `--force`.
+- **`--image PATH` rules:**
+  - `PATH` must be in `snapshots.imageDir`, or directly in the images folder of the mount helper. If not, Atomic fails with `invalid-setting` before it changes anything.
+  - Atomic can use its own disk tools, without a mount helper or SDK `mountController`. Then `PATH` must also use the platform extension on `init`, `restore`, `rollback`, and `fork --into`. The extensions are `.img` on Linux, `.vhdx` on Windows, and `.sparseimage` on macOS. If not, Atomic fails with `invalid-setting`, and names the expected path.
 
 ### `atomic snapshots head` and `list`
 
-- **`head [--worktree DIR]` exit-code contract:** Compares the local worktree against the stamp or file listing recorded by the last `init`, restore, or save (not file contents) and prints head metadata (including `attestation`) without uploading. Exits `0` only when confirmed unchanged (`head: nothing saved yet …` before the first save, or saved at head), and `1` in every other case (unsaved, behind head, unknown, or error) so scripts can gate machine release. `status` doesn't check worktree files; use `head`.
-- **Unmounted, unknown, and mount-helper states:** After an out-of-band unmount (`umount`, detach, restart, or crash) of a mounted save, prints `head: unknown (chain CHAIN_ID, store head gen N): The worktree image was unmounted since the last save …` (`omitted: [{ reason: "unverified", message }]`, `changedPaths: []` in `--json`) and exits `1` (a release-save detach stays `0` while untouched, or `1` as `head: unsaved` if modified). Folders without local records or without a snapshot chain print `head: unknown (...)` and exit `1` (`saved: false` and `error` in `--json`). In a mount-helper slot, `head` never reports saved (prints `head: unknown` at head or `head: unsaved` behind head, exiting `1`).
-- **Clock caveat:** When no checkpoint copy exists to compare extent maps against, `head` trusts image file times, so a write made while the system clock was rolled back can still report saved; `save` and session-end saves never rely on `head` and compare content directly.
-- **`list [--worktree DIR]`:** Prints every retained generation on the chain with its snapshot ID, timestamp, stored size of its last layer (the `.bdiff` that save wrote, excluding earlier layers), and base ID.
+- **`head [--worktree DIR]` exit-code contract:** Compares the local worktree against the stamp or file listing that the last `init`, restore, or save recorded. It does not compare file contents. It shows head metadata, including `attestation`, and does not upload.
+  - It exits `0` only when it confirms that nothing changed: `head: nothing saved yet …` before the first save, or saved at head.
+  - It exits `1` in all other cases: unsaved, behind head, unknown, or error. As a result, scripts can use it as a gate for machine release.
+
+  `status` does not check worktree files; use `head`.
+- **Unmounted, unknown, and mount-helper states:**
+  - An out-of-band unmount of a mounted save can occur: `umount`, detach, restart, or crash. Then `head` shows `head: unknown (chain CHAIN_ID, store head gen N): The worktree image was unmounted since the last save …`, and exits `1`. In `--json`, it shows `omitted: [{ reason: "unverified", message }]` and `changedPaths: []`.
+  - A release-save detach stays `0` while it is untouched, or `1` as `head: unsaved` if it was changed.
+  - Folders without local records or without a snapshot chain print `head: unknown (...)` and exit `1` (`saved: false` and `error` in `--json`). In a mount-helper slot, `head` never reports saved (prints `head: unknown` at head or `head: unsaved` behind head, exiting `1`).
+- **Clock caveat:** When there is no checkpoint copy to compare extent maps against, `head` trusts image file times. As a result, a write made while the system clock was set back can still report saved. `save` and session-end saves never use `head`. They compare content directly.
+- **`list [--worktree DIR]`:** Shows all retained generations on the chain. For each generation, it shows the snapshot ID, the timestamp, the stored size of its last layer, and the base ID. The last layer is the `.bdiff` that the save wrote, without earlier layers.
 
 ### `atomic snapshots rollback`
 
 Restores an earlier generation and publishes it as new head `head + 1` after mount succeeds without deleting prior generations.
 
-- **Busy and unsaved-edit checks:** On Linux and macOS, refuses up front with `busy` and `cd PARENT_DIR && atomic snapshots rollback ...` if your shell is inside the mounted worktree (Windows PowerShell inside the worktree succeeds if no other program holds handles). Overwriting a local image with unsaved edits requires `--force`; without it, refuses with `chain-conflict` and suggests `fork --new-chain` or `--force` (naming no `conflict` unless another writer moved the chain head, which reports `head-advanced`).
+- **Busy and unsaved-edit checks:**
+  - On Linux and macOS, if your shell is in the mounted worktree, `rollback` refuses before it starts. It shows `busy` and `cd PARENT_DIR && atomic snapshots rollback ...`. Windows PowerShell in the worktree is successful if no other program holds handles.
+  - To overwrite a local image with unsaved edits, you must give `--force`. Without it, `rollback` refuses with `chain-conflict`, and suggests `fork --new-chain` or `--force`. It names no `conflict`, unless a different writer moved the chain head. That case reports `head-advanced`.
 
 ### `atomic snapshots fork`
 
-Creates generation 1 of a target chain from a stored generation (`--from-chain`, copying base and chunks first; supports `--from-storage` and optional `--from-credential-file` when `--from-storage` is set) or from a worktree's current local image including unsaved edits (`--new-chain`; pass `--worktree DIR` from outside the worktree on macOS, Windows, or Linux without quick copies). Refuses if the target chain already has a live head.
+Creates generation 1 of a target chain from one of these sources:
 
-- **Recovery when `--into DIR` fails:** If the chain publishes but mounting or writing into `--into DIR` fails (for example, disk full—including for `restore --from-chain ... --new-chain`), `fork` exits `1`, sets `error` in `--json`, and prints `cd PARENT_DIR && atomic snapshots restore --snapshots --chain NEW_CHAIN_ID --into DIR` with absolute paths for your storage, credential, mount helper, and image flags.
+- A stored generation (`--from-chain`). It first copies the base and chunks. It supports `--from-storage`, and an optional `--from-credential-file` when `--from-storage` is set.
+- The current local image of a worktree, with unsaved edits (`--new-chain`). Outside the worktree, give `--worktree DIR` on macOS, Windows, or Linux without quick copies.
+
+It refuses if the target chain already has a live head.
+
+- **Recovery when `--into DIR` fails:** The chain can publish, but the mount or the write into `--into DIR` can fail. An example is a full disk, also for `restore --from-chain ... --new-chain`. Then `fork` exits `1`, and sets `error` in `--json`. It shows `cd PARENT_DIR && atomic snapshots restore --snapshots --chain NEW_CHAIN_ID --into DIR`, with absolute paths for your storage, credential, mount helper, and image flags.
 
 ### `atomic snapshots remove`
 
 Deletes a chain's head and manifests from snapshot storage without deleting data objects (follow with `atomic snapshots cleanup`, whose exact command prints at the end).
 
-- **Fenced deletion and interrupted runs:** Deletes the head only if it still matches the head read (`chain-conflict` if a save raced; removes nothing), then deletes every manifest naming that chain. If stopped partway, re-run with `--no-active-writers` to clear leftover headless manifests (required because a first save also writes its manifest before its head). On storage that can't refuse a stale delete, requires `--no-active-writers` (`request-rejected` otherwise). A chain with no head and no manifests fails with `no-chain`.
-- **Confirmation and `--dry-run`:** `--dry-run` reports the head, generations, manifests, estimated reclaimable bytes, and layers kept for other chains (`keptLayers` in `--json`). Removal can't be undone: prompts on a terminal and requires `--yes` otherwise (exits `2` without it).
-- **Active-worktree safety and signals:** Refuses with `busy` (unless `--force`) if the current or `--worktree DIR` worktree saves to this chain in this storage, or if its marker names the chain and Atomic can't verify the storage (leaving the marker untouched with `--force`; if the next save hits `head-missing`, run `save --new-chain`). With `--force` on a confirmed active worktree, its next save starts generation 1. `SIGTERM` or `SIGINT` before head deletion starts (including `Ctrl+C` at the prompt) removes nothing and exits `143` or `130`; after head deletion starts, removal finishes and reports normally.
+- **Fenced deletion and interrupted runs:** Deletes the head only if it still matches the head read (`chain-conflict` if a save raced; removes nothing), then deletes every manifest naming that chain. If stopped partway, re-run with `--no-active-writers` to clear leftover headless manifests (required because a first save also writes its manifest before its head). On storage that cannot refuse a stale delete, requires `--no-active-writers` (`request-rejected` otherwise). A chain with no head and no manifests fails with `no-chain`.
+- **Confirmation and `--dry-run`:** `--dry-run` reports the head, generations, manifests, estimated reclaimable bytes, and layers kept for other chains (`keptLayers` in `--json`). Removal cannot be undone: prompts on a terminal and requires `--yes` otherwise (exits `2` without it).
+- **Active-worktree safety and signals:**
+  - Without `--force`, it refuses with `busy` in these cases. The current or `--worktree DIR` worktree saves to this chain in this storage. Or its marker names the chain, and Atomic cannot verify the storage.
+  - With `--force`, Atomic does not change the marker. If the next save gets `head-missing`, run `save --new-chain`. With `--force` on a confirmed active worktree, its next save starts generation 1.
+  - `SIGTERM` or `SIGINT` before head deletion starts, also `Ctrl+C` at the prompt, removes nothing. It exits `143` or `130`. After head deletion starts, the removal finishes and reports normally.
 
 ### `atomic snapshots cleanup`
 
 Frees space in snapshot storage (`snapshots.storage`) using two-pass mark-and-sweep; for session storage, use [`atomic storage cleanup`](#storage-commands).
 
-- **Retention and kept layers:** Keeps objects referenced by live chain heads, retained generation histories, and `bases/` metadata; prunes superseded manifests past the grace window and unreferenced objects older than `--grace` seconds on the storage clock (default `3600`). A `.bdiff` layer stays stored while any kept generation of any chain stacks on it, even after its own generation is dropped (`snapshots.keepGenerations`); output prints the kept-layer count and distinct bytes (`keptLayers`: `{ rawBdiffSha256, storedBytes, keptBy: [{ chain, generation, snapshotId }] }` in `--json`).
-- **Grace window and `--no-active-writers`:** Passing `--grace` under `1800` (including `0`, except on `-n`/`--dry-run`) or cleaning a store without conditional delete (Amazon S3 general-purpose buckets, MinIO, `fake-gcs-server`) requires `--no-active-writers` (no setting or env var enables it). A dry run ends with `A real run checks whether this storage needs --no-active-writers.` See [Stores that can't refuse a stale delete](/worktree-snapshots/cloud-storage#stores-that-cant-refuse-a-stale-delete).
-- **Exit codes `1` and `3`:** Without `-n` or `--dry-run`, a `--grace` under `1800` without `--no-active-writers` exits `1` and suggests `--grace 1800` (a dry run accepts short `--grace` values without `--no-active-writers`). On a real run against a store without conditional delete and without `--no-active-writers`, `cleanup` prints `Nothing was deleted.`, the reason, and the exact `--no-active-writers` command, then exits `3` (`conditional-delete-unsupported`). It also exits `3` if another cleanup holds the storage lock (`No snapshot data was deleted by this run: another cleanup holds the lock on URL. Run this command again after it finishes.`; `--json` reports `"status": "skipped"`, `"skipReason": "another-cleanup-running"`).
+- **Retention and kept layers:**
+  - It keeps objects that live chain heads, retained generation histories, and `bases/` metadata refer to.
+  - It prunes superseded manifests after the grace window. It also prunes unreferenced objects older than `--grace` seconds on the storage clock (default `3600`).
+  - A `.bdiff` layer stays stored while a kept generation of a chain stacks on it. This is also true after its own generation is dropped (`snapshots.keepGenerations`).
+  - The output shows the kept-layer count and distinct bytes. In `--json`, `keptLayers` is `{ rawBdiffSha256, storedBytes, keptBy: [{ chain, generation, snapshotId }] }`.
+- **Grace window and `--no-active-writers`:** These cases need `--no-active-writers`. No setting or env var enables it.
+  - `--grace` under `1800`, also `0`, except with `-n`/`--dry-run`.
+  - A cleanup of a store without conditional delete: Amazon S3 general-purpose buckets, MinIO, or `fake-gcs-server`.
+
+  A dry run ends with `A real run checks whether this storage needs --no-active-writers.` See [Stores that cannot refuse a stale delete](/worktree-snapshots/cloud-storage#stores-that-cant-refuse-a-stale-delete).
+- **Exit codes `1` and `3`:** Without `-n` or `--dry-run`, a `--grace` under `1800` without `--no-active-writers` exits `1` and suggests `--grace 1800` (a dry run accepts short `--grace` values without `--no-active-writers`). A real run can be against a store without conditional delete, and without `--no-active-writers`. Then `cleanup` shows `Nothing was deleted.`, the reason, and the exact `--no-active-writers` command. Then it exits `3` (`conditional-delete-unsupported`). It also exits `3` if another cleanup holds the storage lock (`No snapshot data was deleted by this run: another cleanup holds the lock on URL. Run this command again after it finishes.`; `--json` reports `"status": "skipped"`, `"skipReason": "another-cleanup-running"`).
 
 ### Signals, session flags, and exit codes
 
-- **Stopping a command:** `SIGTERM` or `SIGINT` stops any `atomic snapshots` command cleanly after its current step finishes (potentially tens of seconds for multi-gigabyte diffs/uploads), releases any held checkpoint, reports code `aborted`, and exits `143` (`SIGTERM`) or `130` (`SIGINT`). A second signal stops within seconds with the same `aborted` report without releasing a mount-helper checkpoint.
-- **Per-run session flags:** Pass `--snapshots` or `--no-snapshots` on any `atomic` run (or on `status`, `save`, `restore`, `rollback`, or `head`, the subcommands that refuse while snapshots are off; other subcommands work either way). Override storage, credentials, or chain per run with `ATOMIC_SNAPSHOTS_*`, and set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on hosts to ignore all `settings.json` files.
-- **Exit codes:** `0` success (including dry runs); `1` command failed (`Error: ...`), declined `remove` confirmation, or `head` not saved; `2` usage mistake (one-line message); `3` `cleanup` deleted nothing because saves or another cleanup might be running.
-- **`--json` error format:** Every outcome prints one JSON document on stdout, and every error reads `{"code": ..., "message": ..., "retryable": ...}`. `code` is a [`SnapshotError` code](/worktree-snapshots/reference#errors), a storage error code ([Troubleshoot storage errors](/worktree-snapshots/cloud-storage#troubleshoot-storage-errors), such as `conditional-delete-unsupported`), `usage` for a usage mistake, or `error` for an unexpected failure without its own code (`retryable: true` when retrying might succeed, such as `busy`). Failed commands print `{"error": ERROR}`; save, restore, and rollback reports include the same object under `"error"` (for example `{"saved": false, ..., "error": ERROR}`).
+- **Stopping a command:** `SIGTERM` or `SIGINT` stops an `atomic snapshots` command cleanly after its current step finishes. For multi-gigabyte diffs/uploads, this can take tens of seconds. The command releases a held checkpoint, reports code `aborted`, and exits `143` (`SIGTERM`) or `130` (`SIGINT`). A second signal stops within seconds with the same `aborted` report without releasing a mount-helper checkpoint.
+- **Per-run session flags:** Give `--snapshots` or `--no-snapshots` on an `atomic` run. You can also give them on `status`, `save`, `restore`, `rollback`, or `head`, the subcommands that refuse while snapshots are off. Other subcommands work in both cases. Override storage, credentials, or chain per run with `ATOMIC_SNAPSHOTS_*`, and set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on hosts to ignore all `settings.json` files.
+- **Exit codes:**
+  - `0`: success, also for dry runs.
+  - `1`: the command failed (`Error: ...`), you declined the `remove` confirmation, or `head` is not saved.
+  - `2`: usage mistake, with a one-line message.
+  - `3`: `cleanup` deleted nothing, because saves or a different cleanup can be running.
+- **`--json` error format:** Every outcome prints one JSON document on stdout, and every error reads `{"code": ..., "message": ..., "retryable": ...}`. `code` is one of these values:
+  - A [`SnapshotError` code](/worktree-snapshots/reference#errors).
+  - A storage error code, such as `conditional-delete-unsupported`. See [Troubleshoot storage errors](/worktree-snapshots/cloud-storage#troubleshoot-storage-errors).
+  - `usage`, for a usage mistake.
+  - `error`, for an unexpected failure without its own code.
+
+  `retryable: true` means that a retry can be successful, for example for `busy`. Failed commands print `{"error": ERROR}`; save, restore, and rollback reports include the same object under `"error"` (for example `{"saved": false, ..., "error": ERROR}`).
 
 ### Host commands
 
 Programs that run worktrees for others (such as a pool host with a mount helper) use `atomic snapshots host` commands; see [Host integration](/worktree-snapshots/host-integration):
 
-- **`atomic snapshots host fork`:** Starts a worktree at generation `0` from a stored generation read only from `--from-storage` and publishes nothing; the next `host save` publishes generation `1` of the target chain (see [Fork a stored generation into a new worktree](/worktree-snapshots/host-integration#fork-a-stored-generation-into-a-new-worktree)).
-- **`atomic snapshots host fetch --output PATH`:** Must name a path outside `snapshots.baseCacheDir` (neither inside it nor through a symlink, and an absent `PATH` must not contain `snapshots.baseCacheDir`), or fails with `invalid-setting` before downloading. An exact read-only copy already at `PATH` needs no cache and is kept.
+- **`atomic snapshots host fork`:** Starts a worktree at generation `0` from a stored generation. It reads only from `--from-storage`, and publishes nothing. The next `host save` publishes generation `1` of the target chain. See [Fork a stored generation into a new worktree](/worktree-snapshots/host-integration#fork-a-stored-generation-into-a-new-worktree).
+- **`atomic snapshots host fetch --output PATH`:** `PATH` must be outside `snapshots.baseCacheDir`. It cannot be in it, or go into it through a symlink. An absent `PATH` must not contain `snapshots.baseCacheDir`. If not, the command fails with `invalid-setting` before it downloads. An exact read-only copy already at `PATH` needs no cache and is kept.
 
 See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
@@ -771,9 +902,12 @@ The following command prints runner cache keys and paths:
 atomic blueprint cache-key [DIR] [--format text|json|github-output]  # Cache keys and paths for a runner's cache action
 ```
 
-`atomic blueprint cache-key` prints cache entries for the repository at `DIR` (default: current directory). It reports `stores` (lockfile-detected package stores for npm, pnpm, Yarn, Bun, Cargo, uv, pip, Poetry, Go, Gradle, and Maven, plus [`resume.cache`](/settings#resume) store paths) and `atomic` (extension transpile cache).
+`atomic blueprint cache-key` prints cache entries for the repository at `DIR` (default: current directory). It reports these entries:
 
-Each entry includes a key, restore prefix, and paths. `--format github-output` (or `--format=github-output`) outputs `<name>-key`, `<name>-restore-prefix`, and `<name>-paths` lines for `$GITHUB_OUTPUT`. Paths that might hold credentials are omitted with a stderr warning. Exits `2` on usage errors and `1` when cache keys can't be computed. See [Caches for runners](/guides/resume-on-any-machine#caches-for-runners).
+- `stores`: the package stores that Atomic finds from lockfiles, and the [`resume.cache`](/settings#resume) store paths. The lockfiles are for npm, pnpm, Yarn, Bun, Cargo, uv, pip, Poetry, Go, Gradle, and Maven.
+- `atomic`: the extension transpile cache.
+
+Each entry includes a key, restore prefix, and paths. `--format github-output` (or `--format=github-output`) outputs `<name>-key`, `<name>-restore-prefix`, and `<name>-paths` lines for `$GITHUB_OUTPUT`. Paths that might hold credentials are omitted with a stderr warning. Exits `2` on usage errors and `1` when cache keys cannot be computed. See [Caches for runners](/guides/resume-on-any-machine#caches-for-runners).
 
 ## Environment variables
 
@@ -783,7 +917,7 @@ See [Environment variables](/environment-variables) for the complete registry, e
 - **Network & updates:** `ATOMIC_OFFLINE`, `ATOMIC_SKIP_VERSION_CHECK`, `ATOMIC_SELF_UPDATE_COMMAND` ([Custom update command](#custom-update-command)), `ATOMIC_TELEMETRY`, `ATOMIC_CACHE_RETENTION` ([Prompt-cache retention](/environment-variables#prompt-cache-retention)).
 - **Interactive & shell:** `NO_COLOR`, `FORCE_COLOR`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_DEBUG`, `ATOMIC_NO_PTY`, `ATOMIC_STDIN_TIMEOUT_MS`, `VISUAL` / `EDITOR`, `AI_AGENT` (set to `atomic` on Atomic and its child processes).
 
-Every `bash` and `powershell` tool call receives an execution-time snapshot of the active session (captured when the command runs, so resumed sessions, subagents, and model changes stay accurate). See [Background tasks reference](/background-tasks/reference) for observation wait limits. The following table lists the session variables:
+Each `bash` and `powershell` tool call gets an execution-time snapshot of the active session. Atomic captures it when the command runs. As a result, resumed sessions, subagents, and model changes stay accurate. See [Background tasks reference](/background-tasks/reference) for observation wait limits. The following table lists the session variables:
 
 | Atomic variable | Legacy alias | Value |
 | --- | --- | --- |
