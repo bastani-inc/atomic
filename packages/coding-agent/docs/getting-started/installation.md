@@ -276,7 +276,7 @@ Native installs include Bun and run on Bun. Package-manager installs use [Node.j
 
 ## Configure Git {#git}
 
-Worktrees, Git packages, and the branch indicator in the footer need **Git 2.30.0 or newer**. Atomic uses the first `git` in an absolute `PATH` directory, if that `git` is 2.30.0 or newer. Atomic never uses a `git` from the working directory. If no correct `git` is on `PATH`, Atomic automatically downloads a portable Git into `~/.atomic/agent/bin/git/`. Atomic verifies the SHA-256 checksum of the download.
+Worktrees, Git packages, and the branch indicator in the footer need **Git 2.30.0 or newer**. Atomic uses the first `git` in an absolute `PATH` directory, if that `git` is 2.30.0 or newer. Atomic never uses a `git` from the working directory. If that `git` is missing or older than 2.30.0, Atomic automatically downloads a portable Git into `~/.atomic/agent/bin/git/`. Atomic verifies the SHA-256 checksum of the download.
 
 To see or control which Git Atomic uses, do one of these steps:
 

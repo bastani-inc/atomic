@@ -33,7 +33,7 @@ Atomic shows the first-time setup screen before the editor when two conditions a
 The setup screen has two steps:
 
 1. **Select a theme:** Select **Dark**, **Light**, or **System (matches your terminal colors)**. Atomic selects the option that matches the terminal appearance that it found. When you move through the list, the theme changes immediately.
-2. **Select an analytics preference:** Select **Share anonymous usage data** or **Don't share**. Atomic stores your choice in `~/.atomic/agent/settings.json`. If you share, Atomic also stores a random local tracking ID in that file. Atomic does not send analytics data. To change this setting, use `/settings`.
+2. **Select an analytics preference:** Select **Share anonymous usage data** or **Don't share**. Atomic stores your choice in `~/.atomic/agent/settings.json`. If you share, Atomic also stores a random local tracking ID in that file. Atomic does not send analytics data. To change this choice later, edit `enableAnalytics` in `~/.atomic/agent/settings.json`.
 
 To use the setup screen, use these keys:
 
