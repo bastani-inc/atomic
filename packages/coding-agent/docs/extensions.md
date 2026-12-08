@@ -4,7 +4,7 @@ sidebarTitle: "Overview"
 description: "Build TypeScript extensions that add custom tools, slash commands, lifecycle hooks, and terminal UI to Atomic."
 ---
 
-This guide is for developers extending Atomic with TypeScript or JavaScript modules. By the end of this page, you can create and test an extension that adds custom tools, slash commands, lifecycle hooks, or terminal user interface (TUI) components without a separate build step.
+This guide is for developers extending Atomic with TypeScript or JavaScript modules. With this page, you can make and test an extension that adds custom tools, slash commands, lifecycle hooks, or terminal user interface (TUI) components. You do not need a separate build step.
 
 If an extension is heavier than you need, compare skills, prompt templates, and themes on [Build with Atomic](/build). Before enabling project-local extensions in an unfamiliar repository, review Atomic's project-trust boundary in [Security](/security).
 
@@ -13,7 +13,7 @@ If an extension is heavier than you need, compare skills, prompt templates, and 
     Structure an extension, manage state across reloads, register custom tools, and customize terminal rendering.
   </Card>
   <Card title="Extension events" href="/extensions/events">
-    Look up every lifecycle event, payload shape, handler chaining rule, and return contract.
+    Find all lifecycle events, payload shapes, handler chaining rules, and return contracts.
   </Card>
   <Card title="Build custom UI" href="/extensions/ui">
     Build dialogs, widgets, host-native pickers and forms, custom components, overlays, and message renderers.
@@ -176,7 +176,7 @@ Extension discovery follows these rules:
 
 - Scanning respects `.gitignore`, `.ignore`, and `.fdignore` inside extension directories, and skips dotfiles, dot-directories, and `node_modules`.
 - Pass `--no-extensions` (`-ne`) to load no extension from these locations, the packages and `extensions` entries in `settings.json`, or legacy configuration. Explicit `-e` sources and Atomic's built-in extensions still load. To leave out the optional built-in extensions as well, add `--no-builtin-extensions`; the mandatory Intercom extension loads with either flag.
-- Atomic also discovers extensions and packages inherited from legacy `~/.pi/agent` and `.pi` directories. If an inherited legacy extension registers the same tool, command, prompt, flag, or shortcut name as a bundled Atomic extension, Atomic keeps the bundled registration and skips only the conflicting registration (summarized in yellow on interactive startup). Extensions configured under `.atomic` or passed with `-e` follow normal override rules.
+- Atomic also discovers extensions and packages inherited from legacy `~/.pi/agent` and `.pi` directories. An inherited legacy extension can register the same tool, command, prompt, flag, or shortcut name as a bundled Atomic extension. Then Atomic keeps the bundled registration, and skips only the registration that conflicts. Interactive startup shows a summary in yellow. Extensions configured under `.atomic` or passed with `-e` follow normal override rules.
 
 To load extra local paths or remote packages automatically, add them to `settings.json`:
 
@@ -216,9 +216,14 @@ To load one built-in extension alongside `--no-builtin-extensions`, pass it with
 atomic --no-builtin-extensions -e builtin:codemode -e builtin:subagents
 ```
 
-`-e builtin:NAME` also loads a built-in extension resource that the `extensions` setting turns off. It doesn't override `--no-mcp`. An unrecognized name fails to load with `Unknown built-in extension: builtin:NAME`, followed by the names `-e builtin:` takes. Like any extension that fails to load, it ends a print (`-p`) or standalone RPC (`--mode rpc`) run with exit code 1, and the interactive UI lists it under `[Extension issues]` and starts (see [Reload behavior and startup errors](#reload-behavior-and-startup-errors)).
+`-e builtin:NAME` also loads a built-in extension resource that the `extensions` setting disables. It does not override `--no-mcp`. A name that Atomic does not recognize fails to load with `Unknown built-in extension: builtin:NAME`, followed by the names that `-e builtin:` takes. It is the same as all extensions that fail to load:
 
-Loading a built-in resource registers its tool. `codemode` is enabled in the default tool list (so a custom `--tools` list must name it), while `tool_search` is opt-in. Both `codemode` and `tool-search` are replaceable: a custom extension that registers the same tool, command, or flag takes over, and Atomic reports the replacement. Disable that extension in `atomic config` to restore the built-in version.
+- It ends a print (`-p`) or standalone RPC (`--mode rpc`) run with exit code 1.
+- The interactive UI lists it under `[Extension issues]`, and starts.
+
+See [Reload behavior and startup errors](#reload-behavior-and-startup-errors).
+
+When a built-in resource loads, it registers its tool. `codemode` is enabled in the default tool list. As a result, a custom `--tools` list must name it. `tool_search` is opt-in. You can replace `codemode` and `tool-search`. A custom extension that registers the same tool, command, or flag replaces it, and Atomic reports the replacement. Disable that extension in `atomic config` to restore the built-in version.
 
 `atomic config` and the `extensions` setting list only the built-in extension resources. Configure the bundled packages through package settings and [MCP servers](/mcp-servers), and load one for a single run with `-e builtin:subagents`, `-e builtin:mcp`, `-e builtin:web-access`, or `-e builtin:intercom`.
 
@@ -244,17 +249,23 @@ Atomic maintains these packages directly; see [Standalone libraries](/libraries)
 Node.js built-ins (`node:fs`, `node:path`, and the rest of `node:*`) are always available.
 
 <Tip>
-**Sharing TypeBox from separate dependencies or SDK apps:** Direct `typebox` imports inside an extension file map to Atomic's copy automatically. If a separate dependency or SDK app registers custom TypeBox formats, settings, or locales that must reach Atomic's tool validation, import from `@bastani/atomic/typebox` rather than from an independent `typebox` dependency. See [Sharing Atomic's TypeBox registry](/sdk#sharing-atomics-typebox-registry).
+**Sharing TypeBox from separate dependencies or SDK apps:** Direct `typebox` imports inside an extension file map to Atomic's copy automatically. A separate dependency or SDK app can register custom TypeBox formats, settings, or locales that the tool validation of Atomic must get. In that case, import from `@bastani/atomic/typebox`, not from an independent `typebox` dependency. See [Sharing Atomic's TypeBox registry](/sdk#sharing-atomics-typebox-registry).
 </Tip>
 
-To use third-party npm packages, add a `package.json` next to your extension (or in a parent directory) and install dependencies with `npm install` (or your package manager). Imports from `node_modules/` resolve automatically. For distributed packages installed with `atomic install`, declare runtime dependencies in `dependencies` (`devDependencies` are omitted by default; see [Install and manage packages](/packages) for `npmCommand` details).
+To use third-party npm packages, add a `package.json` next to your extension, or in a parent directory. Then install dependencies with `npm install`, or with your package manager. Imports from `node_modules/` resolve automatically.
+
+For distributed packages that you install with `atomic install`, declare runtime dependencies in `dependencies`. By default, Atomic does not install `devDependencies`. For `npmCommand` details, see [Install and manage packages](/packages).
 
 ### Tool parameter schemas
 
-A tool's `parameters` can be a TypeBox schema or any plain JSON Schema object. Atomic validates arguments from the model after coercing loosely typed values (such as a numeric string to a number, `"true"` to `true`, or dropping `null` on an optional property):
+The `parameters` of a tool can be a TypeBox schema, or a plain JSON Schema object. Atomic first coerces loosely typed values in the arguments from the model. For example, it changes a numeric string to a number, or `"true"` to `true`, or it drops `null` on an optional property. Then it validates the arguments:
 
 - **TypeBox schemas:** Validated by TypeBox, so TypeBox features outside JSON Schema (such as `Type.Refine()` and formats registered with `Format.Set()`) apply and errors use TypeBox's format.
-- **Plain JSON Schema:** `@bastani/atomic-schema` coerces and checks schemas from MCP servers or `@bastani/atomic-schema`. Single values wrap into one-item arrays when an array is expected, `url` and `json-pointer-uri-fragment` formats are checked, and an unresolved `$ref` rejects only that field instead of every call. Errors use `@bastani/atomic-schema`'s format, such as `- path: missing` or `- limit: expected number, got string`.
+- **Plain JSON Schema:** `@bastani/atomic-schema` coerces and checks schemas from MCP servers or `@bastani/atomic-schema`. These rules apply:
+  - When the schema expects an array, a single value becomes an array with one item.
+  - Atomic checks the `url` and `json-pointer-uri-fragment` formats.
+  - An unresolved `$ref` rejects only that field, not all calls.
+  - Errors use the format of `@bastani/atomic-schema`, such as `- path: missing` or `- limit: expected number, got string`.
 
 ## Mode behavior
 
@@ -262,7 +273,7 @@ Extensions run in every Atomic mode, though UI availability differs across modes
 
 | Mode | Display UI (`notify`, `setStatus`, `setWidget`, `setTitle`) | Prompts (`select`, `confirm`, `input`, `editor`) and `custom()` | Notes |
 | --- | --- | --- | --- |
-| Interactive CLI (default) | Supported (isolated worker) | Supported (isolated worker) | Extensions run in a background worker; some synchronous TUI APIs aren't available. See [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix). |
+| Interactive CLI (default) | Supported (isolated worker) | Supported (isolated worker) | Extensions run in a background worker; some synchronous TUI APIs are not available. See [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix). |
 | Embedded in-process TUI (SDK) | Full TUI | Full TUI | Extensions share the terminal UI process, enabling every `ctx.ui` API. |
 | RPC (`--mode rpc`) | JSON protocol requests | Dialogs over JSON protocol; `custom()` resolves `undefined` | Host handles UI; component-factory `setWidget()` throws. See [RPC mode](/rpc). |
 | JSON (`--mode json`) | No-op | Rejects with `HumanInputUnavailable` (unless a `humanInput` adapter is attached) | Event stream to stdout; `setTheme()` returns `{ success: false, error: "UI not available" }`. See [JSON mode](/json). |
@@ -272,13 +283,13 @@ Check `ctx.hasUI` (or `ctx.mode === "tui"`) before showing terminal UI, and chec
 
 ## Reload behavior and startup errors
 
-Auto-discovered extensions hot-reload when you run `/reload`. Atomic transpiles each extension file along with local TypeScript, JavaScript (`.mjs`, `.cjs`, `.js`), and JSON files it imports by relative path, so edits to those local files take effect on `/reload`.
+Auto-discovered extensions hot-reload when you run `/reload`. Atomic transpiles each extension file, and the local TypeScript, JavaScript (`.mjs`, `.cjs`, `.js`), and JSON files that it imports by relative path. As a result, changes to those local files apply on `/reload`.
 
 Reloading and startup error handling follow these rules:
 
 - **Module format:** ESM files keep `import.meta.url`, strict mode, top-level `await`, and package or Node built-in imports. CommonJS files keep `require`, `module.exports`, `__filename`, and `__dirname`.
 - **Caching on `/reload`:** Atomic loads named npm packages, files under `node_modules` outside the extension's own package, and modules loaded through `createRequire()` once per process. Restart Atomic after editing those files.
-- **Load failures:** If an optional extension fails to import or initialize during interactive startup or `/reload`, Atomic skips it, lists its path and error under `[Extension issues]`, and keeps the session open. Fix the issue and run `/reload`. In print (`-p`) and standalone RPC (`--mode rpc`) modes, any extension load failure prints the error and exits with code 1. Required built-in failures and cleanup failures stop startup in every mode.
+- **Load failures:** An optional extension can fail to import or initialize during interactive startup or `/reload`. Then Atomic skips it, lists its path and error under `[Extension issues]`, and keeps the session open. Fix the issue and run `/reload`. In print (`-p`) and standalone RPC (`--mode rpc`) modes, any extension load failure prints the error and exits with code 1. Required built-in failures and cleanup failures stop startup in every mode.
 - **Cleanup failures on `/reload`:** If a retiring extension's `session_shutdown` handler fails during `/reload`, Atomic reports the failing handler while keeping the replacement extensions and updated settings active. Fix the cleanup error before reloading again.
 
 <Note>
@@ -289,18 +300,23 @@ Inside a [Herdr](/herdr) pane, Atomic reports parent session status automaticall
 
 ## Responsive UI and crash recovery
 
-In default interactive CLI mode, Atomic runs extensions in a separate background worker process so slow or stuck extension code doesn't freeze keyboard input or terminal spinners.
+In default interactive CLI mode, Atomic runs extensions in a separate background worker process. As a result, slow or stuck extension code does not stop keyboard input or terminal spinners.
 
 ### Cancellation and Ctrl+C safety
 
 Atomic protects keyboard responsiveness with the following cancellation rules:
 
-- **Escape** asks the active turn or tool to cancel cooperatively and waits until it finishes. Escape never terminates the worker process, so in-flight tool state isn't discarded mid-operation.
+- **Escape** asks the active turn or tool to cancel cooperatively and waits until it finishes. Escape never terminates the worker process, so in-flight tool state is not discarded mid-operation.
 - **Ctrl+C while custom UI is open:**
   - If a `ctx.ui.custom()` component sets `{ handlesCtrlC: true }`, it receives the first `Ctrl+C` press for its own skip, close, or cancel behavior. If the same component still holds input on a second `Ctrl+C`, Atomic closes it so no extension can trap your keyboard.
-  - Without `handlesCtrlC: true`, the first `Ctrl+C` closes the component immediately, resolves its `ctx.ui.custom()` promise with `undefined`, and returns focus to the editor while the session keeps running.
+  - Without `handlesCtrlC: true`, the first `Ctrl+C` closes the component immediately, and resolves its `ctx.ui.custom()` promise with `undefined`. The focus goes back to the editor, and the session continues to run.
   - Set `handlesCtrlC: true` whenever your component displays a `ctrl+c` hint. Built-in selectors, dialogs, input forms, and session pickers handle `Ctrl+C` directly.
-- **Ctrl+C when the worker is hung:** If the extension worker stops responding, an abort or restart waits longer than one second, or a prior restart failed, `Ctrl+C` stops and restarts the worker (taking priority over custom UI bindings). Both `Escape` and `Ctrl+C` match physical keys, so rebinding `app.clear` can't disable recovery.
+- **Ctrl+C when the worker is hung:** `Ctrl+C` stops and restarts the worker in these cases. It has priority over custom UI bindings.
+  - The extension worker stops responding.
+  - An abort or restart waits longer than one second.
+  - A prior restart failed.
+
+  `Escape` and `Ctrl+C` both match physical keys. As a result, a new binding for `app.clear` cannot disable recovery.
 
 The following example mounts a custom overlay that handles its own first `Ctrl+C`:
 
@@ -316,9 +332,9 @@ await ctx.ui.custom<string | undefined>(
 If the extension worker crashes unexpectedly, Atomic closes open custom UI and attempts one automatic restart. A clean restart stays quiet unless messages were still queued:
 
 - Queued main-chat messages return to the editor (steering messages first) with a warning such as `Engine restarted; 2 queued messages weren't sent and are back in the editor`.
-- Queued subagent messages confirmed not yet sent return ahead of any draft in that subagent's editor (immediately if open and writable, or when reopened), or print a notice if the subagent view is read-only. They are never placed into the main chat editor or sent twice.
-- Drafts that never started are restored verbatim; work that already started isn't retried automatically. If a saved tool call has no recorded result, reopening the session marks its result unavailable. **Inspect affected files or external systems before retrying because the tool might already have had side effects.**
-- If you spawn child processes from an extension, derive an explicit `env` object from `process.env`; internal startup variables aren't exported there.
+- Queued subagent messages that Atomic confirms it did not send go back before the draft in the editor of that subagent. This occurs immediately if the editor is open and writable, or when you open it again. If the subagent view is read-only, Atomic shows a notice. Atomic never puts these messages in the main chat editor, and never sends them two times.
+- Drafts that never started are restored verbatim; work that already started is not retried automatically. If a saved tool call has no recorded result, reopening the session marks its result unavailable. **Inspect affected files or external systems before retrying because the tool might already have had side effects.**
+- If you spawn child processes from an extension, derive an explicit `env` object from `process.env`; internal startup variables are not exported there.
 
 ### UI APIs in default interactive mode
 
@@ -328,7 +344,11 @@ Because extensions run outside the terminal UI process in default interactive mo
 
 - **Warn and skip:** `onTerminalInput()`, `getEditorText()`, `setEditorComponent()`, `addAutocompleteProvider()`, `setHeader()`, and `setFooter()`.
 - **Silent no-ops or stubs:** `setWorkingMessage()`, `setWorkingVisible()`, `setWorkingIndicator()`, `setHiddenThinkingLabel()`, `getAllThemes()`, `getTheme()`, `setTheme()` (returns `{ success: false, error: "Theme switching not supported in RPC mode" }`), and `atomic.registerMarkdownTransformer()`.
-- **Degraded behavior:** `pasteToEditor()` falls back to `setEditorText()` (replacing text without paste collapse), `getToolsExpanded()` and `setToolsExpanded()` track only a boolean local to the extension worker, `editor()` omits `timeout` countdowns, and `getChatRenderSettings()` uses static values for `hiddenThinkingLabel` and `markdownTransformers`.
+- **Degraded behavior:**
+  - `pasteToEditor()` uses `setEditorText()` as a fallback. It replaces text without paste collapse.
+  - `getToolsExpanded()` and `setToolsExpanded()` track only a boolean that is local to the extension worker.
+  - `editor()` does not show `timeout` countdowns.
+  - `getChatRenderSettings()` uses static values for `hiddenThinkingLabel` and `markdownTransformers`.
 
 See the complete [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix) before designing interactive UI, and prefer [Host-native pickers and forms](/extensions/ui#host-native-pickers-and-forms) for fast lists and structured input.
 
@@ -338,7 +358,7 @@ The following table lists common extension startup and runtime issues and how to
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| Project extension doesn't load | Project isn't trusted yet, or `--no-extensions` (`-ne`) was passed. | Run `/trust` (or start with `--approve`) and `/reload`, or start without `--no-extensions`. |
+| Project extension does not load | Project is not trusted yet, or `--no-extensions` (`-ne`) was passed. | Run `/trust` (or start with `--approve`) and `/reload`, or start without `--no-extensions`. |
 | `subagent`, `codemode`, or `web_search` is missing | `--no-builtin-extensions` was passed, or the `extensions` setting turns the built-in off. | Start without `--no-builtin-extensions`, add `-e builtin:NAME` for the one you need, or enable it in `atomic config`. |
 | Extension shows under `[Extension issues]` on startup | Syntax error, missing dependency, or exception thrown inside the factory function. | Fix the reported file and line, install any missing dependencies in `node_modules`, and run `/reload`. |
 | `setFooter()`, `setHeader()`, or `setEditorComponent()` warns and has no effect | Running in default interactive CLI mode, where extensions run in an isolated worker process. | Use `setStatus()`, `setWidget()`, or `ctx.ui.custom()`, or run an embedded in-process TUI with the SDK. |
@@ -351,4 +371,4 @@ Continue building extensions with these guides:
 - Learn extension layouts, state management, and custom tool patterns in [Write an extension](/extensions/authoring).
 - Check every lifecycle event and return contract in [Extension events](/extensions/events).
 - Add dialogs, widgets, and custom components in [Build custom UI](/extensions/ui).
-- Look up every context method and error class in the [Extension API reference](/extensions/api-reference).
+- Find all context methods and error classes in the [Extension API reference](/extensions/api-reference).
