@@ -134,7 +134,15 @@ const Tree = recursive<Tree>("Tree", (self) =>
 
 ## Configure compile options and formats
 
-Pass an optional `CompileOptions` object to `compile()` to pick a JSON Schema draft, enable format checks, register external `$ref` documents, handle dangling references, or enable coercion:
+Give an optional `CompileOptions` object to `compile()` to do these tasks:
+
+- Select a JSON Schema draft.
+- Enable format checks.
+- Register external `$ref` documents.
+- Handle dangling references.
+- Enable coercion.
+
+The following example shows the options:
 
 ```typescript
 import { compile, num, obj, str } from "@bastani/atomic-schema";
@@ -181,9 +189,9 @@ const userValidator = compile(
 );
 ```
 
-`Static<S>` infers TypeScript types for TypeBox 1.x schemas without importing TypeBox for `String`, `Number`, `Integer`, `Boolean`, `Null`, `Literal`, `Array`, `Object` (with `Type.Optional` and `Type.Readonly`), `Union`, `Record`, `Enum`, `Tuple`, `BigInt`, `Undefined`, `Unsafe`, `Unknown`, and `Any`. Other TypeBox kinds (`Intersect`, `Cyclic`, `Ref`) and unbranded plain JSON Schemas infer as `unknown`.
+`Static<S>` infers TypeScript types for TypeBox 1.x schemas without a TypeBox import. It supports these kinds: `String`, `Number`, `Integer`, `Boolean`, `Null`, `Literal`, `Array`, `Object` (with `Type.Optional` and `Type.Readonly`), `Union`, `Record`, `Enum`, `Tuple`, `BigInt`, `Undefined`, `Unsafe`, `Unknown`, and `Any`. Other TypeBox kinds (`Intersect`, `Cyclic`, `Ref`) and unbranded plain JSON Schemas infer as `unknown`.
 
-`@bastani/atomic-schema` supports TypeBox's `BigInt` and `Undefined` schemas (see [Values](#values)). It doesn't support JavaScript-only TypeBox types (`Function`, `Symbol`), refinements, or codecs because they aren't JSON Schema.
+`@bastani/atomic-schema` supports TypeBox's `BigInt` and `Undefined` schemas (see [Values](#values)). It does not support JavaScript-only TypeBox types (`Function`, `Symbol`), refinements, or codecs because they are not JSON Schema.
 
 ## Coerce loosely typed inputs
 
@@ -215,8 +223,14 @@ The preceding example prints the coerced object and the validation error for `"t
 
 Coercion runs three passes in order:
 
-1. **Drop optional nulls:** Removes `null` from any optional object property (under `properties`, `patternProperties`, or `additionalProperties`) whose schema rejects `null`, treating the property as omitted.
-2. **Schema-driven conversion:** Follows `$ref`, `const`/`enum` (converting to a matching member), `anyOf`/`oneOf` (keeping an already-valid value, or picking the first branch conversion that satisfies the full schema), and `allOf` (converting through each member in order). The following table lists the Pass 2 conversions for each target type:
+1. **Drop optional nulls:** Removes `null` from optional object properties whose schema rejects `null`, under `properties`, `patternProperties`, or `additionalProperties`. Then the property is omitted.
+2. **Schema-driven conversion:** Follows these keywords:
+   - `$ref`.
+   - `const`/`enum`: converts to a matching member.
+   - `anyOf`/`oneOf`: keeps a value that is already valid, or selects the first branch conversion that satisfies the full schema.
+   - `allOf`: converts through each member in order.
+
+   The following table lists the Pass 2 conversions for each target type:
 
    | Target type | Accepted conversions (Pass 2) |
    | --- | --- |
@@ -230,7 +244,11 @@ Coercion runs three passes in order:
    | `array` | Wraps a non-array value in a single-item array, then converts each item. Tuples (`prefixItems` or draft-7 `items` arrays) convert items in place without wrapping. |
    | `object` | Converts each property using `properties`, `patternProperties`, or `additionalProperties`. |
 
-3. **Type-array scalar fallback:** For values untouched by Pass 2—most notably multi-type arrays such as `["integer", "null"]`—applies standard scalar conversions (numeric strings or booleans to numbers, `"true"`/`"false"`/`1`/`0` to booleans, numbers or booleans to strings, `""`/`0`/`false` to `null`, and `null` to `""`/`0`/`false`) while leaving any value that already matches one type in the array unchanged.
+3. **Type-array scalar fallback:** Applies to values that Pass 2 did not change, mainly multi-type arrays such as `["integer", "null"]`. It does not change a value that already matches one type in the array. It applies these standard scalar conversions:
+   - Numeric strings or booleans to numbers.
+   - `"true"`/`"false"`/`1`/`0` to booleans.
+   - Numbers or booleans to strings.
+   - `""`/`0`/`false` to `null`, and `null` to `""`/`0`/`false`.
 
 When Pass 2 and Pass 3 differ, Pass 2 wins (for example, `null` for a required `string` becomes `"null"`, not `""`). Union branches evaluate in order and reuse recursive `$ref` conversions within a call. Unconvertible values remain unchanged so validation reports them accurately. Coercion leaves items beyond a draft-7 `items` tuple (`additionalItems`) unchanged.
 
@@ -253,7 +271,7 @@ When Pass 2 and Pass 3 differ, Pass 2 wins (for example, `null` for a required `
 - `unevaluatedProperties` and `unevaluatedItems`.
 - `pattern` and `patternProperties` evaluated as ECMAScript regular expressions with the `u` flag.
 
-`@bastani/atomic-schema` doesn't support `$vocabulary` meta-schema switches, optional `contentMediaType` and `contentEncoding` assertions, or draft 2019-09's `$recursiveRef`.
+`@bastani/atomic-schema` does not support `$vocabulary` meta-schema switches, optional `contentMediaType` and `contentEncoding` assertions, or draft 2019-09's `$recursiveRef`.
 
 ## Troubleshoot `@bastani/atomic-schema` {#troubleshooting}
 
@@ -261,10 +279,10 @@ The following table covers common validation and compilation issues:
 
 | Symptom | Cause | How to fix |
 | --- | --- | --- |
-| `compile()` throws on an external or missing `$ref` | The referenced schema URI isn't registered in `options.schemas`, or the schema contains a broken `$ref`. | Register external schemas in `options.schemas`, or pass `unresolvedRefs: "reject"` so dangling references fail only when reached at validation time. |
-| `format` constraints such as `email` or `uuid` don't reject invalid strings | Draft 2020-12 treats `format` as an annotation unless you supply format validators. | Import `formats` from `@bastani/atomic-schema/formats` and pass `{ formats }` to `compile()`. |
-| `validator.coerce` or `validator.parse` is `undefined` | Coercion is opt-in so non-coercing schemas don't pay for it. | Pass `{ coerce: true }` to `compile()`. |
-| Schema `default` values don't appear in validated output | `default` is metadata only and never mutates or fills input objects. | Apply defaults in your app code after `validate()` or `parse()`. |
+| `compile()` throws on an external or missing `$ref` | The referenced schema URI is not registered in `options.schemas`, or the schema contains a broken `$ref`. | Register external schemas in `options.schemas`, or pass `unresolvedRefs: "reject"` so dangling references fail only when reached at validation time. |
+| `format` constraints such as `email` or `uuid` do not reject invalid strings | Draft 2020-12 treats `format` as an annotation unless you supply format validators. | Import `formats` from `@bastani/atomic-schema/formats` and pass `{ formats }` to `compile()`. |
+| `validator.coerce` or `validator.parse` is `undefined` | Coercion is opt-in so non-coercing schemas do not pay for it. | Pass `{ coerce: true }` to `compile()`. |
+| Schema `default` values do not appear in validated output | `default` is metadata only and never mutates or fills input objects. | Apply defaults in your app code after `validate()` or `parse()`. |
 | `Static<typeof schema>` resolves to `unknown` for a TypeBox schema | The schema uses a TypeBox kind outside the supported set (`Intersect`, `Cyclic`, `Ref`) or is an unbranded JSON object. | Use `@bastani/atomic-schema` builders (such as `recursive<T>()`) or `unsafe<T>()` to declare the static type. |
 
 ## Next steps

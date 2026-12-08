@@ -275,7 +275,12 @@ For how Atomic sends requests to `ProviderCompactorModelConfig` endpoints, see [
 
 For the complete list of per-API `compat` fields, see [`models.json` compatibility fields](/models-configuration#compatibility). Keep these rules in mind when declaring capabilities on custom providers:
 
-- **Capability flags are enforcement claims, not preferences.** `supportsStrictMode` enables strict JSON-schema tools for OpenAI-compatible APIs and Amazon Bedrock Converse (`bedrock-converse-stream`); `supportsStrictTools` applies to Anthropic Messages (`anthropic-messages`) only; `supportsOpenAIGrammarTools` (or Atomic's alias `supportsGrammarTools`, where the canonical field wins on conflict) enables OpenAI Lark or regex custom tools. Leave these unset or `false` unless the endpoint actually enforces them ([Constrained sampling](/extensions/authoring#constrained-sampling)).
+- **Capability flags are enforcement claims, not preferences.**
+  - `supportsStrictMode` enables strict JSON-schema tools for OpenAI-compatible APIs and Amazon Bedrock Converse (`bedrock-converse-stream`).
+  - `supportsStrictTools` applies only to Anthropic Messages (`anthropic-messages`).
+  - `supportsOpenAIGrammarTools` enables OpenAI Lark or regex custom tools. The alias of Atomic is `supportsGrammarTools`. On a conflict, the canonical field wins.
+
+  Keep these unset or `false`, unless the endpoint actually enforces them. See [Constrained sampling](/extensions/authoring#constrained-sampling).
 - **Session affinity headers differ by OpenAI API.** With `compat.sessionAffinityFormat: "openai"`, `openai-responses` sends `session-id` (with `-`), and `openai-completions` sends `session_id` (with `_`) and `x-session-affinity`. `"openai-nosession"` omits the `session-id` or `session_id` header; `"openrouter"` uses `x-session-id`. Compatible endpoints explicitly using either OpenAI format can still receive `x-client-request-id` as an affinity header. Direct `api.openai.com` requests instead use that header for [per-attempt tracing](/models#request-tracing-and-duplicate-charges).
 - **Responses gateway options.** Set `supportsToolSearch: true` only on `openai-responses` providers that support deferred tool loading. `supportsMaxOutputTokens` defaults to `true`; set it to `false` for Responses-compatible gateways that reject `max_output_tokens` with `HTTP 400`.
 
@@ -461,7 +466,7 @@ interface ProviderClassifier {
 
 ## Native Provider registration
 
-For full control over authentication flows, credential-scoped model filtering, deferred batch operations, and persisted catalog state, pass a native `Provider<TApi>` object from `@bastani/atomic-ai` directly to `atomic.registerProvider(provider)`:
+For full control over authentication flows, credential-scoped model filtering, deferred batch operations, and persisted catalog state, use a native `Provider<TApi>` object. Give it from `@bastani/atomic-ai` directly to `atomic.registerProvider(provider)`:
 
 ```typescript
 /** At least one of `apiKey` or `oauth` is required. */
@@ -548,6 +553,9 @@ interface Provider<TApi extends Api = Api> {
 
 Key auth interface details:
 
-- **`ApiKeyAuth`:** Requires `name` and `resolve()`, with optional `login()` (omit for ambient-only providers), `check()` (side-effect-free availability probe), and `borrowCredentialsFrom` (ordered provider IDs whose stored API keys this provider reuses).
+- **`ApiKeyAuth`:** Needs `name` and `resolve()`. These fields are optional:
+  - `login()`. Omit it for ambient-only providers.
+  - `check()`, an availability probe without side effects.
+  - `borrowCredentialsFrom`, ordered provider IDs whose stored API keys this provider uses again.
 - **`OAuthAuth`:** Requires `name`, `login()`, `refresh()`, and `toAuth()`, with optional `isSubscription`, `loginLabel`, `usesCallbackServer`, and `needsRefresh()`.
 - **`Credential`:** The union of stored API-key credentials (`{ type: "api_key"; key?: string; env?: Record<string, string> }`) and stored OAuth credentials (`{ type: "oauth"; refresh: string; access: string; expires: number; [key: string]: unknown }`).
