@@ -64,7 +64,7 @@ Provider overrides follow these runtime rules:
 
 - **Header merging.** Extension `headers` merge over `models.json` `headers` and over provider authentication headers, with extension values winning on key collision. Header values support `$ENV_VAR`, `${ENV_VAR}`, `!command`, `$$`, and `$!` ([Value resolution](/models/reference#value-resolution)).
 - **Incremental re-registration.** Calling `registerProvider("anthropic", { headers })` after `registerProvider("anthropic", { baseUrl })` keeps `baseUrl`, because defined fields merge over the previous registration.
-- **Derived fast variants.** An override of `baseUrl` or `headers` on built-in `anthropic`, `anthropic-api`, `openai`, `openai-api`, `openai-codex`, or `xai` keeps derived `-fast` and eligible `-ultrafast` variants. This is true while you do not replace `models`, or give a custom `streamSimple` handler for that API.
+- **Derived fast variants.** An override of `baseUrl` or `headers` on built-in `anthropic`, `anthropic-api`, `openai`, `openai-api`, `openai-codex`, or `xai` keeps derived `-fast` and eligible `-ultrafast` variants. This is true only when you do not replace `models`, and do not give a custom `streamSimple` handler for that API.
 - **Reverting an override.** Call `await atomic.unregisterProvider("anthropic")` to remove the extension override and restore the built-in provider (along with any `models.json` configuration) immediately without running `/reload`.
 
 ## Next steps

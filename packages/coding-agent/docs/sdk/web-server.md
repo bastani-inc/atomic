@@ -354,7 +354,7 @@ Apply these safeguards before exposing the endpoint:
 - **Allow only needed tools:** `tools` is an allowlist; the example enables only read-only `read`, `find`, and `search`. Omit `bash`, `edit`, and `write` unless the agent must change files or run commands. Use `excludedTools` to strip specific tools or `noTools: "all"` to expose none, and omit `ask_user_question` in headless servers. See [Tools](/sdk/reference#tools).
 - **Disable unused builtins:** When you do not need them, disable `subagents`, Model Context Protocol (`mcp`), `web-access`, and `intercom` through `builtins`.
 - **Choose `cwd` deliberately:** `cwd` sets the starting directory for relative paths and project discovery, but tools can still access absolute paths outside `cwd`. Point `cwd` at a controlled directory, never user input.
-- **Isolate the process:** Run the server in a container, VM, or restricted OS account in two cases. Callers must not reach other server files, or you enable write or shell tools. See [Containerization](/containerization).
+- **Isolate the process:** Run the server in a container, VM, or restricted OS account when callers must not reach other server files. Do this also when you enable write or shell tools. See [Containerization](/containerization).
 - **Keep credentials server-side:** Provider keys live in the server's `ModelRuntime`. Never forward them to browsers or accept raw keys from untrusted clients.
 
 ## Troubleshoot HTTP streaming {#troubleshooting}

@@ -281,7 +281,11 @@ Example request:
 During [`login_provider`](/rpc/protocol#login_provider) with `"authType": "oauth"`, Atomic emits OAuth UI requests containing `type: "extension_ui_request"`, `id`, `provider`, `loginId`, and `method`.
 
 <Warning>
-Do not send `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`. Atomic changes `cancelled: true` to `undefined`. `oauth_prompt` and `oauth_manual_code` change `undefined` to an empty string (`""`). As a result, they submit an empty answer, and do not cancel sign-in. Only `oauth_select` gets `undefined`. To cancel an OAuth sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) with the matching `provider` and `loginId`. Standard dialogs emit a `method: "cancel"` notification when they are cancelled. A cancelled OAuth flow does not emit it for `oauth_prompt` or `oauth_select`. For this reason, close open prompts when you send `cancel_login_provider`, or when `login_provider` responds.
+Do not send `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`. Atomic changes `cancelled: true` to `undefined`. `oauth_prompt` and `oauth_manual_code` change `undefined` to an empty string (`""`). As a result, they submit an empty answer, and do not cancel sign-in. Only `oauth_select` gets `undefined`.
+
+To cancel an OAuth sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) with the matching `provider` and `loginId`.
+
+Standard dialogs emit a `method: "cancel"` notification when they are cancelled. A cancelled OAuth flow does not emit it for `oauth_prompt` or `oauth_select`. For this reason, close open prompts when you send `cancel_login_provider`, or when `login_provider` responds.
 </Warning>
 
 The following table lists all eight OAuth UI methods, their payload fields, and whether Atomic expects a response:
