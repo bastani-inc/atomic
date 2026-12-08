@@ -8,7 +8,7 @@ This reference is for developers who drive Atomic from another program over RPC 
 
 ## Commands
 
-Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, `find_queued_messages`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
+Ordinary commands run one after the other, in FIFO order. Interrupts, `extension_ui_response`, and concurrent commands go around the queue immediately. The concurrent commands are `bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, and `find_queued_messages`. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
 
 | Category | Commands |
 | --- | --- |
@@ -24,7 +24,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Slash commands** | [`get_commands`](#get_commands), [`get_command_completions`](#get_command_completions) |
 
 <Note>
-Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
+Some additional commands on the internal TypeScript `RpcCommand` union are internal to the interactive TUI engine of Atomic. They reject with `"requires an interactive host"`, or are not for standalone RPC clients. These commands are `open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`.
 </Note>
 
 ### Prompts {#prompting}
@@ -67,7 +67,7 @@ Response:
 `data.disposition` reports how Atomic accepted the prompt:
 
 - `"handled"`: an extension command or input handler consumed it; no turn started, so do not wait for `agent_end` or `agent_settled`.
-- `"queued"`: queued during an active run, held while the queue was paused, or held during compaction. A prompt held during compaction runs once compaction ends; if starting that turn fails (for example, missing credentials), the message stays queued and Atomic emits `agent_continue_error` with `source: "post_compaction"`.
+- `"queued"`: queued during an active run, held while the queue was paused, or held during compaction. A prompt held during compaction runs when compaction ends. If the start of that turn fails, for example because of missing credentials, the message stays queued. Atomic then emits `agent_continue_error` with `source: "post_compaction"`.
 - `"started"`: Atomic started a run for this prompt.
 
 `success: true` means the prompt was accepted, queued, or handled. `success: false` means it was rejected before acceptance. Failures after acceptance appear on the event stream rather than as a second `response` for the same request ID.
@@ -78,7 +78,7 @@ Each optional entry in `images` uses `ImageContent` format: `{"type": "image", "
 
 Queue a steering message while the agent is running. Atomic delivers it after the current assistant turn finishes its tool calls, before the next model call.
 
-If no run is active and the session already has messages, Atomic starts a turn to deliver it (so a `prompt` sent during that turn requires `streamingBehavior`). On an empty session, or after `abort`, the message stays queued until the next `prompt`. Skill commands and prompt templates expand; extension commands are rejected (use `prompt` instead).
+If no run is active and the session already has messages, Atomic starts a turn to deliver it. As a result, a `prompt` sent during that turn needs `streamingBehavior`. On an empty session, or after `abort`, the message stays queued until the next `prompt`. Skill commands and prompt templates expand; extension commands are rejected (use `prompt` instead).
 
 ```json
 {"type": "steer", "message": "Stop and do this instead"}
@@ -126,9 +126,9 @@ Response:
 
 Abort the current operation and wait for the session to become idle before responding.
 
-Like `Esc` in the TUI, `abort` holds queued messages first: queued steering and follow-up messages, plus notices arriving afterward (such as background command completions), wait instead of starting a new turn.
+As `Esc` does in the TUI, `abort` first holds queued messages. Queued steering and follow-up messages wait, and do not start a new turn. Notices that arrive later, such as background command completions, also wait.
 
-The next `prompt` releases the hold and includes them in its turn. If the client paused the queue with `pause_queued_messages` before or after `abort`, the hold stays active until `resume_queued_messages`. If the process shuts down while a notice is held, Atomic saves the notice and displays it once when the session reopens.
+The next `prompt` releases the hold and includes them in its turn. If the client paused the queue with `pause_queued_messages` before or after `abort`, the hold stays active until `resume_queued_messages`. If the process stops while a notice is held, Atomic saves the notice. It shows the notice one time when the session opens again.
 
 ```json
 {"type": "abort"}
@@ -144,7 +144,7 @@ Response:
 
 Remove all queued steering and follow-up messages and return them.
 
-The response lists the exact messages removed by this call, including anything queued after the last `queue_update` event and excluding messages already taken into a turn. Restore an editor from this response rather than from cached `queue_update` state.
+The response lists the exact messages that this call removed. It includes all messages queued after the last `queue_update` event. It does not include messages that a turn already took. Restore an editor from this response rather than from cached `queue_update` state.
 
 ```json
 {"type": "clear_queue"}
@@ -168,7 +168,9 @@ Response:
 }
 ```
 
-`steering` and `followUp` contain each message after `input` hooks, skill expansion, and prompt templates ran. `typed` contains the original submitted text when any message was transformed; restore `typed` when returning text to a user editor so expansions do not run twice (`typed` is omitted when nothing was transformed). `images` is **omitted entirely** when no cleared message carried images; when at least one cleared message had images, `images` holds `{ steering: (ImageContent[] | null)[], followUp: (ImageContent[] | null)[] }` aligned with the cleared messages (messages without images serialize as `null` in the array).
+`steering` and `followUp` contain each message after `input` hooks, skill expansion, and prompt templates ran. `typed` contains the original submitted text when a message was transformed. When you give text back to a user editor, restore `typed`, so that expansions do not run two times. When nothing was transformed, `typed` is omitted.
+
+When no cleared message had images, `images` is **omitted entirely**. When one or more cleared messages had images, `images` holds `{ steering: (ImageContent[] | null)[], followUp: (ImageContent[] | null)[] }`. It is aligned with the cleared messages. Messages without images serialize as `null` in the array.
 
 To mirror interactive `Esc`, send `clear_queue` before `abort` and restore the returned messages in your editor.
 
@@ -260,7 +262,7 @@ Key fields on `data`:
   - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`).
   - `credential?` (`{ type: string, expiresAt?: string, source: "file" | "sdk" | "rpc" }`): non-secret credential metadata.
   - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): the worktree's last saved snapshot, left out when it was saved to another storage than the one in use.
-  - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings don't resolve.
+  - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings do not resolve.
   - `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): outcome of the session's last storage check (from `set_snapshots`) or save, with `at` as an ISO 8601 UTC timestamp. A failed save or check records `ok: false`, its `code`, and its `message`, and a later successful save or check replaces it with `ok: true`. Absent until a check or save runs; never changes `active`. Secrets are never included.
 
 Example `data.snapshots` field on `get_state` after a successful save:
@@ -289,7 +291,7 @@ Example `data.snapshots` field on `get_state` after a successful save:
   }
 }
 ```
-- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but couldn't read, one message each.
+- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
 
@@ -333,9 +335,9 @@ Supported options:
 Returns `data` (`RpcSetSnapshotsResult`) matching `get_state.snapshots`, plus `check` when snapshots are active afterward:
 
 - `check?` (`{ ok: boolean, code?: string, message: string, latencyMs?: number }`): present when `active` is `true`. Atomic writes and reads back one test object in storage, as `atomic snapshots status --check` does, waiting at most 15 seconds. When the check fails, `ok` is `false` and `code` names the reason (for example `"credentials-missing"`, `"access-denied"`, `"storage-not-found"`, or `"unreachable"`).
-- `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): updated with the outcome of `check` (`at` is an ISO 8601 UTC timestamp) and preserved on later `get_state.snapshots` replies until the next check or save.
+- `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): updated with the outcome of `check`. `at` is an ISO 8601 UTC timestamp. It stays on later `get_state.snapshots` replies until the next check or save.
 
-A failed `check` doesn't change `active` or `configError`, here or in later `get_state.snapshots` replies: they describe the settings, and the next save tries the storage again, so storage that refuses during the check (for example while an access grant propagates) can accept a later save. Until then, saves fail with the same code.
+A failed `check` does not change `active` or `configError`, here or in later `get_state.snapshots` replies. They describe the settings. The next save tries the storage again. As a result, storage that refuses during the check can accept a later save. An example is while an access grant propagates. Until then, saves fail with the same code.
 
 Example response when settings are valid (`active: true`) but the storage check is refused:
 
@@ -369,11 +371,17 @@ Example response when settings are valid (`active: true`) but the storage check 
 }
 ```
 
-Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+These problems fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`:
+
+- Invalid URLs, or inline secrets.
+- Unsupported fields, such as `encryption`. Configure `encryption` through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts.
+- Snapshots enabled without a configured `storage` URL.
+
+See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 #### save_snapshot
 
-Quiesce and durably upload a chunked disk-image `.bdiff` snapshot of the active session's worktree, answering only after every chunk, manifest, and fenced chain head are durable.
+Quiesce the worktree of the active session, and durably upload a chunked disk-image `.bdiff` snapshot of it. The command answers only after all chunks, the manifest, and the fenced chain head are durable.
 
 Example request:
 
@@ -387,7 +395,7 @@ Example request:
 
 Supported options:
 
-- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`. A manual save where the worktree's image folder can't make a quick reflink copy (such as ext4) detaches the worktree, saves, and mounts it again, as `atomic snapshots save` does.
+- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`. The image folder of the worktree can be unable to make a quick reflink copy, such as on ext4. Then a manual save detaches the worktree, saves, and mounts it again, as `atomic snapshots save` does.
 - `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
 - `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing (`conflict: "head-missing"`). Always refuses with `chain-conflict` (`conflict: "head-advanced"`) if a live head exists in storage.
 
@@ -395,7 +403,11 @@ Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, co
 
 #### list_snapshots
 
-List every retained generation and the current store head summary (including opaque `attestation`) for the named chain, or else the session's chain: a configured chain, then the worktree's own (`chain.json`) when it was recorded with the storage in use, then the session ID.
+List all retained generations and the current store head summary, with opaque `attestation`, for the named chain. If no chain is named, use the chain of the session, in this order:
+
+1. A configured chain.
+2. The own chain of the worktree (`chain.json`), when it was recorded with the storage in use.
+3. The session ID.
 
 Example request:
 
@@ -413,7 +425,7 @@ Supported options and response:
 
 #### rollback_snapshot
 
-Restore an earlier (or specified) generation on the named chain, or else the session's chain (as for `list_snapshots`), mounting it first. When that generation is older than the current head, the rollback then publishes it as a new head at `head + 1`, which keeps the chain's earlier generations in its history, as many as `snapshots.keepGenerations` allows when it is set. Naming the current head itself publishes nothing.
+Restore an earlier (or specified) generation on the named chain, or else the session's chain (as for `list_snapshots`), mounting it first. When that generation is older than the current head, the rollback then publishes it as a new head at `head + 1`. This keeps the earlier generations of the chain in its history. When `snapshots.keepGenerations` is set, it keeps as many as that value allows. Naming the current head itself publishes nothing.
 
 Example request:
 
@@ -450,11 +462,13 @@ For example, to roll back to generation 1, send these two requests:
 { "type": "rollback_snapshot", "generation": 1 }
 ```
 
-If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
+If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you are rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
 
-In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses after another save has moved the chain's head. To keep local changes, the refusal instructs you to send `fork_snapshot` with `"newChain": true` first, saving the worktree as it is onto a new chain (using the session's storage and needing the worktree's base in that storage or `snapshots.baseStorage`).
+In all other cases, a release does not reliably help. A release saves the own chain of the session. A save refuses after a different save moved the head of the chain.
 
-If the session uses different storage from the worktree's recorded storage, the refusal first asks you to send `set_snapshots` with that `storage` and any `credential` it needs (a separate base store must be set through `snapshots.baseStorage` in the environment, settings, or SDK, since `set_snapshots` doesn't accept it). Confirm that the fork saved before running the forced rollback, which discards unsaved changes. The refusal also prints the forced CLI rollback command:
+To keep local changes, the refusal tells you to send `fork_snapshot` with `"newChain": true` first. This saves the worktree as it is onto a new chain. It uses the storage of the session, and needs the base of the worktree in that storage or in `snapshots.baseStorage`.
+
+The session can use storage that is different from the recorded storage of the worktree. Then the refusal first asks you to send `set_snapshots` with that `storage`, and the `credential` that it needs. Set a separate base store through `snapshots.baseStorage` in the environment, settings, or SDK, because `set_snapshots` does not accept it. Confirm that the fork saved before running the forced rollback, which discards unsaved changes. The refusal also prints the forced CLI rollback command:
 
 ```bash
 atomic snapshots rollback --snapshot SNAPSHOT_ID --chain CHAIN --storage STORAGE_URL --worktree WORKTREE_DIR --force
@@ -462,10 +476,10 @@ atomic snapshots rollback --snapshot SNAPSHOT_ID --chain CHAIN --storage STORAGE
 
 Replace the following placeholders when running the command in a shell:
 
-- `SNAPSHOT_ID`, `CHAIN`, and `WORKTREE_DIR`: the requested snapshot, chain, and worktree folder. Because the command names the snapshot directly, it restores that exact snapshot or refuses—even when shell settings select a different chain or storage (for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` excludes CLI flags).
-- `--storage STORAGE_URL`: included only when storage was supplied through RPC or the SDK (which a shell doesn't inherit; never prints secrets—shows `SESSION_STORAGE_URL` when an address held a secret). Session-only credentials aren't printed either, so supply the same credential to the shell (for example with `--credential-file`). Forced rollback discards unsaved changes.
+- `SNAPSHOT_ID`, `CHAIN`, and `WORKTREE_DIR`: the requested snapshot, chain, and worktree folder. The command names the snapshot directly. As a result, it restores that exact snapshot, or refuses. This is true also when shell settings select a different chain or storage, for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` excludes CLI flags.
+- `--storage STORAGE_URL`: included only when storage came through RPC or the SDK, which a shell does not inherit. It never shows secrets. When an address held a secret, it shows `SESSION_STORAGE_URL`. Session-only credentials are not printed either, so supply the same credential to the shell (for example with `--credential-file`). Forced rollback discards unsaved changes.
 
-When Atomic can't name the snapshot to restore, such as in a mount helper's slot, the refusal gives no shell command. It says to keep changes with `fork_snapshot`, and to discard them with a forced rollback that uses this session's settings, from the SDK or the CLI.
+When Atomic cannot name the snapshot to restore, such as in a mount helper's slot, the refusal gives no shell command. It tells you to keep changes with `fork_snapshot`. To discard them, it tells you to use a forced rollback with the settings of this session, from the SDK or the CLI.
 
 #### fork_snapshot
 
@@ -492,7 +506,7 @@ Supported options and response:
 
 #### get_saved_files
 
-Get the saved version of the worktree's files at a conversation entry: the last version saved at or before the point a move to that entry lands on. For a prompt the person sent, that's the point before it. Use it to decide whether to offer `restoreFiles` on [`navigate_tree`](#navigate_tree) or [`fork`](#fork).
+Get the saved version of the worktree files at a conversation entry. This is the last version saved at or before the point where a move to that entry lands. For a prompt the person sent, that is the point before it. Use it to decide whether to offer `restoreFiles` on [`navigate_tree`](#navigate_tree) or [`fork`](#fork).
 
 ```json
 {"type": "get_saved_files", "entryId": "abc123"}
@@ -526,7 +540,7 @@ Restore a saved version's files into the session's worktree in place, while it s
 {"type": "restore_files", "generation": 3}
 ```
 
-`generation` is a whole number of 1 or more naming a saved version. Any other value is refused with `invalid-setting`, and a version that snapshot storage doesn't hold is refused with `generation-not-found`; both refusals come before Atomic saves anything.
+`generation` is a whole number of 1 or more naming a saved version. Atomic refuses all other values with `invalid-setting`. It refuses a version that snapshot storage does not hold with `generation-not-found`. Both refusals come before Atomic saves anything.
 
 Response:
 
@@ -547,9 +561,19 @@ Response:
 }
 ```
 
-`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed during or after restore, or `programs` lists `name (pid N)` processes that started using the worktree meanwhile), or `"already-current"`. `keptIn`, when present, names a relative folder at the worktree root where Atomic kept replaced files instead of deleting them (under `kept/` at their original paths), and `previousGeneration` holds the prior version for undo.
+`status` has one of these values:
 
-The command fails with `busy` while a turn runs, or while another program uses the worktree (in which case the message names each program and gives the `atomic snapshots fork` command that puts the requested version's files in a new folder instead), and with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree.
+- `"restored"`.
+- `"restored-with-differences"`: some paths in `differences` changed during or after restore. Or `programs` lists `name (pid N)` processes that started to use the worktree during that time.
+- `"already-current"`.
+
+`keptIn`, when present, names a relative folder at the worktree root. There, Atomic kept replaced files, and did not delete them. They are under `kept/` at their original paths. `previousGeneration` holds the prior version for undo.
+
+The command fails in these cases:
+
+- With `busy`, while a turn runs.
+- With `busy`, while a different program uses the worktree. The message names each program. It gives the `atomic snapshots fork` command, which puts the files of the requested version in a new folder.
+- With `privileges`, when a mount controller or `snapshots.mountHelper` mounts the worktree.
 
 #### get_usage
 
@@ -599,13 +623,13 @@ Response:
 }
 ```
 
-`data` uses the same [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields) as `atomic usage --json` and `getSubscriptionUsage()`. When a ChatGPT plan-sharing account hits a limit, `limitReached` identifies whether the user can manage it themselves (`actionUrl: "https://chatgpt.com/settings/usage"`) or needs a workspace admin (`code: "subscription_sharing_workplace_individual_usage_limit_exceeded"`, with no `actionUrl`). After a later request succeeds, `limitReached` clears automatically and the account returns `status: "unavailable"`, `reason: "not_observed"`, `observedAt`, and `usageUrl`.
+`data` uses the same [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields) as `atomic usage --json` and `getSubscriptionUsage()`. A ChatGPT plan-sharing account can reach a limit. Then `limitReached` tells if the user can manage it (`actionUrl: "https://chatgpt.com/settings/usage"`). Or it tells that the user needs a workspace admin (`code: "subscription_sharing_workplace_individual_usage_limit_exceeded"`, with no `actionUrl`). After a later request succeeds, `limitReached` clears automatically and the account returns `status: "unavailable"`, `reason: "not_observed"`, `observedAt`, and `usageUrl`.
 
 `success: true` means Atomic produced a report even if individual accounts are unavailable or failed; inspect each account’s `status`, `availability`, `reason`, and `message`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic could not build the report at all.
 
 #### list_usage_accounts
 
-Use `list_usage_accounts` to list the accounts `get_usage` can report on, for example to draw one row per account before their figures arrive. It reads only the logins and API keys Atomic already has and doesn't contact any provider. `RpcClient.listUsageAccounts()` sends this command.
+Use `list_usage_accounts` to list the accounts `get_usage` can report on, for example to draw one row per account before their figures arrive. It reads only the logins and API keys Atomic already has and does not contact any provider. `RpcClient.listUsageAccounts()` sends this command.
 
 Supported options:
 
@@ -650,14 +674,14 @@ Response:
 }
 ```
 
-With `"subscriptionsOnly": true`, the same session returns `"accounts": []`, because an API key isn't a subscription.
+With `"subscriptionsOnly": true`, the same session returns `"accounts": []`, because an API key is not a subscription.
 
 Each entry is one of two shapes:
 
 - `status: "loading"`: a subscription login, such as a ChatGPT or Claude sign-in, whose usage `get_usage` can check. Entries of this shape carry only `provider`, `name`, `current`, and `status`; send `get_usage` with the `provider` for the figures.
-- `status: "unavailable"`: a login with no usage to check, with `reason` and `message` from the [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields): `"api_key"` (billed per token; `availability` is `"available"`), `"unsupported"` (the provider doesn't report subscription usage), or `"not_signed_in"`.
+- `status: "unavailable"`: a login with no usage to check, with `reason` and `message` from the [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields): `"api_key"` (billed per token; `availability` is `"available"`), `"unsupported"` (the provider does not report subscription usage), or `"not_signed_in"`.
 
-Atomic lists the account of the session's current provider first, with `current: true`, and sorts the rest by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic couldn't read the logins.
+Atomic lists the account of the session's current provider first, with `current: true`, and sorts the rest by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic could not read the logins.
 
 #### get_messages
 
@@ -775,7 +799,12 @@ Replace the active session's model-cycling scope. Model cycling and scoped searc
 
 - `models` must be an array of `{ provider, modelId, thinkingLevel? }` objects; non-array values or unrecognized `thinkingLevel` values return an error response without mutating state.
 - Entries matching a model known to the model runtime are added to `scopedModels` (even if unauthenticated); unknown model references are ignored.
-- Optional `enabledModels` updates global `enabledModels` patterns in `settings.json` (project settings stay unchanged). Omit it to leave saved settings alone, pass an array of pattern strings (same exact, glob, and fuzzy syntax as `--models`), or pass `null` to clear saved restrictions. Non-string array entries or invalid types return an error response without modifying settings.
+- Optional `enabledModels` updates global `enabledModels` patterns in `settings.json` (project settings stay unchanged). Use it in one of these ways:
+  - Omit it to keep saved settings.
+  - Give an array of pattern strings, with the same exact, glob, and fuzzy syntax as `--models`.
+  - Give `null` to clear saved restrictions.
+
+  Non-string array entries or invalid types return an error response without modifying settings.
 
 Response has `command: "set_scoped_models"` and the same catalog `data` shape as [`get_available_models`](#get_available_models), including the updated `scopedModels`.
 
@@ -981,7 +1010,7 @@ Refresh provider model catalogs and return the updated catalog plus any per-prov
 
 All options (`timeoutMs`, `force`, `allowNetwork`) are optional.
 
-When another refresh of the session's models replaces a provider's read before it finishes, as registering a provider does, Atomic reads that provider again, up to 3 times in all, so `errors` lists only reads that failed.
+A different refresh of the models of the session can replace the read of a provider before it finishes. A provider registration does this. Then Atomic reads that provider again, a maximum of 3 times in total. As a result, `errors` lists only reads that failed.
 
 Response:
 
@@ -1167,7 +1196,7 @@ Response:
 
 #### set_compaction_model
 
-Switch the active compaction model immediately without restarting or reloading, and persist it to global or project settings (pass `"persist": false` to update only in-memory session state). Pass `""` or `"auto"` for Automatic (clear and recover), or an exact compactor `provider/model` ID. Invalid values return `errorCode: "compaction_error"` with a serialized `CompactionConfigError` that `RpcClient` rehydrates automatically.
+Change the active compaction model immediately, without a restart or reload. Save it to global or project settings. To update only in-memory session state, give `"persist": false`. Pass `""` or `"auto"` for Automatic (clear and recover), or an exact compactor `provider/model` ID. Invalid values return `errorCode: "compaction_error"` with a serialized `CompactionConfigError` that `RpcClient` rehydrates automatically.
 
 ```json
 {"type": "set_compaction_model", "model": "my-compactor/compact-v2", "scope": "global"}
@@ -1181,7 +1210,7 @@ Response:
 
 #### set_decision_model
 
-Switch the active classifier decision model immediately without restarting or running `/reload`, and persist it to global or project settings (pass `"persist": false` to update only in-memory session state). Pass an exact registered classifier `provider/model` ID, or `""` to unset it. Omitting `scope` updates project settings when the trusted project already defines `decisionModel`, otherwise global settings. Invalid formats or non-classifier models return `errorCode: "decision_error"` with a serialized `DecisionConfigError` or `DecisionModelUnavailableError` that `RpcClient` rehydrates automatically without changing the active setting.
+Change the active classifier decision model immediately, without a restart or `/reload`. Save it to global or project settings. To update only in-memory session state, give `"persist": false`. Pass an exact registered classifier `provider/model` ID, or `""` to unset it. Omitting `scope` updates project settings when the trusted project already defines `decisionModel`, otherwise global settings. Invalid formats or non-classifier models return `errorCode: "decision_error"`, with a serialized `DecisionConfigError` or `DecisionModelUnavailableError`. `RpcClient` rehydrates it automatically. The active setting does not change.
 
 ```json
 {"type": "set_decision_model", "model": "typesafe/jev-latest", "scope": "global"}
@@ -1360,7 +1389,7 @@ If output was truncated, `data.fullOutputPath` points to the full log inside the
 }
 ```
 
-**How shell output reaches the model:** When `excludeFromContext` is not `true`, Atomic saves a `BashExecutionMessage` in the originating session (emitting no event of its own) and includes all saved bash outputs on the next `prompt` formatted as:
+**How shell output reaches the model:** When `excludeFromContext` is not `true`, Atomic saves a `BashExecutionMessage` in the originating session. It emits no event of its own. On the next `prompt`, Atomic includes all saved bash outputs in this format:
 
 ````markdown
 Ran `ls -la`
@@ -1380,7 +1409,7 @@ Alias for interactive user shell commands (`!` / `!!`). Accepts the exact same `
 
 #### abort_bash
 
-Abort running RPC shell commands (`bash` or `user_bash`). Pass `requestId` to cancel one specific command by its request `id`, or omit `requestId` to cancel every active RPC-owned shell command (including ones started before a session switch). Shutting down RPC cancels and drains remaining shell commands automatically.
+Abort running RPC shell commands (`bash` or `user_bash`). To cancel one specific command by its request `id`, give `requestId`. To cancel all active RPC-owned shell commands, omit `requestId`. This also cancels commands started before a session switch. When RPC stops, it cancels and drains remaining shell commands automatically.
 
 ```json
 {"id": "cancel-1", "type": "abort_bash", "requestId": "req-1"}
@@ -1501,7 +1530,7 @@ Response:
 {"id": "req-2", "type": "response", "command": "delete_session", "success": true}
 ```
 
-You can't delete the session open in this process; start or switch to another session first. Deleting an ID that doesn't exist succeeds without error.
+You cannot delete the session open in this process; start or switch to another session first. Deleting an ID that does not exist succeeds without error.
 
 ```json
 {"id": "req-2", "type": "response", "command": "delete_session", "success": false, "error": "Cannot delete the session that is currently open: 019fdf86-cf98-7327-8a73-21365028f6ae"}
@@ -1671,7 +1700,7 @@ Response:
 
 When restoring a worktree, `switch_session` responds after the worktree is ready while the blueprint build continues in the background behind the first turn. Tool calls and `bash` commands in that worktree wait for the build, and `blueprint_build_finished` delivers any warnings. Set `resume.waitForBlueprint` to `"prompt"` to wait before responding ([details](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
 
-If the session's stored working directory does not exist on this machine, `switch_session` fails before opening anything with `errorCode: "missing_session_cwd"` and serialized `MissingSessionCwdError` fields (`sessionCwd`, `fallbackCwd`, and optional `sessionFile`) in `errorDetails`. Retry with `cwdOverride` to open in another directory:
+The stored working directory of the session can be absent on this machine. Then `switch_session` fails before it opens anything, with `errorCode: "missing_session_cwd"`. `errorDetails` has serialized `MissingSessionCwdError` fields: `sessionCwd`, `fallbackCwd`, and optional `sessionFile`. Retry with `cwdOverride` to open in another directory:
 
 ```json
 {
@@ -1749,7 +1778,7 @@ Response:
 }
 ```
 
-To also restore the worktree's files to that point, add `"restoreFiles": true`. When [`get_saved_files`](#get_saved_files) has a version for that entry that isn't current, Atomic saves the current files in this session, forks, and restores that version's files in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork happens either way. `previousGeneration` is present when files had started to change: some files are then from the restored version and some from before, and [`navigate_tree`](#navigate_tree) to the point the conversation is at with `"restoreFiles": true` finishes the restore.
+To also restore the worktree's files to that point, add `"restoreFiles": true`. [`get_saved_files`](#get_saved_files) can have a version for that entry that is not current. Then Atomic saves the current files in this session, forks, and restores the files of that version in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork happens either way. `previousGeneration` is present when files started to change. Then some files are from the restored version, and some are from before. To finish the restore, send [`navigate_tree`](#navigate_tree) to the point that the conversation is at, with `"restoreFiles": true`.
 
 #### clone
 
@@ -1798,7 +1827,7 @@ Response:
 
 Return entries in the loaded context window in append order (excluding the session header). Use [`get_history_page`](#get_history_page) to read pre-compaction history and abandoned branches.
 
-Pass the last entry ID you received as `since` to fetch only strictly newer entries. If `since` points to an older archived entry outside the loaded context window, Atomic resolves its sequence in history and returns all loaded entries with a higher sequence. Only an unknown entry ID returns `success: false`.
+Pass the last entry ID you received as `since` to fetch only strictly newer entries. `since` can point to an older archived entry outside the loaded context window. Then Atomic resolves its sequence in history, and returns all loaded entries with a higher sequence. Only an unknown entry ID returns `success: false`.
 
 ```json
 {"type": "get_entries", "since": "abc123"}
@@ -1871,7 +1900,7 @@ Response:
 }
 ```
 
-Each page contains up to 64 entries and 1 MiB of serialized JSON. Normal entries arrive as `{"seq": number, "entry": SessionEntry}`. Any entry exceeding the page limit is returned as an `OversizedSessionEntry` reference (`{"kind": "oversized", "sessionId": string, "epoch": string, "seq": number, "bytes": number}`) readable through [`get_history_chunk`](#get_history_chunk). Later appends don't shift the snapshot's end sequence.
+Each page contains up to 64 entries and 1 MiB of serialized JSON. Normal entries arrive as `{"seq": number, "entry": SessionEntry}`. Any entry exceeding the page limit is returned as an `OversizedSessionEntry` reference (`{"kind": "oversized", "sessionId": string, "epoch": string, "seq": number, "bytes": number}`) readable through [`get_history_chunk`](#get_history_chunk). Later appends do not shift the snapshot's end sequence.
 
 #### get_history_chunk
 
@@ -1903,7 +1932,7 @@ Decode `data.data` from base64 and continue requesting at `data.nextOffset` unti
 
 #### find_queued_messages
 
-Check which queued message IDs (assigned with `prompt.queuedMessageId`) were committed to the session store after entry sequence `after` (optional `epoch`, `sessionId`, and `sessionFile` to inspect another session in the same store or JSONL file).
+Check which queued message IDs were committed to the session store after entry sequence `after`. `prompt.queuedMessageId` assigns these IDs. To examine a different session in the same store or JSONL file, give the optional `epoch`, `sessionId`, and `sessionFile`.
 
 ```json
 {
@@ -1928,9 +1957,19 @@ Response:
 }
 ```
 
-An ID omitted from both `saved` and `absent` could not be determined. An ID is in `absent` only when all of these hold: every entry stored after `after` was read, the request names an `epoch` and the session is still of that epoch (the same history generation as when `after` was taken), and the session's storage is one whose writes end with the process that writes them (a JSONL file or an on-disk SQLite file, not a database server or an in-memory store). Without `epoch`, `absent` is always empty. TypeScript `RpcClient` method: `findQueuedMessages(query)`.
+An ID omitted from both `saved` and `absent` could not be determined. An ID is in `absent` only when all of these conditions are true:
 
-`find_queued_messages` runs in the concurrent lane, so it doesn't wait for earlier ordinary commands, and it reads the store as it is when the lookup runs. To look up a session that an earlier `switch_session` loads, wait for that command's response first. A `prompt` response confirms only the prompt's preflight, not that its message was saved, so it doesn't make a later lookup find the message in `saved`. `absent` is for recovering after the process that wrote the session stopped, such as a crashed engine: an ID there was not saved by that process before it stopped. It doesn't mean that a write still in flight in a running process won't save that message later.
+- All entries stored after `after` were read.
+- The request names an `epoch`, and the session is still of that epoch. This is the same history generation as when `after` was taken.
+- The storage of the session is one whose writes end with the process that writes them. This is a JSONL file or an on-disk SQLite file, not a database server or an in-memory store.
+
+Without `epoch`, `absent` is always empty. TypeScript `RpcClient` method: `findQueuedMessages(query)`.
+
+`find_queued_messages` runs in the concurrent lane. As a result, it does not wait for earlier ordinary commands. It reads the store as it is when the lookup runs. To search a session that an earlier `switch_session` loads, first wait for the response of that command.
+
+A `prompt` response confirms only the preflight of the prompt. It does not confirm that its message was saved. As a result, a later lookup does not always find the message in `saved`.
+
+`absent` is for recovery after the process that wrote the session stopped, such as a crashed engine. That process did not save an ID in `absent` before it stopped. It does not mean that a write still in flight in a running process will not save that message later.
 
 #### get_tree
 
@@ -2268,7 +2307,7 @@ Emitted when the agent begins an attempt. `turnStartedAt` records when the turn'
 
 ### session_storage_reconnect
 
-Emitted when a PostgreSQL-backed session's ordered write queue waits on a dropped or refused connection (after ~10 seconds, repeating every 60 seconds with `state: "waiting"`), and once more with `state: "recovered"` after the write commits following a reported wait:
+Emitted when the ordered write queue of a PostgreSQL-backed session waits on a dropped or refused connection. It is emitted after ~10 seconds, and again every 60 seconds, with `state: "waiting"`. After a reported wait, it is emitted one more time with `state: "recovered"` when the write commits:
 
 ```json
 {"type": "session_storage_reconnect", "state": "waiting", "elapsedMs": 10012, "reconnecting": true}
@@ -2315,7 +2354,7 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 {"type": "model_fallback_end", "success": true, "from": "anthropic/claude-sonnet-4", "to": "openai/gpt-5"}
 ```
 
-`delivery_overdue`: emitted once for a background task's completion notice that has waited 60 seconds without reaching the session it's for. `subagentSessionId` and `agentName` name the subagent the notice is for; both are absent when it's for this session. `delivery_recovered` follows when the notice arrives, with the total wait:
+`delivery_overdue`: emitted once for a background task's completion notice that has waited 60 seconds without reaching the session it is for. `subagentSessionId` and `agentName` name the subagent the notice is for; both are absent when it is for this session. `delivery_recovered` follows when the notice arrives, with the total wait:
 
 ```json
 {"type": "delivery_overdue", "kind": "notice", "taskId": "task-3-1-17", "completionId": "3d6c…", "subagentSessionId": "019a6f2e-…", "agentName": "worker-3", "waitedMs": 60012}
@@ -2383,7 +2422,7 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 
 ### blueprint_build_waiting and blueprint_build_finished
 
-Emitted when resuming a worktree whose environment blueprint build runs asynchronously behind the first turn (`blueprint_build_waiting` may arrive before the first command response if waiting on another process's build of the same worktree):
+Emitted when you resume a worktree whose environment blueprint build runs asynchronously behind the first turn. `blueprint_build_waiting` can arrive before the first command response, if it waits on the build of the same worktree by a different process:
 
 ```json
 {
