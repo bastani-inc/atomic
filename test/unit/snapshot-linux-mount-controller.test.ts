@@ -144,23 +144,76 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			? st
 			: Object.assign(Object.create(Object.getPrototypeOf(st)), st, owner, mode, blocks);
 	}) as typeof actual.lstat;
-	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) =>
-		host.files.has(String(path))
+	const openFdPaths = new Map<number, string>();
+	const open = (async (path: Parameters<typeof actual.open>[0], ...rest: unknown[]) => {
+		const handle = await (actual.open as (...args: unknown[]) => Promise<import("node:fs/promises").FileHandle>)(
+			path,
+			...rest,
+		);
+		openFdPaths.set(handle.fd, String(path));
+		const realClose = handle.close.bind(handle);
+		handle.close = async () => {
+			openFdPaths.delete(handle.fd);
+			return await realClose();
+		};
+		return handle;
+	}) as typeof actual.open;
+	const mockedMntIdForFd = (fdNum: number): string | undefined => {
+		if (host.mountinfo === undefined) return undefined;
+		const opened = openFdPaths.get(fdNum);
+		if (opened === undefined) return undefined;
+		let canonical = opened;
+		try {
+			canonical = realpathSync(opened);
+		} catch {
+			// Keep opened path as-is.
+		}
+		const table =
+			host.mountinfo +
+			(host.extraMountPoints?.() ?? [])
+				.map((folder, index) => `${500 + index} 22 7:9 / ${folder} rw - xfs /dev/loop9 rw\n`)
+				.join("");
+		let found: string | undefined;
+		for (const line of table.split("\n")) {
+			const sep = line.indexOf(" - ");
+			if (sep < 0) continue;
+			const fields = line.slice(0, sep).split(" ");
+			const mp = (fields[4] ?? "").replace(/\\([0-7]{3})/gu, (_, oct: string) =>
+				String.fromCharCode(Number.parseInt(oct, 8)),
+			);
+			if (mp === canonical) found = fields[0];
+		}
+		return found;
+	};
+	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) => {
+		const pathStr = String(path);
+		const fdInfoMatch = /^\/proc\/self\/fdinfo\/(\d+)$/u.exec(pathStr);
+		if (fdInfoMatch !== null) {
+			const mntId = mockedMntIdForFd(Number(fdInfoMatch[1]));
+			if (mntId !== undefined) return Promise.resolve(`pos:\t0\nflags:\t02004000\nmnt_id:\t${mntId}\n`);
+		}
+		const devBlockLoopMatch = /^\/sys\/dev\/block\/7:(\d+)\/loop\/backing_file$/u.exec(pathStr);
+		if (devBlockLoopMatch !== null && host.loops !== undefined) {
+			return backingFile(`loop${devBlockLoopMatch[1]!}`).then((text) =>
+				rest[0] === "utf8" ? text : Buffer.from(text),
+			);
+		}
+		return host.files.has(pathStr)
 			? Promise.resolve(
 					rest[0] === "utf8" || (rest[0] as { encoding?: unknown } | undefined)?.encoding === "utf8"
-						? host.files.get(String(path))!
-						: Buffer.from(host.files.get(String(path))!),
+						? host.files.get(pathStr)!
+						: Buffer.from(host.files.get(pathStr)!),
 				)
-			: host.absent.has(String(path))
-				? Promise.reject(Object.assign(new Error(`ENOENT: ${String(path)}`), { code: "ENOENT" }))
+			: host.absent.has(pathStr)
+				? Promise.reject(Object.assign(new Error(`ENOENT: ${pathStr}`), { code: "ENOENT" }))
 				: path === "/proc/self/mountinfo" &&
 						host.mountinfoProbeFails &&
 						!(new Error().stack ?? "").includes("overlayLayerRefusal")
 					? Promise.reject(Object.assign(new Error("EACCES: /proc/self/mountinfo"), { code: "EACCES" }))
 					: path === "/proc/self/status"
 						? Promise.resolve(host.status ?? "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
-						: host.loops !== undefined && /^\/sys\/block\/[^/]+\/loop\/backing_file$/u.test(String(path))
-							? backingFile(String(path).split("/")[3]!).then((text) =>
+						: host.loops !== undefined && /^\/sys\/block\/[^/]+\/loop\/backing_file$/u.test(pathStr)
+							? backingFile(pathStr.split("/")[3]!).then((text) =>
 									rest[0] === "utf8" ? text : Buffer.from(text),
 								)
 							: path === "/proc/self/mountinfo" && host.mountinfo !== undefined
@@ -173,12 +226,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 												.join(""),
 									)
 								: host.loopBacking !== undefined &&
-										/^\/sys\/dev\/block\/\d+:\d+\/loop\/backing_file$/u.test(String(path))
+										/^\/sys\/dev\/block\/\d+:\d+\/loop\/backing_file$/u.test(pathStr)
 									? Promise.resolve(`${host.loopBacking}\n`)
-									: (actual.readFile as (...args: unknown[]) => unknown)(
-											path,
-											...rest,
-										)) as typeof actual.readFile;
+									: (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest);
+	}) as typeof actual.readFile;
 	const chmod = (async (path: Parameters<typeof actual.chmod>[0], mode: Parameters<typeof actual.chmod>[1]) => {
 		if (host.chmodFails?.test(String(path))) {
 			throw Object.assign(new Error(`EPERM: operation not permitted, chmod '${String(path)}'`), { code: "EPERM" });
@@ -205,7 +256,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			...(used === undefined ? {} : { blocks, bfree: blocks - used / Number(real.bsize) }),
 		};
 	}) as typeof actual.statfs;
-	return { ...actual, chmod, lstat, readdir, readFile, statfs };
+	return { ...actual, chmod, lstat, open, readdir, readFile, statfs };
 });
 
 /** A folder on a file system that makes quick (reflink) copies, as CI's XFS job sets; `undefined` elsewhere. */
@@ -1302,10 +1353,18 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		const mountPoint = join(dir, "wt");
 		mkdirSync(mountPoint);
 		host.loops = { loop4: `${linkToImage}\n`, loop5: "\n" };
+		const devFor = (source: string): string => {
+			const loop = /^\/dev\/loop(\d+)$/u.exec(source);
+			if (loop) return `7:${loop[1]}`;
+			if (source === "/dev/loop4p1") return "259:1";
+			return "8:17";
+		};
 		const table = (...sources: string[]) =>
 			[
 				"",
-				...sources.map((source, index) => `${380 + index} 22 7:7 / ${mountPoint} rw - xfs ${source} rw`),
+				...sources.map(
+					(source, index) => `${380 + index} 22 ${devFor(source)} / ${mountPoint} rw - xfs ${source} rw`,
+				),
 				"",
 			].join("\n");
 		const controller = createDefaultMountController("linux");
@@ -1315,7 +1374,11 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		host.mountinfo = table("/dev/loop4", "/dev/sdb1");
 		assert.equal(await controller.mountedImagePath!(mountPoint), "/dev/sdb1", "the mount on top");
 		host.mountinfo = table("/dev/loop5");
-		assert.equal(await controller.mountedImagePath!(mountPoint), "/dev/loop5", "a loop device with no backing file");
+		assert.equal(
+			await controller.mountedImagePath!(mountPoint),
+			"loop-device:7:5",
+			"a loop device with no backing file returns the unknown loop sentinel rather than a device-node path",
+		);
 		host.mountinfo = table("/dev/loop4p1");
 		assert.equal(await controller.mountedImagePath!(mountPoint), "/dev/loop4p1", "a partition isn't the image");
 		host.mountinfo = table("/srv/images/dev/loop4");

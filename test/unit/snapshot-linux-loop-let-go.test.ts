@@ -9,6 +9,7 @@ import {
 	linuxLoopDeviceLetGo,
 	remountAfterFailedRelease,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.ts";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.ts";
 
 /** Encodes Linux major/minor numbers into a 64-bit `dev_t` matching `deviceNumbers`. */
@@ -64,7 +65,60 @@ const state = vi.hoisted(() => ({
 	mountDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
 	umountCalls: [] as Array<readonly string[]>,
 	umountDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
+	sudoAvailable: true,
+	nativeMountCalls: [] as Array<{
+		readonly imagePath: string;
+		readonly mountPoint: string;
+		readonly expectedDevice: string;
+		readonly expectedInode: string;
+	}>,
+	nativeMountResult: undefined as
+		| {
+				readonly mounted: boolean;
+				readonly code?: string;
+				readonly stage?: string;
+				readonly message?: string;
+				readonly loopDevice?: string;
+				readonly fallbackEligible: boolean;
+		  }
+		| undefined,
+	nativeMountOmitted: false,
+	ioEvents: [] as string[],
 }));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js")>();
+	return {
+		...actual,
+		loadNativeBlockdiff: () => {
+			const real = actual.loadNativeBlockdiff();
+			if (state.nativeMountOmitted) {
+				return { ...real, mountLinuxLoopVerified: undefined };
+			}
+			return {
+				...real,
+				mountLinuxLoopVerified: async (options: {
+					readonly imagePath: string;
+					readonly mountPoint: string;
+					readonly expectedDevice: string;
+					readonly expectedInode: string;
+				}) => {
+					state.nativeMountCalls.push(options);
+					return (
+						state.nativeMountResult ?? {
+							mounted: false,
+							code: "ENOSYS",
+							stage: "unsupported",
+							message: "not configured in test",
+							fallbackEligible: true,
+						}
+					);
+				},
+			};
+		},
+	};
+});
 
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
@@ -87,12 +141,16 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (i
 		...real,
 		findPrivilegedProgram: (command: string) =>
 			command === "sudo"
-				? "/usr/bin/sudo"
+				? state.sudoAvailable
+					? "/usr/bin/sudo"
+					: undefined
 				: command === "mount"
 					? "/usr/bin/mount"
 					: command === "umount"
 						? "/usr/bin/umount"
-						: real.findProgram(command),
+						: command === "/bin/sh"
+							? "/bin/sh"
+							: real.findProgram(command),
 	};
 });
 
@@ -142,6 +200,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const readFile = (async (path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) => {
 		const key = String(path);
+		state.ioEvents.push(`read:${key}`);
 		const queued = state.readQueue.get(key);
 		if (queued !== undefined && queued.length > 0) {
 			const next = queued.shift()!;
@@ -198,7 +257,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 					dev: configured.dev,
 					ino: configured.ino,
 				}),
-				close: async () => {},
+				close: async () => {
+					state.ioEvents.push(`close:${key}`);
+				},
 			};
 		}
 		return await (actual.open as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
@@ -283,6 +344,11 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.mountDefault = { exitCode: 0, stdout: "" };
 		state.umountCalls = [];
 		state.umountDefault = { exitCode: 0, stdout: "" };
+		state.sudoAvailable = true;
+		state.nativeMountCalls = [];
+		state.nativeMountResult = undefined;
+		state.nativeMountOmitted = false;
+		state.ioEvents = [];
 		vi.spyOn(performance, "now").mockImplementation(() => state.nowMs);
 		setupValidLoopNode();
 	});
@@ -718,11 +784,12 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.mountCalls = [];
 			state.umountCalls = [];
 			state.mkdirMocked.add(mnt);
+			state.realpathMap.set(mnt, mnt);
 			state.readdirMap.set(imgDir, []);
 			state.readQueue.set("/proc/self/mountinfo", ["21 1 8:1 / / rw - ext4 /dev/sda1 rw\n", mountInfoAfterMount]);
 			state.readDefault.set("/proc/self/mountinfo", mountInfoAfterMount);
 			state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t500\n");
-			state.readDefault.set("/proc/self/status", "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n");
+			state.readDefault.set("/proc/self/status", "CapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\n");
 			state.lstatMap.set("/dev/loop-control", { isBlockDevice: false, rdev: 0n });
 			state.openMap.set(IMAGE_FILE, { fd: 77, isFile: true, dev: IMAGE_DEV, ino: IMAGE_INO });
 			state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
@@ -815,5 +882,366 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			/left the worktree detached/u,
 			"failed lstat after umount must fail closed, never claim detached",
 		);
+		assert.equal(
+			state.nativeMountCalls.length,
+			0,
+			"unprivileged sudo path must never invoke native mountLinuxLoopVerified",
+		);
+	});
+
+	test("privileged recovery remount (CapEff CAP_SYS_ADMIN) uses native fd-pinned mountLinuxLoopVerified, handles hard errors truthfully, and falls back directly without sudo only when eligible", async () => {
+		setupValidLoopNode();
+		const mnt = "/worktrees/a/wt";
+		const imgDir = "/worktrees/a";
+		const controller = createDefaultMountController("linux");
+		const origErr = new SnapshotError({ code: "io", message: "upload failed", retryable: true });
+		const context = {
+			imagePath: IMAGE_FILE,
+			mountPoint: mnt,
+			format: "xfs-raw" as const,
+			chain: "main",
+			generation: 2,
+			baseId: "base-1",
+		};
+		const setupPrivileged = () => {
+			state.losetupCalls = [];
+			state.mountCalls = [];
+			state.umountCalls = [];
+			state.nativeMountCalls = [];
+			state.nativeMountOmitted = false;
+			state.sudoAvailable = false; // No sudo at all: effective CAP_SYS_ADMIN alone suffices!
+			state.mkdirMocked.add(mnt);
+			state.realpathMap.set(mnt, mnt);
+			state.readdirMap.set(imgDir, []);
+			state.readQueue.set("/proc/self/mountinfo", [
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			]);
+			state.readDefault.set(
+				"/proc/self/mountinfo",
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			);
+			state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t500\n");
+			// Effective CAP_SYS_ADMIN (bit 21 = 0x200000) even when euid != 0.
+			state.readDefault.set("/proc/self/status", "CapEff:\t0000000000200000\nCapBnd:\t0000000000200000\n");
+			state.lstatMap.set("/dev/loop-control", { isBlockDevice: false, rdev: 0n });
+			state.lstatMap.set(mnt, { isDirectory: true, dev: LOOP_DEV, ino: 128n });
+			state.openMap.set(IMAGE_FILE, { fd: 77, isFile: true, dev: IMAGE_DEV, ino: IMAGE_INO });
+			state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
+			state.losetupQueue = [{ exitCode: 0, stdout: "" }];
+		};
+
+		// 1. Privileged native happy path: mounts via mountLinuxLoopVerified with zero mount/sudo/umount subprocesses.
+		setupPrivileged();
+		state.nativeMountResult = { mounted: true, loopDevice: "/dev/loop3", fallbackEligible: false };
+		const okResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(okResult.message, origErr.message, "native recovery mount succeeded cleanly");
+		assert.equal(state.nativeMountCalls.length, 1);
+		assert.deepEqual(state.nativeMountCalls[0], {
+			imagePath: IMAGE_FILE,
+			mountPoint: mnt,
+			expectedDevice: IMAGE_DEV.toString(),
+			expectedInode: IMAGE_INO.toString(),
+		});
+		assert.equal(state.mountCalls.length, 0, "must not spawn mount -o loop when native succeeds");
+		assert.equal(state.umountCalls.length, 0);
+
+		// 2. Native open_image ESTALE -> fails closed detached, NEVER falls back to mount -o loop.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "ESTALE",
+			stage: "open_image",
+			message: "image identity mismatch",
+			fallbackEligible: false,
+		};
+		const staleResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.nativeMountCalls.length, 1);
+		assert.equal(state.mountCalls.length, 0, "must never fall back to mount -o loop on ESTALE");
+		assert.match(staleResult.message, /left the worktree detached instead of mounting an unverified image/u);
+
+		// 3. Native post_mount_changed -> NEVER claims detached, NEVER advises blind sudo umount, NEVER calls umount.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "EIO",
+			stage: "post_mount_changed",
+			message: "the mount point changed during recovery mount, so Atomic did not unmount it",
+			loopDevice: "/dev/loop7",
+			fallbackEligible: false,
+		};
+		const changedResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.mountCalls.length, 0);
+		assert.equal(state.umountCalls.length, 0, "must never blind-unmount a changed mount");
+		assert.doesNotMatch(changedResult.message, /left the worktree detached/u);
+		assert.doesNotMatch(changedResult.message, /sudo umount/u);
+		assert.match(changedResult.message, /\/dev\/loop7/u);
+
+		// 4. Native scan EEXIST (duplicate/incompatible loop) -> fails closed detached, no mount -o loop fallback.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "EEXIST",
+			stage: "scan",
+			message: "loop device /dev/loop5 already backs this image",
+			fallbackEligible: false,
+		};
+		const dupResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.mountCalls.length, 0, "must never fall back to mount -o loop on duplicate loop");
+		assert.match(dupResult.message, /loop device \/dev\/loop5 already backs this image/u);
+
+		// 4b. Native open_mount_point ELOOP -> truthful mount-point error (does not blame the image), no fallback.
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "ELOOP",
+			stage: "open_mount_point",
+			message: "cannot open mount point '/worktrees/a/wt': Too many levels of symbolic links",
+			fallbackEligible: false,
+		};
+		const badMntResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.mountCalls.length, 0);
+		assert.match(badMntResult.message, /mount point "\/worktrees\/a\/wt" is not a real directory/u);
+
+		// 4c. Ambiguous non-root account with CAP_SYS_ADMIN alone (without CAP_DAC_OVERRIDE) while sudo IS available ->
+		// conservatively selects the FULL sudo -n path up front (including the privileged pre-mount RO check reclaim &
+		// guard, with zero native calls and zero mid-mount fallback!).
+		if (process.getuid?.() !== 0) {
+			setupPrivileged();
+			state.sudoAvailable = true;
+			// Place a mounted stale read-only check folder beside IMAGE_FILE to verify both linuxCheckMountReads
+			// (losetup) and detachReadOnlyCheck (umount) run under sudo -n before mounting!
+			const ownerTag = await tempOwnerTag();
+			const staleName = `.atomic-image-check-999999-${ownerTag}-stale`;
+			const staleCheckDir = `${imgDir}/${staleName}`;
+			state.readdirMap.set(imgDir, [staleName]);
+			state.realpathMap.set(staleCheckDir, staleCheckDir);
+			state.lstatMap.set(staleCheckDir, { isDirectory: true, dev: LOOP_DEV, ino: 555n });
+			state.lstatMap.set(`${staleCheckDir}/mnt`, errnoError("ENOENT", `${staleCheckDir}/mnt`));
+			state.statMap.set(imgDir, { dev: IMAGE_DEV, ino: 10n });
+			state.readQueue.set("/proc/self/mountinfo", [
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n601 21 7:8 / ${staleCheckDir} ro - xfs /dev/loop8 ro\n`,
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n601 21 7:8 / ${staleCheckDir} ro - xfs /dev/loop8 ro\n`,
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n601 21 7:8 / ${staleCheckDir} ro - xfs /dev/loop8 ro\n`,
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+				`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			]);
+			state.lstatQueue.set(staleCheckDir, [
+				{ isDirectory: true, dev: LOOP_DEV, ino: 555n },
+				{ isDirectory: true, dev: IMAGE_DEV, ino: 555n },
+				{ isDirectory: true, dev: IMAGE_DEV, ino: 555n },
+				{ isDirectory: true, dev: IMAGE_DEV, ino: 555n },
+			]);
+			state.losetupQueue = [
+				{ exitCode: 0, stdout: "9:0 1001 1\n" },
+				{ exitCode: 0, stdout: "" },
+				{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+			];
+			const sudoPathOk = await remountAfterFailedRelease(controller, context, origErr, {
+				expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+			});
+			assert.equal(sudoPathOk.message, origErr.message);
+			assert.equal(
+				state.nativeMountCalls.length,
+				0,
+				"ambiguous non-root CAP_SYS_ADMIN with sudo selects full sudo path",
+			);
+			assert.equal(state.mountCalls.length, 1);
+			assert.equal(state.mountCalls[0]?.[0], "/usr/bin/sudo", "mount runs under sudo -n");
+			assert.equal(state.losetupCalls[0]?.[0], "/usr/bin/sudo", "stale RO check losetup runs under sudo -n");
+			assert.equal(state.losetupCalls[1]?.[0], "/usr/bin/sudo", "pre-mount RO loop guard runs under sudo -n");
+			assert.equal(state.umountCalls.length, 1, "stale RO check detached before mount");
+			assert.equal(state.umountCalls[0]?.[0], "/usr/bin/sudo", "stale RO check umount runs under sudo -n");
+
+			// 4d. Hard native scan EACCES (with fallbackEligible: false) on the direct path (no sudo, or CAP_DAC_OVERRIDE)
+			// stays strictly fail-closed and NEVER retries via pathname mount!
+			setupPrivileged();
+			state.sudoAvailable = true;
+			// Effective CAP_SYS_ADMIN | CAP_DAC_OVERRIDE -> direct native path chosen up front.
+			state.readDefault.set("/proc/self/status", "CapEff:\t0000000000200002\nCapBnd:\t0000000000200002\n");
+			state.nativeMountResult = {
+				mounted: false,
+				code: "EACCES",
+				stage: "scan",
+				message: "cannot read /sys/block/loop9/loop/backing_file: Permission denied",
+				fallbackEligible: false,
+			};
+			const hardScanErr = await remountAfterFailedRelease(controller, context, origErr, {
+				expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+			});
+			assert.equal(state.nativeMountCalls.length, 1);
+			assert.equal(
+				state.mountCalls.length,
+				0,
+				"hard scan refusal (fallbackEligible: false) must NEVER fall back to mount -o loop",
+			);
+			assert.match(hardScanErr.message, /cannot read \/sys\/block\/loop9\/loop\/backing_file/u);
+		}
+
+		// 5. Privileged fallback eligible (no /dev/loop-control & no usable visible node -> ENODEV) ->
+		// runs /usr/bin/mount -o loop + post-mount verification DIRECTLY WITHOUT SUDO!
+		setupPrivileged();
+		state.nativeMountResult = {
+			mounted: false,
+			code: "ENODEV",
+			stage: "loop_control",
+			message: "no /dev/loop-control or usable visible /dev/loopN device is available",
+			fallbackEligible: true,
+		};
+		state.losetupQueue = [
+			{ exitCode: 0, stdout: "" },
+			{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+		];
+		const fallbackOk = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(fallbackOk.message, origErr.message, "privileged direct fallback succeeded");
+		assert.equal(state.nativeMountCalls.length, 1);
+		assert.equal(state.mountCalls.length, 1, "fell back to direct mount -o loop");
+		assert.equal(
+			state.mountCalls[0]?.[0],
+			"/usr/bin/mount",
+			"privileged fallback must invoke mount directly without sudo",
+		);
+		assert.equal(state.losetupCalls.length, 2, "post-mount losetup verification ran");
+		assert.equal(state.losetupCalls[1]?.[0], "/bin/sh", "post-mount losetup ran directly without sudo");
+
+		// 6. Native binding missing mountLinuxLoopVerified (older addon) -> same direct fallback without sudo.
+		setupPrivileged();
+		state.nativeMountOmitted = true;
+		state.losetupQueue = [
+			{ exitCode: 0, stdout: "" },
+			{ exitCode: 0, stdout: "9:0 1001 0 0 0\n" },
+		];
+		const missingExportOk = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(missingExportOk.message, origErr.message);
+		assert.equal(state.mountCalls.length, 1);
+		assert.equal(state.mountCalls[0]?.[0], "/usr/bin/mount");
+	});
+
+	test("mountedImagePath resolves native /proc/self/fd/<N> mounts from kernel major:minor, respects live mnt_id stack order, and never exposes proc fd paths or covered rows", async () => {
+		const controller = createDefaultMountController("linux");
+		const mnt = "/worktrees/a/wt";
+		state.realpathMap.set(mnt, mnt);
+		state.realpathMap.set(IMAGE_FILE, IMAGE_FILE);
+		state.realpathMap.set("/sys/dev/block/7:3", "/sys/devices/virtual/block/loop3");
+
+		// 1. Native fd-pinned mount (`/proc/self/fd/25`, device 7:3) with reversed stacked rows (live mnt_id 400
+		//    appears BEFORE lower row 500) -> resolves exact image path via kernel 7:3 sysfs, never returning /proc/self/fd/25.
+		state.readDefault.set(
+			"/proc/self/mountinfo",
+			[
+				"21 1 8:1 / / rw - ext4 /dev/sda1 rw",
+				`400 500 7:3 / ${mnt} rw,nosuid,nodev,noatime - xfs /proc/self/fd/25 rw,nouuid`,
+				`500 21 7:9 / ${mnt} rw - xfs /dev/loop9 rw`,
+			].join("\n"),
+		);
+		state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
+		state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t400\n");
+		state.readDefault.set("/sys/dev/block/7:3/loop/backing_file", `${IMAGE_FILE}\n`);
+		state.ioEvents = [];
+		assert.equal(await controller.mountedImagePath!(mnt), IMAGE_FILE);
+		// Verify live directory fd was kept open through both mountinfo AND sysfs backing_file reads.
+		const mountinfoIdx = state.ioEvents.indexOf("read:/proc/self/mountinfo");
+		const backingIdx = state.ioEvents.indexOf("read:/sys/dev/block/7:3/loop/backing_file");
+		const closeIdx = state.ioEvents.indexOf(`close:${mnt}`);
+		assert.ok(
+			mountinfoIdx >= 0 && backingIdx > mountinfoIdx && closeIdx > backingIdx,
+			JSON.stringify(state.ioEvents),
+		);
+
+		// 2. Native `/proc/self/fd/25` mount AND `/dev/loop3` mount whose sysfs backing file is unreadable ->
+		//    BOTH return non-path sentinel `loop-device:7:3` regardless of source spelling!
+		state.readDefault.set(
+			"/sys/dev/block/7:3/loop/backing_file",
+			errnoError("ENOENT", "/sys/dev/block/7:3/loop/backing_file"),
+		);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		assert.equal(await controller.mountedImagePath!(mnt), "loop-device:7:3");
+		assert.equal(await controller.isMounted!(mnt), true);
+		state.readDefault.set(
+			"/proc/self/mountinfo",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n400 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		);
+		assert.equal(await controller.mountedImagePath!(mnt), "loop-device:7:3");
+
+		// 3. Mismatched live mnt_id (999 not matching any row at mnt) -> must NOT fall back to a covered target-path row!
+		state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t999\n");
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+
+		// 4. Unreadable live fdinfo -> must NOT fall back to a covered target-path row!
+		state.readDefault.set("/proc/self/fdinfo/88", errnoError("EACCES", "/proc/self/fdinfo/88"));
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+
+		// 5. Unreadable /proc/self/mountinfo -> mountedImagePath returns unknown (NEVER undefined!),
+		//    isMounted returns false, AND unmount refuses WITHOUT invoking umount!
+		state.umountCalls = [];
+		state.readDefault.set("/proc/self/mountinfo", errnoError("EACCES", "/proc/self/mountinfo"));
+		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+		assert.equal(await controller.isMounted!(mnt), false);
+		await assert.rejects(
+			controller.unmount({ imagePath: IMAGE_FILE, mountPoint: mnt, format: "xfs-raw" }),
+			/couldn't confirm whether/u,
+		);
+		assert.equal(state.umountCalls.length, 0, "unreadable mountinfo must never authorize pathname umount");
+
+		// 6. Unresolvable mountPoint (EACCES on realpath) with BOTH zero matching rows AND a same-spelling row in
+		//    /proc/self/mountinfo -> unknown (NEVER undefined, NEVER "mounted"), unmount refuses WITHOUT calling umount,
+		//    and remountAfterFailedRelease refuses WITHOUT mounting over the unverified target!
+		for (const table of [
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n400 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		]) {
+			state.umountCalls = [];
+			state.mountCalls = [];
+			state.nativeMountCalls = [];
+			state.readDefault.set("/proc/self/mountinfo", table);
+			state.realpathMap.set(mnt, errnoError("EACCES", mnt));
+			assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+			assert.equal(await controller.isMounted!(mnt), false);
+			await assert.rejects(
+				controller.unmount({ imagePath: IMAGE_FILE, mountPoint: mnt, format: "xfs-raw" }),
+				/couldn't confirm whether/u,
+			);
+			assert.equal(state.umountCalls.length, 0, "unresolvable mountPoint must never authorize pathname umount");
+			const remountRefused = await remountAfterFailedRelease(
+				controller,
+				{
+					imagePath: IMAGE_FILE,
+					mountPoint: mnt,
+					format: "xfs-raw",
+					chain: "main",
+					generation: 2,
+					baseId: "base-1",
+				},
+				new SnapshotError({ code: "io", message: "upload failed", retryable: true }),
+				{ expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO } },
+			);
+			assert.match(remountRefused.message, /couldn't confirm whether .* is detached/u);
+			assert.equal(state.mountCalls.length, 0, "unknown mount state must never authorize recovery mount");
+			assert.equal(state.nativeMountCalls.length, 0, "unknown mount state must never invoke native mount");
+		}
+
+		// 7. Confirmed resolved target + readable mountinfo + zero rows -> returns undefined.
+		state.realpathMap.set(mnt, mnt);
+		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+		assert.equal(await controller.mountedImagePath!(mnt), undefined);
+		assert.equal(await controller.isMounted!(mnt), false);
 	});
 });

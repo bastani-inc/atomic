@@ -16,6 +16,8 @@ import type {
 	CloneFileOutcome,
 	MountHelperRequestOptions,
 	MountHelperResponse,
+	MountLinuxLoopOptions,
+	MountLinuxLoopOutcome,
 	SecretScanMatch,
 	SecretScanOptions,
 } from "@bastani/atomic-natives";
@@ -50,6 +52,12 @@ export interface NativeBlockdiffBinding {
 	/** Moves `from` to `to` only while nothing is at `to`; `false`, with nothing moved, when something is there. */
 	renameNoReplaceAsync(from: string, to: string): Promise<boolean>;
 	fileSystemTypeOfFd(fd: number): number;
+	/**
+	 * Linux: attaches a verified worktree image by pinned file descriptor (`LOOP_CONFIGURE` with
+	 * `LO_FLAGS_AUTOCLEAR`, `offset = 0`, `sizelimit = 0`, read-write) and mounts it as XFS.
+	 * Optional so older native bindings degrade cleanly to direct `mount -o loop` verification.
+	 */
+	mountLinuxLoopVerified?: (options: MountLinuxLoopOptions) => Promise<MountLinuxLoopOutcome>;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";

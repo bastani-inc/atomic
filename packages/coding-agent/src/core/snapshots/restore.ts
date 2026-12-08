@@ -108,6 +108,7 @@ import {
 	imageMayBeAttached,
 	isBuiltInWindowsController,
 	isMountHelperRefusal,
+	isUnidentifiableLinuxMountSentinel,
 	type MountHelperAttachedDisk,
 	type MountHelperDiskAttachments,
 	macImageAttached,
@@ -1044,6 +1045,13 @@ async function assertNoOtherImageMounted(
 	if (typeof controller.mountedImagePath !== "function") return;
 	const mounted = await controller.mountedImagePath(mountPoint);
 	if (mounted === undefined) return;
+	if (isUnidentifiableLinuxMountSentinel(mounted)) {
+		throw new SnapshotError({
+			code: "chain-conflict",
+			message: `"${mountPoint}" already has a mounted filesystem whose backing image could not be identified ("${mounted}"); restoring here would hide or detach it. Unmount it first${into !== undefined ? `, or restore into another directory with ${into}` : ""}.`,
+			retryable: false,
+		});
+	}
 	const [actual, expected] = await Promise.all([
 		canonicalWorktreePath(mounted),
 		canonicalWorktreePath(targetImagePath),
@@ -2628,6 +2636,13 @@ async function restoreSnapshotAttempt(
 			if (typeof controller.mountedImagePath === "function") {
 				const actualBacking = await controller.mountedImagePath(mountPoint);
 				if (actualBacking !== undefined) {
+					if (isUnidentifiableLinuxMountSentinel(actualBacking)) {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							message: `Mount point "${mountPoint}" is currently mounted from an unidentifiable backing device ("${actualBacking}") instead of "${targetImagePath}"; refusing to treat it as current or overwrite it.`,
+							retryable: false,
+						});
+					}
 					const [actualCanon, expectedCanon] = await Promise.all([
 						canonicalWorktreePath(actualBacking),
 						canonicalWorktreePath(targetImagePath),

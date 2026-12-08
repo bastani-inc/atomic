@@ -931,6 +931,7 @@ module.exports.killSupervisedProcessTrees = nativeBinding.killSupervisedProcessT
 module.exports.makeFolderPrivate = nativeBinding.makeFolderPrivate
 module.exports.monotonicClockMs = nativeBinding.monotonicClockMs
 module.exports.mountHelperRequest = nativeBinding.mountHelperRequest
+module.exports.mountLinuxLoopVerified = nativeBinding.mountLinuxLoopVerified
 module.exports.nativeVersion = nativeBinding.nativeVersion
 module.exports.openWorktreeFolder = nativeBinding.openWorktreeFolder
 module.exports.OwnerCloseCause = nativeBinding.OwnerCloseCause

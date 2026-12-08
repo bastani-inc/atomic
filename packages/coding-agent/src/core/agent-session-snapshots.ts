@@ -25,6 +25,7 @@ import type { SessionEntry, SessionManager } from "./session-manager.ts";
 import type { SnapshotCallerSurface } from "./snapshot-storage/errors.js";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
+import { isUnidentifiableLinuxMountSentinel } from "./snapshots/image-platform.js";
 import {
 	type AgentSessionCloseOptions,
 	type AgentSessionSnapshotsHandle,
@@ -1105,7 +1106,7 @@ async function isImageMountedAt(
 ): Promise<boolean> {
 	if (typeof controller.mountedImagePath === "function") {
 		const mounted = await controller.mountedImagePath(folder);
-		if (mounted === undefined) return false;
+		if (mounted === undefined || isUnidentifiableLinuxMountSentinel(mounted)) return false;
 		const [actual, expected] = await Promise.all([canonicalWorktreePath(mounted), canonicalWorktreePath(imagePath)]);
 		return worktreeIdForMountPoint(actual) === worktreeIdForMountPoint(expected);
 	}
