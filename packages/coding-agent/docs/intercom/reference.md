@@ -255,7 +255,9 @@ Intercom tracks released, disconnected, completed, failed, and paused subagents 
 
 A [released subagent](/subagents#released-subagents) stays addressable through its launching session. That session asks the broker to hold sends targeting the subagent's name and IDs and wakes the subagent when a message arrives. Only the launching session owns that hold. If its connection closes, sends wait a maximum of 20 seconds. They fail with `recipient_owner_suspended` until the same Atomic session reconnects and gets the hold back.
 
-A background subagent can wait on an `ask`, or on `contact_supervisor` (`need_decision` or `interview_request`). Atomic can release it while its question stays open, under local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead. Atomic releases a subagent on a question only after the question was delivered. For `contact_supervisor`, it can also be queued for a supervisor that is away. Do not send the question again only because the subagent was released. An `ask` to a recipient that is away returns at once with the question queued, so its subagent is not released on it. Released-subagent delivery follows these rules:
+A background subagent can wait on an `ask`, or on `contact_supervisor` (`need_decision` or `interview_request`). Atomic can release it while its question stays open, under local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead.
+
+Atomic releases a subagent on a question only after the question was delivered. For `contact_supervisor`, Atomic also releases it after the question is queued for a supervisor that is away. Do not send the question again only because the subagent was released. An `ask` to a recipient that is away returns at once with the question queued, so its subagent is not released on it. Released-subagent delivery follows these rules:
 
 - **Reply delivery.** Reply normally using `reply` or `send` with `replyTo`. The reply routes to the launching session, which wakes the subagent with the answer as its tool result.
 - **Exactly-once replies.** Each question accepts one reply across all nodes. Later replies to the same question are refused and never queued as ordinary messages. Retries with the same message ID return the first attempt's outcome.
@@ -430,7 +432,11 @@ Reach policies enforce these rules:
   - `join` accepts only those groups.
   - `leave` cannot remove the home group.
   - `list`/`status` peeks stay in reach.
-- **Dynamic narrowing.** Narrowing `reachable` automatically leaves removed groups from the next call onward. In-flight sends already accepted by the broker keep their original reach. Atomic checks a send that group reach allowed again when it forwards it. A recipient whose current groups are now outside that reach does not get it. Replies to asks and supervisor sends do not depend on group reach, so this check does not apply to them. Separately, no send reaches a recipient whose registration ended or was replaced while the send was being recorded. Sends with unknown outcomes after a disconnect are never retried under a changed reach.
+- **Dynamic narrowing.**
+  - Narrowing `reachable` automatically leaves removed groups from the next call onward. In-flight sends already accepted by the broker keep their original reach.
+  - Atomic checks a send that group reach allowed again when it forwards it. A recipient whose current groups are now outside that reach does not get it. Replies to asks and supervisor sends do not depend on group reach, so this check does not apply to them.
+  - Separately, no send reaches a recipient whose registration ended or was replaced while the send was being recorded.
+  - Sends with unknown outcomes after a disconnect are never retried under a changed reach.
 - **Subagent confinement.** Subagents of a policy-constrained session get a reach policy with their own group as home, and no additional reachable groups. A custom group goes under the home group of the parent. Launching a subagent in a group equal to or parenting one of the parent's `reachable` groups throws `IntercomPolicyError`. `contact_supervisor` keeps its authorized route.
 
 The broker enforces reach policies server-side. Sessions with a reach policy need a current broker. If Atomic cannot replace an older broker automatically, the connection fails with a reach-policy unsupported error (`code: "reach_policy_unsupported"`). It fails until you run `atomic intercom restart`.

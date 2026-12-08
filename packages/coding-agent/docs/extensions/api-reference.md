@@ -919,7 +919,11 @@ await atomic.registerProvider("corporate-ai", {
 - `streamSimple`: Custom streaming implementation for non-standard APIs.
 - `oauth`: OAuth configuration with `name`, optional `loginLabel`, optional `usesCallbackServer`, `login(callbacks, signal)`, `refreshToken(credentials, signal)`, `getApiKey(credentials)`, and optional `modifyModels(models, credentials)`.
 
-**OAuth refresh contract:** Atomic does not abort the `refreshToken` `signal` on timeout, because a provider can already have rotated the refresh token after it got the request. Callers stop to wait after 60 seconds. The exchange continues, and saves rotated credentials when it is done. On normal exit, Atomic waits a maximum of three seconds. Do not add your own timeout or retry a rotated refresh token. If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError`, which `@bastani/atomic` exports. Then Atomic prompts for `/login PROVIDER`. `PROVIDER` is the name of your provider.
+**OAuth refresh contract:** Atomic does not abort the `refreshToken` `signal` on timeout, because a provider can already have rotated the refresh token after it got the request.
+
+Callers stop to wait after 60 seconds. The exchange continues, and saves rotated credentials when it is done. On normal exit, Atomic waits a maximum of three seconds. Do not add your own timeout or retry a rotated refresh token.
+
+If the provider permanently rejects the sign-in (such as `invalid_grant`), throw `OAuthRefreshRejectedError`, which `@bastani/atomic` exports. Then Atomic prompts for `/login PROVIDER`. `PROVIDER` is the name of your provider.
 
 See [Custom providers](/custom-provider) for full details.
 
@@ -1011,7 +1015,7 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. A streamable HTTP server can return a result marked `isError`. From it, Atomic removes the credentials that it sent, from each text block and from `structuredContent` (keys and values at all depths). It does the same for the JSON-RPC errors of that server. These rules also apply:
+The call resolves with the server's `tools/call` result: `content` blocks, `structuredContent`, and `isError`. A streamable HTTP server can return a result marked `isError`. From it, Atomic removes the credentials that it sent, from each text block and from `structuredContent` (keys and values at all depths). It does the same for the JSON-RPC errors of that server. For that result, Atomic also does these steps:
 
 - Atomic replaces all other content blocks with the text `[content omitted from an error result]`.
 - It drops `_meta`.
@@ -1047,7 +1051,7 @@ In these messages, the placeholders have these meanings:
 - `REASON`: why Atomic removed the saved sign-in.
 - `DURATION`: the timeout of the server in words, such as `30 seconds` or `1m 30s`.
 
-When no grant can help, the second sentence of the `McpServerNotGranted` message tells why. The server comes from the `mcp.json` of the project, or your extension does not come from a package installed in your user settings.
+When no grant can help, the second sentence of the `McpServerNotGranted` message tells why: the server comes from the `mcp.json` of the project, or your extension does not come from a package installed in your user settings.
 
 A JSON-RPC error from the server carries the server's message, its numeric JSON-RPC `code`, and its `data`, with the credentials Atomic sent removed from each. A network failure carries the network's message and no `code`.
 
