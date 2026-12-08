@@ -4,48 +4,55 @@ sidebarTitle: "Choose a Model"
 description: "Pick how to connect models, switch models and thinking levels during a session, scope and fall back across models, and troubleshoot model selection."
 ---
 
-Use this guide if you run Atomic day to day and want to choose a connection method, switch models and thinking levels during a session, narrow your active model rotation, or configure automatic fallbacks. To sign in or store API keys for the first time, see [Connect model providers](/providers). To configure Ollama, LM Studio, vLLM, or custom proxies in `models.json`, see [Configure custom models](/models).
+Use this guide if you use Atomic every day. It tells you how to do these tasks:
+
+- Select a connection method.
+- Change models and thinking levels during a session.
+- Make your active model rotation smaller.
+- Configure automatic fallbacks.
+
+To sign in or save API keys for the first time, see [Connect model providers](/providers). To configure Ollama, LM Studio, vLLM, or custom proxies in `models.json`, see [Configure custom models](/models).
 
 ## Before you begin
 
-- Install Atomic (see [Installation](/getting-started/installation)).
-- Authenticate at least one cloud provider with `/login` or an environment variable (see [Connect model providers](/providers)), or start a local inference server.
+- Install Atomic. See [Installation](/getting-started/installation).
+- Authenticate a minimum of one cloud provider with `/login` or an environment variable, or start a local inference server. See [Connect model providers](/providers).
 
 ## Pick how to connect
 
-Atomic includes built-in model catalogs for cloud subscriptions, API-key providers, and local inference servers. The following table matches common goals to the right starting guide:
+Atomic includes built-in model catalogs for cloud subscriptions, API-key providers, and local inference servers. The following table shows the guide to start with for each frequent goal:
 
 | Goal | Method | Start here |
 | --- | --- | --- |
-| Use an existing Claude, ChatGPT/Codex, GitHub Copilot, Kimi Code, Meta, OpenRouter, or xAI account | Subscription or account sign-in (`/login`) | [Connect model providers](/providers#subscriptions) |
+| Use a Claude, ChatGPT/Codex, GitHub Copilot, Kimi Code, Meta, OpenRouter, or xAI account that you already have | Subscription or account sign-in (`/login`) | [Connect model providers](/providers#subscriptions) |
 | Pay per token with an API key or cloud account (Anthropic, OpenAI, Google, Azure, Bedrock, Vertex, OpenRouter, Cloudflare, and others) | API key saved with `/login`, `~/.atomic/agent/auth.json`, or an environment variable | [API keys](/providers#api-keys) |
-| Run local GGUF models with graphics processing unit (GPU) offloading, on-demand load and unload, and local classification | Local `llama.cpp` router (`/login llama.cpp`, `/llama`) | [Run local models with llama.cpp](/llama-cpp) |
+| Run local GGUF models with graphics processing unit (GPU) offloading, load and unload when necessary, and local classification | Local `llama.cpp` router (`/login llama.cpp`, `/llama`) | [Run local models with llama.cpp](/llama-cpp) |
 | Connect Ollama, LM Studio, vLLM, or an OpenAI-, Anthropic-, or Google-compatible proxy | `~/.atomic/agent/models.json` | [Configure custom models](/models) |
 | Build a custom streaming protocol, OAuth flow, or dynamic model discovery | Custom provider extension (`atomic.registerProvider()`) | [Build custom providers](/custom-provider) |
 
 ## Switch models and thinking levels
 
-After you authenticate at least one provider, switch models and reasoning effort inside an interactive session or from the shell. Every interactive model or thinking change saves automatically as your startup default in `~/.atomic/agent/settings.json`.
+After you authenticate a minimum of one provider, you can change the model and the reasoning effort in an interactive session or from the shell. When you change the model or the thinking level in interactive mode, Atomic automatically saves it as your startup default in `~/.atomic/agent/settings.json`.
 
 ### Interactive commands and shortcuts
 
-The following table lists the commands and keyboard shortcuts for changing models and reasoning effort during an interactive session:
+The following table shows the commands and keyboard shortcuts that change the model and the reasoning effort during an interactive session:
 
 | Action | Command or shortcut | Behavior |
 | --- | --- | --- |
-| Open the model picker | `/model` or `Ctrl+L` | Opens a searchable list of available models. On a reasoning model, press `←` or `→` to pick its thinking level before confirming. Press `Tab` to switch between scoped models and all models. |
-| Switch directly | `/model PROVIDER/MODEL` | Switches right away on an exact case-insensitive `PROVIDER/MODEL` or bare `MODEL` match (without a `:LEVEL` suffix), or opens the picker pre-filtered on a partial match. |
-| Cycle models | `Ctrl+P` / `Shift+Ctrl+P` | Cycles forward and backward through available models (`Alt+P` cycles backward on Windows and Windows Subsystem for Linux (WSL)). When `enabledModels` is active, cycles only scoped models. |
-| Set thinking level | `/thinking [LEVEL]` or `Shift+Tab` | Changes reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`), clamped to what the active model supports. |
-| Collapse or expand thinking | `Ctrl+T` | Shows or hides thinking blocks in the viewed transcript. |
+| Open the model picker | `/model` or `Ctrl+L` | Opens a list of available models that you can search. On a reasoning model, press `←` or `→` to select its thinking level before you confirm. To change between scoped models and all models, press `Tab`. |
+| Change directly | `/model PROVIDER/MODEL` | On an exact `PROVIDER/MODEL` or bare `MODEL` match without a `:LEVEL` suffix, changes the model immediately. The match is not case-sensitive. On a partial match, opens the picker with that filter. |
+| Cycle models | `Ctrl+P` or `Shift+Ctrl+P` | Goes to the next or the previous available model. On Windows and Windows Subsystem for Linux (WSL), `Alt+P` goes to the previous model. When `enabledModels` is active, uses only scoped models. |
+| Set thinking level | `/thinking [LEVEL]` or `Shift+Tab` | Changes the reasoning effort: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Atomic limits it to the levels that the active model supports. |
+| Collapse or expand thinking | `Ctrl+T` | Shows or hides the thinking blocks in the transcript that you see. |
 
-Atomic saves your active model under `defaultProvider` and `defaultModel`, and saves your reasoning level under both `modelThinkingLevels["PROVIDER/MODEL"]` and `defaultThinkingLevel`. To inspect saved per-model levels, open `/settings` → **Default thinking level per model**. To confirm that a switch took effect, check the model name and thinking level shown in the session footer.
+Atomic saves your active model in `defaultProvider` and `defaultModel`. It saves your reasoning level in `modelThinkingLevels["PROVIDER/MODEL"]` and in `defaultThinkingLevel`. To see the saved levels for each model, open `/settings` → **Default thinking level per model**. To make sure that a change is active, look at the model name and the thinking level in the session footer.
 
-When you pick a model explicitly with `/model`, the model picker, `Ctrl+P` model cycling, or remote procedure call (RPC) `set_model`, Atomic clears any stored rate-limit cooldown or exhausted-quota block for that model's provider so the next request checks the provider again.
+You can select a model explicitly with `/model`, the model picker, `Ctrl+P` model cycling, or the remote procedure call (RPC) `set_model`. Then Atomic clears a stored rate-limit cooldown or exhausted-quota block for the provider of that model. As a result, the next request goes to the provider again.
 
 ### Fast and Ultrafast models
 
-Fast and Ultrafast inference are selectable model IDs ending in `-fast` or `-ultrafast`, not a separate setting. Pass them anywhere you name a model, including `/model`, `--model`, `enabledModels`, `fallbackModels`, and subagents:
+Fast and Ultrafast inference are model IDs that end in `-fast` or `-ultrafast`. They are not a separate setting. You can use them in all locations where you name a model, such as `/model`, `--model`, `enabledModels`, `fallbackModels`, and subagents:
 
 ```bash
 atomic --model anthropic/claude-opus-5-fast:high
@@ -54,11 +61,11 @@ atomic --model openai/gpt-6.2-astra-ultrafast:high
 atomic --model xai/grok-4.7-fast
 ```
 
-Atomic derives `-fast` and `-ultrafast` variants for eligible built-in models on `openai`, `openai-api`, `openai-codex`, `anthropic`, `anthropic-api`, and `xai`. GitHub Copilot publishes its own account-advertised fast model IDs. For eligibility and pricing details, see [Fast models](/providers#fast-models) and [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers).
+Atomic makes `-fast` and `-ultrafast` variants for the applicable built-in models on `openai`, `openai-api`, `openai-codex`, `anthropic`, `anthropic-api`, and `xai`. GitHub Copilot publishes its own fast model IDs for your account. For the applicable models and the prices, see [Fast models](/providers#fast-models) and [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers).
 
 ### Override for a single run from the shell
 
-To inspect available models or start one session on a specific provider, model, and thinking level without changing your saved defaults, run one of the following commands:
+To see the available models, or to start one session on a specific provider, model, and thinking level, run one of these commands. Your saved defaults do not change:
 
 ```bash
 atomic --list-models
@@ -66,17 +73,17 @@ atomic --model anthropic/claude-opus-5:high
 atomic --provider openai-codex --model gpt-6.2-sol:medium
 ```
 
-For all model flags and fuzzy matching rules, see [CLI model options](/reference/cli#model-options).
+For all model flags and the fuzzy matching rules, see [CLI model options](/reference/cli#model-options).
 
 ## Scope models and set fallbacks
 
-Use a model scope to narrow your daily model rotation and a fallback chain to keep working through provider limits or outages.
+Use a model scope to make your daily model rotation smaller. Use a fallback chain to continue your work when a provider has limits or an outage.
 
 ### Limit active models with `/scoped-models` and `enabledModels`
 
-If you have credentials for many providers, narrow your active rotation so `Ctrl+P`, `/model`, and subagents stay on the models you approve.
+If you have credentials for many providers, make your active rotation smaller. Then `Ctrl+P`, `/model`, and subagents use only the models that you approve.
 
-Run `/scoped-models` in interactive mode to select and reorder models; every change saves immediately to global `~/.atomic/agent/settings.json` as explicit `provider/id` entries. To use glob patterns, per-entry `:thinking` levels, or project-scoped lists, edit `enabledModels` in `settings.json` (or pass `--models` for a single run):
+To select models and change their order, run `/scoped-models` in interactive mode. Atomic saves each change immediately to the global `~/.atomic/agent/settings.json` as explicit `provider/id` entries. To use glob patterns, `:thinking` levels for each entry, or lists for a project, edit `enabledModels` in `settings.json`. For one run, use `--models`:
 
 ```json
 {
@@ -88,21 +95,21 @@ Run `/scoped-models` in interactive mode to select and reorder models; every cha
 }
 ```
 
-Confirm that your scope is active by opening `/model` and checking that only your matched models appear by default (press `Tab` to view all authenticated models).
+To make sure that your scope is active, open `/model`. By default, it shows only your matched models. To see all authenticated models, press `Tab`.
 
-When a scope is active, Atomic applies the following rules:
+When a scope is active, Atomic uses these rules:
 
-- **Startup model:** A session starts on your saved default if it is in scope, or on the first matched scoped model otherwise.
-- **`Ctrl+P` and `/model`:** Cycling walks only scoped models in order. `/model` opens filtered to scoped models (press `Tab` to view all models).
-- **Subagents:** Child subagents inherit the active scope and reject any model outside it. Because Fast and Ultrafast variants have their own IDs (`-fast`, `-ultrafast`), end a pattern with `*` (such as `"openai-codex/gpt-6.2-sol*"`) or list those IDs explicitly if you want subagents to use them.
+- **Startup model:** If your saved default is in the scope, a session starts on it. If not, the session starts on the first matched scoped model.
+- **`Ctrl+P` and `/model`:** Cycling uses only scoped models, in order. `/model` opens with a filter for scoped models. To see all models, press `Tab`.
+- **Subagents:** Child subagents get the active scope, and they refuse all models outside it. Fast and Ultrafast variants have their own IDs (`-fast`, `-ultrafast`). If you want subagents to use them, end a pattern with `*`, such as `"openai-codex/gpt-6.2-sol*"`, or list those IDs explicitly.
 
 <Tip>
-Saving changes in `/scoped-models` writes explicit `provider/id` strings to global `settings.json`, replacing hand-written globs and `:thinking` suffixes. To keep globs or per-model thinking suffixes, edit `settings.json` directly. See [`enabledModels`](/settings#enabledmodels).
+When you save changes in `/scoped-models`, Atomic writes explicit `provider/id` strings to the global `settings.json`. These strings replace globs and `:thinking` suffixes that you wrote manually. To keep globs or thinking suffixes for each model, edit `settings.json` directly. See [`enabledModels`](/settings#enabledmodels).
 </Tip>
 
 ### Recover from limits and outages with `fallbackModels`
 
-To keep main-chat turns running when a model hits rate limits, exhausted quota, content filters, authentication errors, refused Transport Layer Security (TLS) certificates, or outages, add an ordered fallback chain to `settings.json`:
+A model can stop because of rate limits, an exhausted quota, content filters, authentication errors, refused Transport Layer Security (TLS) certificates, or outages. To keep main-chat turns running when this occurs, add an ordered fallback chain to `settings.json`:
 
 ```json
 {
@@ -116,19 +123,19 @@ To keep main-chat turns running when a model hits rate limits, exhausted quota, 
 }
 ```
 
-Fallback chains follow these rules:
+Fallback chains obey these rules:
 
-- **Main chat stays independent of `enabledModels`:** You can keep an out-of-scope backup model in `fallbackModels`. Child subagent fallbacks still stay within the session's `enabledModels` scope.
-- **Per-run overrides:** Pass `--fallback-models` to replace the chain for one run, or `--no-fallback` to disable fallbacks. Passing `--model` on the CLI runs strictly as named unless you also pass `--fallback-models`.
-- **Skipped candidates:** Atomic skips providers without configured credentials before any request, and skips a provider that rejects credentials mid-turn for the rest of that chain.
+- **The main chat does not use `enabledModels` for fallbacks:** You can keep a backup model outside the scope in `fallbackModels`. Fallbacks of child subagents stay in the `enabledModels` scope of the session.
+- **Overrides for one run:** To replace the chain for one run, use `--fallback-models`. To disable fallbacks, use `--no-fallback`. With `--model` on the CLI, Atomic uses only the named model, unless you also use `--fallback-models`.
+- **Skipped candidates:** Before a request, Atomic skips providers that have no configured credentials. If a provider refuses the credentials during a turn, Atomic skips it for the remainder of that chain.
 
-Because switching providers changes billing and data-handling terms, include only approved providers in `fallbackModels`. See [`fallbackModels`](/settings#fallbackmodels).
+A different provider has different billing and data-handling terms. For this reason, put only approved providers in `fallbackModels`. See [`fallbackModels`](/settings#fallbackmodels).
 
 ## Use specialized models
 
-In addition to chat models, Atomic supports three specialized model kinds. Specialized models never appear in `/model` and never run as your chat model.
+In addition to chat models, Atomic supports three kinds of specialized models. Specialized models never show in `/model`, and they never run as your chat model.
 
-The following table summarizes each model kind and where you configure it:
+The following table shows each kind of model and where you configure it:
 
 | Model kind | Configured with | Built-in options | Reference |
 | --- | --- | --- | --- |
@@ -137,38 +144,45 @@ The following table summarizes each model kind and where you configure it:
 | **Compactor** | `compactionModel` (`/settings` → **Compaction model**) | `"auto"` (built-in memory compaction) or `morph/morph-compactor`, plus custom compactors in `models.json` | [Custom compaction models](/compaction/custom-compactors) |
 | **Image** | Codemode (`models.generateImages()`) or extensions (`ctx.modelRegistry.generateImages()`) | `openai-images` (GPT Image 1 through GPT Image 2.6, including SVG and GIF) and `openrouter` image models | [Use image models](/models#use-image-models) |
 
-Keep these defaults and credential rules in mind:
+Know these defaults and credential rules:
 
-- **Decision models (`decisionModel`):** Unset by default. Atomic raises an error the first time a decision runs until you pick a registered classifier such as `typesafe/jev-latest`, `openai-decisions/gpt-6-luna`, `github-copilot/gpt-6-luna-decisions`, or a local `llama.cpp/MODEL_ID` model in `/settings` → **Decision model**. Changes in `/settings`, the SDK, or RPC take effect right away without `/reload`. See [`decisionModel`](/settings#decisionmodel) and [Structured decisions](/sdk/structured-decisions).
-- **Compaction models (`compactionModel`):** By default Atomic uses [memory compaction](/compaction/memory-compaction) (`"auto"`), which clears the window and lets the agent recover verbatim details from session history. To send context to a remote compactor such as `morph/morph-compactor` or your own endpoint, select it under `/settings` → **Compaction model**. See [Custom compaction models](/compaction/custom-compactors).
-- **Image models (`openai-images` and `openrouter`):** Built-in `openai-images` models reuse your OpenAI API key (`openai-api`, `openai` API key, or `OPENAI_API_KEY`, skipping ChatGPT sign-in), while `openrouter` image models reuse your OpenRouter credential. See [Use image models](/models#use-image-models) and [Codemode image generation](/codemode#generate-images).
+- **Decision models (`decisionModel`):** Unset by default. Until you select a registered classifier in `/settings` → **Decision model**, a decision causes an error. Examples are `typesafe/jev-latest`, `openai-decisions/gpt-6-luna`, `github-copilot/gpt-6-luna-decisions`, or a local `llama.cpp/MODEL_ID` model. Changes in `/settings`, the SDK, or RPC apply immediately, without `/reload`. See [`decisionModel`](/settings#decisionmodel) and [Structured decisions](/sdk/structured-decisions).
+- **Compaction models (`compactionModel`):** By default, Atomic uses [memory compaction](/compaction/memory-compaction) (`"auto"`). It clears the window, and the agent gets the exact details from session history when it needs them. To send context to a remote compactor, such as `morph/morph-compactor` or your own endpoint, select it in `/settings` → **Compaction model**. See [Custom compaction models](/compaction/custom-compactors).
+- **Image models (`openai-images` and `openrouter`):** Built-in `openai-images` models use your OpenAI API key: `openai-api`, an `openai` API key, or `OPENAI_API_KEY`. They do not use a ChatGPT sign-in. `openrouter` image models use your OpenRouter credential. See [Use image models](/models#use-image-models) and [Codemode image generation](/codemode#generate-images).
 
 ## How Atomic picks your startup model
 
-When Atomic starts, it resolves the initial chat model in this order:
+When Atomic starts, it selects the initial chat model in this order:
 
 <Steps>
   <Step title="CLI flags">
-    An explicit `--model` flag (with an optional `--provider` flag) wins for that run.
+    An explicit `--model` flag, with an optional `--provider` flag, has priority for that run.
   </Step>
   <Step title="Resumed session model">
-    When you run `--continue`, `--resume`, or `/resume`, Atomic restores the model last used in that session if it is still available and authenticated.
+    When you run `--continue`, `--resume`, or `/resume`, Atomic restores the model that the session used last. The model must still be available and authenticated.
   </Step>
   <Step title="Saved defaults and model scope">
-    For a fresh session, Atomic uses `defaultProvider` and `defaultModel` from `settings.json` when authenticated and inside any active `enabledModels` or `--models` scope. If your saved default is outside an active scope, Atomic starts on the first matched scoped model instead.
+    For a new session, Atomic uses `defaultProvider` and `defaultModel` from `settings.json`. The model must be authenticated and in the active `enabledModels` or `--models` scope. If your saved default is outside an active scope, Atomic starts on the first matched scoped model.
   </Step>
   <Step title="Automatic preferred-provider selection">
-    When no saved default applies (for example on first run, or when the saved model lacks credentials), Atomic walks its built-in preferred provider order and picks the first authenticated provider's preferred default model. If none of those preferred IDs are available, it picks the first available authenticated model. It doesn't pick a built-in GitHub Copilot model while its last attempt to get your account's model list failed and no earlier list is saved; see [Troubleshooting](#troubleshooting).
+    A saved default can be unavailable, for example on the first run, or when the saved model has no credentials. Then Atomic uses its built-in preferred provider order. It selects the preferred default model of the first authenticated provider.
+
+    - If none of those preferred IDs are available, Atomic selects the first available authenticated model.
+    - Atomic does not select a built-in GitHub Copilot model if its last attempt to get the model list of your account failed, and no earlier list is saved. See [Troubleshooting](#troubleshooting).
   </Step>
 </Steps>
 
 <Note>
-**Unsupported saved `defaultProvider`:** If `defaultProvider` names a removed or unregistered provider even after extensions load, Atomic doesn't switch providers silently. Interactive mode warns and leaves model selection open, print and JSON modes write an error to stderr and exit nonzero, and RPC rejects `prompt` until you select an available model.
+**Unsupported saved `defaultProvider`:** `defaultProvider` can name a provider that is removed or not registered, also after the extensions load. Then Atomic does not change to a different provider silently:
+
+- Interactive mode shows a warning, and you must select a model.
+- Print and JSON modes write an error to stderr, and exit with a nonzero code.
+- RPC refuses `prompt` until you select an available model.
 </Note>
 
 ### Startup provider selection order
 
-When multiple providers are authenticated and no saved default applies, Atomic checks providers in the priority order shown in the following table and picks each provider's preferred default model first:
+When many providers are authenticated and no saved default applies, Atomic examines the providers in the priority order of the following table. For each provider, it tries the preferred default model first:
 
 | Priority group | Providers checked in order (preferred default model) |
 | --- | --- |
@@ -176,45 +190,49 @@ When multiple providers are authenticated and no saved default applies, Atomic c
 | Major API and gateway providers | `nvidia` (`nvidia/nemotron-3.5-super-vl-120b-a12b`), `deepseek` (`deepseek-v4-pro`), `google` (`gemini-4-argon`), `google-vertex` (`gemini-4-argon`), `github-copilot` (`gpt-6.1-sol`), `openrouter` (`moonshotai/kimi-k2.7-code`), `vercel-ai-gateway` (`zai/glm-5.3`), `xai` (`grok-4.7`) |
 | Additional built-in providers | `groq`, `cerebras`, `ant-ling`, `zai`, `zai-coding-cn`, `mistral`, `minimax`, `minimax-cn`, `moonshotai`, `moonshotai-cn`, `huggingface`, `fireworks`, `together`, `baseten`, `opencode`, `opencode-go`, `kimi-coding`, `meta`, `cloudflare-workers-ai`, `cloudflare-ai-gateway`, `qwen-token-plan*`, `xiaomi*` |
 
-`/model` and `/scoped-models` display cached catalogs immediately while refreshing network-backed catalogs in the background for up to 15 seconds. To refresh cached catalogs from the shell before starting a session, run `atomic update --models`.
+`/model` and `/scoped-models` show cached catalogs immediately. In the background, they refresh the catalogs that come from the network, for a maximum of 15 seconds. To refresh the cached catalogs from the shell before you start a session, run `atomic update --models`.
 
 ## Troubleshoot model selection {#troubleshooting}
 
-Use the following checks when a model is missing, blocked, or fails to respond:
+Use these checks when a model is missing or blocked, or when it does not respond:
 
-- **A model doesn't appear in `/model`:**
-  - Confirm that credentials are configured for its provider by running `atomic auth check --provider PROVIDER_ID` (for example `anthropic`; see [Verify credentials before a session](/providers#verify-readiness-before-a-session)).
-  - Check whether `enabledModels` is filtering the picker. Press `Tab` inside `/model` to show all authenticated models.
-  - Remember that classifiers, image models, and compactors never appear in `/model`.
-  - On GitHub Copilot or OpenRouter, `/model` hides models your account or API key can't access after an online refresh succeeds. Run `atomic update --models` or `/login` after plan changes.
-  - On `llama.cpp` started with `--no-models-autoload`, load the model in `/llama` before opening `/model`.
-- **A provider keeps falling back after a long rate limit has already reset:** Pick the model explicitly with `/model` or `Ctrl+P` to clear its stored cooldown and send the next request to the provider again.
-- **A turn stops with "Atomic couldn't save the model list of your GitHub Copilot account":** Atomic fetched which models your GitHub Copilot account offers but couldn't save the list on your machine, and no list from an earlier read is saved. Rather than run a built-in model your account might not have, Atomic offers none of the provider's built-in models until it saves the list. The message names the file or folder and the operating system error:
-  1. For `EPERM` or `EACCES`, give the account that runs Atomic the access the message names: Read attributes on a folder above Atomic's state folder (on Windows, the **Read attributes** permission), or write access to the folder that holds the file. Alternatively, set `ATOMIC_CODING_AGENT_DIR` to a folder that account can read and write. For another error, such as `ENOSPC`, fix that error on the named path.
-  2. Send your message again. Atomic reads the list again on every message until a read succeeds, so nothing needs a restart.
+- **A model does not show in `/model`:**
+  - To make sure that its provider has credentials, run `atomic auth check --provider PROVIDER_ID`, for example with `anthropic`. See [Verify credentials before a session](/providers#verify-readiness-before-a-session).
+  - Make sure that `enabledModels` does not filter the picker. To show all authenticated models, press `Tab` in `/model`.
+  - Classifiers, image models, and compactors never show in `/model`.
+  - On GitHub Copilot or OpenRouter, after an online refresh is successful, `/model` hides the models that your account or API key cannot use. After a plan change, run `atomic update --models` or `/login`.
+  - On `llama.cpp` that started with `--no-models-autoload`, load the model in `/llama` before you open `/model`.
+- **A provider continues to use fallbacks after a long rate limit is already reset:** Select the model explicitly with `/model` or `Ctrl+P`. This clears its stored cooldown, and the next request goes to the provider again.
+- **A turn stops with "Atomic couldn't save the model list of your GitHub Copilot account":** Atomic got the list of models that your GitHub Copilot account offers, but it could not save the list on your machine. Also, no list from an earlier read is saved. Atomic does not run a built-in model that your account possibly does not have. For this reason, it offers none of the built-in models of the provider until it saves the list. The message names the file or folder and the operating system error:
+  1. For `EPERM` or `EACCES`, give the access that the message names to the account that runs Atomic. This is the permission to read attributes on a folder above the state folder of Atomic (on Windows, the **Read attributes** permission), or write access to the folder that holds the file. You can also set `ATOMIC_CODING_AGENT_DIR` to a folder that the account can read and write. For a different error, such as `ENOSPC`, correct that error on the named path.
+  2. Send your message again. Atomic reads the list again on each message until a read is successful. You do not have to restart.
 - **A turn stops with "Atomic couldn't read your GitHub Copilot model list":**
-  - Copilot's model list didn't answer (such as `HTTP 503` or no network), no list from an earlier read is saved, and the session has no chosen model. Atomic keeps the built-in models available without auto-selecting one that your account might not offer.
-  - Send your message again after Copilot answers (Atomic retries the list on each message and starts on the model a new session would pick after the list loads), or pick a model manually with `/model` to continue immediately (if Copilot refuses it, choose another model).
-- **A turn stops with "The GitHub Copilot model list Atomic just read doesn't offer…":** The session was on a model your account doesn't offer, typically a built-in default Atomic picked before it could read your list. The list now reads and omits that model, so Atomic stops the turn instead of sending a request Copilot would refuse. Choose one of the models named in the message with `/model`, then send your message again.
-- To keep working while either list is missing, choose a model of another provider with `/model`.
-- **Authentication works in one terminal window only:** Environment variables (`export ANTHROPIC_API_KEY=...`) apply only to that shell. Run `/login` or `atomic auth login PROVIDER_ID` to save credentials in `~/.atomic/agent/auth.json` for every session.
-- **Browser callback fails over SSH or on a remote host:** Paste the final redirect URL or authorization code into the `/login` prompt, or run `atomic auth login PROVIDER_ID --no-browser` for a device-code or copy-code flow.
-- **An OpenAI-compatible or local endpoint rejects requests:** Servers such as Ollama, vLLM, and SGLang often reject the `developer` role or `reasoning_effort`. Add `compat` flags (such as `"supportsDeveloperRole": false` and `"supportsReasoningEffort": false`) in `~/.atomic/agent/models.json`, then open `/model` or run `/reload`. See [OpenAI compatibility](/models/reference#openai-compatibility).
-- **A `-fast` or `-ultrafast` model is missing or blocked for a subagent:** Only eligible built-in models on `openai`, `openai-api`, `openai-codex`, `anthropic`, `anthropic-api`, and `xai` receive derived fast variants (plus account-advertised fast IDs on `github-copilot`). Custom entries under `models` in `models.json` never receive derived fast variants—use `modelOverrides` instead. If `enabledModels` is active, include the `-fast` or `-ultrafast` ID explicitly (for example `"openai-codex/gpt-6.2-sol*"`).
+  - The model list of Copilot did not answer, for example with `HTTP 503` or no network. No list from an earlier read is saved, and the session has no selected model. Atomic keeps the built-in models available. It does not automatically select a model that your account possibly does not offer.
+  - After Copilot answers, send your message again. Atomic tries to get the list again on each message. After the list loads, Atomic starts on the model that a new session selects.
+  - To continue immediately, select a model manually with `/model`. If Copilot refuses it, select a different model.
+- **A turn stops with "The GitHub Copilot model list Atomic just read doesn't offer…":** The session used a model that your account does not offer. Usually, this is a built-in default that Atomic selected before it could read your list. The list now loads, and that model is not in it. As a result, Atomic stops the turn, and it does not send a request that Copilot refuses. Select one of the models that the message names with `/model`. Then send your message again.
+- To continue your work while a list is missing, select a model of a different provider with `/model`.
+- **Authentication works in one terminal window only:** Environment variables (`export ANTHROPIC_API_KEY=...`) apply only to that shell. To save credentials in `~/.atomic/agent/auth.json` for all sessions, run `/login` or `atomic auth login PROVIDER_ID`.
+- **The browser callback fails over SSH or on a remote host:** Paste the final redirect URL or the authorization code into the `/login` prompt. For a device-code or copy-code flow, run `atomic auth login PROVIDER_ID --no-browser`.
+- **An OpenAI-compatible or local endpoint refuses requests:** Servers such as Ollama, vLLM, and SGLang frequently refuse the `developer` role or `reasoning_effort`. Add `compat` flags, such as `"supportsDeveloperRole": false` and `"supportsReasoningEffort": false`, in `~/.atomic/agent/models.json`. Then open `/model` or run `/reload`. See [OpenAI compatibility](/models/reference#openai-compatibility).
+- **A `-fast` or `-ultrafast` model is missing or blocked for a subagent:**
+  - Only applicable built-in models on `openai`, `openai-api`, `openai-codex`, `anthropic`, `anthropic-api`, and `xai` get fast variants. `github-copilot` also has the fast IDs that it offers to your account.
+  - Custom entries in `models` in `models.json` never get fast variants. Use `modelOverrides` for them.
+  - If `enabledModels` is active, include the `-fast` or `-ultrafast` ID explicitly, for example `"openai-codex/gpt-6.2-sol*"`.
 
 ## Next steps
 
 <Columns cols={2}>
   <Card title="Connect model providers" href="/providers">
-    Sign in with subscriptions, store API keys, and configure cloud or specialized providers.
+    Sign in with subscriptions, save API keys, and configure cloud or specialized providers.
   </Card>
   <Card title="Run local models with llama.cpp" href="/llama-cpp">
-    Discover, download, load, and run local GGUF chat models and classifiers.
+    Find, download, load, and run local GGUF chat models and classifiers.
   </Card>
   <Card title="Configure custom models" href="/models">
     Add Ollama, LM Studio, vLLM, API proxies, image models, and remote compactors.
   </Card>
   <Card title="Models and thinking settings" href="/settings#models-and-thinking">
-    Complete reference for `enabledModels`, `fallbackModels`, `decisionModel`, and `thinkingBudgets`.
+    The complete reference for `enabledModels`, `fallbackModels`, `decisionModel`, and `thinkingBudgets`.
   </Card>
 </Columns>
