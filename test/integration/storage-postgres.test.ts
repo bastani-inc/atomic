@@ -440,11 +440,17 @@ describe.skipIf(postgresSkipReason !== undefined)("Postgres storage adapter (#47
 						code,
 						outcome,
 					);
-				for (const sqlstate of ["42501", "23505", "08P01", "53100", "28P01", "3D000"]) {
+				for (const sqlstate of ["23505", "08P01", "53100", "28P01", "3D000"]) {
 					const error = await raise(sqlstate).catch((caught) => caught);
 					assert.ok(error instanceof StorageUnavailableError, inspect(error));
 					assert.equal(error instanceof StorageTransientError, false, sqlstate);
 				}
+				// A missing privilege is the role's configuration, never an outage: the open fails with it and its fix (#8016).
+				const refused = await raise("42501").catch((caught) => caught);
+				assert.ok(refused instanceof StorageConfigError, inspect(refused));
+				assert.equal(refused instanceof StorageUnavailableError, false);
+				assert.equal(refused.reason, "missing-privilege");
+				assert.match(refused.message, /atomic storage migrate/);
 			});
 		},
 		SQLSTATE_MAPPING_TIMEOUT_MS,

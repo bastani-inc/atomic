@@ -384,7 +384,15 @@ export async function resolveSessionStore(cwd: string, options: SessionStorageOp
 	} catch (error) {
 		if (error instanceof StorageConfigError) {
 			const origin = sources.get(selection);
-			throw new StorageConfigError(origin?.source ?? "sdk", origin?.field ?? "sessionStore", error.reason);
+			// Named for the setting that selected the store, with the fix the store's database gave, such as the grant or
+			// `atomic storage migrate` a PostgreSQL role needs (#8016).
+			const named = new StorageConfigError(
+				origin?.source ?? "sdk",
+				origin?.field ?? "sessionStore",
+				error.reason,
+				error.hint,
+			);
+			throw Object.defineProperty(named, "cause", { value: error, configurable: true, writable: true });
 		}
 		throw error;
 	}
