@@ -4,7 +4,7 @@ import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
 import net from "net";
-import { chmodSync, existsSync, unlinkSync, mkdirSync, readFileSync, renameSync, rmSync } from "fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync } from "fs";
 import { access, rm, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
@@ -111,6 +111,7 @@ import {
   SHARED_STORAGE_UNAVAILABLE_REASON,
   type SessionIdClaimProgress,
   type SessionIdGrant,
+  type PendingRouteSettlement,
   type UnansweredSessionIdClaim,
 } from "./multinode-router.js";
 import { BROKER_CONNECT_TIMEOUT_MS } from "./registration-bounds.js";
@@ -437,13 +438,35 @@ class IntercomBroker {
    */
   /** #5607: the store of asks for away sessions, once opened: it keeps the multi-node id hand-overs too. */
   private awayAsks: AwayAsks | undefined;
+  /** #4997: whether `awayAsks` was opened durably from disk (vs memory fallback or open failure). */
+  private awayAsksDurable = false;
+  /** #4997: shared-route withdrawals/settlements whose store write failed, persisted across multi-node startup retries. */
+  private readonly pendingRouteSettlements = new Map<string, PendingRouteSettlement>();
 
   private openDeliveredMessages(): DeliveredMessageCache {
-    if (this.deliveredMessageCache !== undefined) return this.deliveredMessageCache;
     // Kept in memory once the directory this broker created is gone: it never creates a removed directory again. Kept
     // in memory too once making the files ready outlasted its wait, or while it runs: the thread may hold them.
     const busy = this.storeFilesPreparing ? "the threads making its files ready still run" : this.storeFilesNotReady;
     const durable = this.holdsIntercomDirectory() && busy === undefined;
+    if (this.deliveredMessageCache !== undefined) {
+      // #4997: if a previous open failed transiently on the durable away-ask store before any fallback store was
+      // attached, retry opening it durably before multi-node startup decides whether disk routes were read.
+      if (durable && !this.awayAsksDurable && this.awayAsks === undefined && !this.pendingQuestions.hasAwayStore()) {
+        try {
+          const awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
+          this.awayAsks = awayAsks;
+          this.awayAsksDurable = true;
+          this.pendingQuestions.useAwayStore(
+            awayAsks,
+            (sessionId) =>
+              this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
+          );
+        } catch (error) {
+          console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return this.deliveredMessageCache;
+    }
     if (!durable)
       console.error(
         `Intercom broker keeps delivered messages and away asks in memory only: ${busy ?? "its Intercom directory was removed"}`,
@@ -453,6 +476,7 @@ class IntercomBroker {
       // #4829: live asks are written to it too, with their peers' return addresses, so they outlive this broker.
       const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined, undefined, undefined, durable);
       this.awayAsks = awayAsks;
+      this.awayAsksDurable = durable;
       this.pendingQuestions.useAwayStore(
         awayAsks,
         (sessionId) =>
@@ -469,6 +493,23 @@ class IntercomBroker {
       durable,
     );
     return this.deliveredMessageCache;
+  }
+
+  /**
+   * #4997: refuse to retire a crashed predecessor or advertise this broker's multi-node lease while a durable
+   * `away-asks.sqlite` exists on disk (or cannot be confirmed absent) without having been read durably.
+   */
+  private requireDurableAwayAsksReadable(): void {
+    if (this.awayAsksDurable || !this.holdsIntercomDirectory()) return;
+    const path = getBrokerAwayAsksPath();
+    try {
+      lstatSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    }
+    throw new Error(
+      `Durable away-ask store at ${path} could not be read (${this.storeFilesNotReady ?? "open failed"}); delaying multi-node routing so peer brokers keep replies retryable`,
+    );
   }
 
   /** Settles once the files the first registration opens were made ready off the event loop, however that ended. */
@@ -2599,15 +2640,17 @@ class IntercomBroker {
           // loop first, as for the first registration: awaited here, before the router starts, so that the reservations
           // mirrored below and the router's installation still follow each other with no wait between them.
           await this.prepareStores();
+          // #4997: open and verify the durable away-ask store before `MultiNodeRouter.start` so the router never
+          // retires the previous broker's lease or advertises its home while durable away routes remain unread on disk.
+          this.openDeliveredMessages();
+          this.requireDurableAwayAsksReadable();
           const opened = await opener.openIntercomBrokerState(source);
           this.openSharedEndedQueue = opened.state.openEndedChildQueue;
-          // #4997: open the away store before `MultiNodeRouter.start` so the router can publish any locally kept
-          // dormant asks before retiring the previous broker's lease or acquiring its own membership lease.
-          this.openDeliveredMessages();
           let router: MultiNodeRouter;
           try {
             router = await MultiNodeRouter.start({
               ...opened,
+              pendingRouteSettlements: this.pendingRouteSettlements,
               // #4997: the same across this broker's restarts on this host, as its away-ask store is.
               home: createHash("sha256").update(`${hostname()}\0${INTERCOM_DIR}`).digest("hex").slice(0, 32),
               // #5038: a restarted broker serves the same socket; its previous instance's leases are retired at start.

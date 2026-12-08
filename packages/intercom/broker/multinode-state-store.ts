@@ -116,6 +116,12 @@ export interface BrokerMembershipSubject {
 	 * notify the channel every broker of an earlier release listens on. Absent from older brokers.
 	 */
 	readonly ownWakeUpChannel?: true;
+	/**
+	 * #4997: true while this broker still holds locally kept movable away ask routes whose shared write has not landed
+	 * yet (in flight or retrying after a transient error), so peer brokers refuse unmatched replies as retryable
+	 * `route_unavailable` instead of permanently refusing them. Absent on older brokers and once all routes are published.
+	 */
+	readonly unpublishedAwayRoutes?: true;
 }
 
 /** Recipient presence: which broker currently hosts the recipient's socket. */

@@ -5,7 +5,7 @@ import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 import { afterEach, test, vi } from "vitest";
 import { DeliveredMessageCache } from "../../packages/intercom/broker/delivered-message-cache.js";
 import { UNAUTHORIZED_REPLY_REASON } from "../../packages/intercom/broker/delivery-failure-reason.js";
-import { MultiNodeRouter } from "../../packages/intercom/broker/multinode-router.js";
+import { MultiNodeRouter, type PendingRouteSettlement } from "../../packages/intercom/broker/multinode-router.js";
 import {
 	BROKER_LEASE_RENEW_INTERVAL_MS,
 	BROKER_LEASE_STALE_AFTER_MS,
@@ -89,7 +89,7 @@ async function setupRestartPair() {
 	const deliveredB = new DeliveredMessageCache(undefined, undefined, join(directory, "b-delivered.sqlite"));
 	cachesToClose.push(deliveredB);
 
-	const startB = () =>
+	const startB = (pendingRouteSettlements?: Map<string, PendingRouteSettlement>) =>
 		MultiNodeRouter.start({
 			state: openedB.state,
 			bus: openedB.bus,
@@ -98,6 +98,7 @@ async function setupRestartPair() {
 			hostIdentity: hostIdB,
 			instanceKey: instanceKeyB,
 			isProcessAlive: () => false,
+			...(pendingRouteSettlements === undefined ? {} : { pendingRouteSettlements }),
 			host: {
 				sessions: new Map<string, BrokerConnectedSession>(),
 				write: () => true,
@@ -508,6 +509,70 @@ test("runtime publishAwayRoutes retries failed shared-route settlement when an a
 	const duplicate = message({ replyTo: askId, content: { text: "duplicate-after-local-answer" } });
 	a!.send(replier, asker.info.id, duplicate, { requirePendingReply: true, expectedRecipientId: asker.info.id });
 	const refused = await waitFor(() => outcomeOf(replier, duplicate.id));
+	assert.equal(refused.type, "delivery_failed");
+	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
+	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, duplicate.id), []);
+});
+
+test("startup rollback failure after local answer persists across MultiNodeRouter.start retries so no shared route leaks (#4997)", async () => {
+	const { a, openedB, asker, recipient, askId, oldBrokerId, pendingQuestionsB, startB } = await setupRestartPair();
+	const sharedSettlements = new Map<string, PendingRouteSettlement>();
+	const question = { senderSessionId: asker.info.id, targetSessionId: recipient.info.id, messageId: askId };
+	const routes = openedB.state.pendingAsks;
+	const origRecord = routes.record.bind(routes);
+	const origClear = routes.clearReply.bind(routes);
+	let clearAttempts = 0;
+	Object.assign(routes, {
+		record: async (arg: Parameters<typeof origRecord>[0]) => {
+			const res = await origRecord(arg);
+			if (arg.messageId === askId) pendingQuestionsB.forgetDormant(question);
+			return res;
+		},
+		clearReply: async (route: Parameters<typeof origClear>[0]) => {
+			if (route.replyTo === askId && ++clearAttempts === 1) {
+				throw new Error("transient startup clearReply failure");
+			}
+			return origClear(route);
+		},
+	});
+
+	// First startup attempt records the row, observes the ask already answered locally, fails clearReply,
+	// aborts without flipping leases, and keeps the pending settlement in sharedSettlements.
+	await assert.rejects(() => startB(sharedSettlements), /transient startup clearReply failure/);
+	assert.equal(clearAttempts, 1);
+	assert.equal(sharedSettlements.size, 1);
+	assert.equal(pendingQuestionsB.isDormant(question), false);
+	const leasesDuring = await openedB.state.leases.listLive("broker", Number.MAX_SAFE_INTEGER);
+	assert.ok(leasesDuring.some((lease) => lease.holderId === oldBrokerId));
+
+	// Second startup attempt drains sharedSettlements before flipping leases, settling the ask in shared state.
+	await startB(sharedSettlements);
+	assert.equal(clearAttempts, 2);
+	assert.equal(sharedSettlements.size, 0);
+	assert.equal(
+		(
+			await routes.matchesReply({
+				replySenderSessionId: recipient.info.id,
+				replyTargetSessionId: asker.info.id,
+				replyTo: askId,
+			})
+		).status,
+		"no-match",
+	);
+	assert.equal(
+		await routes.isSettled({
+			replySenderSessionId: recipient.info.id,
+			replyTargetSessionId: asker.info.id,
+			replyTo: askId,
+		}),
+		true,
+	);
+
+	// Peer broker a permanently refuses a duplicate reply to the already-answered ask.
+	const duplicate = message({ replyTo: askId, content: { text: "duplicate" } });
+	a.send(recipient, asker.info.id, duplicate, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const refused = await waitFor(() => outcomeOf(recipient, duplicate.id));
 	assert.equal(refused.type, "delivery_failed");
 	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
 	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);

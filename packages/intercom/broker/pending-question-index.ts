@@ -18,6 +18,11 @@ export class PendingQuestionIndex {
   /** Return addresses of sessions by id, live or departed: a live route is written durably with its peers' (#4829). */
   private returnAddressOf: (sessionId: string) => string | undefined = () => undefined;
 
+  /** Whether an away store has already been attached (durably or via in-memory fallback). */
+  hasAwayStore(): boolean {
+    return this.away !== undefined;
+  }
+
   /**
    * Keep what waits for away sessions in this store (the broker's durable one); in memory until then. #4829: live
    * routes are written to it too, with the return addresses `returnAddressOf` resolves, so they outlive the broker.
