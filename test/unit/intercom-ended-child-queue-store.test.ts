@@ -541,40 +541,57 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-	"closing a held store succeeds when its worker-owned holder record cannot be unlinked",
+	"closing a held store succeeds when its worker-owned holder record is already missing",
 	async () => {
-		for (const mode of ["missing", "readonly-dir"] as const) {
-			const parent = directory();
-			const intercom = join(parent, `agent-holder-${mode}`, "intercom");
-			mkdirSync(intercom, { recursive: true, mode: 0o700 });
-			const path = join(intercom, "ended-child-queue.sqlite");
-			const hold = holdDirectory(intercom);
-			assert.ok(hold);
-			const holdersDir = `${path}-holders`;
-			try {
-				const store = await openLocalEndedChildQueueStore(path, `broker-holder-${mode}`, false, {}, hold);
-				assert.equal(await store.add(entry(`m-holder-${mode}`)), "added");
-				assert.ok(existsSync(holdersDir), "holder directory created");
-				const files = readdirSync(holdersDir);
-				assert.equal(files.length, 1, "holder record file created");
-				assert.match(readFileSync(join(holdersDir, files[0]!), "utf8"), /^free 0+\n$/);
-				if (mode === "missing") {
-					unlinkSync(join(holdersDir, files[0]!));
-				} else {
-					chmodSync(holdersDir, 0o500);
-				}
-				await store.close();
-				if (mode === "readonly-dir") {
-					assert.equal(
-						existsSync(join(holdersDir, files[0]!)),
-						true,
-						"read-only directory prevented unlink as expected",
-					);
-				}
-			} finally {
-				if (mode === "readonly-dir" && existsSync(holdersDir)) chmodSync(holdersDir, 0o700);
-				hold.release();
-			}
+		const parent = directory();
+		const intercom = join(parent, "agent-holder-missing", "intercom");
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const path = join(intercom, "ended-child-queue.sqlite");
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		const holdersDir = `${path}-holders`;
+		try {
+			const store = await openLocalEndedChildQueueStore(path, "broker-holder-missing", false, {}, hold);
+			assert.equal(await store.add(entry("m-holder-missing")), "added");
+			assert.ok(existsSync(holdersDir), "holder directory created");
+			const files = readdirSync(holdersDir);
+			assert.equal(files.length, 1, "holder record file created");
+			assert.match(readFileSync(join(holdersDir, files[0]!), "utf8"), /^free 0+\n$/);
+			unlinkSync(join(holdersDir, files[0]!));
+			await store.close();
+		} finally {
+			hold.release();
+		}
+	},
+);
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"closing a held store succeeds when its worker-owned holder directory is read-only",
+	async () => {
+		const parent = directory();
+		const intercom = join(parent, "agent-holder-readonly-dir", "intercom");
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const path = join(intercom, "ended-child-queue.sqlite");
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		const holdersDir = `${path}-holders`;
+		try {
+			const store = await openLocalEndedChildQueueStore(path, "broker-holder-readonly-dir", false, {}, hold);
+			assert.equal(await store.add(entry("m-holder-readonly-dir")), "added");
+			assert.ok(existsSync(holdersDir), "holder directory created");
+			const files = readdirSync(holdersDir);
+			assert.equal(files.length, 1, "holder record file created");
+			assert.match(readFileSync(join(holdersDir, files[0]!), "utf8"), /^free 0+\n$/);
+			chmodSync(holdersDir, 0o500);
+			await store.close();
+			assert.equal(
+				existsSync(join(holdersDir, files[0]!)),
+				true,
+				"read-only directory prevented unlink as expected",
+			);
+		} finally {
+			if (existsSync(holdersDir)) chmodSync(holdersDir, 0o700);
+			hold.release();
 		}
 	},
 );
