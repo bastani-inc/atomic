@@ -1,22 +1,25 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, test, vi } from "vitest";
+import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import { queryIntercomBroker } from "../../packages/intercom/broker/control.js";
 import {
 	BROKER_STORE_OPEN_DELAY_ENV,
 	BROKER_STORE_PREPARATION_WAIT_ENV,
 } from "../../packages/intercom/broker/crash-points.js";
 import { BROKER_LEASE_RENEW_INTERVAL_MS } from "../../packages/intercom/broker/multinode-state-store.js";
-import { getBrokerAwayAsksPath } from "../../packages/intercom/broker/paths.js";
+import { getBrokerAwayAsksPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
 import {
 	TWO_BROKER_HARNESS_START_TIMEOUT_MS,
 	type TwoBrokerClient,
 	TwoBrokerHarness,
 } from "../helpers/intercom-two-broker-harness.js";
+import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const extensionDir = resolve(import.meta.dirname, "../../packages/intercom");
 const WAIT = { timeout: 15_000, interval: 50 };
@@ -168,3 +171,75 @@ test(
 	},
 	TWO_BROKER_HARNESS_START_TIMEOUT_MS + 30_000,
 );
+
+test("an unopenable away-ask file does not retry durable opens on per-send deliveredMessages lookups (#4997)", async () => {
+	const agentDir = makeTempDirectory("intercom-unopenable-away-");
+	// Placing a directory at the SQLite file path guarantees every durable AwayAsks open fails.
+	mkdirSync(getBrokerAwayAsksPath(agentDir), { recursive: true });
+	let stderr = "";
+	const broker = spawn(process.execPath, [getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")], {
+		env: {
+			...process.env,
+			ATOMIC_CODING_AGENT_DIR: agentDir,
+			ATOMIC_STORAGE: "",
+			[BROKER_STORE_OPEN_DELAY_ENV]: "0",
+		},
+		stdio: ["ignore", "ignore", "pipe"],
+	});
+	broker.stderr?.on("data", (chunk: Buffer | string) => {
+		stderr += String(chunk);
+	});
+	const socketPath = getBrokerSocketPath(process.platform, agentDir);
+	const sender = new IntercomClient(randomUUID(), { brokerSocketPath: socketPath });
+	const receiver = new IntercomClient(randomUUID(), { brokerSocketPath: socketPath });
+	sender.on("error", () => {});
+	receiver.on("error", () => {});
+	try {
+		await vi.waitFor(async () => {
+			assert.equal(broker.exitCode, null, "broker exited unexpectedly");
+			const status = await queryIntercomBroker(agentDir);
+			assert.equal(status.state, "running");
+		}, WAIT);
+		const now = Date.now();
+		await sender.connect({
+			name: "sender",
+			model: "test",
+			cwd: agentDir,
+			pid: process.pid,
+			startedAt: now,
+			lastActivity: now,
+			status: "idle",
+			group: "default",
+		});
+		await receiver.connect({
+			name: "receiver",
+			model: "test",
+			cwd: agentDir,
+			pid: process.pid,
+			startedAt: now,
+			lastActivity: now,
+			status: "idle",
+			group: "default",
+		});
+		const receiverId = receiver.sessionId!;
+		for (let i = 0; i < 20; i++) {
+			const res = await sender.send(receiverId, { text: `ping-${i}` });
+			assert.equal(res.delivered, true, res.reason);
+		}
+		const reopenErrors = (stderr.match(/Intercom broker keeps away asks in memory only:/g) ?? []).length;
+		assert.equal(
+			reopenErrors,
+			1,
+			`expected exactly 1 fallback open across 20 sends, got ${reopenErrors}:\n${stderr}`,
+		);
+	} finally {
+		sender.disconnect();
+		receiver.disconnect();
+		broker.kill("SIGKILL");
+		await new Promise<void>((resolveExit) => {
+			if (broker.exitCode !== null || broker.signalCode !== null) resolveExit();
+			else broker.once("close", () => resolveExit());
+		});
+		removeTempDirectory(agentDir);
+	}
+}, 30_000);

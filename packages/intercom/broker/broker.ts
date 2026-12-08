@@ -445,36 +445,11 @@ class IntercomBroker {
   private readonly pendingRouteSettlements = new Map<string, PendingRouteSettlement>();
 
   private openDeliveredMessages(): DeliveredMessageCache {
+    if (this.deliveredMessageCache !== undefined) return this.deliveredMessageCache;
     // Kept in memory once the directory this broker created is gone: it never creates a removed directory again. Kept
     // in memory too once making the files ready outlasted its wait, or while it runs: the thread may hold them.
     const busy = this.storeFilesPreparing ? "the threads making its files ready still run" : this.storeFilesNotReady;
     const durable = this.holdsIntercomDirectory() && busy === undefined;
-    if (this.deliveredMessageCache !== undefined) {
-      // #4997: if a previous open failed transiently or fell back to memory because away-ask file preparation outlasted
-      // its wait, retry opening the durable away-ask store once the preparation thread has exited, carrying over any
-      // rows kept in memory meanwhile so multi-node routing can recover without restarting the broker.
-      const awayReady = this.holdsIntercomDirectory() && !this.storeFilesPreparing && this.awayFileNotReady === undefined;
-      if (awayReady && !this.awayAsksDurable) {
-        try {
-          const previous = this.awayAsks;
-          const awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
-          if (previous !== undefined) {
-            awayAsks.adoptFrom(previous);
-            previous.close();
-          }
-          this.awayAsks = awayAsks;
-          this.awayAsksDurable = true;
-          this.pendingQuestions.useAwayStore(
-            awayAsks,
-            (sessionId) =>
-              this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
-          );
-        } catch (error) {
-          console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      return this.deliveredMessageCache;
-    }
     if (!durable)
       console.error(
         `Intercom broker keeps delivered messages and away asks in memory only: ${busy ?? "its Intercom directory was removed"}`,
@@ -501,6 +476,38 @@ class IntercomBroker {
       durable,
     );
     return this.deliveredMessageCache;
+  }
+
+  /**
+   * #4997: retry opening the durable `away-asks.sqlite` store ONLY from the backing-off `startMultiNode` loop (never
+   * from the per-send `deliveredMessages` getter) once any timed-out preparation thread has exited, carrying over any
+   * rows kept in the temporary in-memory fallback store so multi-node routing can recover without restarting.
+   */
+  private retryDurableAwayAsks(): void {
+    if (
+      this.awayAsksDurable ||
+      !this.holdsIntercomDirectory() ||
+      this.storeFilesPreparing ||
+      this.awayFileNotReady !== undefined
+    )
+      return;
+    try {
+      const previous = this.awayAsks;
+      const awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
+      if (previous !== undefined) {
+        awayAsks.adoptFrom(previous);
+        previous.close();
+      }
+      this.awayAsks = awayAsks;
+      this.awayAsksDurable = true;
+      this.pendingQuestions.useAwayStore(
+        awayAsks,
+        (sessionId) =>
+          this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
+      );
+    } catch (error) {
+      console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**
@@ -2675,6 +2682,7 @@ class IntercomBroker {
           // #4997: open and verify the durable away-ask store before `MultiNodeRouter.start` so the router never
           // retires the previous broker's lease or advertises its home while durable away routes remain unread on disk.
           this.openDeliveredMessages();
+          this.retryDurableAwayAsks();
           this.requireDurableAwayAsksReadable();
           const opened = await opener.openIntercomBrokerState(source);
           this.openSharedEndedQueue = opened.state.openEndedChildQueue;

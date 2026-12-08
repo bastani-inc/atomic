@@ -785,13 +785,8 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			asks.push(created);
 			return options?.advanceGeneration === true ? { status: "recorded", order } : { status: "recorded" };
 		},
-		async matchesReply(route, options) {
-			const bad = invalidRoute(route);
-			if (bad !== undefined) return bad;
-			const index = reverseOf(route);
-			if (index < 0) return { status: "no-match" };
-			if (options?.openOnly === true && asks[index]!.replied !== undefined) return { status: "no-match" };
-			return { status: "match" };
+		async matchesReply(route) {
+			return invalidRoute(route) ?? (reverseOf(route) >= 0 ? { status: "match" } : { status: "no-match" });
 		},
 		async clearReply(route) {
 			const bad = invalidRoute(route);
@@ -818,16 +813,8 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const index = reverseOf(route);
-			if (index < 0 || asks[index]!.replied !== undefined) return { status: "no-match" };
+			if (index < 0) return { status: "no-match" };
 			asks[index]!.replied = true;
-			return { status: "marked" };
-		},
-		async unmarkReplied(route) {
-			const bad = invalidRoute(route);
-			if (bad !== undefined) return bad;
-			const index = reverseOf(route);
-			if (index < 0 || asks[index]!.replied !== true) return { status: "no-match" };
-			asks[index]!.replied = undefined;
 			return { status: "marked" };
 		},
 		async pruneSender(senderSessionId) {

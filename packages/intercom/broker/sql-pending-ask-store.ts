@@ -192,11 +192,10 @@ async function openPendingAskStoreInCatalog({
 				return changes === 0 ? ({ status: "duplicate" } as const) : ({ status: "recorded" } as const);
 			}, serial);
 		},
-		async matchesReply(route, options): Promise<PendingAskMatchResult> {
+		async matchesReply(route): Promise<PendingAskMatchResult> {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
-			const clause = options?.openOnly === true ? `${reverseRoute} AND replied IS NULL` : reverseRoute;
-			const row = await database.get(`SELECT 1 AS found FROM ${table} WHERE ${clause}`, ...reverseParams(route));
+			const row = await database.get(`SELECT 1 AS found FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
 			return row === undefined ? { status: "no-match" } : { status: "match" };
 		},
 		async clearReply(route): Promise<PendingAskClearResult> {
@@ -234,16 +233,7 @@ async function openPendingAskStoreInCatalog({
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const { changes } = await database.run(
-				`UPDATE ${table} SET replied = 1 WHERE ${reverseRoute} AND replied IS NULL`,
-				...reverseParams(route),
-			);
-			return changes === 0 ? { status: "no-match" } : { status: "marked" };
-		},
-		async unmarkReplied(route): Promise<PendingAskMarkResult> {
-			const bad = invalidRoute(route);
-			if (bad !== undefined) return bad;
-			const { changes } = await database.run(
-				`UPDATE ${table} SET replied = NULL WHERE ${reverseRoute} AND replied = 1`,
+				`UPDATE ${table} SET replied = 1 WHERE ${reverseRoute}`,
 				...reverseParams(route),
 			);
 			return changes === 0 ? { status: "no-match" } : { status: "marked" };
