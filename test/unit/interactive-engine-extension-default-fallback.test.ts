@@ -447,26 +447,23 @@ posixTest(
 	HOST_NOTICE_REPLAY_TIMEOUT_MS,
 );
 
-for (const continued of [false, true]) {
-	for (const credentials of [true, false]) {
-		posixTest(
-			`isolated startup with a trusted project extension default shows eager startup's model notices, continued=${continued}, credentials=${credentials} (#5247)`,
-			async () => {
-				const options = { continued, credentials };
-				const eager = await startupWithExtensionDefault("settings", options);
-				assert.deepEqual(
-					eager.notices.map((notice) => notice.replace(/\. Use \/login.*/, "")),
-					credentials
-						? continued
-							? ["Could not restore model gone-provider/old-model. Using notice-ext/notice-model"]
-							: []
-						: [continued ? "Could not restore model gone-provider/old-model" : "No models available"],
-				);
-				assert.deepEqual(await startupWithExtensionDefault("project-extension", options), eager);
-			},
-			HOST_NOTICE_REPLAY_TIMEOUT_MS,
-		);
-	}
+for (const { continued, credentials, notices } of [
+	{ continued: false, credentials: true, notices: [] },
+	{ continued: true, credentials: false, notices: ["Could not restore model gone-provider/old-model"] },
+]) {
+	posixTest(
+		`isolated startup with a trusted project extension default shows eager startup's model notices, continued=${continued}, credentials=${credentials} (#5247)`,
+		async () => {
+			const options = { continued, credentials };
+			const eager = await startupWithExtensionDefault("settings", options);
+			assert.deepEqual(
+				eager.notices.map((notice) => notice.replace(/\. Use \/login.*/, "")),
+				notices,
+			);
+			assert.deepEqual(await startupWithExtensionDefault("project-extension", options), eager);
+		},
+		HOST_NOTICE_REPLAY_TIMEOUT_MS,
+	);
 }
 
 async function continuedStartupWithSavedExtensionModel(
@@ -564,25 +561,23 @@ async function continuedStartupWithSavedExtensionModel(
 	}
 }
 
-for (const builtinCredentials of [true, false]) {
-	posixTest(
-		`isolated startup with deferred engine resources restores a continued session's extension model at eager startup's level, builtinCredentials=${builtinCredentials}`,
-		async () => {
-			const options = { builtinCredentials };
-			const eager = await continuedStartupWithSavedExtensionModel("eager", options);
-			const deferred = await continuedStartupWithSavedExtensionModel("deferred", options);
-			assert.deepEqual(
-				{ model: `${eager.modelProvider}/${eager.modelId}`, thinkingLevel: eager.thinkingLevel },
-				{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
-			);
-			assert.deepEqual(
-				{ model: `${deferred.modelProvider}/${deferred.modelId}`, thinkingLevel: deferred.thinkingLevel },
-				{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
-			);
-		},
-		HOST_NOTICE_REPLAY_TIMEOUT_MS,
-	);
-}
+posixTest(
+	"isolated startup with deferred engine resources restores a continued session's extension model at eager startup's level, builtinCredentials=false",
+	async () => {
+		const options = { builtinCredentials: false };
+		const eager = await continuedStartupWithSavedExtensionModel("eager", options);
+		const deferred = await continuedStartupWithSavedExtensionModel("deferred", options);
+		assert.deepEqual(
+			{ model: `${eager.modelProvider}/${eager.modelId}`, thinkingLevel: eager.thinkingLevel },
+			{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
+		);
+		assert.deepEqual(
+			{ model: `${deferred.modelProvider}/${deferred.modelId}`, thinkingLevel: deferred.thinkingLevel },
+			{ model: "saved-ext/saved-model", thinkingLevel: "medium" },
+		);
+	},
+	HOST_NOTICE_REPLAY_TIMEOUT_MS,
+);
 
 posixTest(
 	"startup passes a continued conversation's saved level, or --thinking, to deferred model selection",

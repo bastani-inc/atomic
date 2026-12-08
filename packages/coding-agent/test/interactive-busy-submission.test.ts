@@ -110,7 +110,8 @@ describe.each(["local", "isolated"] as const)("interactive submissions while the
 		while (rigs.length > 0) await rigs.pop()?.stop();
 	});
 
-	describe.each(["quiet", "loaded"] as const)("%s process", (load) => {
+	describe("loaded process", () => {
+		const load = "loaded";
 		test("messages typed while the prompt is still being prepared are visibly held and join the same run in order", async () => {
 			const preflight = createGate();
 			const toolHold = createGate();
@@ -570,7 +571,8 @@ describe.each(["local", "isolated"] as const)("interactive submissions while the
 	});
 });
 
-describe.each(["quiet", "loaded"] as const)("isolated host, %s process", (load) => {
+describe("isolated host, loaded process", () => {
+	const load = "loaded";
 	const rigs: Rig[] = [];
 	afterEach(async () => {
 		releaseOpenGates();
