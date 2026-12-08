@@ -1,6 +1,7 @@
 import { defineConfig } from "vitest/config";
 import { DurationSequencer } from "../../test/helpers/duration-sequencer.js";
 import { skippedReleaseGateTests } from "../../test/helpers/release-gate-tests.js";
+import { tsconfigCacheKey } from "../../test/helpers/tsconfig-cache-key.js";
 import { sharedAliases } from "../../vitest.base.js";
 
 /**
@@ -60,6 +61,7 @@ const scratchSuites =
  */
 const project = (name: string, include: string[], exclude: string[]) => ({
 	resolve: { alias: sharedAliases },
+	plugins: [tsconfigCacheKey()],
 	test: {
 		name,
 		globals: true,
