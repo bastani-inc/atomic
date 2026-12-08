@@ -8,7 +8,7 @@ This reference is for developers who embed Atomic with the `@bastani/atomic` pac
 
 ## Subscription usage
 
-Use `getSubscriptionUsage()` in a script or app to see how much of your accounts' allowances you've used — including Claude, OpenAI Codex, Sign in with ChatGPT (`openai`), GitHub Copilot, Kimi For Coding, Z.AI, Z.AI Coding CN, xAI, and OpenRouter — without starting a chat. It returns the exact same report as `atomic usage --json` and the `get_usage` RPC command, including pay-per-token API-key accounts.
+Use `getSubscriptionUsage()` in a script or app to see how much of the allowances of your accounts you used, without a chat. It covers Claude, OpenAI Codex, Sign in with ChatGPT (`openai`), GitHub Copilot, Kimi For Coding, Z.AI, Z.AI Coding CN, xAI, and OpenRouter. It returns the exact same report as `atomic usage --json` and the `get_usage` RPC command, including pay-per-token API-key accounts.
 
 ```typescript
 import { getSubscriptionUsage } from "@bastani/atomic";
@@ -76,7 +76,7 @@ Atomic reads primary `.atomic` locations first and legacy `.pi` locations for co
 - Custom models (`models.json`)
 - Credentials (`auth.json`)
 - Opt-in JSONL sessions (`sessions/`, when JSONL storage is selected; default sessions live in SQLite at `~/.atomic/workflows/journal.sqlite`)
-- The TypeScript extension transpile cache (`cache/transpile/`, one directory per Atomic version; a version's directory is removed after no Atomic process has used it for a week)
+- The TypeScript extension transpile cache (`cache/transpile/`). It has one directory for each Atomic version. Atomic removes the directory of a version after no Atomic process used it for a week.
 
 `agentDir` is per session, not per process. Each session caches its transpiled extensions under its own `agentDir`. Without the option, a session reads `ATOMIC_CODING_AGENT_DIR` when created. Sessions in one process can use different agent directories. Extension loads never create `agentDir`; if it does not exist, loads skip the cache.
 
@@ -95,7 +95,13 @@ const { session, workspace: binding } = await createAgentSession({
 
 `workspace` accepts a `workspace({ ... })` value or an already resolved `BoundWorkspace`. The session's `cwd` becomes the bound worktree, an explicit `cwd` must stay inside it, and a read-only workspace removes and refuses `write`, `edit`, and `todo`. `result.workspace` and `session.workspace` hold the resolved binding.
 
-- **`WorkspaceOptions`:** `repo` (local repo root path, `file://` URL, SCP `git@host:owner/repo`, or `host/owner/repo`), `base` (starting ref/branch for new branches), `branch`, `worktree` (`"auto"` or an absolute path), `sandbox` (`"read-write"` default or `"read-only"`), and optional `label`.
+- **`WorkspaceOptions`:**
+  - `repo`: a local repo root path, `file://` URL, SCP `git@host:owner/repo`, or `host/owner/repo`.
+  - `base`: the starting ref/branch for new branches.
+  - `branch`.
+  - `worktree`: `"auto"` or an absolute path.
+  - `sandbox`: `"read-write"` (default) or `"read-only"`.
+  - Optional `label`.
 - **Workspace helpers:** `resolveWorkspace(spec, options?)`, `bindSessionWorkspace(workspace, sessionManager, signal?)`, `restoreWorkspace(binding, { recreateMissingBranch?, recordedHeads?, signal? })`, `acquireWorkspaceWriterLease(binding, options?)`, `workspaceChangeSet(binding, options?)` (returns `{ repo, baseCommit, branch, headCommit, diffStat }`), and `publishPullRequest(changeSet, options?)` (requires an authenticated `gh` CLI against a GitHub `origin` remote; idempotently returns `{ url, draft, created }`).
 - **Workspace errors:** All extend `WorkspaceError` (`isWorkspaceError`, `findWorkspaceError`, `isRetryableWorkspaceError`, `serializeWorkspaceError`, `rehydrateWorkspaceError`): `WorkspaceConfigError`, `WorkspaceBindingError`, `WorkspaceRestoreError`, `WorkspacePublicationError`, `WorkspaceTimeoutError`, and `WorkspaceSandboxError`. For worktree snapshot errors (`SnapshotError`), see [Worktree snapshots reference](/worktree-snapshots/reference#errors).
 
@@ -172,7 +178,10 @@ if (auto) {
 `resolveModelScopeFromModels(patterns, models)` and `resolveModelScopeWithDiagnostics(patterns, modelRuntime)` expand `--models` / `enabledModels` pattern arrays into `{ scopedModels, diagnostics }`. Each pattern resolves in three stages:
 
 1. Exact literal reference without a thinking suffix (matches `provider/id` or `id`).
-2. If the pattern contains `*`, `?`, or `[`: strips a valid trailing `:<thinking>` suffix, retries an exact literal match first (so bracketed model IDs like `model[1m]` stay literal), then runs case-insensitive `minimatch` against both `provider/id` and `id`.
+2. If the pattern contains `*`, `?`, or `[`, it does these steps:
+   1. It removes a valid trailing `:<thinking>` suffix.
+   2. It tries an exact literal match first. As a result, bracketed model IDs such as `model[1m]` stay literal.
+   3. It runs case-insensitive `minimatch` against `provider/id` and `id`.
 3. Fuzzy substring matching with lenient `:<thinking>` suffix parsing.
 
 Matches are deduplicated in order (first match wins). `diagnostics` lists warnings with `code: "no-match" | "invalid-thinking-level"`.
@@ -197,7 +206,7 @@ const { scopedModels, diagnostics } = await resolveModelScopeWithDiagnostics(
 - `modelRefreshTimeoutMs` (default `15_000`): bounds how long the create-time refresh may run before aborting.
 - `refreshOnCreate: false`: skips the initial catalog and availability refresh entirely; built-in models remain available.
 
-`createAgentSession()` does not fetch an account model list at startup. If cache restore found no GitHub Copilot catalog and the first prompt has no usable model or fallback, the session can look up the exact saved Copilot model unless `allowModelNetwork: false` was passed to `ModelRuntime.create()`. A supplied `model`, a working preset or fallback, and a cached catalog need no lookup. Only that session uses the result; `models-store.json`, credentials, and model listings do not change.
+`createAgentSession()` does not fetch an account model list at startup. Cache restore can find no GitHub Copilot catalog, and the first prompt can have no usable model or fallback. Then the session can find the exact saved Copilot model, unless `allowModelNetwork: false` was given to `ModelRuntime.create()`. A supplied `model`, a working preset or fallback, and a cached catalog need no lookup. Only that session uses the result; `models-store.json`, credentials, and model listings do not change.
 
 The `modelFallbackMessage` returned by `createAgentSession()` describes startup. If the account confirms the model is absent, the first prompt's error says so; a refused, offline, or cancelled lookup keeps the usual error. Pass `signal` to `createAgentSession()` to cancel the lookup, or pass `allowModelNetwork: false` to `ModelRuntime.create()` to disable it. Custom asynchronous-only credential stores still use normal local selection; model discovery never blocks waiting on asynchronous credential reads.
 
@@ -262,11 +271,16 @@ const builtinsOnly = await ModelRuntime.create({ modelsPath: null });
 
 ### Structured decisions
 
-Use `generateStructuredOutput()` for one schema-validated decision without starting an agent session. Pass optional exact `model` and `fallbackModels` IDs, `currentModel`, `modelRegistry`, `instructions`, `state`, and `schema`. Omit `model` to start on the configured classifier `decisionModel` when you pass `settings` (raising `DecisionModelUnavailableError` if unset), or on `currentModel` when `settings` is omitted; `currentModel` is also the final fallback.
+Use `generateStructuredOutput()` for one schema-validated decision without starting an agent session. Pass optional exact `model` and `fallbackModels` IDs, `currentModel`, `modelRegistry`, `instructions`, `state`, and `schema`. If you omit `model`, these rules apply:
 
-When `settings` is passed **and** `model` is omitted, `generateStructuredOutput()` resolves the configured classifier `decisionModel` and wraps resolution, output, and provider failures into `DecisionError` subclasses (input validation errors still throw plain `Error`). Passing an explicit `model` causes `settings` to be ignored so non-timeout failures throw plain `Error`. Timeouts always throw `DecisionTimeoutError`. Atomic resolves each ID through `modelRegistry`: chat models use chat inference, and registered classifiers use the generic `classify` operation when the schema is a finite Choice (and are skipped otherwise). See [Make structured decisions](/sdk/structured-decisions).
+- With `settings`, it starts on the configured classifier `decisionModel`. If it is unset, it raises `DecisionModelUnavailableError`.
+- Without `settings`, it starts on `currentModel`.
 
-Use `decide()` to ask the configured classifier `decisionModel` typed Choice, yes/no, and Score questions over `state` (raising `DecisionModelUnavailableError` with `reason: "not-configured"` when `decisionModel` is unset and no per-call `model` is given). It returns typed answers, with probabilities when a classifier answered, and always rejects with a `DecisionError` (or `signal.reason` on caller abort). The `structured_output` tool uses the same decision model unless the calling model supplies an explicit `model`. See [Make typed decisions with `decide()`](/sdk/structured-decisions#decide).
+`currentModel` is also the final fallback.
+
+When you give `settings` **and** omit `model`, `generateStructuredOutput()` resolves the configured classifier `decisionModel`. It wraps resolution, output, and provider failures into `DecisionError` subclasses. Input validation errors still throw plain `Error`. An explicit `model` makes Atomic ignore `settings`. As a result, failures that are not timeouts throw plain `Error`. Timeouts always throw `DecisionTimeoutError`. Atomic resolves each ID through `modelRegistry`. Chat models use chat inference. Registered classifiers use the generic `classify` operation when the schema is a finite Choice. If not, Atomic skips them. See [Make structured decisions](/sdk/structured-decisions).
+
+Use `decide()` to ask the configured classifier `decisionModel` typed Choice, yes/no, and Score questions about `state`. When `decisionModel` is unset and no per-call `model` is given, it raises `DecisionModelUnavailableError` with `reason: "not-configured"`. It returns typed answers, with probabilities when a classifier answered, and always rejects with a `DecisionError` (or `signal.reason` on caller abort). The `structured_output` tool uses the same decision model unless the calling model supplies an explicit `model`. See [Make typed decisions with `decide()`](/sdk/structured-decisions#decide).
 
 ### System prompt
 
@@ -329,7 +343,14 @@ const { session } = await createAgentSession({
 
 #### Check tool status {#checking-tool-status}
 
-`session.getToolStatus()` explains a session's tools: where the selection came from, every registered tool with its exposure, owner, and active state, why inactive tools are off and how to enable them, excluded names, and missing names with typo suggestions. `formatToolStatus()` renders the report as plain text.
+`session.getToolStatus()` explains the tools of a session:
+
+- Where the selection came from.
+- All registered tools, with their exposure, owner, and active state.
+- Why inactive tools are off, and how to enable them.
+- Excluded names, and missing names with typo suggestions.
+
+`formatToolStatus()` renders the report as plain text.
 
 ```typescript
 import { createAgentSession, formatToolStatus } from "@bastani/atomic";
@@ -373,9 +394,9 @@ The report's `git` field reports which Git Atomic runs: `{ source: "system" | "p
 
 #### Bash tool behavior
 
-When `bash` is enabled, commands run through the configured shell with the Atomic process permissions. Use `tools`, `excludedTools`, or `noTools` to decide whether a session exposes `bash`. Atomic has no command-level allow/deny filter for `bash`; use an OS or container sandbox, or a custom tool or extension, when you need command allowlisting or isolation.
+When `bash` is enabled, commands run through the configured shell with the Atomic process permissions. Use `tools`, `excludedTools`, or `noTools` to decide whether a session exposes `bash`. Atomic has no command-level allow/deny filter for `bash`. When you need command allowlisting or isolation, use an OS or container sandbox, or a custom tool or extension.
 
-Completed `bash` calls return `structuredContent` shaped as `{ output, truncated, full_output_path?, exit_code, wall_time_seconds }`, including nonzero exits. Programmatic callers receive up to 1 MiB of captured output plus an omission marker when truncated; larger outputs keep their head and tail and include `full_output_path`. This cap limits captured output rather than serialized JSON size. Model-facing text keeps normal truncation limits, and running or background observations keep their task lifecycle format.
+Completed `bash` calls return `structuredContent` shaped as `{ output, truncated, full_output_path?, exit_code, wall_time_seconds }`, including nonzero exits. Programmatic callers get a maximum of 1 MiB of captured output, and an omission marker when it is truncated. Larger outputs keep their head and tail, and include `full_output_path`. This cap limits captured output rather than serialized JSON size. Model-facing text keeps normal truncation limits, and running or background observations keep their task lifecycle format.
 
 #### Wait for existing shell tasks {#waiting-for-existing-shell-tasks}
 
@@ -383,7 +404,7 @@ Both Bash and PowerShell factories accept `{ action: "wait", id: taskId, budgetM
 
 - `budgetMs` is optional, finite, and non-negative. Omitting it uses the owner's command wait policy; `0` polls immediately.
 - Results store `WaitOutcome` in `details.observation`, available exit status in `details.exitCode`, and retained output in text content. Failure and cancellation metadata stay in the settled observation.
-- Yielded waits advance through bounded retained-output pages for the same owned task even if the tool is recreated, continuing split UTF-8 characters on the next page. Settled waits return all retained output subject to labelled gaps and truncation.
+- Yielded waits move through limited retained-output pages for the same owned task, also if the tool is made again. Split UTF-8 characters continue on the next page. Settled waits return all retained output subject to labelled gaps and truncation.
 - Aborting a wait releases only its observation. A binding from `AgentTaskHost.ownerBinding` also releases waits when owner messages arrive.
 
 Do not mix wait arguments with launch fields. Unknown IDs, foreign IDs, and unbound waits reject before execution hooks. Custom `operations.exec` does not supply task ownership. See [Background tasks](/background-tasks) for examples and lifetime rules.
@@ -394,7 +415,9 @@ Do not mix wait arguments with launch fields. Unknown IDs, foreign IDs, and unbo
 
 PowerShell tools and local operations accept a trusted `taskOwner` binding and the same `wait` observation policy as `bash`. Owned native Windows runs auto-yield after the owner's command budget (normally 10000 ms); explicit per-call budgets override it, while execution timeout stays separate. Without a supported owner, explicit background requests reject and foreground execution waits for completion.
 
-On native Windows, a `bash` or `powershell` tool call without a `taskOwner` binding runs in its own job object so a timeout or abort terminates child processes even after the shell exits. Processes that break away (`CREATE_BREAKAWAY_FROM_JOB`), including commands started by Git Bash, are terminated on timeout or abort only while still under the running shell; detached children left behind by a finished command continue running.
+On native Windows, a `bash` or `powershell` tool call without a `taskOwner` binding runs in its own job object. As a result, a timeout or abort terminates child processes, also after the shell exits.
+
+Some processes break away (`CREATE_BREAKAWAY_FROM_JOB`), such as commands that Git Bash started. They are terminated on timeout or abort only while they are still under the running shell. Detached children that a finished command left continue to run.
 
 ```typescript
 import { createPowerShellTool } from "@bastani/atomic";
@@ -467,11 +490,16 @@ Inspection preserves optional-property identity (`undefined` stays present when 
 
 Factory-created `createBashTool()` instances receive the same execution-time `ATOMIC_SESSION_*` and `PI_SESSION_*` snapshot as the built-in `bash` tool unless you pass `exposeSessionEnvironment: false`. `MessageRenderOptions.outputPad` is forwarded to all custom message renderers.
 
-Normal sessions expose `kill({ id: taskId })` for owned `bash` and `powershell` background tasks, and for `history://` reads or searches that continued in the background (`history-N` task IDs). Include `kill` in any explicit `tools` allowlist if the agent should be able to stop tasks. `createKillTool` and `createKillToolDefinition` accept `KillToolOptions.taskOwner` (the same trusted binding used by shell launches) and `KillToolOptions.historyTasks` (the session's history task registry); a shell task is rejected without `taskOwner`, and a history task without `historyTasks`. A subagent's task ID is rejected with a pointer to `subagent({ action: "quit", id })`. Result details carry the supervisor's `CancelReceipt` for shell tasks. See [Stopping tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call).
+Normal sessions expose `kill({ id: taskId })` for owned `bash` and `powershell` background tasks, and for `history://` reads or searches that continued in the background (`history-N` task IDs). Include `kill` in any explicit `tools` allowlist if the agent should be able to stop tasks. `createKillTool` and `createKillToolDefinition` accept these options:
+
+- `KillToolOptions.taskOwner`: the same trusted binding that shell launches use. Without `taskOwner`, a shell task is rejected.
+- `KillToolOptions.historyTasks`: the history task registry of the session. Without `historyTasks`, a history task is rejected.
+
+ A subagent's task ID is rejected with a pointer to `subagent({ action: "quit", id })`. Result details carry the supervisor's `CancelReceipt` for shell tasks. See [Stopping tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call).
 
 #### Render state of built-in tool definitions {#render-state-of-built-in-tool-definitions}
 
-`createBashToolDefinition()`, `createPowerShellToolDefinition()`, and `createEditToolDefinition()` return a `ToolDefinition` whose render state type is `unknown`: the built-in renderers keep no state you can read in `context.state`. If you wrap one of these definitions with your own `renderCall` or `renderResult` that keeps state between renders of one call, declare that state's type and pass it as the third type argument of `ToolDefinition`:
+`createBashToolDefinition()`, `createPowerShellToolDefinition()`, and `createEditToolDefinition()` return a `ToolDefinition` whose render state type is `unknown`: the built-in renderers keep no state you can read in `context.state`. You can wrap one of these definitions with your own `renderCall` or `renderResult` that keeps state between renders of one call. Then declare the type of that state, and give it as the third type argument of `ToolDefinition`:
 
 ```typescript
 import { type BashToolDetails, createBashToolDefinition, type ToolDefinition } from "@bastani/atomic";
@@ -497,7 +525,7 @@ For PowerShell use `PowerShellToolDetails`, and for edit use `EditToolDetails`. 
 
 #### Detachable tool calls
 
-A tool whose work doesn't need the session after it starts (such as a CI run, deployment, or external job) can set `detachable: true`. Re-running it with the same call ID and arguments after a restart must be safe, because a host may re-dispatch it if the previous process died.
+A tool whose work does not need the session after it starts (such as a CI run, deployment, or external job) can set `detachable: true`. A run again with the same call ID and arguments after a restart must be safe. The reason is that a host can dispatch it again if the previous process stopped.
 
 ```typescript
 const waitForCi = defineTool({
@@ -512,18 +540,18 @@ const waitForCi = defineTool({
 
 `detachable` can also be a predicate on the call's arguments. Only calls returning `true` may detach. Built-in shell tools and Intercom use predicates so only a shell `wait` without a budget, an Intercom `ask`, and a `contact_supervisor` decision request can detach. Intercom reply waits stay live when multi-node routing is active.
 
-A detachable call follows its message's `concurrency` ordering before starting. If a tool must save a durable handoff first, set `detachmentRequiresReady: true`: check `toolCallNeedsDetachmentHandoff(signal)` while running, then call `markToolCallReadyForDetachment(signal)` after it's saved. The call detaches only after both that signal and the host's delay (or returns inline if it finishes sooner).
+A detachable call follows its message's `concurrency` ordering before starting. If a tool must save a durable handoff first, set `detachmentRequiresReady: true`: check `toolCallNeedsDetachmentHandoff(signal)` while running, then call `markToolCallReadyForDetachment(signal)` after it is saved. The call detaches only after both that signal and the host's delay (or returns inline if it finishes sooner).
 
 Without a detachment policy, detachable calls run inline. A host using persistent storage enables detachment with `session.setToolDetachment({ afterMs })`, where `afterMs` is any finite number from `0` to `MAX_TOOL_DETACHMENT_AFTER_MS` (`2,147,483,647`):
 
-- **Inline versus detached:** Calls finishing within `afterMs` complete inline. Calls still running detach: the turn's other results save, the detached call remains pending, and `prompt()` resolves so the host can release or dispose of the session.
+- **Inline versus detached:** Calls finishing within `afterMs` complete inline. Calls that still run detach. The other results of the turn save, and the detached call stays pending. `prompt()` resolves, so that the host can release or dispose of the session.
 - **Interrupts:** After a turn is interrupted, inline calls no longer detach (even if marked ready in the same tick). They keep their result if they stop within `ATOMIC_TOOL_ABORT_GRACE_MS` (default 10 s); otherwise they record `Operation aborted` and later outcomes are discarded. Queued calls fail immediately with `Operation aborted`. Calls that detached before the interrupt are unaffected and remain available from `takeDetachedToolCalls()`.
 - **`session.takeDetachedToolCalls()`:** Returns each detached call once as a `DetachedToolCall` (`toolCallId`, `toolName`, non-rejecting `result` promise, `abort(reason)`). Calls whose turn the transcript has moved past are cancelled, dropped, and logged as `stale-detached-call`. Thrown errors become `isError` results; errors with a string `code` populate `details.error` through `toJSON()` (or a fallback object with `serialization: "fallback"` if `toJSON()` throws). Unrecordable payloads record a call error instead, while session-store failures still reject resume.
-- **`session.resumeDetachedTurn(results, onRecorded?)`:** On a reopened session, records each result after its call (invoking optional `onRecorded(toolCallIds)` after they're recorded) and continues the turn without a new user message after every detachable call of that turn has a result. You can supply results across multiple calls; until the last arrives, `hasPendingDetachedTurn()` stays `true`. Duplicate, already-answered, or stale results are ignored (stale ones log `stale-detached-call`), while results for nonexistent calls throw `unknown-tool-call`. Calling with no new results continues a turn whose calls already have results.
-- **`session.isWaitingOnDetachedResults()`:** Reports whether the transcript still awaits a detached result. While waiting under a detachment policy, nothing starts a turn on the idle session (including subagent notices, steering, follow-ups, and post-compaction continuations); held custom messages are persisted and replayed after `resumeDetachedTurn()` continues the turn. Do not call `prompt()` while waiting on results.
+- **`session.resumeDetachedTurn(results, onRecorded?)`:** On a reopened session, records each result after its call. After the results are recorded, it calls the optional `onRecorded(toolCallIds)`. When all detachable calls of that turn have a result, it continues the turn without a new user message. You can supply results across multiple calls; until the last arrives, `hasPendingDetachedTurn()` stays `true`. Atomic ignores duplicate, already-answered, or stale results. Stale results log `stale-detached-call`. Results for calls that do not exist throw `unknown-tool-call`. Calling with no new results continues a turn whose calls already have results.
+- **`session.isWaitingOnDetachedResults()`:** Reports whether the transcript still awaits a detached result. While it waits under a detachment policy, nothing starts a new turn in the idle session. This includes subagent notices, steering, follow-ups, and post-compaction continuations. Atomic saves held custom messages, and replays them after `resumeDetachedTurn()` continues the turn. Do not call `prompt()` while waiting on results.
 - **`session.hasPendingDetachedTurn()` and `session.redispatchDetachedToolCalls()`:** `hasPendingDetachedTurn()` reports whether a reopened transcript ends on a detached turn; continue it with `redispatchDetachedToolCalls()` and `resumeDetachedTurn()` instead of prompting again. `redispatchDetachedToolCalls()` restarts unanswered detachable calls with their original IDs and arguments and emits `tool_execution_start` before returning.
 
-Results handed to `resumeDetachedTurn()` pass through `tool_result` hooks, image resizing, and output persistence (stored as `tool-output://<sha256>` in blob-capable stores like SQLite, PostgreSQL, and memory, or on disk otherwise; see [Persisted tool output](/tools#persisted-tool-output)).
+`tool_result` hooks, image resizing, and output persistence apply to results given to `resumeDetachedTurn()`. In blob-capable stores such as SQLite, PostgreSQL, and memory, Atomic stores the output as `tool-output://<sha256>`. In other stores, it stores the output on disk. See [Persisted tool output](/tools#persisted-tool-output).
 
 Detached calls run outside the session's async context and hold no reference to the session:
 
@@ -574,7 +602,7 @@ The calling model invokes `structured_output` with:
 - `model`: optional exact `provider/model` ID of a chat model or registered classifier (defaults to the session's configured classifier `decisionModel`).
 - `fallbackModels`: optional ordered exact IDs tried after the primary.
 
-The tool infers the answer through the session's model registry rather than capturing caller arguments directly. On success, it returns pretty-printed JSON, sets `details` to the validated value, and sets `terminate: true`. Classifiers run only for finite Choice schemas and are skipped otherwise; classifier failures and chat provider errors advance through the fallback chain, while plain text without a result gets up to three repairs before advancing. Cancellation stops the call immediately.
+The tool infers the answer through the session's model registry rather than capturing caller arguments directly. On success, it returns pretty-printed JSON, sets `details` to the validated value, and sets `terminate: true`. Classifiers run only for finite Choice schemas. For other schemas, Atomic skips them. Classifier failures and chat provider errors move through the fallback chain. Plain text without a result gets a maximum of three repairs before Atomic moves to the next candidate. Cancellation stops the call immediately.
 
 Each call shares one wall-clock deadline covering repairs, retries, and fallbacks. It defaults to the session's [`httpIdleTimeoutMs`](/settings#http) setting; pass `timeoutMs` (a positive integer in milliseconds) to `createStructuredOutputTool()` to override it. See [Structured decisions](/sdk/structured-decisions#cancellation-and-failures).
 
@@ -624,7 +652,7 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 `createAgentSession()` preserves resources from a supplied loader and adds Atomic's shipped builtin extensions once without mutating your loader's arrays or options.
 
 - **Synthetic builtin factories:** Named `extensionFactories` descriptors may set `builtin: true` to expose a `builtin:<name>` resource and `replaceable: true` to yield if another extension registers the same tool, command, or flag. Pass `additionalExtensionPaths: ["builtin:codemode"]` for explicit loading even with `noBuiltinExtensions: true`. See [built-in extension resources](/extensions#built-in-extension-resources).
-- **Inline built-in extensions:** `DefaultResourceLoader` includes `codemode`, `tool-search`, and `llama.cpp` as `builtin:<name>` paths. `codemode` is active by default (opt out with `tools: ["-codemode"]`), while `tool_search` is opt-in. Turn off an inline builtin with `disabledBuiltinExtensions: ["codemode"]` or `extensions: ["-builtin:codemode"]`, or every optional builtin with `noBuiltinExtensions: true`. `noExtensions: true` keeps them.
+- **Inline built-in extensions:** `DefaultResourceLoader` includes `codemode`, `tool-search`, and `llama.cpp` as `builtin:<name>` paths. `codemode` is active by default (opt out with `tools: ["-codemode"]`), while `tool_search` is opt-in. To disable an inline builtin, use `disabledBuiltinExtensions: ["codemode"]` or `extensions: ["-builtin:codemode"]`. To disable all optional builtins, use `noBuiltinExtensions: true`. `noExtensions: true` keeps them.
 - **Bindings and startup (`ExtensionBindings`):** Pass `extensionBindings` to `createAgentSession()` to install host callbacks before `session_start` runs:
   - `humanInput`: implements the five dialog methods (`confirm`, `select`, `input`, `editor`, `questionnaire`) for headless hosts.
   - `uiContext`: full `ExtensionUIContext` for custom UI hosts; `onStatus` receives `setStatus` updates when `uiContext` is omitted.
@@ -648,8 +676,8 @@ const { session } = await createAgentSession({ resourceLoader: loader });
     - A shell command still queued for a slot settles as `{ kind: "cancelled", cause: "owner-close", reload: true }`.
   - Each running subagent is quit through the extension that launched it, the way `subagent({ action: "quit", id })` quits it. It settles with `cause: "quit"` and `reload: true` and stays resumable. A subagent that no extension quits is cancelled with `cause: "owner-close"` and `reload: true`.
   - Background `history-N` tasks are cancelled.
-  - A task owner that an extension got from `ctx.getAgentTaskHost()` before the reload, and the owner in its `ownerBinding`, refuse every use after it with the same stale-context error as the rest of that extension's old context. Get the owner again from the reloaded generation's context.
-- **Publishing state safely on reload:** Acquire shared resources in `session_start` (or register `session_shutdown` immediately if acquired earlier). To avoid leaking partial state when a reload rolls back, wrap side effects (such as emitting a "ready" event or registering global handles) with `publishExtensionContextEffect(ctx, effect)` — it runs only if the reload succeeds (`"start"` phase after the old generation retires, or `"commit"` phase synchronously right before the swap). Register synchronous teardown for when a generation retires with `registerExtensionContextRetirementEffect(ctx, dispose)`. Never cache `ctx.ui` across reloads.
+  - An extension can get a task owner from `ctx.getAgentTaskHost()` before the reload. That owner, and the owner in its `ownerBinding`, refuse all later uses. The error is the same stale-context error as for the rest of the old context of that extension. Get the owner again from the reloaded generation's context.
+- **Publishing state safely on reload:** Acquire shared resources in `session_start` (or register `session_shutdown` immediately if acquired earlier). A reload can roll back. To prevent leaks of partial state, wrap side effects with `publishExtensionContextEffect(ctx, effect)`. Examples are a "ready" event, or the registration of global handles. The effect runs only if the reload is successful. It runs in the `"start"` phase after the old generation retires, or in the `"commit"` phase synchronously immediately before the swap. Register synchronous teardown for when a generation retires with `registerExtensionContextRetirementEffect(ctx, dispose)`. Never cache `ctx.ui` across reloads.
 
 ```typescript
 import { publishExtensionContextEffect, type ExtensionFactory } from "@bastani/atomic";
@@ -762,7 +790,7 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 ### Session management
 
-Sessions use a tree structure with `id`/`parentId` linking, enabling in-place branching. See [Configure session storage](/sdk/storage) for full recipes across all four storage backends, `createAgentSessionRuntime()` store wiring, ownership rules, `@bastani/atomic/storage/testing` conformance testing, and error handling, and [Storage errors](/storage#storage-errors) for `StorageError` subclasses.
+Sessions use a tree structure with `id`/`parentId` linking, enabling in-place branching. For full recipes across all four storage backends, `createAgentSessionRuntime()` store wiring, ownership rules, `@bastani/atomic/storage/testing` conformance testing, and error handling, see [Configure session storage](/sdk/storage). For `StorageError` subclasses, see [Storage errors](/storage#storage-errors).
 
 ```typescript
 import {
@@ -858,7 +886,7 @@ await runtime.fork("entry-id");
 await runtime.fork("entry-id", { position: "at" });
 ```
 
-**Store-closing ownership.** Calling `SessionManager.create(cwd)`, `SessionManager.continueRecent(cwd)`, or `SessionManager.open("/path/to/session.jsonl")` opens a `SessionStore` internally. Passing a caller-created `sessionManager` to `createAgentSession({ sessionManager })` or `createAgentSessionRuntime()` does not transfer store ownership to `dispose()`, so close `sessionManager.getSessionStore().close()` (or the explicit `store` you passed) in `finally` after disposing the session or runtime. When you omit `sessionManager` and pass a selection object such as `sessionStore: { kind: "sqlite", path }` to `createAgentSession()`, `session.dispose()` closes the store it opened automatically.
+**Store-closing ownership.** Calling `SessionManager.create(cwd)`, `SessionManager.continueRecent(cwd)`, or `SessionManager.open("/path/to/session.jsonl")` opens a `SessionStore` internally. If you give a caller-created `sessionManager` to `createAgentSession({ sessionManager })` or `createAgentSessionRuntime()`, store ownership does not go to `dispose()`. For this reason, after you dispose of the session or runtime, call `sessionManager.getSessionStore().close()`, or close the explicit `store` that you gave, in `finally`. When you omit `sessionManager` and pass a selection object such as `sessionStore: { kind: "sqlite", path }` to `createAgentSession()`, `session.dispose()` closes the store it opened automatically.
 
 **`SessionManager.listAll()` arguments.** Call `SessionManager.listAll()` with no path to list across the active configured store (SQLite by default), or pass a `SessionStore` (`SessionManager.listAll(store)`). Passing a string path such as `process.cwd()` scans that directory as JSONL files instead of querying SQLite or a configured database.
 
@@ -885,7 +913,7 @@ for await (const page of sessionManager.readHistory()) {
 const entry = await sessionManager.readEntry("entry-id");
 ```
 
-`sessionManager.loadFullHistory()` and `{ history: "full" }` on `SessionManager.open()`, `openSessionById()`, `continueRecent()`, `switchSession()`, and `rehydrate()` load every stored entry across every branch into memory so `getEntries()` and `getTree()` cover the whole session. Use them only when you need all entries loaded in memory at the same time.
+`sessionManager.loadFullHistory()` loads all stored entries across all branches into memory. `{ history: "full" }` on `SessionManager.open()`, `openSessionById()`, `continueRecent()`, `switchSession()`, and `rehydrate()` does the same. As a result, `getEntries()` and `getTree()` cover the full session. Use them only when you need all entries loaded in memory at the same time.
 
 #### Session stores and claims
 
@@ -895,10 +923,10 @@ Construct or open concrete `SessionStore` implementations directly when you mana
 - **`JsonlSessionStore.open(directory, { exactDirectory?, scanExisting?, lockFs?, createDirectory? })`:** Opens a JSONL session directory store (creates `directory` unless `createDirectory: false`). `exactDirectory` defaults to `false`, which keeps each project's sessions in a `--<encoded-cwd>--<cwd-hash>` subdirectory of `directory` (see [File location](/session-format#file-location)). By contrast, `sessionStore: { kind: "jsonl", dir }` opens `JsonlSessionStore.open(dir, { exactDirectory: true })` and writes `.jsonl` files directly in `dir`. Pass `{ exactDirectory: true }` when opening the same flat layout directly.
 - **`new MemorySessionStore(cwdMatcher?, historyFiles?)`:** Creates a caller-owned in-memory store that preserves history in RAM across `session.release()` and `runtime.rehydrate()`. To enable disk spilling of released history under `<agentDir>/released-history/`, open the memory store with `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })`.
 
-Coordinate single-writer session ownership across processes with session claims (stored at `<agentDir>/session-claims/<sessionId>.json`, refreshed on a 15-second heartbeat, with a 60-second staleness window for remote hosts and automatic dead-claim takeover):
+To coordinate single-writer session ownership across processes, use session claims. Atomic stores them at `<agentDir>/session-claims/<sessionId>.json`, and refreshes them on a 15-second heartbeat. Remote hosts have a 60-second staleness window. Atomic gets control of dead claims automatically:
 
 - **`await prepareSessionClaim(sessionId, { agentDir })`:** Awaits any in-flight asynchronous claim release in this process and prepares stale-claim takeover locking. Always await `prepareSessionClaim()` before `claimSession()` when re-claiming a session right after closing or releasing it.
-- **`claimSession(sessionId, { agentDir })`:** Synchronously acquires the claim and returns a `release()` function (throws `SessionAlreadyOpenError` if another live process holds the session or if a prior release in this process is still pending).
+- **`claimSession(sessionId, { agentDir })`:** Synchronously gets the claim, and returns a `release()` function. It throws `SessionAlreadyOpenError` if a different live process holds the session, or if a prior release in this process is still pending.
 - **`attachSessionClaim(sessionId)`:** Transfers an active claim to the opened session's lifetime marker, returning a `() => Promise<void>` disposer (after attaching, the earlier `release()` callback becomes a no-op).
 
 #### Session services (`createAgentSessionServices` and `createAgentSessionFromServices`)
@@ -942,10 +970,15 @@ await sm.createBranchedSession(leafId);       // Extract path to new file
 
 #### Resume on another machine {#resuming-on-another-machine}
 
-`runtime.switchSession()` prepares a session recorded on another machine before opening it—describing `.atomic/blueprint.yaml` context in place while disk-image worktree snapshots restore through `createAgentSession({ sessionManager, snapshots })` (see [Resume on any machine](/guides/resume-on-any-machine)).
+`runtime.switchSession()` prepares a session recorded on a different machine before it opens it. It describes `.atomic/blueprint.yaml` context in place. Disk-image worktree snapshots restore through `createAgentSession({ sessionManager, snapshots })`. See [Resume on any machine](/guides/resume-on-any-machine).
 
 - **`runtime.rehydrate(sessionId)`:** Applies the same preparation when bringing a released session back from storage and bounds shared-storage lookup by `RESUME_CATALOG_TIMEOUT_MS` (15 seconds).
-- **`createAgentSession({ sessionManager, snapshots })`:** Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, `createAgentSession()` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. When snapshots are off, storage isn't configured or is unreachable, or the snapshot came from another OS (`os-mismatch`), `createAgentSession()` still opens the session conversation-only with one plain notice and writes no snapshot data anywhere. See [Worktree snapshots reference](/worktree-snapshots/reference).
+- **`createAgentSession({ sessionManager, snapshots })`:** Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, `createAgentSession()` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. In these cases, `createAgentSession()` still opens only the conversation of the session, with one plain notice, and writes no snapshot data:
+  - Snapshots are off.
+  - Storage is not configured, or Atomic cannot reach it.
+  - The snapshot came from a different OS (`os-mismatch`).
+
+  See [Worktree snapshots reference](/worktree-snapshots/reference).
 - **Path mapping:** If your host moves checkouts, map the paths in your host. For example, use `relative` and `resolve` from `node:path`. The package root does not export path-mapping names. Atomic 0.12.0 removed `withWorktreeRootMappings`, `mapPathForCwd`, `mapPathForCwdAsync`, `mapRestoredPath`, `mapRestoredPathAsync`, `currentWorktreeRootMappings`, `WorktreeRootMapping`, `currentWorktreeRestoreNotices` and `withWorktreeRestoreNotices` from the root.
 - **`prepareSessionResume(sessionManager, options)`:** Prepares a `SessionManager` you opened yourself, describing repository blueprints in place and returning `{ status: "ready", sessionManager, notices, blueprintNotices, blueprintContext }`. Retrieve runtime resume notices once through `runtime.takeResumeNotices()`.
 - **Shared-storage timeout:** `switchSession()` and `rehydrate()` bound catalog lookup by `RESUME_CATALOG_TIMEOUT_MS` (15 seconds).
@@ -1064,7 +1097,7 @@ Key `DefaultResourceLoader` discovery options:
 - `additionalSkillPaths`: extra directories or `SKILL.md` paths loaded in addition to default user, project, and package skill discovery.
 - `noSkills`: set `true` to disable automatic skill discovery (paths in `additionalSkillPaths` still load).
 - `additionalExtensionPaths`, `noExtensions`, `extensionFactories`: control extension loading and inline factories (including inline built-ins). `noExtensions: true` loads no extension from settings, packages, or extensions folders while keeping Atomic's built-in extensions (like `--no-extensions`). Pass `additionalExtensionPaths: ["builtin:NAME"]` to re-enable one inline built-in from `extensionFactories` or one bundled package listed in `builtinPackagePaths` (`builtin:subagents` adds no package by itself).
-- `noBuiltinExtensions`, `disabledBuiltinExtensions`: control optional built-in extensions (like `--no-builtin-extensions`). `noBuiltinExtensions: true` omits inline `codemode`, `tool-search`, and `llama.cpp`, plus bundled subagents, MCP, and web-access packages in `builtinPackagePaths`; Intercom stays mandatory under either option, and inherited child loaders preserve both `noExtensions` and `noBuiltinExtensions`. Because `createAgentSession({ resourceLoader })` adds shipped packages to any supplied loader, disable bundled packages on an SDK session by passing `noBuiltinExtensions: true` to the loader and `builtins: { subagents: false, mcp: false, "web-access": false }` to `createAgentSession`.
+- `noBuiltinExtensions`, `disabledBuiltinExtensions`: control optional built-in extensions (like `--no-builtin-extensions`). `noBuiltinExtensions: true` omits inline `codemode`, `tool-search`, and `llama.cpp`. It also omits bundled subagents, MCP, and web-access packages in `builtinPackagePaths`. Intercom stays mandatory under both options. Inherited child loaders keep `noExtensions` and `noBuiltinExtensions`. `createAgentSession({ resourceLoader })` adds shipped packages to all supplied loaders. For this reason, to disable bundled packages on an SDK session, give `noBuiltinExtensions: true` to the loader, and `builtins: { subagents: false, mcp: false, "web-access": false }` to `createAgentSession`.
 - `additionalPromptTemplatePaths`, `noPromptTemplates`, `additionalThemePaths`, `noThemes`, `noContextFiles`: add or disable prompt templates, themes, and `AGENTS.md` context files.
 - `reportUnreadableContextFiles`: by default a reload warns once about each context or system prompt file it finds but cannot read. Set `false` when you show `loader.getContextDiagnostics()` yourself, or embed `InteractiveMode`, which lists them after each reload. A loader built from another's inheritance snapshot follows it, and `createAgentSession` takes the same option for the loader it creates when you pass none.
 
@@ -1072,7 +1105,7 @@ Package MCP servers discovered by `DefaultResourceLoader` connect through the bu
 
 ### Copy extension handlers in `extensionsOverride` {#copying-extension-handlers-in-extensionsoverride}
 
-If your `extensionsOverride` callback clones an extension object without changing its `resources_discover` handler, copy the handler map directly instead of wrapping each handler in a new closure:
+Your `extensionsOverride` callback can clone an extension object without a change to its `resources_discover` handler. Then copy the handler map directly. Do not wrap each handler in a new closure:
 
 ```typescript
 const loader = new DefaultResourceLoader({
@@ -1128,21 +1161,21 @@ interface LoadExtensionsResult {
 - `expandPromptTemplates` (default `true`): expands file-based prompt templates, skill commands, and extension commands.
 - `images`: optional `ImageContent[]` attachments.
 - `streamingBehavior`: `"steer"` or `"followUp"` when sending while a turn is active; omitting it while streaming rejects with `AgentSessionBusyError`.
-- `startTurnOnly`: when `true`, starts a turn only if the session is idle and queued messages are not paused. When a turn is already running or queued input is paused, nothing is sent or queued, `preflightResult` is called with `(true, "handled")`, and `prompt()` resolves with `undefined`.
+- `startTurnOnly`: when `true`, starts a turn only if the session is idle and queued messages are not paused. When a turn already runs, or queued input is paused, nothing is sent or queued. Atomic calls `preflightResult` with `(true, "handled")`, and `prompt()` resolves with `undefined`.
 - `source`: `InputSource` metadata for `input` hooks.
 - `preflightResult`: callback `(success, disposition?)` invoked after preflight accepts (`"handled"`, `"queued"`, or `"started"`) or rejects the prompt.
 
 ### Session disposal and lifecycle
 
-Always `await session.dispose()`. Disposal seals new admission immediately and waits for active work, extension shutdown handlers, pending settings writes, pending notice-line saves, lease release, and up to 5 seconds for in-flight extension transpile-cache writes started by that session.
+Always `await session.dispose()`. Disposal stops new admission immediately. It waits for active work, extension shutdown handlers, pending settings writes, pending notice-line saves, and lease release. It also waits a maximum of 5 seconds for in-flight extension transpile-cache writes that that session started.
 
-After `dispose()` resolves, nothing the session started is still writing to its session store, so you can delete a caller-owned store directory right afterward. Extension transpile-cache writes get 5 seconds: one still unfinished then is logged to debug output and finishes in the background, so deleting `agentDir` right after `dispose()` can race it.
+After `dispose()` resolves, nothing the session started is still writing to its session store, so you can delete a caller-owned store directory right afterward. Extension transpile-cache writes get 5 seconds. A write that is still unfinished then is logged to debug output, and finishes in the background. As a result, a delete of `agentDir` immediately after `dispose()` can race it.
 
 - Concurrent `dispose()` calls share one promise.
 - Disposal failures reject with an `AggregateError` tagged with `code: "ShutdownFailed"` (not an exported class); inspect `error.errors` for individual component failures. A failed close still leaves the session closed.
 - Settings persistence failures can reject disposal; repair storage and repeat the write before closing (`dispose()` does not drain `SettingsManager.drainErrors()`).
 - Caller-supplied settings, storage, and model runtimes remain caller-owned. Do not add manual MCP or Intercom teardown.
-- `AgentSessionRuntime` uses the same awaited close during session replacement and transfers bindings before the replacement starts. Reload invalidates stale input requests and subscriptions so late replies cannot authorize new work, and it keeps the session's background shells running (see [Background tasks across reload](#reload-lifecycle-and-resource-ownership)).
+- `AgentSessionRuntime` uses the same awaited close during session replacement and transfers bindings before the replacement starts. Reload invalidates stale input requests and subscriptions, so that late replies cannot authorize new work. It keeps the background shells of the session running. See [Background tasks across reload](#reload-lifecycle-and-resource-ownership).
 - Duplicate `executeBash()` IDs act as correlation IDs: `abortBash(id)` cancels every active call with that ID.
 
 For reload, replacement, and resource ownership patterns, see [Draining work on reload and shutdown](/sdk#finishing-admitted-work).
@@ -1161,7 +1194,7 @@ Beyond the core methods shown in [Driving a session](/sdk#driving-a-session), `A
 
 ### `AgentSessionRuntime` options and methods
 
-`createAgentSessionRuntime(createRuntime, options)` accepts `{ cwd, agentDir, sessionManager, sessionStartEvent?, interactive? }`. When `interactive` is omitted or `false` (default), resuming a worktree snapshot starts the first turn while its blueprint build runs in the background unless `resume.waitForBlueprint` is set.
+`createAgentSessionRuntime(createRuntime, options)` accepts `{ cwd, agentDir, sessionManager, sessionStartEvent?, interactive? }`. When `interactive` is omitted or `false` (default), a resume of a worktree snapshot starts the first turn while its blueprint build runs in the background. The exception is when `resume.waitForBlueprint` is set.
 
 - **`newSession({ parentSession?, setup?, withSession? })`:** Creates and switches to a fresh session.
 - **`switchSession(sessionId, { cwdOverride?, sessionDirectory?, withSession?, projectTrustContextFactory?, history? })`:** Opens a stored session (`history` defaults to `"tail"`; pass `"full"` to load every branch into memory).
@@ -1190,7 +1223,7 @@ spawnSync(git.path, ["status", "--short"], { cwd: projectDir, env: git.env, enco
 | `resolveGitSync()` | `ResolvedGit` without downloading. Throws in order: `GitUnavailableError` (`unsupported-platform` or `offline`), else the last failed `resolveGit()` error in this process (`GitUnavailableError` or `GitProvisionTimeoutError`), else `GitUnavailableError` (`not-installed`). Check `isRetryableGitProvisionError()` to see whether `await resolveGit()` can help. |
 | `getGitStatus()` | `GitToolStatus`, the value in the tools report. Never downloads. |
 
-`ResolvedGit` provides `path` (absolute executable path), `source` (`"system"` or `"provisioned"`), `version`, and `env`. For provisioned Git, `env` copies `process.env` and adds `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG_SYSTEM` (macOS and Linux), and `GIT_SSL_CAINFO` (Linux and Windows), preserving any `GIT_CONFIG_SYSTEM` or `GIT_SSL_CAINFO` already set. `env` is computed per call so later changes to `process.env` apply.
+`ResolvedGit` provides `path` (absolute executable path), `source` (`"system"` or `"provisioned"`), `version`, and `env`. For provisioned Git, `env` copies `process.env`. It adds `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG_SYSTEM` (macOS and Linux), and `GIT_SSL_CAINFO` (Linux and Windows). It keeps a `GIT_CONFIG_SYSTEM` or `GIT_SSL_CAINFO` that is already set. `env` is computed per call so later changes to `process.env` apply.
 
 For provisioned Git, the returned `path` and `env` stay valid across automatic updates. Keep them together for a running command, and resolve again when starting work with the latest release. Do not construct executable or helper paths from the cache directory yourself.
 
@@ -1209,7 +1242,7 @@ Every Git resolution failure is a `GitProvisionError` carrying `code`, `hint`, `
 | `GitProvisionTimeoutError` | `provision-timeout` | A step exceeded its limit (`phase`: `lock`, `download`, `extract`, `verify`) | `phase`, `timeoutMs`, `elapsedMs` | Retry; `retryable` is true |
 | `GitProvisionConfigError` | `invalid-option` | A `resolveGit()` option had the wrong type; checked before any probe | `source` (`"sdk"`), `field`, `expected` | Fix the option |
 
-When present, `systemGit` describes the unusable Git found on `PATH`: `{ path, problem: "below-minimum" | "probe-failed", version? }`. `GitUnavailableError` also exposes `platform`. Every `GitUnavailableError` and `GitProvisionTimeoutError` sets `installCommand` when Atomic recognizes the OS or distribution (for example, Linux root commands, using the `git-core` PPA on Ubuntu earlier than 22.04). `hint` ends with `installCommand`, and rehydrated errors preserve the originating machine's command. Cleanup failures attach as `cleanupCause` without replacing the original error.
+When present, `systemGit` describes the unusable Git found on `PATH`: `{ path, problem: "below-minimum" | "probe-failed", version? }`. `GitUnavailableError` also exposes `platform`. All `GitUnavailableError` and `GitProvisionTimeoutError` instances set `installCommand` when Atomic recognizes the OS or distribution. Examples are Linux root commands, and the `git-core` PPA on Ubuntu earlier than 22.04. `hint` ends with `installCommand`, and rehydrated errors preserve the originating machine's command. Cleanup failures attach as `cleanupCause` without replacing the original error.
 
 Guards match across realms and processes by `name` and `code`: `isGitProvisionError`, `isGitUnavailableError`, `isGitProvisionTimeoutError`, and `isGitProvisionConfigError`. `findGitProvisionError(error)` searches a cause chain to a bounded depth, and `isRetryableGitProvisionError(error)` checks whether any error in the chain is retryable. `JSON.stringify(error)` outputs `{ name, code, message, hint, retryable, fields, cause? }`, and `rehydrateGitProvisionError(payload)` restores the class and cause chain (unknown names become `GitProvisionError` keeping their `name` and `code`).
 
@@ -1278,11 +1311,16 @@ const mode = new InteractiveMode(runtime, {
 await mode.run();
 ```
 
-While the TUI draws on your process's terminal, `InteractiveMode` keeps other output off the screen, your program's included: `console.*` calls and writes through `process.stdout` and `process.stderr` (when they are the terminal, not a file or pipe) go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent ones. Output reaches the terminal as usual before `run()` starts the TUI, while an external editor has the terminal, and after the mode stops. Show anything the user should see in the UI instead.
+While the TUI draws on the terminal of your process, `InteractiveMode` keeps other output off the screen. This includes the output of your program. While debug mode is on, these items go to the [debug log](/development#debugging):
+
+- `console.*` calls.
+- Writes through `process.stdout` and `process.stderr`, when they are the terminal and not a file or pipe.
+
+`/debug` shows the most recent ones. Output reaches the terminal as usual before `run()` starts the TUI, while an external editor has the terminal, and after the mode stops. Show anything the user should see in the UI instead.
 
 If you quit the host or call `session.dispose()` during the initial interactive extension bind, `await mode.init()` or `await mode.run()` returns normally. The disposed session does not enter the input loop. This also applies when an incoming event or a pending provider retry started the UI. Track your own shutdown request instead of checking for `code: "SessionClosed"` errors to detect it.
 
-Replacing the session during the initial bind is not a quit: the interrupted startup still rejects. If you dispose only the session and then create a replacement with `await runtime.newSession()`, call `mode.run()` again to accept input for the replacement. Direct `session.bindExtensions()` and `mode.handleEvent(event)` calls still reject on close (with an `Error` tagged `code: "SessionClosed"`), so custom handlers can catch startup failures and report errors from their recovery work.
+Replacing the session during the initial bind is not a quit: the interrupted startup still rejects. If you dispose only the session and then create a replacement with `await runtime.newSession()`, call `mode.run()` again to accept input for the replacement. Direct `session.bindExtensions()` and `mode.handleEvent(event)` calls still reject on close, with an `Error` tagged `code: "SessionClosed"`. As a result, custom handlers can catch startup failures, and report errors from their recovery work.
 
 ### runPrintMode
 
@@ -1357,7 +1395,7 @@ See [RPC documentation](/rpc) for the JSON protocol.
 
 ## Session and storage errors
 
-SDK callers working with `SessionManager`, `SessionStore`, `AgentSessionRuntime`, `SettingsManager`, or `ModelRuntime.login()` can branch directly on exported error classes. For backend, adapter, lock, payload, spill, and team-profile errors (`StorageError` and its subclasses, exported from both `@bastani/atomic` and `@bastani/atomic/storage`), see [Storage errors](/storage#storage-errors) and the [SDK storage guide](/sdk/storage).
+SDK callers working with `SessionManager`, `SessionStore`, `AgentSessionRuntime`, `SettingsManager`, or `ModelRuntime.login()` can branch directly on exported error classes. For backend, adapter, lock, payload, spill, and team-profile errors, see [Storage errors](/storage#storage-errors) and the [SDK storage guide](/sdk/storage). These errors are `StorageError` and its subclasses, exported from `@bastani/atomic` and `@bastani/atomic/storage`.
 
 | Class | When | Key fields |
 |---|---|---|
@@ -1408,14 +1446,14 @@ Compaction settings, session compaction calls, and direct `requestCompactorOutpu
 
 ## Session start errors
 
-A subagent that does not start within its start budget fails with a `SessionStartTimeoutError`; see [Subagent start timeouts](/subagents#subagent-start-timeouts) for the budget and how to change it. The child's result carries it serialized as `startError`, and its `error` text is the error's `message`. Every error in this family extends `SessionStartError`. Branch on the class, a guard, or `code`, never on the message:
+A subagent that does not start in its start budget fails with a `SessionStartTimeoutError`. For the budget, and how to change it, see [Subagent start timeouts](/subagents#subagent-start-timeouts). The child's result carries it serialized as `startError`, and its `error` text is the error's `message`. Every error in this family extends `SessionStartError`. Branch on the class, a guard, or `code`, never on the message:
 
 | Class | `code` | When | Fields | What to do |
 | --- | --- | --- | --- | --- |
 | `SessionStartTimeoutError` | `session-start-timeout` | A subagent did not open its session, load its resources, create its agent session (including any resource-admission wait) and dispatch its task within its start budget. `retryable` is `true`. | `subject` (the child), `phase` (`admission`, `setup`, `dispatch` or `event-loop`: what blocked it), `step` (`opening-session`, `loading-resources`, `creating-session`, `awaiting-admission` or `dispatching-task`), `timeoutMs`, `elapsedMs`, `stepElapsedMs`, `steps` (each step's `elapsedMs`, in order), `eventLoop` (`turns`, `meanTurnMs`, `maxTurnMs` sampled during the budget), `hint` | Act on `phase` as [Subagent start timeouts](/subagents#subagent-start-timeouts) describes, then launch the child again. |
 | `SessionStartConfigError` | `invalid-session-start-timeout` | A start budget is not a whole number of milliseconds from 1 to 2147483647. The subagent runner throws it for an invalid `sessionStartTimeoutMs` option before it admits the child; an invalid `sessionStartTimeoutMs` in the subagent `config.json` is reported once and ignored. `retryable` is `false`. | `source` (`sdk`, `cli`, `env` or `settings`), `field`, `reason` (`not-a-positive-integer` or `exceeds-maximum`), `value` (the rejected value as JSON text, at most 64 characters), `hint` | Correct that field. |
 
-Guards check the class first and then `name` and `code` (plus `phase` or `field`), so they also match an error from another realm. `isSessionStartError(value)`, `isSessionStartTimeoutError(value)` and `isSessionStartConfigError(value)` test one value. `findSessionStartError(error)` returns the first session start error in an error's `cause` chain, looking at most eight levels deep, and `isRetryableSessionStartError(error)` tells whether that error is retryable.
+Guards check the class first and then `name` and `code` (plus `phase` or `field`), so they also match an error from another realm. `isSessionStartError(value)`, `isSessionStartTimeoutError(value)` and `isSessionStartConfigError(value)` test one value. `findSessionStartError(error)` returns the first session start error in the `cause` chain of an error. It looks a maximum of eight levels deep. `isRetryableSessionStartError(error)` tells if that error is retryable.
 
 `serializeSessionStartError(error)` returns JSON-safe `{ name, code, message, hint, retryable, fields, cause }`, with causes bounded at eight levels. `rehydrateSessionStartError(serialized)` returns the same class with the same fields. An unknown name, or fields that no longer fit its class, rehydrates into `SessionStartError` with the original `name`, `code`, `message` and `fields`. `parseSessionStartTimeoutMs(value, source, field)` validates a budget the same way the runner does: it returns `undefined` for `undefined`, the number for a valid budget, and throws `SessionStartConfigError` otherwise.
 
@@ -1450,7 +1488,7 @@ These helpers let extensions and SDK code follow [debug mode](/development#debug
 
 Both extend `DebugError`, whose `code` is a `DebugErrorCode` and whose `fields()` returns the fields that the preceding table lists. Branch on the class or `code`, not the message. `isDebugError`, `isDebugLogUnwritableError` and `isDebugConfigError` recognize them, including an error that crossed a process boundary as a plain object with the same `name` and `code`.
 
-To pass one between processes, `serializeDebugError(error)` turns it into a `SerializedDebugError` (`name`, `code`, `message`, `hint`, `retryable`, `fields`, and a cause chain of at most eight errors), and `rehydrateDebugError(serialized)` rebuilds the same class with the same fields. An unknown `name` comes back as a `DebugError` that keeps its `name`, `code`, `fields` and `retryable`. The RPC client does this for you: when Atomic refuses `set_debug`, `setDebug()` rejects with the `DebugConfigError`.
+To send one between processes, `serializeDebugError(error)` changes it into a `SerializedDebugError`. This has `name`, `code`, `message`, `hint`, `retryable`, `fields`, and a cause chain of a maximum of eight errors. `rehydrateDebugError(serialized)` builds the same class again with the same fields. An unknown `name` becomes a `DebugError` that keeps its `name`, `code`, `fields` and `retryable`. The RPC client does this for you: when Atomic refuses `set_debug`, `setDebug()` rejects with the `DebugConfigError`.
 
 ## Nonblocking helpers
 
@@ -1483,7 +1521,10 @@ Await each operation before starting work that depends on its result:
 
 `ensurePrivateTempDirAsync(...segments)` creates or reuses an account-private directory and returns its path. `assertPrivateDirectoryAsync(path)` verifies that `path` is a real directory owned by the current account that no other account can open, rejecting with `TempDirRefusedError` on security refusal. Filesystem errors such as `ENOENT` propagate unchanged, and relative paths resolve against the current working directory.
 
-On Windows, the native module reads directory ownership and access lists directly, falling back to an asynchronous PowerShell check if unavailable. Prefer the asynchronous functions to wait for verification. Synchronous `ensurePrivateTempDir()` and `assertPrivateDirectory()` never wait: they accept directories already verified in this process and otherwise start background verification (`assertPrivateDirectory()` throws `TempDirRefusedError` with `its ownership is still being verified`, and `ensurePrivateTempDir()` allocates another private directory).
+On Windows, the native module reads directory ownership and access lists directly, falling back to an asynchronous PowerShell check if unavailable. Prefer the asynchronous functions to wait for verification. Synchronous `ensurePrivateTempDir()` and `assertPrivateDirectory()` never wait. They accept directories already verified in this process. For other directories, they start background verification:
+
+- `assertPrivateDirectory()` throws `TempDirRefusedError` with `its ownership is still being verified`.
+- `ensurePrivateTempDir()` allocates a different private directory.
 
 ## Exports
 
@@ -1723,11 +1764,11 @@ Supervisor operations return a discriminated `Result<T, E>` union (`{ ok: true; 
 - `{ kind: "settled"; taskId; result }`: the task finished before the wait budget elapsed.
 - `{ kind: "yielded"; taskId; waitId; reason }`: the observation returned while the task kept running (`reason` is `"explicit"`, `"default-background"`, `"elapsed"`, `"intercom-coordination"`, or `"input-needed"`).
 
-`host.startAgentTask(intent, operation, runnerFactory)` returns `Promise<Result<{ taskId, lease }, StartFailure>>` after setup. The factory receives the original `AbortSignal`, reference, and `reportActivity` context, and returns separate `result` and `cleanup` promises (report cleanup only after it's confirmed). Replaying the same operation reuses execution without calling another factory.
+`host.startAgentTask(intent, operation, runnerFactory)` returns `Promise<Result<{ taskId, lease }, StartFailure>>` after setup. The factory receives the original `AbortSignal`, reference, and `reportActivity` context, and returns separate `result` and `cleanup` promises (report cleanup only after it is confirmed). Replaying the same operation reuses execution without calling another factory.
 
 Use `observeAgentLaunch(taskId, policy?)`, `waitForTask`, `resolveTask`, `cancelTask`, `watchOwnerTasks`, and `close(cause)` on `AgentTaskHost`:
 
-- `observeAgentLaunch()` returns after it's registered, yielding with reason `"explicit"` for `{ kind: "background" }` and `"default-background"` without a policy (subagents run in the background).
+- `observeAgentLaunch()` returns after it is registered, yielding with reason `"explicit"` for `{ kind: "background" }` and `"default-background"` without a policy (subagents run in the background).
 - `waitForTask(taskId, budgetMs?, onRegistered?, signal?)` waits up to `budgetMs` (or the owner's agent budget if omitted); aborting `signal` ends the wait immediately with `{ ok: false, error: { code: "ObserverCancelled", message } }`.
 - Yielding or cancelling an observation does not stop execution. Cancellation and cleanup failures stay observable, and `host.close(cause)` stays pending until runners acknowledge cleanup.
 
@@ -1737,12 +1778,12 @@ An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`),
 
 - Queued, running, stopping, quarantined-cleanup, and failed-cleanup tasks are never evicted.
 - Beyond 256 finished tasks, the oldest finished task is evicted, emitting `task-evicted` on `watchOwnerTasks` and omitting it from later snapshots.
-- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `host.taskRecords(ids?)` doesn't hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
-- Holds count only while an owner has at most 1,024 finished tasks. Past that, the oldest finished task is evicted even while held, so notices that are never delivered can't keep records and output files. Atomic still delivers such a notice, built from its saved result.
+- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `host.taskRecords(ids?)` does not hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
+- Holds count only while an owner has at most 1,024 finished tasks. Past that, the oldest finished task is evicted even while held, so notices that are never delivered cannot keep records and output files. Atomic still delivers such a notice, built from its saved result.
 - Custom hosts can hold and release finished records with `retainTaskRecord(taskId)` and `releaseTaskRecord(taskId)` on `AgentTaskHost`. Hold from `onTaskSettled` if needed, because `retainTaskRecord` returns `{ ok: false, error: { code: "TaskEvicted", ... } }` after a task is evicted.
-- When `host.close(cause)` runs, newly settled tasks stay available until `onTaskSettled` finishes for all of them; closing then trims the closed owner to its 256 most recent finished tasks and sends subscriptions the final retained set before stopping.
+- When `host.close(cause)` runs, newly settled tasks stay available until `onTaskSettled` finishes for all of them. Then the close trims the closed owner to its 256 most recent finished tasks. Before it stops, it sends subscriptions the final retained set.
 - Only the owner closed last keeps its finished tasks. When another owner in the same process closes, Atomic evicts the earlier closed owner's finished tasks and deletes their shell output files.
-- A subscription takes a full snapshot only when events of its own owner fell out of the supervisor's bounded event journal. Other owners' activity doesn't make it read every record again.
+- A subscription takes a full snapshot only when events of its own owner fell out of the supervisor's bounded event journal. Other owners' activity does not make it read every record again.
 - A settled wait registered before eviction still returns its outcome. Operation replay reuses a task only while it is retained; afterward the same operation starts a new task.
 
 `resolveTask`, `waitForTask`, `cancelTask`, `retainTaskRecord`, and output reads for an evicted task fail with `TaskEvicted` (carrying the `TaskEvictedError` message). The `wait` and `kill` tools throw `TaskToolError` with code `TaskEvicted` and a `TaskEvictedError` `cause`.
@@ -1766,7 +1807,7 @@ Without a supported owner, explicit background execution is refused. Native Wind
 
 - `current(sessionId)`: reads that session's first pending prompt (concurrent requests queue in arrival order).
 - `subscribe(listener)`: calls `listener(sessionId)` when that session's queue changes and returns an unsubscribe function.
-- `answer({ sessionId, promptId }, { value })`: returns `{ ok: true }` only for the current matching prompt and a valid `HeldPromptValue` (booleans for confirmations, literal labels for selections, strings for text dialogs, `QuestionnaireResult` for questionnaires). Refused answers return `{ ok: false, reason }` without settling the prompt.
+- `answer({ sessionId, promptId }, { value })`: returns `{ ok: true }` only for the current matching prompt and a valid `HeldPromptValue`. Valid values are booleans for confirmations, literal labels for selections, strings for text dialogs, and `QuestionnaireResult` for questionnaires. Refused answers return `{ ok: false, reason }` without settling the prompt.
 - `cancel({ sessionId, promptId })`: cancels only the current matching prompt and never approves a confirmation.
 - `isCurrent(route)` and `routeNamesPrompt(route, prompt)`: verify both identities before answering.
 - `hold(prompt, signal, cancelValue)`: enqueues a prompt and awaits its validated answer, adding `createdAt`. Aborting `signal` removes the request even while queued; the adapter owns timeout cancellation.
@@ -1780,7 +1821,15 @@ Only Atomic's interactive hosts with a task inspector hold child prompts automat
 
 ### Task transcript references {#task-transcript-references}
 
-Task inspectors display references to the bound child conversation: prompts, responses, provider errors, thinking blocks, tool calls and results, shell commands and output, compaction boundaries, branch summaries, and displayed extension messages. Model-only custom messages and non-rendered entries are excluded. Unbound or empty histories report `Transcript unavailable`, and saved history grants no authority to restart or control a task.
+Task inspectors show references to the bound child conversation:
+
+- Prompts, responses, and provider errors.
+- Thinking blocks, and tool calls and results.
+- Shell commands and output.
+- Compaction boundaries and branch summaries.
+- Displayed extension messages.
+
+Model-only custom messages and non-rendered entries are excluded. Unbound or empty histories report `Transcript unavailable`, and saved history grants no authority to restart or control a task.
 
 #### Steer and pause agent tasks {#steering-and-pausing-agent-tasks}
 
@@ -1788,7 +1837,7 @@ Task inspectors display references to the bound child conversation: prompts, res
 
 - **`TaskViewSource.sendTaskMessage(id, text, lane?)`:** Delivers typed text directly to an agent task's session on `lane` (`"steer"` default or `"followUp"`, `TaskMessageLane`). While busy, text waits in the task's queue and is delivered raw at that lane's boundary; idle tasks start a turn, and finished subagents resume. Resolves after the session accepts the text.
 - **`TaskViewSource.clearTaskQueue(id)`:** Removes queued typed messages (`QueuedTaskMessages`: `{ steering, followUp }`) for the editor without removing messages from other agents.
-- **`TaskViewSource.pauseTask(id)` and `resumeTask(id)`:** `pauseTask(id)` interrupts the task's active turn (like `Esc` in a subagent chat), returns removed typed messages (plus an optional `warning` if pause state could not be persisted), and holds remaining queued work until `resumeTask(id)` releases the queue before the next prompt.
+- **`TaskViewSource.pauseTask(id)` and `resumeTask(id)`:** `pauseTask(id)` interrupts the active turn of the task, as `Esc` does in a subagent chat. It returns removed typed messages, and an optional `warning` if Atomic could not save the pause state. It holds remaining queued work until `resumeTask(id)` releases the queue before the next prompt.
 
 Failures reject with `TaskMessageError` (or `TaskMessageTimeoutError`):
 
