@@ -4,9 +4,17 @@ sidebarTitle: "Slash commands"
 description: "Reference for built-in slash commands, bundled extension commands, argument parsing, subagent view routing, and collision numbering."
 ---
 
-For developers using Atomic's interactive terminal user interface (TUI), this reference lists the 27 core built-in slash commands, the eight bundled extension commands, the unlisted `/debug` command, argument parsing rules, and subagent view routing. For custom commands, see [Prompt templates](/prompt-templates), [Skills](/skills), or [Extension API reference](/extensions/api-reference).
+This reference is for developers who use the interactive terminal user interface (TUI) of Atomic. It lists these items:
 
-To browse commands available in your active session, type `/` in the prompt editor and filter with autocomplete. After you add or edit extensions, skills, prompt templates, or themes on disk, run `/reload` to pick up the changes without restarting.
+- The 27 core built-in slash commands.
+- The eight bundled extension commands.
+- The unlisted `/debug` command.
+- Argument parsing rules.
+- Subagent view routing.
+
+For custom commands, see [Prompt templates](/prompt-templates), [Skills](/skills), or [Extension API reference](/extensions/api-reference).
+
+To see the commands that are available in your active session, type `/` in the prompt editor, and filter with autocomplete. After you add or edit extensions, skills, prompt templates, or themes on disk, run `/reload`. Atomic then loads the changes, and you do not have to restart.
 
 ## Models and authentication
 
@@ -19,7 +27,7 @@ The following table lists slash commands for switching models, setting thinking 
 | `/scoped-models` | None (bare only) | Opens the selector to enable or disable models included in `Ctrl+P` and `Shift+Ctrl+P` quick cycling. |
 | `/login` | `[<provider>]` | Configures subscription, account, or API-key authentication. Passing a provider jumps straight to sign-in, opens the method chooser, or filters the provider list. |
 | `/usage` | None (bare only) | Shows [subscription usage](/guides/subscription-usage) for your signed-in subscription accounts without interrupting a reply. Press `m` to open **Manage usage** when shown, `r` to refresh, or `Esc` to close. |
-| `/logout` | `[<provider>]` | Removes stored credentials from `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Doesn't clear environment variables, CLI flags, or `models.json` keys. |
+| `/logout` | `[<provider>]` | Removes stored credentials from `~/.atomic/agent/auth.json` (and legacy `~/.pi/agent/auth.json`). Does not clear environment variables, CLI flags, or `models.json` keys. |
 
 ## Sessions and context
 
@@ -86,7 +94,7 @@ The following table lists all bundled extension slash commands:
 
 ## Unlisted diagnostic command
 
-Atomic also includes one unlisted diagnostic command that doesn't appear in `/` autocomplete. See [Diagnostics and debugging](/development) for redaction warnings and usage.
+Atomic also includes one unlisted diagnostic command that does not show in `/` autocomplete. See [Diagnostics and debugging](/development) for redaction warnings and usage.
 
 The following table describes `/debug`:
 
@@ -96,7 +104,7 @@ The following table describes `/debug`:
 
 ## Command syntax and argument rules {#parsing-and-argument-rules}
 
-When you submit a line starting with `/`, Atomic splits `/name args` at the first whitespace character (space, tab, or line break, counting carriage return and line feed (CRLF) as a single break). Whether Atomic intercepts a core built-in depends on whether that command accepts arguments:
+When you submit a line that starts with `/`, Atomic splits `/name args` at the first whitespace character. A whitespace character is a space, a tab, or a line break. A carriage return and line feed (CRLF) count as one break. Atomic intercepts a core built-in only in the cases that follow. They depend on whether that command accepts arguments:
 
 - **Argument-taking built-ins (10 commands):** `/tasks`, `/model`, `/thinking`, `/export`, `/import`, `/name`, `/login`, `/logout`, `/compact`, and `/resume`. Atomic intercepts these whether you run them bare or pass arguments.
 - **Exact-subcommand built-in (1 command):** `/session`. Atomic intercepts `/session` only when bare or when the argument is literally `snapshot` (`/session snapshot`, with no extra trailing words). Any other text after `/session` passes through as ordinary chat text.
@@ -121,7 +129,7 @@ When you submit a line starting with `/`, Atomic resolves it in the following or
 
 ### Command collision numbering
 
-If two or more loaded extensions register the same command name (for example `review`), Atomic renames every colliding command with a 1-based numeric suffix in extension load order: `/review:1`, `/review:2`, and so on. No bare `/review` command remains.
+Two or more loaded extensions can register the same command name, for example `review`. Then Atomic renames each of these commands with a numeric suffix that starts at 1, in extension load order: `/review:1`, `/review:2`, and so on. No bare `/review` command stays.
 
 ## Slash commands in a subagent view {#routing-while-viewing-a-subagent}
 
@@ -140,18 +148,22 @@ The following table shows how slash commands behave while you view a subagent:
 | `/skill:<name>`, prompt templates, user or project extension commands, and non-matching slash text | Sent to the viewed subagent's own session using its own skills, templates, extensions, and working directory. |
 
 <Note>
-**Dedicated subagent chat views inside `/tasks`:** In a standalone subagent chat page opened inside `/tasks`, `/tasks`, `/copy`, and `/hotkeys` run locally for that subagent, other built-ins show `/<name> is not available in a subagent chat` without reaching the subagent, and skills, templates, extension commands, and ordinary text go directly to the subagent.
+**Dedicated subagent chat views in `/tasks`:** In a standalone subagent chat page that you open in `/tasks`, these rules apply:
+
+- `/tasks`, `/copy`, and `/hotkeys` run locally for that subagent.
+- Other built-ins show `/<name> is not available in a subagent chat`, and they do not go to the subagent.
+- Skills, templates, extension commands, and usual text go directly to the subagent.
 </Note>
 
 ## Troubleshoot slash commands {#troubleshooting}
 
-Use the following checks if a slash command doesn't behave as expected:
+Use these checks if a slash command does not work as you expect:
 
 - **A bare-only command went to the model as chat text:** Remove trailing words after bare-only commands (such as `/new`, `/copy`, `/tools`, or `/settings`), or check that `/session` has no arguments other than `snapshot`.
-- **Atomic refuses `/model` or `/thinking`:** You're viewing a subagent transcript. Press `←` on an empty prompt to return to `main`, then run the command again.
+- **Atomic refuses `/model` or `/thinking`:** You are in a subagent transcript. Press `←` on an empty prompt to go back to `main`. Then run the command again.
 - **A custom extension command is missing or renamed:** Run `/reload` after saving files on disk. If two extensions registered the same name, check `/` autocomplete for numbered names such as `/review:1` and `/review:2`.
-- **`/share` reports that `gh` isn't installed or authenticated:** Install the GitHub CLI from [cli.github.com](https://cli.github.com/) and run `gh auth login`, then retry `/share`.
-- **An updated `/trust` choice hasn't loaded project resources yet:** Restart Atomic so the updated trust decision applies to the active session.
+- **`/share` reports that `gh` is not installed or not authenticated:** Install the GitHub CLI from [cli.github.com](https://cli.github.com/), and run `gh auth login`. Then run `/share` again.
+- **An updated `/trust` choice did not load project resources yet:** Restart Atomic, so that the updated trust decision applies to the active session.
 
 ## Next steps
 
