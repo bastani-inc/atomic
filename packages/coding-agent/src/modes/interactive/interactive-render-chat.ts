@@ -450,9 +450,14 @@ export function trackMainToolComponent(
 	grouping.lastMember = component;
 }
 
-export function settleMainTool(mode: InteractiveModeBase, toolCallId: string, state: ToolGroupMemberState): void {
+export function settleMainTool(
+	mode: InteractiveModeBase,
+	toolCallId: string,
+	state: ToolGroupMemberState,
+	images = false,
+): void {
 	const grouping = mainToolGrouping(mode);
-	grouping.tracker.settle(toolCallId, state);
+	grouping.tracker.settle(toolCallId, state, images);
 	if (state !== "pending") grouping.starts.delete(toolCallId);
 }
 

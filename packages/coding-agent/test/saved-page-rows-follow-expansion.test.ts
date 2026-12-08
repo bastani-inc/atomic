@@ -106,7 +106,7 @@ test("a finished subagent's saved image read follows the chat turning images off
 	let showImages = true;
 	const host = new ChatSessionHost(
 		hostOptions(
-			() => false,
+			() => true,
 			() => showImages,
 		),
 	);

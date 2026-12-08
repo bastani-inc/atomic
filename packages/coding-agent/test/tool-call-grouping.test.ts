@@ -120,7 +120,7 @@ test("replayed prose and failed calls split groups (#5350)", () => {
 	const roles = chatEntriesFromAgentMessages(messages)
 		.filter((entry) => entry.kind === "tool")
 		.map((entry) => `${entry.toolCallId}:${entry.groupRole?.kind ?? "standalone"}`);
-	assert.deepEqual(roles, ["a:standalone", "b:standalone", "c:head", "d:hidden"]);
+	assert.deepEqual(roles, ["a:head", "b:standalone", "c:head", "d:hidden"]);
 });
 
 function hostOptions(
@@ -186,7 +186,7 @@ function hostRows(host: ChatSessionHost, width: number): string[] {
 	return rows.slice(first, last + 1);
 }
 
-test("a live stage chat keeps the running call alone, then folds it into the group in place (#5350)", () => {
+test("a live stage chat folds a running call into its group from the start, keeping the group's row in place (#5350, #8017)", () => {
 	let expanded = false;
 	const host = new ChatSessionHost(hostOptions(() => expanded));
 	try {
@@ -202,8 +202,12 @@ test("a live stage chat keeps the running call alone, then folds it into the gro
 		assistantTurn(host, fauxToolCall("bash", { command: "echo hi" }, { id: "c" }));
 		runTool(host, "c", "bash", false, false);
 		let rows = hostRows(host, 80);
-		assert.equal(rows.filter((row) => /Read 2 files/.test(row)).length, 1, rows.join("\n"));
-		assert.equal(rows.filter((row) => /Bash\(/.test(row)).length, 1, rows.join("\n"));
+		assert.equal(
+			rows.filter((row) => /Reading 2 files, running 1 shell command…/.test(row)).length,
+			1,
+			rows.join("\n"),
+		);
+		assert.equal(rows.filter((row) => /Bash\(|Read\(/.test(row)).length, 0, rows.join("\n"));
 		host.applyAgentEvent(
 			event({
 				type: "tool_execution_end",
@@ -242,7 +246,8 @@ test("a live stage chat keeps the running call alone, then folds it into the gro
 		rows = hostRows(host, 160);
 		assert.equal(rows.filter((row) => /Read 1 file, searched 1 pattern/.test(row)).length, 1, rows.join("\n"));
 		assert.equal(rows.filter((row) => /Bash\(/.test(row)).length, 1, rows.join("\n"));
-		assert.equal(rows.filter((row) => /Read\(/.test(row)).length, 1, rows.join("\n"));
+		assert.equal(rows.filter((row) => /Read 1 file\b(?!,)/.test(row)).length, 1, rows.join("\n"));
+		assert.equal(rows.filter((row) => /Read\(/.test(row)).length, 0, rows.join("\n"));
 		assertNoDoubleBlankRows(rows);
 		expanded = true;
 		rows = hostRows(host, 160);
@@ -309,7 +314,7 @@ test("streamed arguments are not an execution start; the real start reaches the 
 });
 
 test("a running call keeps its elapsed time when the view rebuilds its row (#5350)", () => {
-	const host = new ChatSessionHost(hostOptions(() => false));
+	const host = new ChatSessionHost(hostOptions(() => true));
 	try {
 		host.applyAgentEvent(event({ type: "agent_start" }));
 		assistantTurn(host, fauxToolCall("read", { path: "a.ts" }, { id: "a" }));

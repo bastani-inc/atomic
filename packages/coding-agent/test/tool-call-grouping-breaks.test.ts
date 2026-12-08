@@ -177,7 +177,7 @@ test("a live stage chat splits on text streamed after a call without un-grouping
 		run(host, "d", "read");
 		stream(host, [call("read", "e")]);
 		run(host, "e", "read");
-		assert.equal(liveRoles(host), "a=head b=hidden c=head d=hidden e=standalone");
+		assert.equal(liveRoles(host), "a=head b=hidden c=head d=hidden e=head");
 		const rows = host.renderBody(120, 60).map((line) => stripTerminalSequences(line).trimEnd());
 		assert.equal(rows.filter((row) => /Read 2 files/.test(row)).length, 2, rows.join("\n"));
 	} finally {
@@ -198,7 +198,7 @@ test("live visible thinking and a backgrounded bash call split stage-chat groups
 		run(host, "d", "read");
 		stream(host, [call("read", "e")]);
 		run(host, "e", "read");
-		assert.equal(liveRoles(host), "a=head b=hidden c=standalone y=standalone d=head e=hidden");
+		assert.equal(liveRoles(host), "a=head b=hidden c=head y=standalone d=head e=hidden");
 	} finally {
 		host.dispose();
 	}

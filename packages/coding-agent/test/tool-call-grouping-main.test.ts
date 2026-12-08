@@ -155,7 +155,7 @@ function assertNoDoubleBlankRows(lines: readonly string[]): void {
 		assert.ok(lines[index] !== "" || lines[index - 1] !== "", `two blank rows at ${index}:\n${lines.join("\n")}`);
 }
 
-test("the live main chat groups done reads, keeps bash, failures and running calls alone, and splits on prose (#5350)", async () => {
+test("the live main chat groups reads as they run, keeps bash and failures alone, and splits on prose (#5350, #8017)", async () => {
 	const mode = makeMode(() => []);
 	await streamToolTurn(
 		mode,
@@ -172,8 +172,8 @@ test("the live main chat groups done reads, keeps bash, failures and running cal
 	);
 	await runTool(mode, "c", "read", { finish: false });
 	let lines = rows(mode, 80);
-	assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 1, lines.join("\n"));
-	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 1, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Reading 3 files…/.test(line)).length, 1, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 0, lines.join("\n"));
 	await emit(mode, {
 		type: "tool_execution_end",
 		toolCallId: "c",
@@ -211,7 +211,8 @@ test("the live main chat groups done reads, keeps bash, failures and running cal
 		lines = rows(mode, width);
 		assert.equal(lines.filter((line) => /Read 3 files/.test(line)).length, 1, lines.join("\n"));
 		assert.equal(lines.filter((line) => /Bash\(/.test(line)).length, 1, lines.join("\n"));
-		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 2, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read 1 file\b/.test(line)).length, 1, lines.join("\n"));
 		assert.equal(
 			lines.filter((line) => /Listed 1 directory, searched 1 file pattern/.test(line)).length,
 			1,
@@ -241,7 +242,8 @@ test("a notice between calls in the main chat splits the group (#5350)", async (
 	);
 	await runTool(mode, "b", "read");
 	const lines = rows(mode, 80);
-	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 2, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Read 1 file\b/.test(line)).length, 2, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 0, lines.join("\n"));
 });
 
 test("a main-chat rebuild regroups the replayed calls and keeps a running call's elapsed time (#5350)", async () => {
@@ -282,8 +284,15 @@ test("a main-chat rebuild regroups the replayed calls and keeps a running call's
 	vi.advanceTimersByTime(6_000);
 	(Reflect.get(InteractiveMode.prototype, "rebuildChatFromMessages") as (this: Mode) => void).call(mode);
 	let lines = rows(mode, 80);
-	assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 1, lines.join("\n"));
-	assert.match(lines.find((line) => /Read\(/.test(line)) ?? "", /· 6s/);
+	assert.equal(lines.filter((line) => /Reading 3 files…/.test(line)).length, 1, lines.join("\n"));
+	const expandable = mode.chatContainer.children.filter(
+		(child): child is typeof child & { setExpanded(expanded: boolean): void } =>
+			"setExpanded" in child && typeof child.setExpanded === "function",
+	);
+	for (const child of expandable) child.setExpanded(true);
+	lines = rows(mode, 80);
+	assert.match(lines.find((line) => /Read\(c\.ts\)/.test(line)) ?? "", /· 6s/, lines.join("\n"));
+	for (const child of expandable) child.setExpanded(false);
 	await emit(mode, {
 		type: "tool_execution_end",
 		toolCallId: "c",
@@ -322,7 +331,8 @@ test("the live main chat splits on visible thinking and on text streamed after a
 	for (const width of [80, 160]) {
 		const lines = rows(mode, width);
 		assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 3, lines.join("\n"));
-		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read 1 file\b/.test(line)).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 0, lines.join("\n"));
 		assertNoDoubleBlankRows(lines);
 	}
 });

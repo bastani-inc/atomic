@@ -31,6 +31,8 @@ interface ToolGroupMember {
 	readonly family: ToolGroupFamily | undefined;
 	readonly barrierBefore: boolean;
 	state: ToolGroupMemberState;
+	/** The call's result carries images, which its group's summary names instead of drawing them. */
+	images: boolean;
 	role: ToolGroupRole;
 	/** The group's first call, for a call folded into it. */
 	head: ToolGroupMember | undefined;
@@ -65,6 +67,23 @@ export function toolGroupFamily(toolName: string, groupBash: boolean): ToolGroup
 		default:
 			return undefined;
 	}
+}
+
+/** Whether a call's result carries an image its row would draw. */
+export function toolResultHasImages(result: { readonly content?: readonly unknown[] } | undefined): boolean {
+	return (
+		result?.content?.some(
+			(block) =>
+				typeof block === "object" &&
+				block !== null &&
+				"type" in block &&
+				block.type === "image" &&
+				"data" in block &&
+				Boolean(block.data) &&
+				"mimeType" in block &&
+				Boolean(block.mimeType),
+		) ?? false
+	);
 }
 
 export function toolResultGroupState(result: { readonly details?: unknown }, isError: boolean): ToolGroupMemberState {
@@ -107,9 +126,13 @@ export function sameToolGroupRole(left: ToolGroupRole | undefined, right: ToolGr
 	if (a.kind !== b.kind) return false;
 	if (a.kind !== "head" || b.kind !== "head") return true;
 	return (
+		(a.running === true) === (b.running === true) &&
 		a.clauses.length === b.clauses.length &&
 		a.clauses.every(
-			(clause, index) => clause.family === b.clauses[index]?.family && clause.count === b.clauses[index]?.count,
+			(clause, index) =>
+				clause.family === b.clauses[index]?.family &&
+				clause.count === b.clauses[index]?.count &&
+				(clause.images ?? 0) === (b.clauses[index]?.images ?? 0),
 		)
 	);
 }
@@ -117,7 +140,10 @@ export function sameToolGroupRole(left: ToolGroupRole | undefined, right: ToolGr
 export function toolGroupRoleKey(role: ToolGroupRole | undefined): string {
 	if (role === undefined || role.kind === "standalone") return "standalone";
 	if (role.kind === "hidden") return "hidden";
-	return `head:${role.clauses.map((clause) => `${clause.family}=${clause.count}`).join(",")}`;
+	const clauses = role.clauses
+		.map((clause) => `${clause.family}=${clause.count}${clause.images ? `/${clause.images}` : ""}`)
+		.join(",");
+	return role.running === true ? `head:${clauses}:running` : `head:${clauses}`;
 }
 
 export class ToolGroupTracker {
@@ -130,12 +156,21 @@ export class ToolGroupTracker {
 		this.groupBash = options.groupBash ?? false;
 	}
 
-	append(id: string, toolName: string, state: ToolGroupMemberState, apply: ToolGroupRoleSink, handle?: object): void {
+	/** Adds the call `id` after the calls already tracked; `images` says its result carries images. */
+	append(
+		id: string,
+		toolName: string,
+		state: ToolGroupMemberState,
+		apply: ToolGroupRoleSink,
+		handle?: object,
+		images = false,
+	): void {
 		const existing = this.members.get(id);
 		if (existing !== undefined) {
 			existing.apply = apply;
 			this.rehandle(existing, handle);
 			existing.state = state;
+			existing.images = images;
 			this.reclassify();
 			return;
 		}
@@ -144,6 +179,7 @@ export class ToolGroupTracker {
 			family: toolGroupFamily(toolName, this.groupBash),
 			barrierBefore: this.barrierPending && this.run.length > 0,
 			state,
+			images,
 			role: STANDALONE,
 			head: undefined,
 			provisional: false,
@@ -158,10 +194,12 @@ export class ToolGroupTracker {
 		this.compact();
 	}
 
-	settle(id: string, state: ToolGroupMemberState): void {
+	/** The call `id` changed state; `images` says its result carries images. */
+	settle(id: string, state: ToolGroupMemberState, images = false): void {
 		const member = this.members.get(id);
-		if (member === undefined || member.state === state) return;
+		if (member === undefined || (member.state === state && member.images === images)) return;
 		member.state = state;
+		member.images = images;
 		this.reclassify();
 		this.compact();
 	}
@@ -213,7 +251,7 @@ export class ToolGroupTracker {
 				this.assignSegment(start, index);
 				start = index;
 			}
-			if (member !== undefined && member.family !== undefined && member.state === "done") continue;
+			if (member !== undefined && member.family !== undefined && isJoinable(member.state)) continue;
 			this.assignSegment(start, index);
 			if (member !== undefined) this.assign(member, STANDALONE);
 			start = index + 1;
@@ -256,22 +294,29 @@ export class ToolGroupTracker {
 		member.unsent = true;
 	}
 
+	/**
+	 * Groups the calls of `run[start..end)`, a run of calls of families that group with no barrier between them, under
+	 * its first call: one call alone is a group of one, so that it does not change shape when the next call joins, and
+	 * a call still running is in its group from the start rather than drawn on its own until it finishes.
+	 */
 	private assignSegment(start: number, end: number): void {
 		const first = this.run[start];
 		if (first === undefined || end <= start) return;
-		if (end - start === 1) {
-			this.assign(first, STANDALONE);
-			return;
-		}
-		const clauses: { family: ToolGroupFamily; count: number }[] = [];
+		const clauses: { family: ToolGroupFamily; count: number; images?: number }[] = [];
+		let running = false;
 		for (let index = start; index < end; index += 1) {
-			const family = this.run[index]?.family;
-			if (family === undefined) continue;
-			const clause = clauses.find((candidate) => candidate.family === family);
+			const member = this.run[index];
+			if (member === undefined || member.family === undefined) continue;
+			if (member.state === "pending") running = true;
+			let clause = clauses.find((candidate) => candidate.family === member.family);
 			if (clause) clause.count += 1;
-			else clauses.push({ family, count: 1 });
+			else {
+				clause = { family: member.family, count: 1 };
+				clauses.push(clause);
+			}
+			if (member.images) clause.images = (clause.images ?? 0) + 1;
 		}
-		this.assign(first, { kind: "head", clauses });
+		this.assign(first, running ? { kind: "head", clauses, running } : { kind: "head", clauses });
 		for (let index = start + 1; index < end; index += 1) {
 			const member = this.run[index];
 			if (member !== undefined) this.assign(member, HIDDEN, first);

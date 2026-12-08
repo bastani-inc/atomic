@@ -98,7 +98,7 @@ function text(lines: readonly string[]): string {
 }
 
 for (const count of [2, 5]) {
-	test(`a live subagent chat never flashes an image from a burst of ${count} batched reads`, () => {
+	test(`a live subagent chat never draws an image from a burst of ${count} batched reads (#8017)`, () => {
 		const host = new ChatSessionHost(hostOptions(() => false));
 		try {
 			host.applyAgentEvent(event({ type: "agent_start" }));
@@ -114,47 +114,46 @@ for (const count of [2, 5]) {
 			frames.push(frame(host));
 			const flashed = frames.findIndex(showsImage);
 			assert.equal(flashed, -1, `frame ${flashed} drew an image:\n${text(frames[flashed] ?? [])}`);
-			assert.match(text(frames.at(-1) ?? []), new RegExp(`Read ${count} files`));
+			assert.match(text(frames.at(-1) ?? []), new RegExp(`Read ${count} images`));
 		} finally {
 			host.dispose();
 		}
 	});
 }
 
-test("a live subagent chat shows a single image read at once", () => {
+test("a live subagent chat names a single image read in its one-call row (#8017)", () => {
 	const host = new ChatSessionHost(hostOptions(() => false));
 	try {
 		host.applyAgentEvent(event({ type: "agent_start" }));
 		startReads(host, ["only"]);
+		assert.match(text(frame(host)), /Reading 1 file…/);
 		finishRead(host, "only");
-		assert.equal(showsImage(frame(host)), true, text(frame(host)));
+		assert.equal(showsImage(frame(host)), false, text(frame(host)));
+		assert.match(text(frame(host)), /Read 1 image/);
 	} finally {
 		host.dispose();
 	}
 });
 
-test("a live subagent chat shows a held image after the hold limit and keeps it before folding", () => {
+test("a live subagent chat draws no image from a slow batch while it runs or after (#8017)", () => {
 	const host = new ChatSessionHost(hostOptions(() => false));
 	try {
 		host.applyAgentEvent(event({ type: "agent_start" }));
 		startReads(host, ["image", "slow"]);
 		finishRead(host, "image");
-		assert.equal(showsImage(frame(host)), false);
-		vi.advanceTimersByTime(IMAGE_HOLD_MAX_MS);
-		assert.equal(showsImage(frame(host)), true, "shown once the hold limit passes");
-		vi.advanceTimersByTime(100);
+		vi.advanceTimersByTime(IMAGE_HOLD_MAX_MS + IMAGE_MIN_VISIBLE_MS);
+		assert.equal(showsImage(frame(host)), false, text(frame(host)));
+		assert.match(text(frame(host)), /Reading 1 file and 1 image…/);
 		finishRead(host, "slow", false);
-		assert.equal(showsImage(frame(host)), true, "kept on screen although the batch folded");
-		vi.advanceTimersByTime(IMAGE_MIN_VISIBLE_MS - 100);
 		const folded = frame(host);
 		assert.equal(showsImage(folded), false, text(folded));
-		assert.match(text(folded), /Read 2 files/);
+		assert.match(text(folded), /Read 1 file and 1 image/);
 	} finally {
 		host.dispose();
 	}
 });
 
-test("a live subagent chat with tool output expanded shows held images at once", () => {
+test("a live subagent chat with tool output expanded shows the images of a running batch at once", () => {
 	let expanded = false;
 	const host = new ChatSessionHost(hostOptions(() => expanded));
 	try {
@@ -168,7 +167,7 @@ test("a live subagent chat with tool output expanded shows held images at once",
 		expanded = false;
 		const collapsed = frame(host);
 		assert.equal(showsImage(collapsed), false, text(collapsed));
-		assert.match(text(collapsed), /Read 2 files/);
+		assert.match(text(collapsed), /Read 1 file and 1 image/);
 	} finally {
 		host.dispose();
 	}

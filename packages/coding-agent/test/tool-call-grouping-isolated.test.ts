@@ -91,6 +91,17 @@ test("the isolated engine draws the group row and hidden members cost no render 
 	await frame(second, 80, /Read\(/);
 });
 
+test("the isolated engine draws a running group as work in progress, then as done, naming image results (#8017)", async () => {
+	const { runtime } = isolatedEngine();
+	const head = readRow(runtime, "live");
+	head.setGroupRole({ kind: "head", clauses: [{ family: "read", count: 2 }], running: true });
+	let lines = await frame(head, 80, /Reading 2 files…/);
+	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 0, lines.join("\n"));
+	head.setGroupRole({ kind: "head", clauses: [{ family: "read", count: 2, images: 1 }] });
+	lines = await frame(head, 80, /Read 1 file and 1 image/);
+	assert.ok(!lines.some((line) => /Reading/.test(line)), lines.join("\n"));
+});
+
 test("an isolated row keeps its observed start time across rebuilt engine records (#5350)", async () => {
 	const { runtime, sent } = isolatedEngine();
 	const row = new RemoteToolExecutionComponent(
@@ -149,10 +160,24 @@ test("the render protocol keeps a valid group role and drops a malformed one (#5
 		},
 		1_000,
 	]);
+	const live = parseInteractiveEngineCommand(
+		JSON.stringify({
+			...base,
+			groupRole: { kind: "head", clauses: [{ family: "read", count: 3, images: 2 }], running: true },
+		}),
+	);
+	assert.deepEqual(live?.type === "engine_tool_render" ? live.groupRole : undefined, {
+		kind: "head",
+		clauses: [{ family: "read", count: 3, images: 2 }],
+		running: true,
+	});
 	for (const groupRole of [
 		{ kind: "head", clauses: [] },
 		{ kind: "head", clauses: [{ family: "edit", count: 1 }] },
 		{ kind: "head", clauses: [{ family: "read", count: 0 }] },
+		{ kind: "head", clauses: [{ family: "read", count: 1, images: 2 }] },
+		{ kind: "head", clauses: [{ family: "read", count: 2, images: 0 }] },
+		{ kind: "head", clauses: [{ family: "read", count: 2, images: 1.5 }] },
 		{ kind: "group" },
 	]) {
 		const parsed = parseInteractiveEngineCommand(JSON.stringify({ ...base, groupRole }));

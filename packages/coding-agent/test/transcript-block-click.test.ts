@@ -908,8 +908,8 @@ describe("clicking transcript blocks in the main chat", () => {
 		try {
 			await readTurns(mode(chat), "gamma.ts");
 			chat.tui.renderNow();
-			const gamma = chat.rowOf(/Read\(gamma\.ts\)/);
-			chat.click(chat.columnOf(gamma, "gamma"), gamma);
+			const gamma = chat.rowOf(/Read 1 file/);
+			chat.click(chat.columnOf(gamma, "Read 1 file"), gamma);
 			assert.ok(has("gamma.ts body"), chat.transcriptText().join("\n"));
 
 			await readTurns(mode(chat), "delta.ts", "epsilon.ts");

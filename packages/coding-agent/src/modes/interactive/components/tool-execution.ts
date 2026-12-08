@@ -38,7 +38,7 @@ import {
 	type ToolGroupRole,
 } from "./tool-block.ts";
 import { builtinToolBlockPresentation, formatToolBlockElapsed } from "./tool-block-families.ts";
-import { drawsApartFromGroup, type ToolGroupHead } from "./tool-group-tracker.ts";
+import { drawsApartFromGroup, sameToolGroupRole, type ToolGroupHead } from "./tool-group-tracker.ts";
 import { registerImageHold, ToolImageHold } from "./tool-image-hold.ts";
 import {
 	blockRenderTime,
@@ -370,17 +370,7 @@ export class ToolExecutionComponent extends Container {
 
 	setGroupRole(role: ToolGroupRole): void {
 		if (this.disposed) return;
-		if (
-			this.groupRole.kind === role.kind &&
-			(role.kind !== "head" ||
-				(this.groupRole.kind === "head" &&
-					this.groupRole.clauses.length === role.clauses.length &&
-					this.groupRole.clauses.every(
-						(clause, index) =>
-							clause.family === role.clauses[index]?.family && clause.count === role.clauses[index]?.count,
-					)))
-		)
-			return;
+		if (sameToolGroupRole(this.groupRole, role)) return;
 		this.groupRole = role;
 		this.imageHold.setRole(role);
 		this.ui.requestRender();
@@ -463,20 +453,29 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private renderGroupSummary(width: number, role: Extract<ToolGroupRole, { kind: "head" }>): string[] {
+		const running = role.running === true;
 		const wording = {
-			read: ["read", "file", "files"],
-			search: ["searched", "pattern", "patterns"],
-			find: ["searched", "file pattern", "file patterns"],
-			list: ["listed", "directory", "directories"],
-			bash: ["ran", "shell command", "shell commands"],
+			read: [running ? "reading" : "read", "file", "files"],
+			search: [running ? "searching" : "searched", "pattern", "patterns"],
+			find: [running ? "searching" : "searched", "file pattern", "file patterns"],
+			list: [running ? "listing" : "listed", "directory", "directories"],
+			bash: [running ? "running" : "ran", "shell command", "shell commands"],
 		} as const;
-		const clauses = role.clauses.map(({ family, count }, index) => {
+		const counted = (count: number, singular: string, plural: string) =>
+			`${theme.bold(String(count))} ${count === 1 ? singular : plural}`;
+		const clauses = role.clauses.map(({ family, count, images: imageCount }, index) => {
 			const [verb, singular, plural] = wording[family];
+			const images = family === "read" ? (imageCount ?? 0) : 0;
 			const start = index === 0 ? `${verb.charAt(0).toUpperCase()}${verb.slice(1)}` : verb;
-			return `${start} ${theme.bold(String(count))} ${count === 1 ? singular : plural}`;
+			const files = count - images;
+			const objects = [
+				...(files > 0 ? [counted(files, singular, plural)] : []),
+				...(images > 0 ? [counted(images, "image", "images")] : []),
+			];
+			return `${start} ${objects.join(" and ")}`;
 		});
 		const keys = keyText("app.tools.expand");
-		const summary = clauses.join(", ");
+		const summary = running ? `${clauses.join(", ")}…` : clauses.join(", ");
 		const title: Component = {
 			invalidate() {},
 			render(available) {
@@ -487,7 +486,10 @@ export class ToolExecutionComponent extends Container {
 				return [`${truncateToWidth(summary, available - visibleWidth(suffix), "…")}${suffix}`];
 			},
 		};
-		return ["", ...new ToolBlock({ status: "success", title, outputPad: this.outputPad }).render(width)];
+		return [
+			"",
+			...new ToolBlock({ status: running ? "running" : "success", title, outputPad: this.outputPad }).render(width),
+		];
 	}
 
 	private blockStatus(): ToolBlockStatus {
@@ -512,6 +514,8 @@ export class ToolExecutionComponent extends Container {
 	private needsWorkingClock(): boolean {
 		if (this.disposed) return false;
 		if (this.isPartial) return true;
+		const drawnRole = this.imageHold.drawnRole();
+		if (!this.expanded && drawnRole.kind === "head" && drawnRole.running === true) return true;
 		if (this.result)
 			return (
 				componentNeedsWorkingClock(this.resultRendererComponent) ||

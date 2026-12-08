@@ -145,8 +145,13 @@ function text(lines: readonly string[]): string {
 	return lines.map((line) => stripTerminalSequences(line).trimEnd()).join("\n");
 }
 
+function expandAll(mode: Mode, expanded: boolean): void {
+	for (const row of mode.chatContainer.children)
+		if ("setExpanded" in row && typeof row.setExpanded === "function") row.setExpanded(expanded);
+}
+
 for (const count of [2, 5, 20]) {
-	test(`a burst of ${count} batched image reads never flashes an image before folding into one row`, async () => {
+	test(`a burst of ${count} batched image reads never draws an image and names the images in its one row (#8017)`, async () => {
 		const mode = makeMode();
 		const ids = Array.from({ length: count }, (_, index) => `r${index}`);
 		await startReads(mode, ids);
@@ -160,97 +165,90 @@ for (const count of [2, 5, 20]) {
 		frames.push(frame(mode));
 		const flashed = frames.findIndex(showsImage);
 		assert.equal(flashed, -1, `frame ${flashed} drew an image:\n${text(frames[flashed] ?? [])}`);
-		assert.match(text(frames.at(-1) ?? []), new RegExp(`Read ${count} files`));
+		assert.match(text(frames.at(-1) ?? []), new RegExp(`Read ${count} images`));
 	});
 }
 
-test("a burst whose last call finishes first never flashes that call's image", async () => {
+test("a burst whose last call finishes first never draws that call's image (#8017)", async () => {
 	const mode = makeMode();
 	await startReads(mode, ["a", "b", "c"]);
 	await finishRead(mode, "c");
 	assert.equal(showsImage(frame(mode)), false, text(frame(mode)));
+	assert.match(text(frame(mode)), /Reading 2 files and 1 image…/);
 	await finishRead(mode, "a");
 	assert.equal(showsImage(frame(mode)), false, text(frame(mode)));
 	await finishRead(mode, "b");
 	const last = frame(mode);
 	assert.equal(showsImage(last), false, text(last));
-	assert.match(text(last), /Read 3 files/);
+	assert.match(text(last), /Read 3 images/);
 });
 
-test("a single image read shows its image in the first frame after its result", async () => {
+test("a single image read is a one-call row that names its image, and expanding it shows the image at once (#8017)", async () => {
 	const mode = makeMode();
 	await startReads(mode, ["only"]);
-	assert.equal(showsImage(frame(mode)), false);
+	assert.match(text(frame(mode)), /Reading 1 file…/);
 	await finishRead(mode, "only");
+	assert.equal(showsImage(frame(mode)), false, text(frame(mode)));
+	assert.match(text(frame(mode)), /Read 1 image/);
+	expandAll(mode, true);
 	assert.equal(showsImage(frame(mode)), true, text(frame(mode)));
+	expandAll(mode, false);
+	assert.equal(showsImage(frame(mode)), false, text(frame(mode)));
 });
 
-test("an image read whose batch ends without grouping shows its image once the batch settles", async () => {
+test("an image read next to a failed read stays in its own row and the failure is drawn on its own (#8017)", async () => {
 	const mode = makeMode();
 	await startReads(mode, ["image", "missing"]);
 	await finishRead(mode, "image");
 	assert.equal(showsImage(frame(mode)), false, text(frame(mode)));
 	vi.advanceTimersByTime(40);
 	await finishRead(mode, "missing", { isError: true });
-	assert.equal(showsImage(frame(mode)), true, text(frame(mode)));
+	const lines = text(frame(mode));
+	assert.equal(showsImage(frame(mode)), false, lines);
+	assert.match(lines, /Read 1 image/);
+	assert.match(lines, /Read\(missing\.png\)/);
 });
 
-test("a slow batch shows a held image after the hold limit, then keeps it on screen before folding", async () => {
+test("a slow batch draws no image while it runs or after, however long it takes (#8017)", async () => {
 	const mode = makeMode();
 	await startReads(mode, ["image", "slow"]);
 	await finishRead(mode, "image");
-	vi.advanceTimersByTime(IMAGE_HOLD_MAX_MS - 1);
-	assert.equal(showsImage(frame(mode)), false, "held while the batch may still group it");
-	vi.advanceTimersByTime(1);
-	assert.equal(showsImage(frame(mode)), true, "shown once the hold limit passes");
-	vi.advanceTimersByTime(100);
+	vi.advanceTimersByTime(IMAGE_HOLD_MAX_MS + IMAGE_MIN_VISIBLE_MS);
+	assert.equal(showsImage(frame(mode)), false, text(frame(mode)));
+	assert.match(text(frame(mode)), /Reading 1 file and 1 image…/);
 	await finishRead(mode, "slow", { image: false });
-	assert.equal(showsImage(frame(mode)), true, "kept on screen although the batch folded");
-	vi.advanceTimersByTime(IMAGE_MIN_VISIBLE_MS - 101);
-	assert.equal(showsImage(frame(mode)), true, "still within its minimum time on screen");
-	vi.advanceTimersByTime(1);
+	vi.advanceTimersByTime(IMAGE_MIN_VISIBLE_MS);
 	const folded = frame(mode);
 	assert.equal(showsImage(folded), false, text(folded));
-	assert.match(text(folded), /Read 2 files/);
+	assert.match(text(folded), /Read 1 file and 1 image/);
 });
 
-test("expanding tool output shows held images at once, and collapsing folds at once", async () => {
+test("expanding tool output shows the images of a running batch at once, and collapsing folds at once", async () => {
 	const mode = makeMode();
 	await startReads(mode, ["image", "slow"]);
 	await finishRead(mode, "image");
 	assert.equal(showsImage(frame(mode)), false);
-	const rows = mode.chatContainer.children.filter(
-		(child): child is typeof child & { setExpanded(expanded: boolean): void } => "setExpanded" in child,
-	);
-	for (const row of rows) row.setExpanded(true);
+	expandAll(mode, true);
 	assert.equal(showsImage(frame(mode)), true, "expanded rows are never held");
 	await finishRead(mode, "slow", { image: false });
-	for (const row of rows) row.setExpanded(false);
+	expandAll(mode, false);
 	const collapsed = frame(mode);
 	assert.equal(showsImage(collapsed), false, text(collapsed));
-	assert.match(text(collapsed), /Read 2 files/);
+	assert.match(text(collapsed), /Read 1 file and 1 image/);
 });
 
-test("text, title and status of a held image read draw at once", async () => {
-	const mode = makeMode();
-	await startReads(mode, ["image", "slow"]);
-	await finishRead(mode, "image");
-	const lines = text(frame(mode));
-	assert.match(lines, /Read\(image\.png\)|image\.png/);
-	assert.equal(showsImage(frame(mode)), false);
-});
-
-test("an image read joined by a later turn's read keeps its image on screen for its minimum time", async () => {
+test("an image read joined by a later turn's read keeps one row that never draws the image (#8017)", async () => {
 	const mode = makeMode();
 	await startReads(mode, ["first"]);
 	await finishRead(mode, "first");
-	assert.equal(showsImage(frame(mode)), true);
+	assert.equal(showsImage(frame(mode)), false);
+	assert.match(text(frame(mode)), /Read 1 image/);
 	vi.advanceTimersByTime(50);
 	await startReads(mode, ["second"]);
+	assert.match(text(frame(mode)), /Reading 1 file and 1 image…/);
 	await finishRead(mode, "second", { image: false });
-	assert.equal(showsImage(frame(mode)), true, "not folded while its minimum time runs");
-	vi.advanceTimersByTime(IMAGE_MIN_VISIBLE_MS - 50);
+	vi.advanceTimersByTime(IMAGE_MIN_VISIBLE_MS);
 	const folded = frame(mode);
 	assert.equal(showsImage(folded), false, text(folded));
-	assert.match(text(folded), /Read 2 files/);
+	assert.match(text(folded), /Read 1 file and 1 image/);
 });

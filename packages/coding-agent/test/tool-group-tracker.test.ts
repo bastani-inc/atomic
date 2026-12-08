@@ -6,7 +6,10 @@ import { ToolGroupTracker } from "../src/modes/interactive/components/tool-group
 function roleText(role: ToolGroupRole | undefined): string {
 	if (role === undefined || role.kind === "standalone") return "alone";
 	if (role.kind === "hidden") return "hidden";
-	return `head ${role.clauses.map((clause) => `${clause.family}:${clause.count}`).join(",")}`;
+	const clauses = role.clauses
+		.map((clause) => `${clause.family}:${clause.count}${clause.images ? `(${clause.images} images)` : ""}`)
+		.join(",");
+	return `head ${clauses}${role.running ? " running" : ""}`;
 }
 
 function harness(groupBash: boolean) {
@@ -46,7 +49,7 @@ test("the main view keeps bash calls out of groups and lets them split the reads
 		call(id, tool);
 		tracker.settle(id, "done");
 	}
-	assert.equal(view(), "r1=head read:2 r2=hidden b1=alone r3=alone");
+	assert.equal(view(), "r1=head read:2 r2=hidden b1=alone r3=head read:1");
 });
 
 test("a failed call renders alone and splits the group; groups resume after it (#5350)", () => {
@@ -64,16 +67,61 @@ test("a failed call renders alone and splits the group; groups resume after it (
 	assert.equal(view(), "a=head read:2 b=hidden c=alone d=head read:2 e=hidden");
 });
 
-test("the last running call renders alone and joins the group when it is done (#5350)", () => {
+test("a running call joins its group when it is appended, and the group runs until every call settles (#8017)", () => {
 	const { tracker, call, view } = harness(true);
 	call("a", "read");
 	tracker.settle("a", "done");
 	call("b", "search");
 	tracker.settle("b", "done");
 	call("c", "ls");
-	assert.equal(view(), "a=head read:1,search:1 b=hidden c=alone");
+	assert.equal(view(), "a=head read:1,search:1,list:1 running b=hidden c=hidden");
 	tracker.settle("c", "done");
 	assert.equal(view(), "a=head read:1,search:1,list:1 b=hidden c=hidden");
+});
+
+test("a lone call is a group of one from its first frame, so it keeps its shape when the next call joins (#8017)", () => {
+	const { tracker, call, view } = harness(false);
+	call("a", "read");
+	assert.equal(view(), "a=head read:1 running");
+	tracker.settle("a", "done");
+	assert.equal(view(), "a=head read:1");
+	call("b", "find");
+	assert.equal(view(), "a=head read:1,find:1 running b=hidden");
+	tracker.settle("b", "done");
+	assert.equal(view(), "a=head read:1,find:1 b=hidden");
+});
+
+test("calls of a parallel batch are grouped while they run, in any order they finish (#8017)", () => {
+	const { tracker, call, view } = harness(false);
+	for (const id of ["a", "b", "c"]) call(id, "read");
+	assert.equal(view(), "a=head read:3 running b=hidden c=hidden");
+	tracker.settle("c", "done");
+	tracker.settle("a", "done");
+	assert.equal(view(), "a=head read:3 running b=hidden c=hidden");
+	tracker.settle("b", "done");
+	assert.equal(view(), "a=head read:3 b=hidden c=hidden");
+});
+
+test("a group counts the reads that returned images apart from the files (#8017)", () => {
+	const tracker = new ToolGroupTracker();
+	const roles = new Map<string, ToolGroupRole>();
+	for (const id of ["a", "b", "c"]) tracker.append(id, "read", "pending", (role) => roles.set(id, role));
+	tracker.settle("a", "done", true);
+	tracker.settle("b", "done");
+	tracker.settle("c", "done", true);
+	assert.equal(roleText(roles.get("a")), "head read:3(2 images)");
+});
+
+test("a non-grouping call ends the running group, and calls after it start a new one (#8017)", () => {
+	const { tracker, call, view } = harness(false);
+	call("a", "read");
+	call("e", "edit");
+	call("b", "read");
+	assert.equal(view(), "a=head read:1 running e=alone b=head read:1 running");
+	tracker.settle("e", "done");
+	tracker.settle("a", "done");
+	tracker.settle("b", "done");
+	assert.equal(view(), "a=head read:1 e=alone b=head read:1");
 });
 
 test("prose and other tool families break groups; clauses keep first-appearance order (#5350)", () => {
@@ -95,7 +143,7 @@ test("prose and other tool families break groups; clauses keep first-appearance 
 	tracker.settle("r3", "done");
 	call("r4", "read");
 	tracker.settle("r4", "done");
-	assert.equal(view(), "f1=head find:2,read:1 r1=hidden f2=hidden r2=alone e1=alone r3=head read:2 r4=hidden");
+	assert.equal(view(), "f1=head find:2,read:1 r1=hidden f2=hidden r2=head read:1 e1=alone r3=head read:2 r4=hidden");
 });
 
 test("a member that fails after joining splits the group it was in (#5350)", () => {
@@ -105,10 +153,20 @@ test("a member that fails after joining splits the group it was in (#5350)", () 
 		tracker.settle(id, "done");
 	}
 	tracker.settle("b", "failed");
-	assert.equal(view(), "a=alone b=alone c=alone");
+	assert.equal(view(), "a=head read:1 b=alone c=head read:1");
 });
 
-test("a call still running at a break joins its group when it finishes, and later calls start a new group (#5350)", () => {
+test("a running call that fails leaves its group, and the calls after it form their own (#8017)", () => {
+	const { tracker, call, view } = harness(false);
+	for (const id of ["a", "b", "c"]) call(id, "read");
+	tracker.settle("a", "done");
+	tracker.settle("b", "failed");
+	assert.equal(view(), "a=head read:1 b=alone c=head read:1 running");
+	tracker.settle("c", "done");
+	assert.equal(view(), "a=head read:1 b=alone c=head read:1");
+});
+
+test("a call still running at a break stays in its group, and later calls start a new group (#5350)", () => {
 	const { tracker, call, view } = harness(true);
 	call("a", "read");
 	tracker.settle("a", "done");
@@ -118,6 +176,7 @@ test("a call still running at a break joins its group when it finishes, and late
 	tracker.settle("c", "done");
 	call("d", "read");
 	tracker.settle("d", "done");
+	assert.equal(view(), "a=head read:2 running b=hidden c=head read:2 d=hidden");
 	tracker.settle("b", "done");
 	assert.equal(view(), "a=head read:2 b=hidden c=head read:2 d=hidden");
 });
@@ -147,45 +206,12 @@ function provisionalHarness() {
 	return { tracker, call, view };
 }
 
-test("a finished read is provisional while a read it could still group with is running", () => {
-	const { tracker, call, view } = provisionalHarness();
-	for (const id of ["a", "b", "c"]) call(id, "read");
-	tracker.settle("a", "done");
-	assert.equal(view(["a", "b", "c"]), "a=P b=- c=-");
-	tracker.settle("b", "done");
-	assert.equal(view(["a", "b", "c"]), "a=- b=- c=-");
-	tracker.settle("c", "done");
-	assert.equal(view(["a", "b", "c"]), "a=- b=- c=-");
-});
-
-test("a read that finishes before the running reads ahead of it is provisional too", () => {
+test("a finished read is never left on its own waiting for the reads still running next to it (#8017)", () => {
 	const { tracker, call, view } = provisionalHarness();
 	for (const id of ["a", "b", "c"]) call(id, "read");
 	tracker.settle("c", "done");
-	assert.equal(view(["a", "b", "c"]), "a=- b=- c=P");
 	tracker.settle("a", "done");
-	assert.equal(view(["a", "b", "c"]), "a=P b=- c=P");
-});
-
-test("a finished read is settled once the call next to it fails or cannot group", () => {
-	const { tracker, call, view } = provisionalHarness();
-	call("a", "read");
-	call("b", "read");
-	call("e", "edit");
-	call("c", "read");
-	tracker.settle("a", "done");
-	tracker.settle("c", "done");
-	assert.equal(view(["a", "c"]), "a=P c=-");
+	assert.equal(view(["a", "b", "c"]), "a=- b=- c=-");
 	tracker.settle("b", "failed");
-	assert.equal(view(["a", "c"]), "a=- c=-");
-});
-
-test("a barrier keeps a finished read from waiting on the calls after it", () => {
-	const { tracker, call, view } = provisionalHarness();
-	call("x", "edit");
-	call("a", "read");
-	tracker.settle("a", "done");
-	tracker.break();
-	call("c", "read");
-	assert.equal(view(["a", "c"]), "a=- c=-");
+	assert.equal(view(["a", "b", "c"]), "a=- b=- c=-");
 });

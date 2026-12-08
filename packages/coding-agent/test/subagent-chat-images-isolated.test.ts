@@ -9,6 +9,7 @@ import {
 	resetCapabilitiesCache,
 	setCapabilities,
 	setKeybindings,
+	stripTerminalSequences,
 } from "@bastani/atomic-tui";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { taskFixture } from "../../../test/helpers/task-projection.ts";
@@ -142,10 +143,14 @@ function enginePair(
 	};
 }
 
-function hostSettings(images: { showImages: boolean; imageWidthCells: number }): EngineHostRenderSettings {
+/** The host chat's settings, with tool output expanded unless `expanded` is false: a collapsed row draws no image. */
+function hostSettings(
+	images: { showImages: boolean; imageWidthCells: number },
+	expanded = true,
+): EngineHostRenderSettings {
 	return {
 		hideThinkingBlock: false,
-		toolOutputExpanded: false,
+		toolOutputExpanded: expanded,
 		fullscreenScrollbar: "auto",
 		fullscreenWheelScrollLines: "auto",
 		...images,
@@ -206,6 +211,15 @@ describe("a subagent's chat on the isolated engine's host", () => {
 			ui.tui.stop();
 			await sub.fixture.dispose();
 		}
+	});
+
+	test("names a tool result's image in its collapsed row and draws none (#8017)", async () => {
+		const screen = await shownSubagentScreen(hostSettings({ showImages: true, imageWidthCells: 20 }, false));
+		assert.ok(!screen.some(drawsKittyImage), screen.join("\n"));
+		assert.ok(
+			screen.some((line) => /Read 1 image/.test(stripTerminalSequences(line))),
+			screen.join("\n"),
+		);
 	});
 
 	test("leaves a tool result's image out when the host chat hides images", async () => {
