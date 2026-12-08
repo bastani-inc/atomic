@@ -32,7 +32,7 @@ function stateMap(): WeakMap<object, SharedCrashLoopState> {
 function isCrashLoopTrippedInEntries(
 	entries: readonly SessionEntry[],
 	ownSessionId: string,
-	ownToken?: string,
+	ownToken: string,
 ): boolean {
 	let latestEvent: string | undefined;
 	let latestAttemptKind: string | undefined;
@@ -44,7 +44,7 @@ function isCrashLoopTrippedInEntries(
 		if (data === null || typeof data !== "object") continue;
 		if (data.sessionId !== ownSessionId) continue;
 		if (typeof data.token !== "string" || data.token.length === 0) continue;
-		if (ownToken !== undefined && data.token === ownToken) continue;
+		if (data.token === ownToken) continue;
 		if (data.event === "healthy" || data.event === "clean-close") {
 			latestEvent = data.event;
 			latestAttemptKind = undefined;
