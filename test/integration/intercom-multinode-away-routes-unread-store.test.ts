@@ -11,6 +11,7 @@ import {
 	BROKER_STORE_OPEN_DELAY_ENV,
 	BROKER_STORE_PREPARATION_WAIT_ENV,
 } from "../../packages/intercom/broker/crash-points.js";
+import { HELD_FOR_AWAY_ASKER_TARGET } from "../../packages/intercom/broker/held-reply-targets.js";
 import { BROKER_LEASE_RENEW_INTERVAL_MS } from "../../packages/intercom/broker/multinode-state-store.js";
 import { getBrokerAwayAsksPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
@@ -250,11 +251,6 @@ test(
 		const askId = randomUUID();
 		const group = `g-${randomUUID().slice(0, 8)}`;
 		const outcomes: string[] = [];
-		const watch = (client: TwoBrokerClient) => {
-			client.client.on("message", (_from: unknown, msg: { replyTo?: string; replyError?: string }) => {
-				if (msg.replyTo === askId) outcomes.push(msg.replyError === undefined ? "reply" : "failed");
-			});
-		};
 		// Stop broker b, replace its away-asks.sqlite with a directory so durable `new AwayAsks` throws in
 		// `openDeliveredMessages` (constructor error, NOT preparation timeout), and start broker b cleanly.
 		await harness.stopBroker("b", "SIGKILL");
@@ -322,7 +318,7 @@ test(
 			);
 
 			// Remove the blocking directory WITHOUT restarting broker b: retryDurableAwayAsks() opens durable
-			// away-asks.sqlite, adopts the fallback ask via adoptFrom(), transitions multiNode to "on", and publishes it.
+			// away-asks.sqlite, adopts the fallback ask via adoptFrom(), and transitions multiNode to "on".
 			rmSync(awayPath, { recursive: true, force: true });
 			await vi.waitFor(async () => {
 				assert.equal(recoveryBroker.exitCode, null, "broker b exited during recovery");
@@ -331,24 +327,43 @@ test(
 				assert.equal(status.report.multiNode.status, "on", JSON.stringify(status.report.multiNode));
 			}, WAIT);
 
-			// Reconnect asker on broker a under the same session id and return address, and reply from replier on b:
-			// the ask preserved across constructor-error recovery must deliver cleanly.
-			const askerOnA = await harness.connect("a", `asker-fb-a-${randomUUID().slice(0, 8)}`, {
-				group,
-				returnAddress: askerReturn,
-				preferredSessionId: askerId,
-				beforeConnect: watch,
-			});
-			assert.equal(askerOnA.sessionId, askerId);
+			// Because the ask went dormant while multi-node was unavailable (so its asker was never written to shared
+			// knownSessions), replying while the asker is still away holds the reply locally on broker b (as on main),
+			// and delivers it once the asker reconnects to broker b under the same returnAddress.
 			const replied = await replierOnB.send(askerId, {
 				text: "answer-after-fallback-adoption",
 				replyTo: askId,
 				requirePendingReply: true,
 				expectedRecipientId: askerId,
 			});
-			assert.equal(replied.delivered, true, replied.reason);
-			await vi.waitFor(() => assert.deepEqual(outcomes, ["reply"]), WAIT);
-			await harness.disconnect(askerOnA);
+			assert.equal(replied.queued, true, JSON.stringify(replied));
+			assert.equal(replied.target, HELD_FOR_AWAY_ASKER_TARGET, JSON.stringify(replied));
+
+			const askerBackOnB = new IntercomClient(askerReturn, {
+				brokerSocketPath: socketPathB,
+				preferredSessionId: askerId,
+				acknowledgesReceipt: true,
+			});
+			askerBackOnB.on("error", () => {});
+			askerBackOnB.on("message", (_from: unknown, msg: { id: string; replyTo?: string; replyError?: string }) => {
+				if (msg.replyTo === askId) outcomes.push(msg.replyError === undefined ? "reply" : "failed");
+				askerBackOnB.acknowledgeReceived(msg.id);
+			});
+			try {
+				await askerBackOnB.connect({
+					name: `asker-fb-back-${randomUUID().slice(0, 8)}`,
+					model: "test",
+					cwd: harness.agentDir("b"),
+					pid: process.pid,
+					startedAt: Date.now(),
+					lastActivity: Date.now(),
+					status: "idle",
+					group,
+				});
+				await vi.waitFor(() => assert.deepEqual(outcomes, ["reply"]), WAIT);
+			} finally {
+				askerBackOnB.disconnect();
+			}
 		} finally {
 			askerOnB.disconnect();
 			replierOnB.disconnect();

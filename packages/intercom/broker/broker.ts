@@ -3666,7 +3666,7 @@ class IntercomBroker {
   ): PendingQuestion[] {
     // An ask whose other peer is away too, or is a subagent, stays this broker's alone, as before.
     const movable = new Set(
-      this.multiNodeStatus === "off" || !this.isTopLevel(departed)
+      this.multiNode === undefined || !this.isTopLevel(departed)
         ? []
         : questions.filter((question) =>
             [question.senderSessionId, question.targetSessionId].every(
