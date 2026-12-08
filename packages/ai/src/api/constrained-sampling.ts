@@ -229,11 +229,8 @@ function isUntypedSchemaObject(branch: unknown): branch is JsonSchemaObject {
 	);
 }
 
-/**
- * @internal Whether a reference's JSON Pointer fragment can start at one of `rootKeys` of the schema root, such as
- * `"#/anyOf/0"` for `anyOf`. A fragment that does not decode counts as one that can.
- */
-export function referencePointsIntoRoot(reference: string, rootKeys: readonly string[]): boolean {
+/** Whether a reference's JSON Pointer fragment can start in a root `anyOf` or `oneOf`; a fragment it can't decode can. */
+function pointsIntoRootUnion(reference: string): boolean {
 	const hash = reference.indexOf("#");
 	if (hash < 0) return false;
 	let fragment: string;
@@ -244,26 +241,22 @@ export function referencePointsIntoRoot(reference: string, rootKeys: readonly st
 	}
 	if (!fragment.startsWith("/")) return false;
 	const first = fragment.slice(1).split("/")[0]?.replace(/~1/g, "/").replace(/~0/g, "~");
-	return first !== undefined && rootKeys.includes(first);
+	return first === "anyOf" || first === "oneOf";
 }
 
 /**
- * @internal Whether a `$ref`, `$dynamicRef` or `$recursiveRef` anywhere in `schema` can point into one of `rootKeys`
- * of its root. Iterative, and visits each object once.
+ * @internal Whether a `$ref`, `$dynamicRef` or `$recursiveRef` anywhere in `schema`, data included, passes `test`.
+ * Iterative, and visits each object once.
  */
-export function referencesIntoRoot(schema: object, rootKeys: readonly string[]): boolean {
+export function someSchemaReference(schema: unknown, test: (reference: string) => boolean): boolean {
+	if (typeof schema !== "object" || schema === null) return false;
 	const visited = new Set<object>();
 	const pending: object[] = [schema];
 	for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
 		if (visited.has(node)) continue;
 		visited.add(node);
 		for (const [key, value] of Object.entries(node)) {
-			if (
-				typeof value === "string" &&
-				SCHEMA_REFERENCE_KEYS.includes(key) &&
-				referencePointsIntoRoot(value, rootKeys)
-			)
-				return true;
+			if (typeof value === "string" && SCHEMA_REFERENCE_KEYS.includes(key) && test(value)) return true;
 			if (typeof value === "object" && value !== null) pending.push(value);
 		}
 	}
@@ -283,7 +276,7 @@ function typeRootObjectUnionBranches(schema: unknown): unknown {
 		const branches = schema[key];
 		return Array.isArray(branches) && branches.some(isUntypedSchemaObject);
 	});
-	if (keys.length === 0 || referencesIntoRoot(schema, ROOT_UNION_KEYS)) return schema;
+	if (keys.length === 0 || someSchemaReference(schema, pointsIntoRootUnion)) return schema;
 	const typed: JsonSchemaObject = { ...schema };
 	for (const key of keys) {
 		const branches = schema[key] as unknown[];

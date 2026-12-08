@@ -1,5 +1,5 @@
 import type { Tool } from "../types.ts";
-import { referencePointsIntoRoot, referencesIntoRoot } from "./constrained-sampling.ts";
+import { someSchemaReference } from "./constrained-sampling.ts";
 
 type ToolSchemaObject = {
 	type?: string | string[];
@@ -21,8 +21,10 @@ export interface AnthropicInputSchema {
 
 /** Root keywords that Anthropic rejects with a 400: `input_schema does not support oneOf, allOf, or anyOf at the top level`. */
 const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
-/** Keywords whose values are data, not schemas, so a `$ref` key in them is not a reference. */
-const DATA_KEYWORDS: readonly string[] = ["const", "enum", "default", "examples"];
+/** A reference into the root `$defs` or `definitions`, which the projection keeps. */
+const DEFINITION_REFERENCE = /^#\/(?:\$defs|definitions)\//;
+/** Root keywords that the open schema sets or removes itself. */
+const OPEN_SCHEMA_KEYS: readonly string[] = ["type", "properties", "required", "$defs", "definitions"];
 
 function projectObjectUnionForAnthropic(
 	schema: ToolSchemaObject,
@@ -82,27 +84,34 @@ export function hasRootCombinator(schema: unknown): boolean {
 }
 
 /**
- * A copy of `inputSchema` without each `$ref` that points into a root combinator that `schema` had and the projection
- * removed. Anthropic rejects a `$ref` whose target does not exist. The node keeps its other keywords, so it accepts at
- * least the values it accepted before. `inputSchema` itself is returned when nothing points there.
+ * `inputSchema` with no reference that the removed root combinators can break. Anthropic rejects a `$ref` without a
+ * target. A reference that does not point into `$defs` or `definitions` can point into a removed combinator, or to an
+ * anchor in one. Then each root keyword that has a reference anywhere in it, data included, changes: a property or
+ * `additionalProperties` schema becomes `{}`, and `$defs`, `definitions` and other keywords go. Each change only removes
+ * a constraint of the root, never one inside `not` or `if`, so the result accepts every value that `inputSchema`
+ * accepts, and it has no reference left. `inputSchema` itself is returned when no reference can break.
  */
-function withoutReferencesIntoRemovedCombinators(
+function withoutBrokenReferences(
 	inputSchema: AnthropicInputSchema,
 	schema: Record<string, unknown>,
 ): AnthropicInputSchema {
-	const removed = ROOT_COMBINATORS.filter((key) => schema[key] !== undefined);
-	if (removed.length === 0 || !referencesIntoRoot(inputSchema, removed)) return inputSchema;
-	// A JSON copy is the body the provider gets, and the copy shares nothing with the tool schema.
-	const copy = JSON.parse(JSON.stringify(inputSchema)) as AnthropicInputSchema;
-	const pending: object[] = [copy];
-	for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
-		const fields = node as Record<string, unknown>;
-		if (typeof fields.$ref === "string" && referencePointsIntoRoot(fields.$ref, removed)) delete fields.$ref;
-		for (const [key, value] of Object.entries(fields)) {
-			if (typeof value === "object" && value !== null && !DATA_KEYWORDS.includes(key)) pending.push(value);
-		}
+	if (!hasRootCombinator(schema)) return inputSchema;
+	if (!someSchemaReference(inputSchema, (reference) => !DEFINITION_REFERENCE.test(reference))) return inputSchema;
+	const hasReference = (value: unknown) => someSchemaReference(value, () => true);
+	// fromEntries keeps names such as __proto__ as own properties.
+	const opened: AnthropicInputSchema = {
+		type: "object",
+		properties: Object.fromEntries(
+			Object.entries(inputSchema.properties).map(([key, value]) => [key, hasReference(value) ? {} : value]),
+		),
+		required: inputSchema.required,
+	};
+	for (const [key, value] of Object.entries(inputSchema)) {
+		if (OPEN_SCHEMA_KEYS.includes(key)) continue;
+		if (!hasReference(value)) opened[key] = value;
+		else if (key === "additionalProperties") opened[key] = {};
 	}
-	return copy;
+	return opened;
 }
 
 /**
@@ -129,5 +138,5 @@ export function toAnthropicInputSchema(parameters: Tool["parameters"], strict: b
 		const { anyOf: _anyOf, oneOf: _oneOf, allOf: _allOf, ...strictSchema } = schema;
 		inputSchema = { ...strictSchema, ...legacyInputSchema };
 	}
-	return withoutReferencesIntoRemovedCombinators(inputSchema, schema);
+	return withoutBrokenReferences(inputSchema, schema);
 }

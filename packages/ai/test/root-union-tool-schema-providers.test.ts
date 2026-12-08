@@ -428,11 +428,22 @@ describe("Anthropic tool schemas without a root union (#8041)", () => {
 	});
 
 	it.each(["Anthropic Messages", "Bedrock (Claude)"])(
-		"%s removes a root allOf and its references, and keeps data that looks like a reference (#8041)",
+		"%s opens each property with a reference when a reference can point into a removed root union (#8041)",
 		async (name) => {
 			const parameters = {
 				type: "object",
-				properties: { mode: { enum: [{ $ref: "#/allOf/0" }, "plain"] }, extra: { $ref: "#/allOf/0" } },
+				properties: {
+					mode: { type: "string" },
+					// A property can have the name of a data keyword.
+					default: { $ref: "#/allOf/0" },
+					dynamic: { $dynamicRef: "#/allOf/0" },
+					// Without its reference, `not` would reject every value.
+					negated: { not: { $ref: "#/allOf/0" } },
+					labelled: { enum: [{ $ref: "#/allOf/0" }, "plain"] },
+					shared: { $ref: "#/$defs/name" },
+				},
+				additionalProperties: { $ref: "#/allOf/0" },
+				$defs: { name: { type: "string" } },
 				allOf: [{ required: ["mode"] }],
 			};
 			const authored = structuredClone(parameters);
@@ -441,10 +452,59 @@ describe("Anthropic tool schemas without a root union (#8041)", () => {
 
 			expect(schema).toEqual({
 				type: "object",
-				properties: { mode: { enum: [{ $ref: "#/allOf/0" }, "plain"] }, extra: {} },
+				properties: { mode: { type: "string" }, default: {}, dynamic: {}, negated: {}, labelled: {}, shared: {} },
 				required: [],
+				additionalProperties: {},
 			});
 			expect(parameters).toEqual(authored);
+			const authoredValidator = compile(authored);
+			const sentValidator = compile(schema);
+			for (const instance of [
+				{ mode: "a", negated: {} },
+				{ mode: "a", default: { mode: "b" }, dynamic: { mode: "c" } },
+				{ mode: "a", labelled: "plain", shared: "s" },
+				{ mode: "a", extra: { mode: "b" } },
+				{ mode: 1 },
+				{},
+			]) {
+				if (authoredValidator.check(instance)) {
+					expect(sentValidator.check(instance), JSON.stringify(instance)).toBe(true);
+				}
+			}
+			expect(authoredValidator.check({ mode: "a", negated: {} })).toBe(true);
 		},
 	);
+
+	it.each(["Anthropic Messages", "Bedrock (Claude)"])(
+		"%s keeps references into $defs when it removes a root union (#8041)",
+		async (name) => {
+			const parameters = {
+				type: "object",
+				properties: { shared: { $ref: "#/$defs/name" } },
+				$defs: { name: { type: "string" } },
+				anyOf: [{ required: ["shared"] }],
+			};
+
+			const { schema } = await sentToolSchema(converterNamed(name), { parameters, instances: [] });
+
+			expect(schema).toEqual({
+				type: "object",
+				properties: { shared: { $ref: "#/$defs/name" } },
+				required: [],
+				$defs: { name: { type: "string" } },
+			});
+		},
+	);
+
+	it("sends an Anthropic tool schema without a root union with its references as before (#8041)", async () => {
+		const parameters = {
+			type: "object",
+			properties: { a: { type: "string" }, b: { $ref: "#/properties/a" } },
+			required: ["a"],
+		};
+
+		const { schema } = await sentToolSchema(converterNamed("Anthropic Messages"), { parameters, instances: [] });
+
+		expect(schema).toEqual(parameters);
+	});
 });
