@@ -55,7 +55,9 @@ atomic list --json
 atomic remove npm:@acme/review-kit
 ```
 
-`atomic uninstall` is an alias for `atomic remove`. Confirm that an install or removal succeeded by running `atomic list` and checking `User packages` or `Project packages`. For scripts, `atomic list --json` shows `{ "packages": [...] }`. Each entry has `source`, `scope` (`"user"` or `"project"`), `filtered`, and `installedPath`. `installedPath` is `null` before the install. The output does not include untrusted project packages. See [List packages as JSON](/reference/cli#list-packages-as-json).
+`atomic uninstall` is an alias for `atomic remove`. Confirm that an install or removal succeeded by running `atomic list` and checking `User packages` or `Project packages`.
+
+For scripts, `atomic list --json` shows `{ "packages": [...] }`. Each entry has `source`, `scope` (`"user"` or `"project"`), `filtered`, and `installedPath`. `installedPath` is `null` before the install. The output does not include untrusted project packages. See [List packages as JSON](/reference/cli#list-packages-as-json).
 
 Update installed packages, the Atomic CLI, or cached model catalogs with `atomic update`:
 
@@ -155,7 +157,12 @@ Git package installation follows these rules:
 - **URL syntax:** Bare protocol URLs (`https://`, `http://`, `ssh://`, and `git://`) work directly; shorthand (`github.com/acme/review-kit`, `git@github.com:acme/review-kit`) requires the `git:` prefix. Hosted URLs accept `#REF` alongside `@REF`. Repository paths must have at least two segments (`owner/repo`) and cannot contain traversal (`..`, `.`), backslashes, or null bytes. Case-only path collisions on case-insensitive filesystems stop with an error.
 - **SSH and CI:** SSH uses your keys and `~/.ssh/config`. For non-interactive or CI runs, set `GIT_TERMINAL_PROMPT=0` and `GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=5"`.
 - **Clone locations:** Repositories clone to `~/.atomic/agent/git/HOST/REPO_PATH` (global) or `.atomic/git/HOST/REPO_PATH` (project; legacy `.pi/git/` fallback).
-- **Refs and updates:** `@REF` and `#REF` accept a branch, tag, or commit hash. Running `atomic update --extensions` or `--all` fetches a pinned ref (`git fetch origin -- REF`) and resets hard to `FETCH_HEAD`, advancing branches and reconciling tags or commits. Unpinned checkouts track `@{upstream}` (when on `origin/`) or refresh `origin/HEAD`, and repair missing `dependencies` even when `HEAD` has not changed. When `HEAD` changes, Atomic runs `git clean -fdx`. If `package.json` exists, it installs production dependencies. On Windows, locked files during cleanup cause a warning, and Atomic tries again on a later update. To switch a pinned repository to another ref, rerun `atomic install` with the target ref (for example `atomic install git:github.com/acme/review-kit@v2`).
+- **Refs and updates:**
+  - `@REF` and `#REF` accept a branch, tag, or commit hash.
+  - Running `atomic update --extensions` or `--all` fetches a pinned ref (`git fetch origin -- REF`) and resets hard to `FETCH_HEAD`, advancing branches and reconciling tags or commits.
+  - Unpinned checkouts track `@{upstream}` (when on `origin/`) or refresh `origin/HEAD`, and repair missing `dependencies` even when `HEAD` has not changed.
+  - When `HEAD` changes, Atomic runs `git clean -fdx`. If `package.json` exists, it installs production dependencies. On Windows, locked files during cleanup cause a warning, and Atomic tries again on a later update.
+  - To switch a pinned repository to another ref, rerun `atomic install` with the target ref (for example `atomic install git:github.com/acme/review-kit@v2`).
 
 ### Local paths
 

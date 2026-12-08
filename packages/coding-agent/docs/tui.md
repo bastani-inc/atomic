@@ -577,7 +577,7 @@ ctx.ui.setWorkingIndicator({ frames: [] });
 ctx.ui.setWorkingIndicator();
 ```
 
-By default, Atomic shows a one-cell `∀` pulse next to a turn status message in a standalone row. Custom editors can embed it in their top border with `embedWorkingStatus: true`. `NO_COLOR` disables colors and text styles. `ATOMIC_REDUCED_MOTION=1` stops the built-in pulse. Custom frames and intervals render verbatim.
+By default, Atomic shows a one-cell `∀` pulse next to a turn status message in a standalone row. Custom editors can embed it in their top border with `embedWorkingStatus: true`. `NO_COLOR` disables colors and text styles. `ATOMIC_REDUCED_MOTION=1` makes the built-in pulse static. Custom frames and intervals render verbatim.
 
 Working appears during prompt startup and response streaming and disappears on completion, failure, or a no-turn result. Automatic retry, fallback, and compaction loaders use their own built-in indicators and take precedence; successful mid-turn compaction restores Working automatically.
 
@@ -797,7 +797,12 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
-`applyAttachedComposer()` replaces plain `─` rules and editor overflow rules (`↑ N more` / `↓ N more`). For the bottom border, it scans up from the end of `lines` to find and recolor the last rule line. It does this also when lines that are not rules follow it, such as a hint or autocomplete menu. It inserts `placeholder` only when the editor has a single empty prompt row. In this case, the bottom rule is at line index `2`, and line `1` is bare `❯`. Long labels truncate with `…`, and when the terminal is narrower than `INPUT_LABEL_MIN_COLUMNS` (`40`) columns, the rules render without the label. Pass `undefined` for `label` or `placeholder` to omit either.
+`applyAttachedComposer()` replaces plain `─` rules and editor overflow rules (`↑ N more` / `↓ N more`). These rules apply:
+
+- For the bottom border, it scans up from the end of `lines` to find and recolor the last rule line. It does this also when lines that are not rules follow it, such as a hint or autocomplete menu.
+- It inserts `placeholder` only when the editor has a single empty prompt row. In this case, the bottom rule is at line index `2`, and line `1` is bare `❯`.
+- Long labels truncate with `…`. When the terminal is narrower than `INPUT_LABEL_MIN_COLUMNS` (`40`) columns, the rules render without the label.
+- To omit `label` or `placeholder`, give `undefined` for it.
 
 For `buildInputLabel()` and `applyInputLabelToEditorTopRule()`, see [Input label helpers](/tui/reference#input-label-helpers).
 

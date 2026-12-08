@@ -161,7 +161,11 @@ In `--mode json`, Atomic also writes a human-readable `Warning:` or `Info:` line
 
 ### Delivery reports {#delivery-reports}
 
-Atomic reports a background task's completion notice that is late. When a notice has waited 60 seconds without reaching the session it is for, Atomic emits `delivery_overdue` once for it. A notice kept for a subagent that does not run waits for that subagent to run again. Atomic reports it only if it still waits 60 seconds after the subagent runs. When the notice arrives, Atomic emits `delivery_recovered` with the total wait. A notice for one of your subagents carries `subagentSessionId`, and `agentName` while that subagent runs. A notice for the session itself carries neither:
+Atomic reports a background task's completion notice that is late. When a notice has waited 60 seconds without reaching the session it is for, Atomic emits `delivery_overdue` once for it.
+
+A notice kept for a subagent that does not run waits for that subagent to run again. Atomic reports it only if it still waits 60 seconds after the subagent runs.
+
+When the notice arrives, Atomic emits `delivery_recovered` with the total wait. A notice for one of your subagents carries `subagentSessionId`, and `agentName` while that subagent runs. A notice for the session itself carries neither:
 
 ```json
 {"type":"delivery_overdue","kind":"notice","taskId":"task-3-1-17","completionId":"3d6c…","subagentSessionId":"019a6f2e-…","agentName":"worker-3","waitedMs":60012}
