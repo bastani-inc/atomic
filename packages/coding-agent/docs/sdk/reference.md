@@ -280,7 +280,9 @@ Use `generateStructuredOutput()` for one schema-validated decision without start
 
 When you give `settings` **and** omit `model`, `generateStructuredOutput()` resolves the configured classifier `decisionModel`. It wraps resolution, output, and provider failures into `DecisionError` subclasses. Input validation errors still throw plain `Error`.
 
-An explicit `model` makes Atomic ignore `settings`. As a result, failures that are not timeouts throw plain `Error`. Timeouts always throw `DecisionTimeoutError`. Atomic resolves each ID through `modelRegistry`. Chat models use chat inference. Registered classifiers use the generic `classify` operation when the schema is a finite Choice. If not, Atomic skips them. See [Make structured decisions](/sdk/structured-decisions).
+An explicit `model` makes Atomic ignore `settings`. As a result, failures that are not timeouts throw plain `Error`. Timeouts always throw `DecisionTimeoutError`.
+
+Atomic resolves each ID through `modelRegistry`. Chat models use chat inference. Registered classifiers use the generic `classify` operation when the schema is a finite Choice. If not, Atomic skips them. See [Make structured decisions](/sdk/structured-decisions).
 
 Use `decide()` to ask the configured classifier `decisionModel` typed Choice, yes/no, and Score questions about `state`. When `decisionModel` is unset and no per-call `model` is given, it raises `DecisionModelUnavailableError` with `reason: "not-configured"`. It returns typed answers, with probabilities when a classifier answered, and always rejects with a `DecisionError` (or `signal.reason` on caller abort). The `structured_output` tool uses the same decision model unless the calling model supplies an explicit `model`. See [Make typed decisions with `decide()`](/sdk/structured-decisions#decide).
 
@@ -685,7 +687,9 @@ const { session } = await createAgentSession({ resourceLoader: loader });
   - An extension can get a task owner from `ctx.getAgentTaskHost()` before the reload. That owner, and the owner in its `ownerBinding`, refuse all later uses. The error is the same stale-context error as for the rest of the old context of that extension. Get the owner again from the reloaded generation's context.
 - **Publishing state safely on reload:** Acquire shared resources in `session_start` (or register `session_shutdown` immediately if acquired earlier).
 
-  A reload can roll back. To prevent leaks of partial state, wrap side effects with `publishExtensionContextEffect(ctx, effect)`. Examples are a "ready" event, or the registration of global handles. The effect runs only if the reload is successful. It runs in the `"start"` phase after the old generation retires, or in the `"commit"` phase synchronously immediately before the swap. Register synchronous teardown for when a generation retires with `registerExtensionContextRetirementEffect(ctx, dispose)`. Never cache `ctx.ui` across reloads.
+  A reload can roll back. To prevent leaks of partial state, wrap side effects with `publishExtensionContextEffect(ctx, effect)`. Examples are a "ready" event, or the registration of global handles. The effect runs only if the reload is successful. It runs in the `"start"` phase after the old generation retires, or in the `"commit"` phase synchronously immediately before the swap.
+
+  Register synchronous teardown for when a generation retires with `registerExtensionContextRetirementEffect(ctx, dispose)`. Never cache `ctx.ui` across reloads.
 
 ```typescript
 import { publishExtensionContextEffect, type ExtensionFactory } from "@bastani/atomic";

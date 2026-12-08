@@ -1,7 +1,7 @@
 ---
 title: "Storage errors"
 sidebarTitle: "Errors"
-description: "Look up the typed errors that Atomic's session storage, database handles, and atomic storage join raise, with each error's fields and what to do."
+description: "Find the typed errors that Atomic's session storage, database handles, and atomic storage join raise, with each error's fields and what to do."
 ---
 
 This reference is for developers who handle storage errors in code and for anyone fixing a store from an Atomic error message. It lists each typed error that storage operations raise, with its code, its fields, what it means, and what to do. For choosing and configuring a store, see [Storage](/storage).
@@ -40,7 +40,18 @@ The following table lists the errors a session store raises for tool output file
 | `SessionSpillError` | `spill-missing`, `spill-corrupt` | Spilled history file is missing, truncated, or corrupt. That history is lost and the session is omitted from lists. | Leave `released-history` untouched while Atomic runs, or use a persistent store. |
 | `SessionSpillError` | `spill-write-failed`, `spill-dir-refused`, `spill-cleanup-failed` | Spilling or cleanup failed; Atomic warns once and keeps history in memory. Never thrown. The warning names the filesystem error code after the path, such as `…/released-history/…: EACCES (spill-dir-refused)`. | Free disk space or make the agent directory writable. |
 
-Other session errors: `SessionNotFoundError` (`sessionId`), `SessionExistsError` (`sessionId`), `SessionIdMismatchError` (`requested`, `found`), `SessionConflictError` (`sessionId`, `expectedSeq`, `actualSeq`), `SessionFormatVersionError` (`path`, `found`, `supported`), `SessionInvalidTextError` (`field`, `reason`), `SessionInvalidTimestampError` (`field`, `reason`, `value`), and `JsonlStoragePoisonedError` (`location`, `cause`, `rollbackCause`). After `SessionConflictError`, another process wrote first—reopen the session before writing again.
+Other session errors, with their fields:
+
+- `SessionNotFoundError` (`sessionId`)
+- `SessionExistsError` (`sessionId`)
+- `SessionIdMismatchError` (`requested`, `found`)
+- `SessionConflictError` (`sessionId`, `expectedSeq`, `actualSeq`)
+- `SessionFormatVersionError` (`path`, `found`, `supported`)
+- `SessionInvalidTextError` (`field`, `reason`)
+- `SessionInvalidTimestampError` (`field`, `reason`, `value`)
+- `JsonlStoragePoisonedError` (`location`, `cause`, `rollbackCause`)
+
+`SessionConflictError` means that a different process wrote first. Open the session again before you write again.
 
 <Note>
 **When a live PostgreSQL session is waiting to save:** Leave it running if you see **Waiting for PostgreSQL to save this session**. Atomic keeps retrying pending saves in order, even in print and JSON modes. See [What to do while PostgreSQL is unavailable](/storage/postgres#when-a-live-session-is-waiting-for-postgresql) for notices, wait settings, and a PgBouncer example.

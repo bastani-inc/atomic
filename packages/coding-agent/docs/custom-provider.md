@@ -4,9 +4,9 @@ sidebarTitle: "Build Custom Providers"
 description: "Register custom model providers, proxies, OAuth login flows, multi-account aliases, and streaming APIs from an Atomic extension."
 ---
 
-Use this guide if you write Atomic extensions or embed Atomic through the TypeScript SDK and need dynamic model discovery, proxy overrides in code, custom OAuth sign-in, multi-account aliases, or a custom streaming protocol. Extensions register providers with `atomic.registerProvider()`, create multi-account aliases with `atomic.registerProviderAlias()`, and remove registrations with `atomic.unregisterProvider()`.
+Use this guide if you write Atomic extensions or embed Atomic through the TypeScript SDK. It is for these needs: dynamic model discovery, proxy overrides in code, custom OAuth sign-in, multi-account aliases, or a custom streaming protocol. Extensions register providers with `atomic.registerProvider()`, create multi-account aliases with `atomic.registerProviderAlias()`, and remove registrations with `atomic.unregisterProvider()`.
 
-If you only need to add chat or compactor models for an API Atomic already supports without writing TypeScript, configure `~/.atomic/agent/models.json` instead (see [Configure custom models](/models)). SDK hosts can register extension providers inline through `extensionFactories` ([SDK extensions](/sdk/reference#extensions)).
+To add only chat or compactor models for an API that Atomic already supports, you do not need TypeScript. Configure `~/.atomic/agent/models.json` instead. See [Configure custom models](/models). SDK hosts can register extension providers inline through `extensionFactories` ([SDK extensions](/sdk/reference#extensions)).
 
 ## Before you begin
 

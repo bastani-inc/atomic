@@ -1210,7 +1210,9 @@ Response:
 
 #### set_decision_model
 
-Change the active classifier decision model immediately, without a restart or `/reload`. Save it to global or project settings. To update only in-memory session state, give `"persist": false`. Pass an exact registered classifier `provider/model` ID, or `""` to unset it. Omitting `scope` updates project settings when the trusted project already defines `decisionModel`, otherwise global settings. Invalid formats or non-classifier models return `errorCode: "decision_error"`, with a serialized `DecisionConfigError` or `DecisionModelUnavailableError`. `RpcClient` rehydrates it automatically. The active setting does not change.
+Change the active classifier decision model immediately, without a restart or `/reload`. Save it to global or project settings. To update only in-memory session state, give `"persist": false`. Pass an exact registered classifier `provider/model` ID, or `""` to unset it.
+
+If you do not give `scope`, Atomic updates project settings when the trusted project already defines `decisionModel`. If not, it updates global settings. Invalid formats or non-classifier models return `errorCode: "decision_error"`, with a serialized `DecisionConfigError` or `DecisionModelUnavailableError`. `RpcClient` rehydrates it automatically. The active setting does not change.
 
 ```json
 {"type": "set_decision_model", "model": "typesafe/jev-latest", "scope": "global"}
@@ -1778,7 +1780,9 @@ Response:
 }
 ```
 
-To also restore the worktree's files to that point, add `"restoreFiles": true`. [`get_saved_files`](#get_saved_files) can have a version for that entry that is not current. Then Atomic saves the current files in this session, forks, and restores the files of that version in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork happens either way. `previousGeneration` is present when files started to change. Then some files are from the restored version, and some are from before. To finish the restore, send [`navigate_tree`](#navigate_tree) to the point that the conversation is at, with `"restoreFiles": true`.
+To also restore the worktree's files to that point, add `"restoreFiles": true`. [`get_saved_files`](#get_saved_files) can have a version for that entry that is not current. Then Atomic saves the current files in this session, forks, and restores the files of that version in place. `data` then also contains `filesRestored` (the [`restore_files`](#restore_files) report) or `filesRestoreError` (`{ code, message, previousGeneration? }`). The fork occurs in both cases.
+
+`previousGeneration` is present when files started to change. Then some files are from the restored version, and some are from before. To finish the restore, send [`navigate_tree`](#navigate_tree) to the point that the conversation is at, with `"restoreFiles": true`.
 
 #### clone
 

@@ -14,7 +14,7 @@ To go directly to the installation and a first task, see the [Quickstart](/quick
 
 ## The agent turn loop
 
-Atomic records each conversation in a **session**. A session is a durable history of messages, tool calls and results, model changes, snapshots, and compaction boundaries. The entries make a tree. Thus you can return to an earlier entry and branch, and you keep the earlier work. The path from the start of the session to your current position is the **active branch**. The active branch supplies the history for the next model request.
+Atomic records each conversation in a **session**. A session is a durable history of messages, tool calls and results, model changes, snapshots, and compaction boundaries. The entries make a tree. As a result, you can return to an earlier entry and branch, and you keep the earlier work. The path from the start of the session to your current position is the **active branch**. The active branch supplies the history for the next model request.
 
 When you send a prompt, Atomic runs a turn loop:
 
@@ -45,7 +45,7 @@ For all queue and shortcut rules, see [Use interactive mode](/usage) and [Keybin
 
 ## Why the terminal stays responsive
 
-In interactive mode, your terminal screen is separate from the process that runs model calls, tools, and extensions. They run independently. Thus you can continue to type, scroll, check `/tasks`, queue messages, or cancel a turn while a long command or model call runs. If a turn stops or the session process exits unexpectedly, your unsent draft stays in the editor.
+In interactive mode, your terminal screen is separate from the process that runs model calls, tools, and extensions. They run independently. As a result, you can continue to type, scroll, check `/tasks`, queue messages, or cancel a turn while a long command or model call runs. If a turn stops or the session process exits unexpectedly, your unsent draft stays in the editor.
 
 ## What Atomic sends to the model
 
@@ -53,7 +53,7 @@ Before each request, Atomic assembles two inputs: the **system prompt** and the 
 
 ### System prompt order
 
-Atomic puts stable instructions first and metadata that changes last. Thus providers can use cached prompt prefixes again across turns. The system prompt has these parts, in this order:
+Atomic puts stable instructions first and metadata that changes last. As a result, providers can use cached prompt prefixes again across turns. The system prompt has these parts, in this order:
 
 1. **Base prompt, tools, and guidelines:** The default instructions of Atomic, or your replacement from `SYSTEM.md` or `--system-prompt`. This part also contains summaries of the active tools, coding guidelines, and the `APPEND_SYSTEM.md` or `--append-system-prompt` text.
 2. **Built-in documentation pointers:** The locations of the local Atomic guides. With them, the agent can check Atomic features correctly when you ask about them.
@@ -71,11 +71,11 @@ On each turn, Atomic builds the message history from your active branch:
 
 ## Sessions, branches, and snapshots
 
-Each session is a tree of entries. Thus you can try alternatives and keep your earlier work:
+Each session is a tree of entries. As a result, you can try alternatives and keep your earlier work:
 
 - **Branch in the same session (`/tree`):** Return to an earlier turn and continue from there in the same session.
 - **Fork or clone (`/fork`, `/clone`):** `/fork` starts a separate session from an earlier user message. `/clone` copies your active branch to a new session.
-- **Subagent sessions:** [Subagents](/subagents) run in child sessions. A child session starts empty, or as a fork of your conversation. Atomic saves child sessions in the same store as your main session. Thus you can examine, resume, and export them.
+- **Subagent sessions:** [Subagents](/subagents) run in child sessions. A child session starts empty, or as a fork of your conversation. Atomic saves child sessions in the same store as your main session. As a result, you can examine, resume, and export them.
 - **Session storage:** By default, Atomic keeps conversations in a local SQLite database, `~/.atomic/workflows/journal.sqlite`. This database gives fast search and recall of session history. You can change to one JSONL file for each session. To resume sessions on different machines, you can also use a shared PostgreSQL database. For more information, see [Session storage](/storage).
 - **Worktree snapshots:** Snapshots are opt-in. They are off by default on new installs and after an upgrade from 0.10.x. To enable them, run `atomic snapshots on --storage URL`. The command sets `snapshots.on` and a valid `snapshots.storage` URL (`az://`, `s3://`, `gs://`, or `file://`).
   - Atomic then saves chunked disk-image diffs against a prepared base. It saves them in the external snapshot storage, never in SQLite or PostgreSQL.

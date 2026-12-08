@@ -129,7 +129,9 @@ Atomic reads a relative path in these options from the folder that you run the c
 
 `host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img` has the helper copy an image it created and keep the copy. It prints the helper's `handle` and the next commands to run; with `--json`, it prints `handle`, `attestation`, and `position` as the helper sends them.
 
-`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. After Atomic stores the base, it prints the base ID, format, and stored size. With `--json`, it prints `{"base": {...}, "reused": BOOLEAN}`, where `base` has the base ID, `rawSha256`, and `compactSha256`. When you publish the same bytes again, it reports `"reused": true`. When you publish a handle that the helper no longer keeps (it was released), it refuses with `not-mounted`. The message tells you to keep a new copy with `host checkpoint`. With `--scan-secrets-file`, it first reads the whole image for the listed values; see [Scan a base for secrets](#scan-a-base-for-secrets).
+`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. After Atomic stores the base, it prints the base ID, format, and stored size. With `--json`, it prints `{"base": {...}, "reused": BOOLEAN}`, where `base` has the base ID, `rawSha256`, and `compactSha256`.
+
+When you publish the same bytes again, it reports `"reused": true`. When you publish a handle that the helper no longer keeps (it was released), it refuses with `not-mounted`. The message tells you to keep a new copy with `host checkpoint`. With `--scan-secrets-file`, it first reads the whole image for the listed values; see [Scan a base for secrets](#scan-a-base-for-secrets).
 
 `host release --handle HANDLE` has the helper delete the copy. A handle the helper no longer knows counts as released (`"alreadyReleased": true`).
 
@@ -193,7 +195,9 @@ Use `host fork` when a worktree must start from a generation that a different ch
    - **Missing stores and Windows cleanup:** Missing local `--from-storage` or base store folders refuse with `storage-not-found` (separate-key base stores pointing to `--storage` refuse with `invalid-setting`; see [Pass encryption keys in files](#pass-encryption-keys-in-files)). On Windows, where Atomic attaches itself, `fork` detaches all idle attached images of the same chain before it places its image. If it cannot, it refuses with `mount-mismatch`.
 3. It attaches the image as a new worktree at generation `0`. `--expect` is the record of generation `0` the helper checks, and `--expect-generation` accepts only `0`. On Windows, where Atomic attaches itself, the images of one chain share a disk identity. As a result, after the attach, `fork` removes all mount points that a different worktree of the chain left. An unexpected folder on the volume refuses with `mount-mismatch`. Atomic then removes only what this attach added.
 
-If the attach fails, the image stays at the image path and Atomic writes no record of the worktree. A helper refusal shows only that this fork did not attach the image. This is also true when Windows confirms a rollback detach after a failed check. Before you delete the image and try again, make sure that nothing else holds it. Or fork to a different image path. After a different failure, the image can still be attached. Make sure that nothing holds it before you delete it and try again.
+If the attach fails, the image stays at the image path and Atomic writes no record of the worktree. A helper refusal shows only that this fork did not attach the image. This is also true when Windows confirms a rollback detach after a failed check.
+
+Before you delete the image and try again, make sure that nothing else holds it. Or fork to a different image path. After a different failure, the image can still be attached. Make sure that nothing holds it before you delete it and try again.
 
 After the image attaches, Atomic writes the same worktree record as `host init`. This is generation `0` of `--chain` or of a new chain ID, with no layer to stack on. The next `host save` publishes generation `1` as one diff against the base. As usual, it refuses if that chain already has a head.
 
@@ -253,7 +257,9 @@ Without `--force`, a mounted worktree compares that recorded file list. A detach
 
 A usage mistake exits `2`. With `--json-events` alone it prints one line on stderr, with `--json` alone a JSON error on stdout, and with both one `{"type":"result","error":{"code":"usage",...}}` line on stdout.
 
-A failure exits `1`. With `--json`, or in the `--json-events` result line, the command prints the error as JSON, always with `code`, `message`, and `retryable`. Most commands print `{"error": ERROR}`. `save` prints its report instead, with `"saved": false` and the same error object under `"error"`. `restore` and `rollback` do the same when they report their outcome (`"status": "conversation-only"`). When the mount helper refuses the request, the error also has `helperCode` next to `code`. `helperCode` is the code of the helper, and `code` is the code of Atomic for it. Atomic's code is `io` for a helper code it does not know. For example, `host save --json` prints this for a helper that refuses its checkpoint with `save-too-large`:
+A failure exits `1`. With `--json`, or in the `--json-events` result line, the command prints the error as JSON, always with `code`, `message`, and `retryable`. Most commands print `{"error": ERROR}`. `save` prints its report instead, with `"saved": false` and the same error object under `"error"`. `restore` and `rollback` do the same when they report their outcome (`"status": "conversation-only"`).
+
+When the mount helper refuses the request, the error also has `helperCode` next to `code`. `helperCode` is the code of the helper, and `code` is the code of Atomic for it. Atomic's code is `io` for a helper code it does not know. For example, `host save --json` prints this for a helper that refuses its checkpoint with `save-too-large`:
 
 ```json
 {
@@ -332,7 +338,9 @@ What the restore does:
   - The restore keeps the restored image at `HELPER_IMAGE_DIR/IMAGE_ID.img`, your previous image beside it, and its record of the restore, and the error names them. A memory folder that the restore wrote with `--memory-into` also stays, because the helper can start the machine from it. The error also names it.
   - A retry refuses with `chain-conflict`, even with `--force`. So does a restore into the slot `HELPER_SLOT_DIR/IMAGE_ID.root`, which would detach the disk by name.
   - Ask the helper whether it holds the disk. If it does, the machine can use it as it is.
-  - To restore again, first detach the disk through the helper the restore that placed it went through. The restore's record names that helper, and the error gives the command with its socket and images folder: `atomic snapshots host detach --image HELPER_IMAGE_DIR/IMAGE_ID.img --mount-helper PATH --mount-helper-image-dir HELPER_IMAGE_DIR`. Run it where `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` is not set or includes `flags`, so that its flags choose the helper. Continue only after that helper reports the image detached or not attached. The "not attached" of a different helper says nothing about this disk. When the record does not name the helper, the error gives no ready-made command. Find that helper, and name it yourself.
+  - To restore again, first detach the disk through the helper that the restore used when it placed the disk. The record of the restore names that helper, and the error gives the command with its socket and images folder: `atomic snapshots host detach --image HELPER_IMAGE_DIR/IMAGE_ID.img --mount-helper PATH --mount-helper-image-dir HELPER_IMAGE_DIR`. Run it where `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` is not set or includes `flags`, so that its flags choose the helper.
+
+    Continue only after that helper reports the image detached or not attached. The "not attached" of a different helper says nothing about this disk. When the record does not name the helper, the error gives no ready-made command. Find that helper, and name it yourself.
   - Then, to keep the images and the memory folder, move them to a different location, or give the next restore a new `--memory-into` folder. Delete the record that the error names. The next restore builds the generation from storage.
 - The report (`--json`) has `attachedDisk: { resumesFromMemory }`. This tells if the helper also verified a memory snapshot of the virtual machine. If yes, the machine resumes its running programs, and does not boot the disk. The attachment token of the helper stays in the private record of the disk of Atomic, never in the report. See [Detach an image](#detach-an-image).
 - When Atomic cannot keep the attachment token, it detaches the disk again with that token. It does this also when the restore was stopped, and it keeps no copy of the token. After the helper reports the disk detached or not attached, the restore puts the previous image back, as after a refusal. If that detach fails too, the restore keeps everything, as when Atomic cannot tell whether the helper attached the disk.
@@ -346,7 +354,9 @@ Key files and separate base stores follow these rules:
 
 - **One key per store:** `--base-storage` with `--base-encryption-key-file` must name a different store from `--storage` (matching URLs in any spelling, such as `az://ACCOUNT/CONTAINER` and `https://ACCOUNT.blob.core.windows.net/CONTAINER`, refuse with `invalid-setting`). In one process, a store opened with one key cannot be opened with a different key. A write of an object over the object of a different key refuses with `invalid-setting`, and names both key IDs. It does not overwrite the object.
 - **Separate `file://` folders:** Both folders must already exist (for example `mkdir -p -m 700 /srv/snapshots /srv/snapshot-bases`) and resolve to distinct folders after symlinks and bind mounts. After Atomic opens the store, it writes only into the verified folder. If you point a symlink on the path to a different location, the open store does not change. If you remove or replace that folder, or change it into a link, the next operation refuses.
-- **File permissions:** Each flag takes a file path, never a key. On Linux and macOS, the file must be a regular file that you own, with mode `0600`, and not a link. Atomic checks mode and owner, not macOS ACLs. Check ACLs with `ls -le FILE`, and remove them with `chmod -N FILE`. On Windows, it must be a regular file (Atomic follows links). Invalid files refuse with `invalid-setting` before Atomic reads or writes anything. The error names the flag, and never prints a key.
+- **File permissions:** Each flag takes a file path, never a key. On Linux and macOS, the file must be a regular file that you own, with mode `0600`, and not a link. Atomic checks mode and owner, not macOS ACLs. Check ACLs with `ls -le FILE`, and remove them with `chmod -N FILE`.
+
+  On Windows, it must be a regular file (Atomic follows links). Invalid files refuse with `invalid-setting` before Atomic reads or writes anything. The error names the flag, and never prints a key.
 
 A host can write the keys to a private folder for one command and delete them afterwards:
 
@@ -395,7 +405,7 @@ If your host runs worktrees in virtual machines, save the memory of a machine wi
 - A mount helper that answers a sleep checkpoint.
 - A file that holds the own key of the memory image. See [Pass encryption keys in files](#pass-encryption-keys-in-files).
 
- Without memory images, a wake boots the disk.
+Without memory images, a wake boots the disk.
 
 Only a save gives a generation an attestation or a memory image. These commands publish a generation with the same disk layers as its source generation, but with no attestation and no memory image:
 
@@ -607,7 +617,7 @@ A host that stops a machine between turns can wake its worktree on another machi
 - It can read the storage with its credentials.
 - It has the encryption key when client-side encryption is on.
 
- With a mount helper, the host also passes the signed record the helper checks before it attaches (`--expect`). Keep the following:
+With a mount helper, the host also passes the signed record the helper checks before it attaches (`--expect`). Keep the following:
 
 | Keep | Why |
 | --- | --- |
@@ -699,4 +709,6 @@ if (!report.saved) console.error(report.error.code);
 
 Replace `/usr/local/sbin/pool-disk` with your disk tool's path. A save that succeeds returns `saved: true` and the generation it saved, and leaves the worktree mounted. When nothing changed since the last save, it reports `unchanged: true` and returns the existing generation.
 
-With only `mount`, `unmount`, and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after each turn, also implement `checkpoint`. It pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy. As a result, a save never detaches or pauses the worktree while it diffs and uploads. Add `release` to delete each copy after Atomic reads it. Without it, Atomic closes the descriptor of the copy, and does not move the copy. All members, and what Atomic gives them, are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).
+With only `mount`, `unmount`, and `isMounted`, a save detaches the worktree while it reads the image, and turn-end saves stay off. To save after each turn, also implement `checkpoint`. It pauses writes, copies the image to a read-only copy, resumes writes, and returns the copy. As a result, a save never detaches or pauses the worktree while it diffs and uploads.
+
+Add `release` to delete each copy after Atomic reads it. Without it, Atomic closes the descriptor of the copy, and does not move the copy. All members, and what Atomic gives them, are in [In-process `SnapshotMountController`](/worktree-snapshots/reference#in-process-snapshotmountcontroller).

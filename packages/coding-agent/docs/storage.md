@@ -342,7 +342,9 @@ Upgrade all machines sharing a database together.
 
 Atomic 0.11.0 moves worktree snapshots to external object storage (`snapshots.storage`) using disk-image blockdiff. Snapshot data is no longer in SQLite or PostgreSQL. After an upgrade, worktree snapshots stay off by default until you configure `snapshots.storage` and turn them on.
 
-After your first prompt, Atomic lazily replaces old Git-format `worktree_snapshot` entries in existing session stores with lightweight tombstones. Conversations are not affected. Atomic removes unreferenced legacy blobs automatically after sessions stay unchanged for 24 hours, plus a grace period. The 24 hours start at the mark of the sweep. For PostgreSQL, Atomic uses the clock of the database server. For SQLite, it uses the clock of the local machine. Manage snapshot storage with `atomic snapshots storage` and `atomic snapshots cleanup` (the retired `atomic storage move-snapshot-chunks` command is no longer needed).
+After your first prompt, Atomic lazily replaces old Git-format `worktree_snapshot` entries in existing session stores with lightweight tombstones. Conversations are not affected. Atomic removes unreferenced legacy blobs automatically after sessions stay unchanged for 24 hours, plus a grace period.
+
+The 24 hours start at the mark of the sweep. For PostgreSQL, Atomic uses the clock of the database server. For SQLite, it uses the clock of the local machine. Manage snapshot storage with `atomic snapshots storage` and `atomic snapshots cleanup` (the retired `atomic storage move-snapshot-chunks` command is no longer needed).
 
 ### Return free space to the disk
 

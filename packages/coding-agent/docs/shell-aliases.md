@@ -99,7 +99,9 @@ PowerShell profiles run under your own execution policy, as in your terminal. A 
 
 Commands run in bash by default. When your login shell is zsh, Atomic carries your zsh definitions over:
 
-- **Aliases:** zsh aliases become bash aliases. Atomic drops the `nocorrect`, `noglob`, and `-` of zsh. As a result, `alias cp='nocorrect cp'` runs `cp`. bash still expands patterns in the arguments of a `noglob` alias. This is important only when a pattern matches files. An alias for a command only zsh has, such as `whence` or `print`, runs through zsh. If you disabled the `ALIASES` option of zsh, bash also gets no aliases.
+- **Aliases:** zsh aliases become bash aliases. Atomic drops the `nocorrect`, `noglob`, and `-` of zsh. As a result, `alias cp='nocorrect cp'` runs `cp`. bash still expands patterns in the arguments of a `noglob` alias. This is important only when a pattern matches files.
+
+  An alias for a command only zsh has, such as `whence` or `print`, runs through zsh. If you disabled the `ALIASES` option of zsh, bash also gets no aliases.
 - **Functions:** each zsh function becomes a bash function that starts zsh, loads your definitions there, and runs the function with its arguments. A zsh function runs in its own zsh, so it cannot change the command's folder or variables: `mkcd build` makes the folder, but the next command still runs where it was. Completion functions that zsh has not loaded yet are left out.
 - **Names bash keeps:** Atomic does not copy a zsh function that has the name of a bash builtin or keyword, such as a `cd` wrapper. It also does not copy an alias with such a name that goes to a zsh function, such as `alias cd=z`. The own `cd` of bash runs. As a result, `cd build && rm -rf out` runs in `build`.
 - **`NO_UNSET`:** your `setopt NO_UNSET` stays in your terminal. The reason is that Atomic does not copy a variable that your `.zshrc` sets without `export`. A command that reads one gets an empty value, and does not stop with "parameter not set".

@@ -4,7 +4,7 @@ sidebarTitle: "Write a skill"
 description: "Structure a skill directory or standalone file, write SKILL.md instructions, and follow a complete worked example."
 ---
 
-This guide is for developers authoring custom Agent Skills in Atomic. By the end of this page, you can structure a skill directory, reference helper scripts with `skill://` Uniform Resource Identifier (URI) paths, and verify that your skill loads and runs cleanly.
+This guide is for developers authoring custom Agent Skills in Atomic. This page shows how to structure a skill directory, and reference helper scripts with `skill://` Uniform Resource Identifier (URI) paths. It also shows how to verify that your skill loads and runs cleanly.
 
 To install and invoke existing skills, see [Use and organize skills](/skills). For exact frontmatter constraints and collision qualifiers, see [Skill format reference](/skills/reference).
 
@@ -30,10 +30,10 @@ release-check/
     └── manifest-template.json
 ```
 
-When a directory contains `SKILL.md`, Atomic treats that directory as one skill root and stops recursing inside it. Markdown files under `references/` are never mistaken for separate skills, and subdirectories can't declare nested skills.
+When a directory contains `SKILL.md`, Atomic treats that directory as one skill root and stops recursing inside it. Markdown files under `references/` are never mistaken for separate skills, and subdirectories cannot declare nested skills.
 
 <Note>
-You can also save a single-file skill directly inside `~/.atomic/agent/skills/SKILL_NAME.md` or `.atomic/skills/SKILL_NAME.md`. Always set `name:` in frontmatter so standalone files don't default to `skills` and collide. In `~/.agents/skills/` and `.agents/skills/`, Atomic ignores root `.md` files—put each skill in its own subdirectory with `SKILL.md`.
+You can also save a single-file skill directly inside `~/.atomic/agent/skills/SKILL_NAME.md` or `.atomic/skills/SKILL_NAME.md`. Always set `name:` in frontmatter, so that standalone files do not default to `skills` and collide. In `~/.agents/skills/` and `.agents/skills/`, Atomic ignores root `.md` files—put each skill in its own subdirectory with `SKILL.md`.
 </Note>
 
 ## Create your first skill

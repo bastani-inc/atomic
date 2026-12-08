@@ -215,7 +215,7 @@ Because `worker` defaults to `context: "fork"`, each slice inherits the main cha
 Before you delegate, make each subagent prompt self-contained so it does not rely on unspoken assumptions:
 
 - **Objective and deliverable:** Name the decision or change that depends on the output. Name the exact files to examine, and the edit boundaries. Name the expected output shape: `file:line` citations, an output file, or a verified commit.
-- **Done criteria:** Name observable outcomes and proof checks rather than effort. Make a distinction between "checked and found nothing" and "couldn't verify", and rerun key checks in your main session (see [Verify changes with evidence](/verification)).
+- **Done criteria:** Name observable outcomes and proof checks rather than effort. Make a distinction between "checked and found nothing" and "could not verify", and rerun key checks in your main session (see [Verify changes with evidence](/verification)).
 - **Stop conditions:** State attempt caps, missing-prerequisite halts, and user-approval gates (such as API breaks, migrations, or publishing) up front. On a failed check, pass the exact observed failure to the next attempt rather than broadening scope.
 - **Fit and isolation:** Confirm a single direct command would not be faster. Give parallel writers different worktrees or disjoint files. Give file paths, not raw transcripts. Before you repeat side effects, save child IDs and commit SHAs.
 

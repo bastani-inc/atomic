@@ -29,7 +29,7 @@ Follow these steps to try any example for one session without installing it glob
 3. Confirm that Atomic starts with no `[Extension issues]` warnings and exposes the example's tools or slash commands.
 
 <Note>
-**Interactive UI compatibility:** Default interactive CLI mode (`atomic`) runs extensions in an isolated worker process. Most examples work out of the box with `atomic -e`, while the UI examples marked **In-process TUI only** in the [UI components](#ui-components) table rely on synchronous TUI callbacks, theme switching, or working-indicator APIs that require an embedded in-process TUI host created with the SDK. See the [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix).
+**Interactive UI compatibility:** Default interactive CLI mode (`atomic`) runs extensions in an isolated worker process. Most examples work immediately with `atomic -e`. The UI examples marked **In-process TUI only** in the [UI components](#ui-components) table are different. They use synchronous TUI callbacks, theme switching, or working-indicator APIs. These need an embedded in-process TUI host made with the SDK. See the [UI API compatibility matrix](/extensions/ui#ui-api-compatibility-matrix).
 </Note>
 
 ## Tools
@@ -100,7 +100,7 @@ The following examples customize compaction and automate Git checkpoints:
 ## UI components
 
 <Warning>
-Examples marked **In-process TUI only** don't take effect in default interactive CLI mode (`atomic -e ...`) because they call TUI-process APIs that are no-ops or emit warnings in the isolated worker. Load them in an embedded in-process TUI session created with the SDK instead.
+Examples marked **In-process TUI only** have no effect in default interactive CLI mode (`atomic -e ...`). The reason is that they call TUI-process APIs that do nothing or show warnings in the isolated worker. Load them in an embedded in-process TUI session created with the SDK instead.
 </Warning>
 
 The following examples demonstrate status indicators, overlays, dialogs, Remote Procedure Call (RPC) UI, custom editors, and theme switching:
