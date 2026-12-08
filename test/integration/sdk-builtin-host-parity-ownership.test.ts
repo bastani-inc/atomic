@@ -13,7 +13,7 @@ test.each(["path-cleanup", "reload-reject", "bus"])(
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
-test.each(["persist", "prepare-cleanup", "summary-superseded"])(
+test.each(["persist", "prepare-cleanup", "summary-superseded", "summary-reload"])(
 	"built Node completion persistence and cleanup (%s)",
 	(mode) => {
 		expectVerifiedFixture("sdk-host-completion-cleanup.mjs", [mode]);
