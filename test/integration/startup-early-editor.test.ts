@@ -614,18 +614,35 @@ for (const runtime of RUNTIMES)
 	);
 
 // Bun has no module hooks that run when Atomic's own files load, which this needs: it runs on Node.js only.
-test(
-	"on Node.js, an exception nothing catches while the startup input capture waits behind the early editor ends Atomic with its report and status 1",
-	async () => {
-		const dir = makeTempDirectory("atomic-early-editor-capture-");
-		roots.push(dir);
-		// When the session asks for its interface module, the startup input capture already waits behind the early
-		// editor, which still shows: the exception is thrown then. The redaction does not load, so the report is printed
-		// only after a turn of the event loop, once every other handler of the exception has run.
-		const preload = join(dir, "fail-while-capture-waits.cjs");
-		writeFileSync(
-			preload,
-			`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+for (const [capture, ordinaryOutputFirst] of [
+	["waits behind the early editor", false],
+	["took over the terminal after ordinary output ended the early editor", true],
+] as const)
+	test(
+		`on Node.js, an exception nothing catches while the startup input capture ${capture} ends Atomic with its report and status 1`,
+		async () => {
+			const dir = makeTempDirectory("atomic-early-editor-capture-");
+			roots.push(dir);
+			// When the session asks for its interface module, the startup input capture already waits behind the early
+			// editor, which still shows, or has the terminal once a line of output ended the early editor: the exception is
+			// thrown then. The redaction does not load, so the report is printed only after a turn of the event loop, once
+			// every other handler of the exception has run.
+			const preload = join(dir, "fail-while-capture-waits.cjs");
+			writeFileSync(
+				preload,
+				`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	if (${JSON.stringify(ordinaryOutputFirst)}) {
+		const write = process.stdout.write;
+		let written = false;
+		process.stdout.write = function (chunk, ...rest) {
+			const result = write.call(this, chunk, ...rest);
+			if (!written && String(chunk).includes("❯")) {
+				written = true;
+				setImmediate(() => console.log("AN ORDINARY LINE"));
+			}
+			return result;
+		};
+	}
 	const { fileURLToPath } = require("node:url");
 	const { join } = require("node:path");
 	const dist = ${JSON.stringify(join(PACKAGE, "dist"))};
@@ -647,24 +664,26 @@ test(
 	});
 }
 `,
-		);
-		const program = startCli(["--approve"], {}, undefined, {
-			executable: process.execPath,
-			args: ["--require", preload],
-		});
-		const exit = (await program.exited) as PtyExit;
-		assert.equal(exit.timedOut, false);
-		assert.equal(exit.exitCode, 1);
-		const output = program.output();
-		assert.ok(output.includes("❯"), "the early editor showed");
-		const lines = await normalScreenLines(output, 100, 30);
-		// Rows joined back into the lines the terminal wrapped.
-		assert.ok(lines.join("").endsWith(WITHHELD_REPORT.join("")), `the report is shown:\n${lines.join("\n")}`);
-		assert.doesNotMatch(output, /PASSWORD|THE FAILURE/, "nothing of the error is written to the terminal");
-		assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
-	},
-	REAL_CLI_TEST_TIMEOUT_MS,
-);
+			);
+			const program = startCli(["--approve"], {}, undefined, {
+				executable: process.execPath,
+				args: ["--require", preload],
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			assert.ok(output.includes("❯"), "the early editor showed");
+			const lines = await normalScreenLines(output, 100, 30);
+			// Rows joined back into the lines the terminal wrapped.
+			assert.ok(lines.join("").endsWith(WITHHELD_REPORT.join("")), `the report is shown:\n${lines.join("\n")}`);
+			assert.doesNotMatch(output, /PASSWORD|THE FAILURE/, "nothing of the error is written to the terminal");
+			assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+			if (ordinaryOutputFirst)
+				assert.ok(lines.includes("AN ORDINARY LINE"), `the line is shown:\n${lines.join("\n")}`);
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
 
 test(
 	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",
