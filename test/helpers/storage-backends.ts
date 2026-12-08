@@ -15,7 +15,8 @@ import { interceptConnectionRequests, isExec } from "./sqlite-connection-request
  *   ATOMIC_TEST_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres, ATOMIC_TEST_POSTGRES_PASSWORD=pw
  *                                                         docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=pw postgres:16
  * Locally a missing URL skips that backend's rows. `ATOMIC_TEST_STORAGE_BACKENDS_REQUIRED=1`, which CI's storage
- * conformance job sets, makes a missing URL fail instead, so a broken service never passes as skipped rows.
+ * conformance job sets, makes a missing URL fail instead, so a broken service never passes as skipped rows. That job
+ * leaves the SQLite file rows to the integration jobs, which run them on Linux, macOS and Windows.
  */
 
 /** One isolated place to keep state in: every suite registered against a backend runs in a scope of its own. */
@@ -74,7 +75,7 @@ function connections(open: () => Promise<SqliteDatabase>) {
 
 export const sqliteFileBackend: StorageBackend = {
 	name: "SQLite file",
-	skipReason: undefined,
+	skipReason: required ? "the integration jobs run these rows" : undefined,
 	async openScope() {
 		const directory = makeTempDirectory("atomic-storage-matrix-");
 		const path = join(directory, "database.sqlite");

@@ -90,7 +90,8 @@ async function withPostgresDatabases(body: (urls: readonly [string, string]) => 
 describe.each(RELEASES)(
 	"a running process of %s, updated in place to this build, forks a session and collects snapshots",
 	(version) => {
-		test(
+		// CI's storage conformance job runs the PostgreSQL case; the integration jobs run this one.
+		test.skipIf(process.env.ATOMIC_TEST_STORAGE_BACKENDS_REQUIRED === "1")(
 			"on SQLite, in a new database and in one the release set up",
 			async () => {
 				const files = mkdtempSync(join(work, "sqlite-"));
