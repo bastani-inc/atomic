@@ -81,8 +81,8 @@ jobs:
           package-manager-cache: false
       # The release gate tests build, pack, install and update Atomic (test/helpers/release-gate-tests.json). A pull
       # request run includes them only when it changes one of their trigger paths or comes from a release branch. All
-      # other runs include them. If the changed paths are unknown, the run includes them. See docs/ci.md ("Release gate
-      # tests").
+      # other runs include them. If the changed paths are unknown, the run includes them. A renamed file counts at its
+      # old path and at its new path (--no-renames). See docs/ci.md ("Release gate tests").
       - name: Decide whether the release gate tests run
         id: release-gates
         shell: bash
@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           changed=""
           if [ "$EVENT_NAME" = pull_request ]; then
-            changed="$(git diff --name-only HEAD^1 HEAD)" || changed=""
+            changed="$(git diff --name-only --no-renames HEAD^1 HEAD)" || changed=""
           fi
           decision="$(printf '%s\n' "$changed" | node scripts/release-gate-tests.mjs decide --event "$EVENT_NAME" --head-ref "$HEAD_REF")"
           echo "release_gates=$decision" >> "$GITHUB_OUTPUT"
@@ -392,7 +392,7 @@ jobs:
         env:
           # The skill-creator tests that need PyYAML fail instead of skipping when it is missing.
           ATOMIC_REQUIRE_PYYAML: "1"
-          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
+          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ github.event_name == 'pull_request' && needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
         run: >-
           bun run scripts/run-test-suite.ts --label "unit tests (${{ matrix.binary_platform }})"
           -- npm run test:unit -- --maxWorkers=${{ matrix.workers }}
@@ -527,7 +527,7 @@ jobs:
         env:
           # Hard-require the installed-package Node smoke on both supported hosts.
           ATOMIC_REQUIRE_INSTALLED_NODE_SMOKE: "1"
-          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
+          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ github.event_name == 'pull_request' && needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
       - name: Upload test diagnostics
         if: always()
         # The tests decide the job's result, not a failed diagnostics upload (such as an artifact service timeout).
@@ -935,7 +935,7 @@ jobs:
         env:
           ATOMIC_REQUIRE_NATIVE_BINDING_SMOKE: "1"
           ATOMIC_REQUIRE_PROVISIONED_RIPGREP: "1"
-          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
+          ATOMIC_TEST_SKIP_RELEASE_GATES: ${{ github.event_name == 'pull_request' && needs.model-data.outputs.release_gates == 'skip' && '1' || '' }}
       - name: Upload test diagnostics
         if: always()
         # The tests decide the job's result, not a failed diagnostics upload (such as an artifact service timeout).

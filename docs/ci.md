@@ -74,18 +74,18 @@ The release gate tests build, pack, install and update Atomic. [`test/helpers/re
 
 The `model-data` job decides whether a run includes the release gate tests:
 
-- A push to `main`, a merge queue entry and a manual run include them. Thus `main` gets no commit that they did not check.
+- A merge queue entry includes them, so the queue merges no commit that they did not check. A push to `main` includes them too. Thus they also check a commit that an administrator merges outside the queue, after the merge.
 - A pull request run includes them when its head branch starts with `release/` or `prerelease/`.
-- A pull request run includes them when one of its changed files is a release gate test or matches a path in `triggers`.
+- A pull request run includes them when one of its changed files is a release gate test or matches a path in `triggers`. A renamed file counts at its old path and at its new path.
 - If the job cannot read the changed files, the run includes them.
 
-Other pull request runs exclude them. In these runs, the `unit-tests`, `integration-tests` and `agent-suite` jobs set `ATOMIC_TEST_SKIP_RELEASE_GATES=1`, and the Vitest configurations exclude the listed files. A run on your computer includes them. To run one release gate test on your computer, give its path:
+Other pull request runs exclude them. In these runs, the `unit-tests`, `integration-tests` and `agent-suite` jobs set `ATOMIC_TEST_SKIP_RELEASE_GATES=1`, and the Vitest configurations exclude the listed files. Only a `pull_request` run can set this variable. A run on your computer includes them. To run one release gate test on your computer, give its path:
 
 ```sh
 npx vitest --run test/integration/package-split-build.test.ts
 ```
 
-If you add a test that builds, packs, installs or updates Atomic, add its path to `tests`. [`scripts/release-gate-tests.test.mjs`](../scripts/release-gate-tests.test.mjs) checks that each listed path exists.
+If you add a test that builds, packs, installs or updates Atomic, add its path to `tests`. If a release gate test reads a new helper or fixture, add its path to `triggers`. [`scripts/release-gate-tests.test.mjs`](../scripts/release-gate-tests.test.mjs) checks that each listed path exists, and that each helper or fixture that a release gate test imports or names is in `triggers`.
 
 ### Test suites and durations
 

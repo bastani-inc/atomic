@@ -1,8 +1,8 @@
 // Checks the release gate decision and that the manifest names only files that exist.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { decide, globToRegExp, matchingTrigger, releaseGateTests, releaseGateTriggers } from "./release-gate-tests.mjs";
@@ -55,6 +55,44 @@ test("a pull request includes the release gate tests only when a changed path ma
 
 test("every release gate test is a trigger, so a change to the test runs it", () => {
 	for (const file of releaseGateTests) assert.equal(matchingTrigger(file) !== undefined, true, file);
+});
+
+/**
+ * The repository files that a release gate test reads directly: its relative imports, and the string literals that name a
+ * file under `test/fixtures` by its repository path or by its name.
+ */
+function directInputs(file) {
+	const source = readFileSync(join(root, file), "utf8");
+	const isFile = (path) => existsSync(path) && statSync(path).isFile();
+	const inputs = new Set();
+	for (const [, specifier] of source.matchAll(/(?:from\s+|import\()\s*"(\.[^"]+)"/g)) {
+		const path = resolve(root, dirname(file), specifier);
+		const found = [path, path.replace(/\.js$/, ".ts"), path.replace(/\.mjs$/, ".mts")].find(isFile);
+		if (found !== undefined) inputs.add(relative(root, found).replaceAll("\\", "/"));
+	}
+	const fixtures = new Set(readdirSync(join(root, "test/fixtures")));
+	for (const [, literal] of source.matchAll(/"([^"\s]+)"/g)) {
+		if (literal.startsWith("test/fixtures/") && isFile(join(root, literal))) inputs.add(literal);
+		else if (fixtures.has(literal) && isFile(join(root, "test/fixtures", literal)))
+			inputs.add(`test/fixtures/${literal}`);
+	}
+	return inputs;
+}
+
+test("each helper or fixture that a release gate test reads directly is a trigger", () => {
+	const inputs = releaseGateTests.flatMap((file) => [...directInputs(file)].map((input) => [file, input]));
+	assert.ok(inputs.some(([, input]) => input === "test/fixtures/consumer-parity.mjs"));
+	for (const [file, input] of inputs) assert.notEqual(matchingTrigger(input), undefined, `${file} reads ${input}`);
+});
+
+test("a renamed file counts at its old path and its new path", () => {
+	const workflow = readFileSync(join(root, ".github/workflows/test.yml"), "utf8");
+	assert.match(workflow, /git diff --name-only --no-renames HEAD\^1 HEAD/);
+	assert.equal(
+		decide({ event: "pull_request", headRef: "fix/x", changedPaths: ["install.sh", "installer.sh"] }).run,
+		true,
+	);
+	assert.equal(decide({ event: "pull_request", headRef: "fix/x", changedPaths: ["installer.sh"] }).run, false);
 });
 
 test("the manifest names only files that exist", () => {
