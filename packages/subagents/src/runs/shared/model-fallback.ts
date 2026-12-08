@@ -55,15 +55,11 @@ interface ModelAttemptSummary {
 	usage?: Usage;
 }
 
-function applyFallbackThinkingLevel(model: string, thinkingLevel: string | undefined): string {
-	if (!thinkingLevel || !THINKING_LEVELS.some((level) => level === thinkingLevel)) return model;
-	const { thinkingSuffix } = splitKnownThinkingSuffix(model);
-	return thinkingSuffix ? model : `${model}:${thinkingLevel}`;
-}
-
 export function applyThinkingSuffix(model: string | undefined, thinking: string | undefined): string | undefined {
-	if (!model || !thinking || thinking === "off") return model;
-	return applyFallbackThinkingLevel(model, thinking);
+	if (!model || !thinking || thinking === "off" || !THINKING_LEVELS.some((level) => level === thinking)) {
+		return model;
+	}
+	return splitKnownThinkingSuffix(model).thinkingSuffix ? model : `${model}:${thinking}`;
 }
 
 export function resolveModelCandidate(
@@ -91,14 +87,10 @@ export function buildModelCandidates(
 	availableModels: AvailableModelInfo[] | undefined,
 	preferredProvider?: string,
 	currentModel?: string,
-	fallbackThinkingLevels?: string[],
 ): string[] {
 	const seen = new Set<string>();
 	const candidates: string[] = [];
-	const fallbackEntries = (fallbackModels ?? []).map((model, index) =>
-		applyFallbackThinkingLevel(model, fallbackThinkingLevels?.[index]),
-	);
-	for (const raw of [primaryModel, ...fallbackEntries, currentModel]) {
+	for (const raw of [primaryModel, ...(fallbackModels ?? []), currentModel]) {
 		if (!raw) continue;
 		const normalized = resolveModelCandidate(raw.trim(), availableModels, preferredProvider);
 		if (!normalized || seen.has(normalized)) continue;

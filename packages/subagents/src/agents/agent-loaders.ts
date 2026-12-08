@@ -11,6 +11,7 @@ import {
 	defaultInheritProjectContext,
 	defaultInheritSkills,
 	defaultSystemPromptMode,
+	REMOVED_FALLBACK_THINKING_LEVELS_FIX,
 } from "./agent-types.js";
 import { type FrontmatterValue, parseFrontmatter } from "./frontmatter.js";
 import { buildRuntimeName, packageAgentNamespace, parsePackageName } from "./identity.js";
@@ -104,6 +105,14 @@ function parseAgentFile(
 	if (parseError !== undefined) {
 		return { diagnostic: { path: filePath, message: parseError } };
 	}
+	if (frontmatter.fallbackThinkingLevels !== undefined) {
+		return {
+			diagnostic: {
+				path: filePath,
+				message: `'fallbackThinkingLevels' was removed in Atomic 0.12.0. ${REMOVED_FALLBACK_THINKING_LEVELS_FIX}`,
+			},
+		};
+	}
 
 	// Sequences are legal frontmatter but not valid `name`/`description`
 	// spellings; a file whose identity fields are not plain strings is
@@ -142,7 +151,6 @@ function parseAgentFile(
 	const defaultReads = parseFrontmatterList(frontmatter.defaultReads);
 	const skills = parseFrontmatterList(frontmatter.skill) ?? parseFrontmatterList(frontmatter.skills);
 	const fallbackModels = parseFrontmatterList(frontmatter.fallbackModels);
-	const fallbackThinkingLevels = parseFrontmatterList(frontmatter.fallbackThinkingLevels);
 	const inheritProjectContext = inheritProjectContextRaw ?? defaultInheritProjectContext(localName);
 	const inheritSkills = inheritSkillsRaw ?? defaultInheritSkills();
 	const systemPromptMode =
@@ -169,7 +177,6 @@ function parseAgentFile(
 		mcpDirectTools: parsedTools.mcpDirectTools,
 		model: frontmatterString(frontmatter.model),
 		fallbackModels,
-		fallbackThinkingLevels,
 		thinking: frontmatterString(frontmatter.thinking),
 		systemPromptMode,
 		inheritProjectContext,

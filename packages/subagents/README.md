@@ -225,7 +225,7 @@ Override selected built-in fields in `~/.atomic/agent/settings.json` (user) or `
 }
 ```
 
-Supported override fields are `model`, `fallbackModels`, `fallbackThinkingLevels`, `thinking`, `systemPromptMode`, `inheritProjectContext`, `inheritSkills`, `defaultContext`, `disabled`, `skills`, `tools`, and `systemPrompt`. Set `defaultContext: false` to clear an inherited context default. Project overrides beat user overrides.
+Supported override fields are `model`, `fallbackModels`, `thinking`, `systemPromptMode`, `inheritProjectContext`, `inheritSkills`, `defaultContext`, `disabled`, `skills`, `tools`, and `systemPrompt`. Set `defaultContext: false` to clear an inherited context default. Project overrides beat user overrides.
 
 Set `disabled: true` on one agent to hide it from discovery and `subagent({ action: "list" })`, or set `subagents.disableBuiltins: true` to disable all built-ins.
 
@@ -271,7 +271,7 @@ defaultProgress: true
 Your system prompt goes here.
 ```
 
-Frontmatter is parsed with a strict YAML parser. Invalid YAML (such as an unquoted colon-space inside a value, duplicate keys, or tab-indented lists) skips the file with a recorded diagnostic message. List fields (`tools`, `fallbackModels`, `fallbackThinkingLevels`, `skills`/`skill`, `defaultReads`, and `extensions`) accept both comma-separated strings and YAML arrays (`[a, b]` or block lists).
+Frontmatter is parsed with a strict YAML parser. Invalid YAML (such as an unquoted colon-space inside a value, duplicate keys, or tab-indented lists) skips the file with a recorded diagnostic message. List fields (`tools`, `fallbackModels`, `skills`/`skill`, `defaultReads`, and `extensions`) accept both comma-separated strings and YAML arrays (`[a, b]` or block lists).
 
 The following table describes each frontmatter field:
 
@@ -282,8 +282,7 @@ The following table describes each frontmatter field:
 | `extensions` | Omitted loads normal extensions; empty disables optional extensions; comma-separated paths or a YAML list allowlist specific optional extensions. |
 | `model` | Default model (`provider/id[:effort]` or `auto`). When omitted with no `fallbackModels` and no per-call override, the child inherits the parent session's model and thinking level. |
 | `fallbackModels` | Ordered backup models for retryable provider errors (quota, auth, timeouts, 5xx, content-filter refusals, or incompatible payloads). A concrete pinned model falls back only through these entries. For unpinned and `auto` children, the user-selected model is appended as the final fallback. Ordinary task failures never trigger fallback. |
-| `thinking` | Deprecated default thinking level used only when a model candidate carries no `:effort` suffix. |
-| `fallbackThinkingLevels` | Deprecated compatibility list aligned positionally with `fallbackModels` for entries without a `:effort` suffix. |
+| `thinking` | Default thinking level. It applies only when a model candidate has no `:effort` suffix. Use it when the agent has no `model`, or when `model` is `auto`. |
 | `systemPromptMode` | `replace` by default, or `append` to keep Atomic's base prompt. |
 | `inheritProjectContext` | Keep or omit project instruction files on fresh runs. |
 | `inheritSkills` | Keep or omit Atomic's discovered skills catalog on fresh runs. |
@@ -673,7 +672,7 @@ Configure reasoning effort directly on `model` and `fallbackModels` entries with
 
 A child runs at the requested effort when the model supports it. When the model doesn't support that effort (or the suffix is unknown), the child runs at that model's default effort (`modelThinkingLevels`, else `defaultThinkingLevel`). If the base model before an unknown suffix doesn't exist, launch fails with `Unknown model "<model>"`.
 
-Migrate deprecated `thinking` frontmatter by folding the effort into the model string:
+For a named model, write the effort on the model string instead of in the `thinking` field:
 
 ```diff
 -model: openai/gpt-5.5

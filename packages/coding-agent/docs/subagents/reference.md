@@ -109,9 +109,9 @@ Reasoning level resolution follows these rules:
 - **Clamping and defaults.** When a model supports the requested effort, it runs at that exact effort. Unsupported levels (such as `xhigh` or `max` on a model supporting up to `high`) clamp to the model's supported level. When no level is requested, the model's `modelThinkingLevels` entry or `defaultThinkingLevel` applies.
 - **Unknown `:effort` suffixes.** If a candidate ends in an unrecognized `:word` (such as `openai/gpt-5.5:extreme`) that isn't part of a real model ID, Atomic strips the unknown suffix and runs the base model at its default effort if that base model resolves—or fails launch if it doesn't (never falling back to a different model).
 - **Fallback inheritance.** Fallback entries use their own `:effort` suffix if present, or inherit the launch effort without drifting silently. Attempt metadata records the resolved model and effective effort.
-- **Explicit `:off`.** Explicit `model: provider/id:off` preserves `:off`, while the deprecated `thinking: "off"` frontmatter field doesn't append `:off` automatically.
+- **Explicit `:off`.** Explicit `model: provider/id:off` keeps `:off`. The `thinking: "off"` field does not add `:off` to a model string.
 
-The separate `thinking:` frontmatter field and index-aligned `fallbackThinkingLevels` are deprecated and apply only when an entry has no suffix. Prefer suffixed model strings:
+The `thinking:` field applies only when a model candidate has no `:effort` suffix. Use it when the agent has no `model`, or when `model` is `auto`. For a named model, write the level on the model string. Write the level of each fallback on its `fallbackModels` entry:
 
 ```diff
 -model: openai/gpt-5.4
