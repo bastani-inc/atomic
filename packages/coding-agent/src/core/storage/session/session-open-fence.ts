@@ -88,6 +88,15 @@ export async function hasActiveSessionOpenTrimFence(
 export interface SqlSessionStoreOpenInfo {
 	readonly isReadOnly: boolean;
 	readRevision(sessionId: string): Promise<string | undefined>;
+	/**
+	 * In one statement: the session's revision, and how old, by the database's clock, the heartbeat of the open mark
+	 * with `token` is (undefined without one). An admission that takes over its read's mark checks with it that the
+	 * mark still counts for trims, which judge it by that clock.
+	 */
+	readAdmission?(
+		sessionId: string,
+		token: string,
+	): Promise<{ readonly revision: string | undefined; readonly markAgeMs: number | undefined }>;
 }
 
 const sqlSessionStoreOpenInfoMap = new WeakMap<SessionStore, SqlSessionStoreOpenInfo>();
@@ -117,4 +126,54 @@ export function admitSessionManagerOpen(manager: object, agentDir?: string): Pro
 		ADMIT_SESSION_MANAGER_OPEN
 	];
 	return admit === undefined ? Promise.resolve(async () => {}) : admit.call(manager, agentDir);
+}
+
+/**
+ * Global symbol key of `SessionManager`'s static open that keeps the read's open mark for the admission that follows in
+ * this process. Looked up by key, as {@link ADMIT_SESSION_MANAGER_OPEN} is, so a process updated in place falls back to
+ * an ordinary open.
+ */
+export const OPEN_SESSION_KEEPING_READ_HOLD = Symbol.for("@bastani/atomic/session-manager/open-keeping-read-hold@1");
+
+/** Global symbol key of a `SessionManager`'s release of the read's open mark that it kept; see above. */
+export const RELEASE_SESSION_READ_HOLD = Symbol.for("@bastani/atomic/session-manager/release-read-hold@1");
+
+type OpenKeepingReadHold<M> = (
+	store: SessionStore,
+	sessionId: string,
+	agentDir: string,
+	cwdOverride?: string,
+	options?: { readonly history?: "tail" },
+) => Promise<M>;
+
+/**
+ * Opens session `sessionId` of `store` with `sessionManager`, keeping the read's open mark for the admission that
+ * follows in this process with `agentDir`; an ordinary `open` where the class has no such open.
+ */
+export function openSessionManagerKeepingReadHold<
+	M,
+	C extends {
+		open(store: SessionStore, sessionId: string, cwdOverride?: string, options?: { history?: "tail" }): Promise<M>;
+	},
+>(
+	sessionManager: C,
+	store: SessionStore,
+	sessionId: string,
+	agentDir: string,
+	options?: { history?: "tail" },
+): Promise<M> {
+	const open = (sessionManager as C & { readonly [OPEN_SESSION_KEEPING_READ_HOLD]?: OpenKeepingReadHold<M> })[
+		OPEN_SESSION_KEEPING_READ_HOLD
+	];
+	return open === undefined
+		? sessionManager.open(store, sessionId, undefined, options)
+		: open.call(sessionManager, store, sessionId, agentDir, undefined, options);
+}
+
+/** Releases the read's open mark that `manager` kept for its admission, if any. Never rejects. */
+export function releaseSessionManagerReadHold(manager: object): Promise<void> {
+	const release = (manager as { readonly [RELEASE_SESSION_READ_HOLD]?: () => Promise<void> })[
+		RELEASE_SESSION_READ_HOLD
+	];
+	return release === undefined ? Promise.resolve() : release.call(manager).catch(() => {});
 }

@@ -6,10 +6,6 @@ import pg from "pg";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
-import {
-	openSessionKeepingReadHold,
-	releaseSessionReadHold,
-} from "../../packages/coding-agent/src/core/session-manager-core.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
 import {
 	acquireSessionOpenMarker,
@@ -18,7 +14,11 @@ import {
 } from "../../packages/coding-agent/src/core/session-open-markers.js";
 import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
-import { admitSessionManagerOpen } from "../../packages/coding-agent/src/core/storage/session/session-open-fence.js";
+import {
+	admitSessionManagerOpen,
+	openSessionManagerKeepingReadHold,
+	releaseSessionManagerReadHold,
+} from "../../packages/coding-agent/src/core/storage/session/session-open-fence.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { toolOutputTrimStep } from "../../packages/coding-agent/src/core/storage/session/tool-output-trim-step.js";
 import { indexSessionHistory } from "../../packages/coding-agent/src/core/tools/history-indexer.js";
@@ -981,8 +981,17 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 		await withPostgresDatabase(async (scope) => {
 			const store = await SqlSessionStore.open(await scope.open());
 			await saveSession(store, "kept");
-			const manager = await openSessionKeepingReadHold(store, "kept", agentDir, undefined, { history: "tail" });
-			assert.match(textOf(manager.getEntries().find((entry) => entry.id === "kept-long")!), /MIDDLEWORD/);
+			const manager = await openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				"kept",
+				agentDir,
+				{ history: "tail" },
+			);
+			assert.match(
+				textOf(manager.getEntries().find((entry: SessionEntry) => entry.id === "kept-long")!),
+				/MIDDLEWORD/,
+			);
 			assert.equal((await store.openMarkers.list("kept")).length, 1, "the read's mark stays");
 
 			// A trim in the gap between the read and the admission sees the mark and skips the session.
@@ -993,7 +1002,10 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 
 			const release = await admitSessionManagerOpen(manager, agentDir);
 			try {
-				assert.match(textOf(manager.getEntries().find((entry) => entry.id === "kept-long")!), /MIDDLEWORD/);
+				assert.match(
+					textOf(manager.getEntries().find((entry: SessionEntry) => entry.id === "kept-long")!),
+					/MIDDLEWORD/,
+				);
 				assert.equal((await store.openMarkers.list("kept")).length, 1, "the admission holds the same mark");
 				assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).inUse, 1);
 			} finally {
@@ -1002,10 +1014,56 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 			assert.deepEqual(await store.openMarkers.list("kept"), [], "closing the session removes the mark");
 
 			// A resume that stops before the admission removes the mark before its store closes.
-			const stopped = await openSessionKeepingReadHold(store, "kept", agentDir, undefined, { history: "tail" });
+			const stopped = await openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				"kept",
+				agentDir,
+				{ history: "tail" },
+			);
 			assert.equal((await store.openMarkers.list("kept")).length, 1);
-			await releaseSessionReadHold(stopped);
+			await releaseSessionManagerReadHold(stopped);
 			assert.deepEqual(await store.openMarkers.list("kept"), []);
+			await store.close();
+		});
+	});
+
+	test("an admission whose kept mark the database's clock calls stale puts it again and reloads a trim", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const store = await SqlSessionStore.open(await scope.open());
+			await saveSession(store, "aged");
+			const manager = await openSessionManagerKeepingReadHold<SessionManager, typeof SessionManager>(
+				SessionManager,
+				store,
+				"aged",
+				agentDir,
+				{ history: "tail" },
+			);
+			// The database's clock says the mark is older than any trim counts (the row names another host, so the trim judges
+			// it by its heartbeat, not by this process): a trim in the gap goes ahead.
+			const raw = rawClient(scope);
+			await raw.connect();
+			try {
+				await raw.query(
+					`UPDATE "${STORE_SCHEMA}".session_open SET heartbeat_at = heartbeat_at - 3600000, host = 'another-host'
+					WHERE session_id = $1`,
+					["aged"],
+				);
+			} finally {
+				await raw.end();
+			}
+			const trimDb = await scope.open();
+			assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).count, 2);
+
+			const release = await admitSessionManagerOpen(manager, agentDir);
+			try {
+				const reloaded = manager.getEntries().find((entry: SessionEntry) => entry.id === "aged-long")!;
+				assert.match(textOf(reloaded), NOTE);
+				assert.doesNotMatch(textOf(reloaded), /MIDDLEWORD/);
+				assert.equal((await toolOutputTrimStep(90).run({ database: trimDb, prefix: "" })).inUse, 1);
+			} finally {
+				await release();
+			}
 			await store.close();
 		});
 	});

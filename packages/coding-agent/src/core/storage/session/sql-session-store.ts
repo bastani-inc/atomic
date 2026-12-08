@@ -1627,6 +1627,21 @@ export class SqlSessionStore implements SessionStore {
 				);
 				return row === undefined ? undefined : String(row.revision);
 			},
+			readAdmission: async (sessionId: string, token: string) => {
+				const row = await database.get<SqliteRow & { revision: string; mark_age_ms: number | null }>(
+					`SELECT s.revision AS revision,
+						(SELECT ${dialect.nowMs} - o.heartbeat_at FROM ${presence.open} o WHERE o.session_id = s.id AND o.token = ?)
+							AS mark_age_ms
+					FROM ${tables.sessions} s WHERE s.id = ?`,
+					token,
+					sessionId,
+				);
+				return {
+					revision: row === undefined ? undefined : String(row.revision),
+					markAgeMs:
+						row?.mark_age_ms === null || row?.mark_age_ms === undefined ? undefined : Number(row.mark_age_ms),
+				};
+			},
 		});
 		if (shared) store.noteSchemaVersion(SESSION_SCHEMA_VERSION_SHARED_HISTORY);
 		if (await staged) await store.cleanupForkStaging();
