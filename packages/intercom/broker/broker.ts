@@ -145,6 +145,7 @@ import {
 	type WakeSender,
 } from "./departed-children.js";
 import {
+	EndedChildQueueCommitUncertainError,
 	EndedChildQueueFullError,
 	EndedChildWakeBudget,
 	type EndedChildWakeFailure,
@@ -1217,7 +1218,7 @@ class IntercomBroker {
               : [];
           const departedSends =
             registered !== undefined && supervisorId !== undefined
-              ? this.departedChildren.registered(registered, sessionGroups(info), supervisorId)
+              ? this.departedChildren.registered(registered, sessionGroups(info), supervisorId, info.id)
               : [];
           const restoredSends = this.restoringRecipients.consume(
             consumedCapability,
@@ -1991,7 +1992,9 @@ class IntercomBroker {
         this.refuseHeldSends(marked.refused);
         // #5999: sends that waited for this verdict and asked to wake their subagent are queued for it now.
         for (const { held, target, kept } of marked.queued) this.answerQueuedForWake(held, target, kept);
-        for (const { held, target, kept } of marked.committing) this.answerCommittingWake(held, target, kept);
+        for (const { held, target, kept } of marked.committing) {
+          this.answerCommittingWake(held, target, kept, this.deadlineOf(held.clientMessage as SendClientMessage));
+        }
         for (const held of marked.uncounted) this.decideOnceCounted(held);
         for (const wake of marked.wakes) this.wakeEndedChildOwner(wake);
         this.dispatchHeldSends(marked.evicted);
@@ -2234,6 +2237,8 @@ class IntercomBroker {
   private readonly endedQueueDeadlines = new WeakMap<SendClientMessage, number>();
   /** Sends whose restore-barrier wait reached their server deadline and now fall through to ordinary routing. */
   private readonly restoreDeadlinePassed = new WeakSet<SendClientMessage>();
+  /** Active deadline timers for in-flight durable wake commits; cleared on broker shutdown. */
+  private readonly committingWakeTimers = new Set<ReturnType<typeof setTimeout>>();
 
   private deadlineOf(clientMessage: SendClientMessage): number {
     let deadline = this.endedQueueDeadlines.get(clientMessage);
@@ -2873,7 +2878,7 @@ class IntercomBroker {
       return true;
     }
     if (admission.kind === "committing") {
-      this.answerCommittingWake(held, admission.target, admission.kept);
+      this.answerCommittingWake(held, admission.target, admission.kept, deadlineAt);
       return true;
     }
     if (admission.duplicate !== true) {
@@ -3129,7 +3134,12 @@ class IntercomBroker {
         this.tellKeptFailure(session, failure);
       // A subagent registered already takes what was kept for it.
       if (session.supervisorId === undefined || session.registrationName === undefined) continue;
-      const sends = this.departedChildren.registered(session.registrationName, sessionGroups(session.info), session.supervisorId);
+      const sends = this.departedChildren.registered(
+        session.registrationName,
+        sessionGroups(session.info),
+        session.supervisorId,
+        session.info.id,
+      );
       for (const send of sends.filter(isQueuedForWake))
         this.dispatchQueuedForWake(send, session.registrationName, session.info.id);
       this.dispatchHeldSends(sends.filter((send) => !isQueuedForWake(send)));
@@ -3209,25 +3219,59 @@ class IntercomBroker {
   }
 
   /**
-   * Durable deadline-bounded wake admission: row stayed invisible in memory until SQLite committed, so a rollback
-   * before commit guarantees zero committed rows, zero drain visibility, and zero owner wakes.
+   * Durable deadline-bounded wake admission: row stays invisible in memory until SQLite commits.
+   * - Pre-write deadline / lock failures prove non-commit and return the existing retryable failure.
+   * - Mid-write / mid-commit deadlines or generic commit failures return `outcomeUnknown: true` (never retry-safe).
+   * - Post-commit live delivery targets strictly `outcome.targetSessionId` (never re-resolving by bare selector).
    */
-  private answerCommittingWake(held: HeldSend, target: string, kept: Promise<DurableWakeCommitOutcome>): void {
+  private answerCommittingWake(
+    held: HeldSend,
+    target: string,
+    kept: Promise<DurableWakeCommitOutcome>,
+    deadlineAt: number,
+  ): void {
     detachSend(held.clientMessage);
     const attempt = held.attemptId === undefined ? {} : { attemptId: held.attemptId };
+    let answered = false;
+    const remainingMs = Math.max(0, deadlineAt - performance.now());
+    const deadlineTimer = setTimeout(() => {
+      this.committingWakeTimers.delete(deadlineTimer);
+      if (answered) return;
+      answered = true;
+      writeMessageIfOpen(held.socket, {
+        type: "delivery_failed",
+        messageId: held.messageId,
+        ...attempt,
+        reason: DELIVERY_NOT_CONFIRMED_REASON,
+        outcomeUnknown: true,
+      });
+    }, remainingMs);
+    deadlineTimer.unref?.();
+    this.committingWakeTimers.add(deadlineTimer);
+    const clearDeadlineTimer = (): void => {
+      clearTimeout(deadlineTimer);
+      this.committingWakeTimers.delete(deadlineTimer);
+    };
     void kept.then(
       (outcome) => {
         if (outcome.status === "gone") {
           this.endedQueue.takeEarly(held.messageId);
-          this.endedQueue.settled([held.messageId]);
-          writeMessageIfOpen(held.socket, {
-            type: "delivery_failed",
-            messageId: held.messageId,
-            ...attempt,
-            reason: outcome.reason,
+          // Delete the committed row before telling the sender it failed (bounded by deadlineTimer).
+          void this.endedQueue.settled([held.messageId]).then(() => {
+            clearDeadlineTimer();
+            if (!answered) {
+              answered = true;
+              writeMessageIfOpen(held.socket, {
+                type: "delivery_failed",
+                messageId: held.messageId,
+                ...attempt,
+                reason: outcome.reason,
+              });
+            }
           });
           return;
         }
+        clearDeadlineTimer();
         crashPoint(ENDED_QUEUE_KEPT);
         this.endedQueue.takeEarly(held.messageId);
         // A retry of a message that already reached the subagent (its answer was lost with a broker) is answered so.
@@ -3235,22 +3279,41 @@ class IntercomBroker {
         if (from !== undefined && this.queuedMessageDelivered(held, from)) {
           this.departedChildren.unqueue(held);
           this.endedQueue.settled([held.messageId]);
-          writeMessageIfOpen(held.socket, {
-            type: "delivered",
-            messageId: held.messageId,
-            ...attempt,
-          });
+          if (!answered) {
+            answered = true;
+            writeMessageIfOpen(held.socket, {
+              type: "delivered",
+              messageId: held.messageId,
+              ...attempt,
+            });
+          }
           return;
         }
-        writeMessageIfOpen(held.socket, { type: "queued", messageId: held.messageId, ...attempt, target, position: 1 });
+        if (!answered) {
+          answered = true;
+          writeMessageIfOpen(held.socket, { type: "queued", messageId: held.messageId, ...attempt, target, position: 1 });
+        }
         if (outcome.status === "child_live") {
-          this.dispatchQueuedForWake(held);
+          this.dispatchQueuedForWake(held, outcome.childName, outcome.targetSessionId);
         } else if (outcome.wake !== undefined) {
           this.wakeEndedChildOwner(outcome.wake);
         }
       },
       (error: unknown) => {
+        clearDeadlineTimer();
         this.endedQueue.takeEarly(held.messageId);
+        if (answered) return;
+        answered = true;
+        if (error instanceof EndedChildQueueCommitUncertainError) {
+          writeMessageIfOpen(held.socket, {
+            type: "delivery_failed",
+            messageId: held.messageId,
+            ...attempt,
+            reason: DELIVERY_NOT_CONFIRMED_REASON,
+            outcomeUnknown: true,
+          });
+          return;
+        }
         const why = error instanceof Error ? error.message : String(error);
         writeMessageIfOpen(held.socket, {
           type: "delivery_failed",
@@ -4011,6 +4074,8 @@ class IntercomBroker {
     // Give this broker's leases up so other brokers see its sessions offline at once, within a bound.
     const leasesGivenUp = this.multiNode?.close().catch(() => {}) ?? Promise.resolve();
     // #5999 durable wake queue: what is being written is written; the rows stay for the next broker.
+    for (const timer of this.committingWakeTimers) clearTimeout(timer);
+    this.committingWakeTimers.clear();
     const queueClosed = this.endedQueue.close();
     const bound = new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_CLOSE_BOUND_MS).unref());
     void Promise.race([Promise.all([watchdogStopped, leasesGivenUp, queueClosed]), bound]).finally(() => this.exitAfterShutdown());

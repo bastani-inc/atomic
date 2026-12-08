@@ -11,6 +11,7 @@ import {
 import {
 	ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX,
 	ENDED_QUEUE_LOCK_WAIT_MS,
+	EndedChildQueueCommitUncertainError,
 	EndedChildQueueDeadlineError,
 	EndedChildQueueFullError,
 } from "./ended-child-wakes.js";
@@ -268,6 +269,17 @@ function batchAbortedIn(error: unknown): BatchAborted | undefined {
 	return undefined;
 }
 
+/** Whether `error` is a storage write-lock timeout (never started writing). */
+function isWriteLockTimeout(error: unknown): boolean {
+	let at: unknown = error;
+	for (let depth = 0; depth < 8 && typeof at === "object" && at !== null; depth++) {
+		const failure = at as { code?: unknown; name?: unknown; cause?: unknown };
+		if (failure.code === "write-lock-timeout" || failure.name === "StorageWriteLockTimeoutError") return true;
+		at = failure.cause;
+	}
+	return false;
+}
+
 /** A write that failed for want of room is refused as such. */
 function refusalOf(error: unknown): unknown {
 	return isStoreFull(error) && !(error instanceof EndedChildQueueFullError) ? new EndedChildQueueFullError(error) : error;
@@ -345,27 +357,43 @@ class OrderedWrites {
 					continue;
 				}
 				const lockWaitMs = Math.min(this.lockWaitMs, Math.max(1, Math.floor(remainingMs)));
+				let writeStarted = false;
 				try {
 					const value = await this.database.transaction(
 						async (tx) => {
 							if (this.now() >= deadlineAt) throw new EndedChildQueueDeadlineError();
+							writeStarted = true;
 							const written = await item.write(tx);
-							if (this.now() >= deadlineAt) throw new EndedChildQueueDeadlineError();
+							if (this.now() >= deadlineAt) throw new EndedChildQueueCommitUncertainError();
 							return written;
 						},
 						{ lockWaitMs, concurrency: { kind: "serial", domain: this.domain } },
 					);
 					item.resolve(value);
 				} catch (error) {
-					if (error instanceof EndedChildQueueDeadlineError) {
+					if (error instanceof EndedChildQueueDeadlineError || error instanceof EndedChildQueueCommitUncertainError) {
 						item.reject(error);
 						continue;
 					}
 					const refused = refusalOf(error);
-					if (!(refused instanceof EndedChildQueueFullError)) {
-						this.brokenUntil = this.now() + this.lockWaitMs;
-						this.brokenBy = error;
+					if (refused instanceof EndedChildQueueFullError) {
+						item.reject(refused);
+						continue;
 					}
+					if (!writeStarted && lockWaitMs < this.lockWaitMs && isWriteLockTimeout(error)) {
+						// Timed out only because this send's remaining budget was shorter than `this.lockWaitMs`: fail only
+						// this send as a pre-write deadline expiry without tripping `brokenUntil` for later writes.
+						item.reject(new EndedChildQueueDeadlineError());
+						continue;
+					}
+					if (writeStarted) {
+						// Lock was acquired before the failure: fail only this send with unknown commit outcome without
+						// tripping `brokenUntil` for unrelated later writes.
+						item.reject(new EndedChildQueueCommitUncertainError(error));
+						continue;
+					}
+					this.brokenUntil = this.now() + this.lockWaitMs;
+					this.brokenBy = error;
 					item.reject(refused);
 				}
 				continue;
@@ -1233,7 +1261,9 @@ export async function openSqlEndedChildQueueStore(
 					// that had failed.
 					if (before === undefined) ledger.release(messageId);
 					else if (ledger.get(messageId)?.state === "reserved") ledger.mark(messageId, before);
-					if (!(error instanceof EndedChildQueueDeadlineError)) {
+					if (error instanceof EndedChildQueueCommitUncertainError) {
+						recountSoon();
+					} else if (!(error instanceof EndedChildQueueDeadlineError)) {
 						recountSoon();
 						retrySoon();
 					}

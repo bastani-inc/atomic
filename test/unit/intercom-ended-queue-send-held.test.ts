@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Socket } from "node:net";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, test, vi } from "vitest";
 import type { SqliteDatabase, SqliteRow, SqliteValue } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
@@ -16,6 +17,7 @@ import {
 } from "../../packages/intercom/broker/durable-ended-queue.js";
 import {
 	ENDED_QUEUE_LOCK_WAIT_MS,
+	EndedChildQueueCommitUncertainError,
 	EndedChildQueueDeadlineError,
 	EndedChildWakeBudget,
 } from "../../packages/intercom/broker/ended-child-wakes.js";
@@ -249,6 +251,7 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 
 	let delayInsertMessageId: string | undefined;
 	let delayInsertMs = 0;
+	let failAfterCommitMessageId: string | undefined;
 	const recordedLockWaits: number[] = [];
 	const wrappedDb: SqliteDatabase = {
 		descriptor: rawDb.descriptor,
@@ -256,9 +259,10 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 		run: (sql, ...params) => rawDb.run(sql, ...params),
 		get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => rawDb.get<T>(sql, ...params),
 		all: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => rawDb.all<T>(sql, ...params),
-		transaction: (callback, options) => {
+		transaction: async (callback, options) => {
 			if (options?.lockWaitMs !== undefined) recordedLockWaits.push(options.lockWaitMs);
-			return rawDb.transaction(
+			let sawFailAfterCommit = false;
+			const result = await rawDb.transaction(
 				(tx) =>
 					callback({
 						exec: (sql) => tx.exec(sql),
@@ -270,6 +274,13 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 							) {
 								await new Promise<void>((resolve) => setTimeout(resolve, delayInsertMs));
 							}
+							if (
+								failAfterCommitMessageId !== undefined &&
+								sql.includes("INSERT INTO ") &&
+								params[0] === failAfterCommitMessageId
+							) {
+								sawFailAfterCommit = true;
+							}
 							return tx.run(sql, ...params);
 						},
 						get: <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) =>
@@ -279,6 +290,9 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 					}),
 				options,
 			);
+			// Simulate a shared-store adapter losing the commit acknowledgement AFTER persisting the row.
+			if (sawFailAfterCommit) throw new Error("connection lost during commit acknowledgement");
+			return result;
 		},
 		close: () => rawDb.close(),
 	};
@@ -289,14 +303,14 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 	);
 	cleanups.push(() => store.close());
 
-	// 1. Already-expired deadline rejects immediately without starting a transaction or poisoning subsequent writes.
+	// 1. Already-expired deadline (before any write starts) rejects with retry-safe EndedChildQueueDeadlineError.
 	await assert.rejects(
 		() => store.add(queueEntry("m-already-expired"), undefined, performance.now() - 10),
 		EndedChildQueueDeadlineError,
 	);
 
-	// 2. Write whose SQL execution crosses deadlineAt before outer COMMIT rolls back cleanly (zero committed rows),
-	//    while a subsequent unexpired FIFO write commits cleanly without nested-savepoint loss.
+	// 2. Write whose SQL execution crosses deadlineAt mid-write rolls back cleanly (zero committed rows) AND reports
+	//    non-retry-safe EndedChildQueueCommitUncertainError while preserving subsequent unexpired FIFO writes.
 	delayInsertMessageId = "m-slow-expired";
 	delayInsertMs = 80;
 	const tightDeadline = performance.now() + 40;
@@ -306,7 +320,7 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 		store.add(queueEntry("m-valid-after"), undefined, roomyDeadline),
 	]);
 	assert.equal(slowResult.status, "rejected");
-	assert.ok(slowResult.reason instanceof EndedChildQueueDeadlineError);
+	assert.ok(slowResult.reason instanceof EndedChildQueueCommitUncertainError);
 	assert.equal(nextResult.status, "fulfilled");
 	assert.equal(nextResult.value, "added");
 
@@ -316,17 +330,64 @@ test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadl
 		`expected capped lockWaitMs < ${ENDED_QUEUE_LOCK_WAIT_MS}, got ${JSON.stringify(recordedLockWaits)}`,
 	);
 
+	// 3. Lost commit acknowledgement after persisting must reject with EndedChildQueueCommitUncertainError (never retry-safe)
+	//    and must NOT poison brokenUntil for subsequent writes.
+	delayInsertMessageId = undefined;
+	failAfterCommitMessageId = "m-lost-ack";
+	await assert.rejects(
+		() => store.add(queueEntry("m-lost-ack"), undefined, performance.now() + 5_000),
+		EndedChildQueueCommitUncertainError,
+	);
+	failAfterCommitMessageId = undefined;
+	assert.equal(await store.add(queueEntry("m-after-lost-ack"), undefined, performance.now() + 5_000), "added");
+
 	const rows = await rawDb.all<{ message_id: string }>(
 		"SELECT message_id FROM intercom_ended_child_queue ORDER BY seq",
 	);
 	assert.deepEqual(
 		rows.map((r) => r.message_id),
-		["m-valid-after"],
-		"rolled-back deadline write must leave zero committed rows while preserving subsequent unexpired FIFO write",
+		["m-valid-after", "m-lost-ack", "m-after-lost-ack"],
+		"mid-write rollback leaves zero committed rows, lost-ack row stayed committed, and subsequent writes are not poisoned",
 	);
 });
 
-test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows invisible until commit", async () => {
+test("a short deadline-capped lock wait that times out fails only that send as EndedChildQueueDeadlineError without tripping brokenUntil for later writes", async () => {
+	const dir = makeTempDirectory("ecq-short-lock-");
+	cleanups.push(() => removeTempDirectory(dir));
+	const dbPath = join(dir, "queue.sqlite");
+	const database = await openNodeSqliteDatabase(dbPath);
+	cleanups.push(() => database.close());
+	const store = await openSqlEndedChildQueueStore(
+		{ database, prefix: "" },
+		{ home: "local", holder: "h1", ownsDatabase: false },
+	);
+	cleanups.push(() => store.close());
+
+	// Another connection holds BEGIN IMMEDIATE for 400 ms (ordinary contention well under 5 s lock wait).
+	const other = new DatabaseSync(dbPath);
+	other.exec("PRAGMA busy_timeout = 0");
+	other.exec("BEGIN IMMEDIATE");
+	const released = new Promise<void>((resolve) =>
+		setTimeout(() => {
+			other.exec("COMMIT");
+			other.close();
+			resolve();
+		}, 400),
+	);
+
+	// A send with only 100 ms remaining fails with pre-write EndedChildQueueDeadlineError.
+	await assert.rejects(
+		() => store.add(queueEntry("m-short-lock-late"), undefined, performance.now() + 100),
+		EndedChildQueueDeadlineError,
+	);
+	await released;
+
+	// Immediately after release, both ordinary and fresh deadline-bounded writes must succeed (no 5 s brokenUntil trip).
+	assert.equal(await store.add(queueEntry("m-ordinary-after-short-lock")), "added");
+	assert.equal(await store.add(queueEntry("m-roomy-after-short-lock"), undefined, performance.now() + 5_000), "added");
+});
+
+test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows invisible until commit and binds post-commit live delivery to exact sessionId", async () => {
 	let resolveWrite!: () => void;
 	let rejectWrite!: (error: Error) => void;
 	let nextWrite = new Promise<void>((res, rej) => {
@@ -358,21 +419,59 @@ test("DepartedChildren.admitWake with deadlineAt keeps tentative durable rows in
 	await assert.rejects(() => adm1.kept, EndedChildQueueDeadlineError);
 	assert.equal(departed.heldSendCount, 0);
 
-	// 2. When commit succeeds, row becomes visible and wake is returned.
+	// 2. When exact authenticated child registers while commit is in flight, post-commit outcome carries exact sessionId.
 	nextWrite = new Promise<void>((res, rej) => {
 		resolveWrite = res;
 		rejectWrite = rej;
 	});
-	const held2 = heldSend("m-commit-2");
+	const held2 = heldSend("m-exact-reg-2");
 	const adm2 = departed.admitWake("worker-1", wakeSender(), held2, false, false, performance.now() + 5_000);
 	assert.equal(adm2.kind, "committing");
+	departed.registered("worker-1", new Set(["default"]), "owner-1", "exact-child-session-42");
 	resolveWrite();
-	const outcome = await adm2.kept;
+	assert.deepEqual(await adm2.kept, {
+		status: "child_live",
+		childName: "worker-1",
+		targetSessionId: "exact-child-session-42",
+	});
+
+	// 3. When departure is removed WITHOUT child registration (holdEnded gone / owner ended / supersede), post-commit
+	//    outcome MUST be "gone" (never "child_live", preventing same-name re-resolution hijack).
+	departed.mark("owner-1", [
+		{ childName: "worker-1", group: "default", aliases: [], outcome: "completed", messages: "wake" },
+	]);
+	nextWrite = new Promise<void>((res, rej) => {
+		resolveWrite = res;
+		rejectWrite = rej;
+	});
+	const held3 = heldSend("m-removed-gone-3");
+	const adm3 = departed.admitWake("worker-1", wakeSender(), held3, false, false, performance.now() + 5_000);
+	assert.equal(adm3.kind, "committing");
+	departed.holdEnded("owner-1", "worker-1", { gone: "session was permanently removed" });
+	resolveWrite();
+	assert.deepEqual(await adm3.kept, {
+		status: "gone",
+		reason: "session was permanently removed",
+	});
+
+	// 4. Normal commit succeeds, makes row visible, and returns wake.
+	departed.mark("owner-1", [
+		{ childName: "worker-1", group: "default", aliases: [], outcome: "completed", messages: "wake" },
+	]);
+	nextWrite = new Promise<void>((res, rej) => {
+		resolveWrite = res;
+		rejectWrite = rej;
+	});
+	const held4 = heldSend("m-commit-4");
+	const adm4 = departed.admitWake("worker-1", wakeSender(), held4, false, false, performance.now() + 5_000);
+	assert.equal(adm4.kind, "committing");
+	resolveWrite();
+	const outcome = await adm4.kept;
 	assert.equal(outcome.status, "queued");
 	assert.ok(outcome.wake !== undefined, "owner wake emitted strictly after commit");
 	assert.deepEqual(
-		departed.registered("worker-1", new Set(["default"]), "owner-1").map((h) => h.messageId),
-		["m-commit-2"],
+		departed.registered("worker-1", new Set(["default"]), "owner-1", "child-sess-99").map((h) => h.messageId),
+		["m-commit-4"],
 	);
 });
 

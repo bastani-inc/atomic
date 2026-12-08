@@ -776,8 +776,10 @@ export class DurableEndedQueue {
 	}
 
 	/** The message reached its subagent, or its sender was told it failed: its row goes. */
-	settled(messageIds: readonly string[]): void {
-		this.write(this.store?.remove(messageIds));
+	settled(messageIds: readonly string[]): Promise<void> {
+		const removed = this.store?.remove(messageIds);
+		this.write(removed);
+		return removed?.catch(() => {}) ?? Promise.resolve();
 	}
 
 	/** The messages were handed to their subagent: a restart before it confirms them does not wake it for them. */

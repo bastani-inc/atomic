@@ -60,6 +60,17 @@ export class EndedChildQueueDeadlineError extends Error {
 }
 
 /**
+ * Durable wake queue: a write started (or committed) before a deadline or adapter failure occurred, so the broker
+ * cannot prove no row was committed; its sender receives `outcomeUnknown: true` rather than a retryable "not queued".
+ */
+export class EndedChildQueueCommitUncertainError extends Error {
+	constructor(cause?: unknown) {
+		super("durable ended-child queue commit outcome unknown", cause === undefined ? undefined : { cause });
+		this.name = "EndedChildQueueCommitUncertainError";
+	}
+}
+
+/**
  * Durable wake queue: the store has no room left for a message (its file reached its page limit, or the disk is full):
  * that write alone is refused, nothing else. `reason`, once set, is what its sender is told.
  */

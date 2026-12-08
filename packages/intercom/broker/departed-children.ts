@@ -103,7 +103,7 @@ export type DepartedChildAdmission =
 /** #5999: what becomes of a send that asks to wake an ended subagent. */
 export type DurableWakeCommitOutcome =
 	| { readonly status: "queued"; readonly wake?: EndedChildWakeRequest }
-	| { readonly status: "child_live" }
+	| { readonly status: "child_live"; readonly childName: string; readonly targetSessionId: string }
 	| { readonly status: "gone"; readonly reason: string };
 
 export type EndedChildWakeAdmission =
@@ -352,6 +352,10 @@ interface Departure {
 	/** Durable wake queue: while its owner is away, when (wall clock) it left, and when its messages fail if it is not back. */
 	awaySince?: number;
 	awayTimer?: ReturnType<typeof setTimeout>;
+	/** Exact authenticated session id when this departure ended because its child registered again. */
+	registeredSessionId?: string;
+	/** Reason recorded when this departure ended or its owner disconnected permanently without child registration. */
+	removedReason?: string;
 }
 
 const keyOf = (ownerSessionId: string, childName: string): string =>
@@ -635,7 +639,10 @@ export class DepartedChildren {
 			return;
 		}
 		this.failQueued(departure, () => reason);
-		if (outcome.gone !== undefined) this.forget(departure);
+		if (outcome.gone !== undefined) {
+			departure.removedReason = outcome.gone;
+			this.forget(departure);
+		}
 	}
 
 	/**
@@ -660,10 +667,11 @@ export class DepartedChildren {
 	}
 
 	/** The subagent registered again under its owner's authorization: forget it and return its held sends, in order. */
-	registered(childName: string, groups: ReadonlySet<string>, authorizedBy: string): HeldSend[] {
+	registered(childName: string, groups: ReadonlySet<string>, authorizedBy: string, sessionId?: string): HeldSend[] {
 		// #5999: queued sends come first, each retargeted by the broker to the registered session before it is sent.
 		const departure = this.byKey.get(keyOf(authorizedBy, childName));
 		if (departure === undefined || !hasGroup(groups, departure.group)) return [];
+		if (sessionId !== undefined) departure.registeredSessionId = sessionId;
 		// #5999: a child back from a wake is that far down its chain; one its owner resumed starts none.
 		if (departure.wake !== undefined) this.wakes?.budget?.awoke(departure.key, departure.wake.depth);
 		else this.wakes?.budget?.resumedByOwner(departure.key);
@@ -729,11 +737,11 @@ export class DepartedChildren {
 				away.push(departure);
 				continue;
 			}
-			this.failQueued(departure, () =>
-				kept
-					? pausedOwnerGoneReason(departure.childName)
-					: notResumedReason(departure.childName, "the session that launched it disconnected before it was resumed"),
-			);
+			const goneReason = kept
+				? pausedOwnerGoneReason(departure.childName)
+				: notResumedReason(departure.childName, "the session that launched it disconnected before it was resumed");
+			if (ended || hostSession === undefined) departure.removedReason = goneReason;
+			this.failQueued(departure, () => goneReason);
 		}
 		if (away.length > 0) this.wakes?.journal?.ownerAway(away.map((departure) => this.journalDeparture(departure)), Date.now());
 		if (hostSession === undefined) return owned.flatMap((departure) => this.forget(departure));
@@ -750,6 +758,7 @@ export class DepartedChildren {
 		for (const [departure, host] of [...this.orphans]) {
 			if (host !== hostSession) continue;
 			this.orphans.delete(departure);
+			departure.removedReason = undefined;
 			// #5999: its launching session is back: what was kept for its subagents waits for it again, untimed.
 			if (departure.awaySince !== undefined) {
 				this.disarmAway(departure);
@@ -981,9 +990,20 @@ export class DepartedChildren {
 	): DurableWakeCommitOutcome {
 		const hooks = this.wakes;
 		if (this.byKey.get(departure.key) !== departure) {
-			// Child registered and took over while the durable write was committing: deliver directly to the live child.
-			markQueuedForWake(held, messages);
-			return { status: "child_live" };
+			if (departure.registeredSessionId !== undefined) {
+				// Exact authenticated child registered while the write was committing: deliver strictly to its session id.
+				markQueuedForWake(held, messages);
+				return { status: "child_live", childName: departure.childName, targetSessionId: departure.registeredSessionId };
+			}
+			return {
+				status: "gone",
+				reason:
+					departure.removedReason ??
+					notResumedReason(departure.childName, "Intercom stopped keeping it to resume before it was back"),
+			};
+		}
+		if (departure.removedReason !== undefined) {
+			return { status: "gone", reason: departure.removedReason };
 		}
 		const verdict = departure.verdict;
 		const restored = verdict === undefined ? departure.restored : undefined;

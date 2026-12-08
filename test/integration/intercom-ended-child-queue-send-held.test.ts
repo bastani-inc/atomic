@@ -122,7 +122,10 @@ test(
 			);
 			assert.equal(outcome.value.delivered, false);
 			assert.notEqual(outcome.value.queued, true);
-			assert.match(outcome.value.reason ?? "", /it was not queued\. Send it again\./);
+			// Deadline fired while INSERT/commit was already in flight -> must return the non-retry-safe uncertain outcome,
+			// NEVER the retryable "it was not queued. Send it again." message.
+			assert.equal(outcome.value.reasonCode, "outcome_unknown");
+			assert.doesNotMatch(outcome.value.reason ?? "", /it was not queued\. Send it again\./);
 			assert.equal(await countQueuedRows(shared, messageId), 0, "no row committed past deadline");
 		} finally {
 			writeFileSync(loadGate, "open");
@@ -262,7 +265,7 @@ test(
 			if (!outcome.ok) throw outcome.error;
 			assert.equal(outcome.value.delivered, false);
 			assert.notEqual(outcome.value.queued, true);
-			assert.match(outcome.value.reason ?? "", /it was not queued\. Send it again\./);
+			assert.equal(outcome.value.reasonCode, "outcome_unknown");
 			assert.deepEqual(ownerSession.wakes, [], "rolled-back message must never wake owner");
 			assert.deepEqual(resumed.received, [], "rolled-back message must never reach child");
 			assert.equal(await countQueuedRows(shared, messageId), 0, "no row committed");
@@ -397,6 +400,111 @@ test(
 		} finally {
 			probeSocket?.destroy();
 			writeFileSync(loadGate, "open");
+		}
+	},
+	DEADLINE_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a same-name unrelated session joining while a durable write is committing cannot hijack post-commit delivery when the departure ends",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-no-hijack-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const insertGate = join(directory, "insert-gate");
+		const host = new Host(shared, undefined, undefined, { insertGate });
+
+		await host.start();
+		const childName = "worker-hijack-target-1";
+		const ownerSession = await owner(host, "hijack");
+		await endedChild(host, ownerSession, childName, "completed");
+		const sender = await connect(host, "hijack-sender");
+
+		writeFileSync(insertGate, "closed");
+		try {
+			const messageId = randomUUID();
+			const settled = sender.client
+				.send(childName, {
+					text: "secret payload for original child only",
+					messageId,
+					wakeEndedRecipient: true,
+				})
+				.then(
+					(value) => ({ ok: true as const, value }),
+					(error: unknown) => ({ ok: false as const, error }),
+				);
+
+			await vi.waitFor(() => assert.equal(existsSync(`${insertGate}.parked`), true, "store.add() parked"), WAIT);
+
+			// Owner ends for good (removing the departure without registering the child), and an unrelated session
+			// connects in the same group claiming the exact same name before store.add() finishes committing.
+			await ownerSession.client.disconnect();
+			await untilGone(sender.client, ownerSession.sessionId);
+			const impostor = await connect(host, childName);
+
+			// Release insertGate within the server deadline so store.add() commits cleanly.
+			writeFileSync(insertGate, "open");
+
+			const outcome = await settled;
+			if (!outcome.ok) throw outcome.error;
+			assert.equal(outcome.value.delivered, false);
+			assert.notEqual(outcome.value.queued, true, "must fail as gone rather than queuing or redirecting");
+			await sleep(300);
+			assert.deepEqual(
+				impostor.received,
+				[],
+				"unrelated same-name session must NEVER receive payload bound to the removed departure",
+			);
+		} finally {
+			writeFileSync(insertGate, "open");
+		}
+	},
+	DEADLINE_TEST_TIMEOUT_MS,
+);
+
+test(
+	"when the exact authenticated child registers while a durable write is committing, post-commit delivery reaches that child and not an unrelated peer",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "ecq-exact-child-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.sqlite");
+		const insertGate = join(directory, "insert-gate");
+		const host = new Host(shared, undefined, undefined, { insertGate });
+
+		await host.start();
+		const childName = "worker-exact-child-1";
+		const ownerSession = await owner(host, "exact");
+		await endedChild(host, ownerSession, childName, "completed");
+		const sender = await connect(host, "exact-sender");
+
+		writeFileSync(insertGate, "closed");
+		try {
+			const messageId = randomUUID();
+			const settled = sender.client
+				.send(childName, {
+					text: "only for exact authenticated child",
+					messageId,
+					wakeEndedRecipient: true,
+				})
+				.then(
+					(value) => ({ ok: true as const, value }),
+					(error: unknown) => ({ ok: false as const, error }),
+				);
+
+			await vi.waitFor(() => assert.equal(existsSync(`${insertGate}.parked`), true, "store.add() parked"), WAIT);
+
+			// Exact authenticated child resumes while store.add() is parked. Release insertGate right after it
+			// registers (within the 8.5 s server deadline) so commit delivers strictly to resumed.sessionId.
+			const resumed = await resume(host, ownerSession, childName);
+			writeFileSync(insertGate, "open");
+
+			const outcome = await settled;
+			if (!outcome.ok) throw outcome.error;
+			assert.equal(outcome.value.queued, true, outcome.value.reason);
+			await vi.waitFor(() => assert.equal(resumed.received.length, 1), WAIT);
+			assert.equal(resumed.received[0]!.message.id, messageId);
+		} finally {
+			writeFileSync(insertGate, "open");
 		}
 	},
 	DEADLINE_TEST_TIMEOUT_MS,
