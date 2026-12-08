@@ -151,13 +151,21 @@ test.skipIf(process.platform === "win32")(
 			await first.close();
 			exclusive = await takeExclusiveSqliteOpenLock(path);
 			assert.ok(exclusive, "the exclusive open lock is taken");
-			const opening = openLocalEndedChildQueueStore(path, "broker-b", false, {}, () => hold.held());
+			const opening = openLocalEndedChildQueueStore(path, "broker-b", false, {}, () => hold.held()).then(
+				async (store) => {
+					await store.close().catch(() => {});
+					return undefined;
+				},
+				(error: unknown) => error,
+			);
 			await sleep(200);
 			rmSync(agentDir, { recursive: true, force: true });
 			assert.equal(existsSync(intercom), false);
 			await exclusive.release();
 			exclusive = undefined;
-			await assert.rejects(opening, /was removed/);
+			const failure = await opening;
+			assert.ok(failure instanceof Error, "expected openLocalEndedChildQueueStore to reject");
+			assert.match(failure.message, /was removed/);
 			assert.equal(existsSync(intercom), false, "the removed Intercom directory must not be created again");
 			assert.equal(existsSync(agentDir), false, "the removed agent directory must not be created again");
 		} finally {
@@ -182,13 +190,21 @@ test.skipIf(process.platform === "win32")(
 			await first.close();
 			exclusive = await takeExclusiveSqliteOpenLock(path);
 			assert.ok(exclusive, "the exclusive open lock is taken");
-			const opening = openLocalEndedChildQueueStore(path, "broker-b", false, {}, () => hold.held());
+			const opening = openLocalEndedChildQueueStore(path, "broker-b", false, {}, () => hold.held()).then(
+				async (store) => {
+					await store.close().catch(() => {});
+					return undefined;
+				},
+				(error: unknown) => error,
+			);
 			await sleep(200);
 			rmSync(agentDir, { recursive: true, force: true });
 			mkdirSync(intercom, { recursive: true, mode: 0o700 });
 			await exclusive.release();
 			exclusive = undefined;
-			await assert.rejects(opening, /was removed/);
+			const failure = await opening;
+			assert.ok(failure instanceof Error, "expected openLocalEndedChildQueueStore to reject");
+			assert.match(failure.message, /was removed/);
 			assert.deepEqual(readdirSync(intercom), [], "no files or side directories leaked into replacement directory");
 		} finally {
 			if (exclusive) await exclusive.release().catch(() => {});
