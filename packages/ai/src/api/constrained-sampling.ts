@@ -244,16 +244,19 @@ function pointsIntoRootUnion(reference: string): boolean {
 	return first === "anyOf" || first === "oneOf";
 }
 
-/** Whether any reference in `schema` can point into a root union. Iterative, and visits each object once. */
-function referencesRootUnion(schema: JsonSchemaObject): boolean {
+/**
+ * @internal Whether a `$ref`, `$dynamicRef` or `$recursiveRef` anywhere in `schema`, data included, passes `test`.
+ * Iterative, and visits each object once.
+ */
+export function someSchemaReference(schema: unknown, test: (reference: string) => boolean): boolean {
+	if (typeof schema !== "object" || schema === null) return false;
 	const visited = new Set<object>();
 	const pending: object[] = [schema];
 	for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
 		if (visited.has(node)) continue;
 		visited.add(node);
 		for (const [key, value] of Object.entries(node)) {
-			if (typeof value === "string" && SCHEMA_REFERENCE_KEYS.includes(key) && pointsIntoRootUnion(value))
-				return true;
+			if (typeof value === "string" && SCHEMA_REFERENCE_KEYS.includes(key) && test(value)) return true;
 			if (typeof value === "object" && value !== null) pending.push(value);
 		}
 	}
@@ -273,7 +276,7 @@ function typeRootObjectUnionBranches(schema: unknown): unknown {
 		const branches = schema[key];
 		return Array.isArray(branches) && branches.some(isUntypedSchemaObject);
 	});
-	if (keys.length === 0 || referencesRootUnion(schema)) return schema;
+	if (keys.length === 0 || someSchemaReference(schema, pointsIntoRootUnion)) return schema;
 	const typed: JsonSchemaObject = { ...schema };
 	for (const key of keys) {
 		const branches = schema[key] as unknown[];
