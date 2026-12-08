@@ -389,7 +389,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.equal(existsSync(join(agentDir, "snapshot-cache")), false);
 	});
 
-	test("an older 0.10.x settings file that only says enabled: true opens with snapshots off and one notice about the key", async () => {
+	test("an older 0.10.x settings file that only says enabled: true opens with snapshots off and no notice", async () => {
 		const cwd = makeTempDir("atomic-snap-upgrade-cwd-");
 		const agentDir = makeTempDir("atomic-snap-upgrade-agent-");
 		mkdirSync(agentDir, { recursive: true });
@@ -407,10 +407,8 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		const events = snapshotEvents(created.session);
 		announceSessionSnapshots(created.session);
 		assert.equal(events.length, 1);
-		assert.match(
-			events[0]?.type === "snapshot_restored" ? (events[0].notice ?? "") : "",
-			/^`snapshots\.enabled` is the switch of Atomic 0\.10's older snapshots and no longer turns snapshots on\./,
-		);
+		assert.equal(events[0]?.type === "snapshot_restored" ? events[0].notice : "unexpected", undefined);
+		assert.equal(hostNoticeForEvent(events[0]!, undefined), undefined);
 		const status = await created.session.snapshots.status();
 		assert.equal(status.on, false);
 		assert.equal(status.active, false);

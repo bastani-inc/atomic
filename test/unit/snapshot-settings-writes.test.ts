@@ -57,7 +57,7 @@ describe("writing snapshot settings", () => {
 		assert.deepEqual(snapshotsIn(f.globalFile), { on: true });
 	});
 
-	test("turning snapshots on or off removes the 0.10 enabled key, and other changes leave it", async () => {
+	test("turning snapshots on or off keeps the 0.10 enabled key like any other key it doesn't change", async () => {
 		const f = folders();
 		writeFileSync(f.globalFile, JSON.stringify({ snapshots: { enabled: true } }));
 		const settings = SettingsManager.create(f.cwd, f.agentDir);
@@ -66,7 +66,7 @@ describe("writing snapshot settings", () => {
 		assert.deepEqual(snapshotsIn(f.globalFile), { enabled: true, chain: "c2" });
 		settings.setSnapshotStorageSettings({ on: false });
 		await settings.flush();
-		assert.deepEqual(snapshotsIn(f.globalFile), { chain: "c2", on: false });
+		assert.deepEqual(snapshotsIn(f.globalFile), { enabled: true, chain: "c2", on: false });
 	});
 
 	test("a storage value that isn't a storage URL is refused before anything is written, naming the file's layer", async () => {

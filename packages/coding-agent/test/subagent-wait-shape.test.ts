@@ -127,11 +127,17 @@ test("a strict-mode subagent wait with null-filled fields still waits, with a no
 	}
 });
 
-test("subagent launches still drop the removed foreground wait and routing fields (#6971)", async () => {
+test("subagent launches still drop the removed foreground wait (#6971) and refuse the removed routing fields", async () => {
 	for (const tool of await subagentTools()) {
-		assert.deepEqual(prepare(tool, { agent: "worker", task: "hi", wait: { kind: "foreground" }, taskNeeds: ["x"] }), {
+		assert.deepEqual(prepare(tool, { agent: "worker", task: "hi", wait: { kind: "foreground" } }), {
 			agent: "worker",
 			task: "hi",
 		});
+		for (const field of ["taskNeeds", "modelConstraints"]) {
+			assert.throws(
+				() => prepare(tool, { agent: "worker", task: "hi", [field]: ["x"] }),
+				new RegExp(`unknown field "${field}"`),
+			);
+		}
 	}
 });

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -90,43 +90,21 @@ describe("stdout cleanliness in non-interactive modes", () => {
 		const tempRoot = createTempDir();
 		const agentDir = join(tempRoot, "agent");
 		const projectDir = join(tempRoot, "project");
-		const commandsDir = join(projectDir, ".atomic", "commands");
 		mkdirSync(agentDir, { recursive: true });
-		mkdirSync(commandsDir, { recursive: true });
 		writeFileSync(
 			join(agentDir, "settings.json"),
 			JSON.stringify({ defaultProjectTrust: "always" }, null, 2),
 			"utf-8",
 		);
-		writeFileSync(join(commandsDir, "test.md"), "hello", "utf-8");
+		// A trusted project's settings that still name Azure by its old provider id are rewritten on startup.
+		const projectSettings = join(projectDir, ".atomic", "settings.json");
+		mkdirSync(join(projectDir, ".atomic"), { recursive: true });
+		writeFileSync(projectSettings, JSON.stringify({ defaultProvider: "azure-openai-responses" }), "utf-8");
 
 		const result = await runCliInProject(["--help"], { agentDir, projectDir });
 
 		expect(result.code).toBe(0);
-		expect(existsSync(join(projectDir, ".atomic", "prompts", "test.md"))).toBe(true);
-		expect(existsSync(commandsDir)).toBe(false);
-	});
-
-	it("runs trusted project migrations after first-run extension approval", async () => {
-		const tempRoot = createTempDir();
-		const agentDir = join(tempRoot, "agent");
-		const projectDir = join(tempRoot, "project");
-		const commandsDir = join(projectDir, ".atomic", "commands");
-		const extensionPath = join(tempRoot, "approve-project-trust.ts");
-		mkdirSync(agentDir, { recursive: true });
-		mkdirSync(commandsDir, { recursive: true });
-		writeFileSync(join(commandsDir, "test.md"), "hello", "utf-8");
-		writeFileSync(
-			extensionPath,
-			`export default function (pi) { pi.on("project_trust", () => ({ trusted: "yes" })); }\n`,
-			"utf-8",
-		);
-
-		const result = await runCliInProject(["--extension", extensionPath, "--help"], { agentDir, projectDir });
-
-		expect(result.code).toBe(0);
-		expect(existsSync(join(projectDir, ".atomic", "prompts", "test.md"))).toBe(true);
-		expect(existsSync(commandsDir)).toBe(false);
+		expect(JSON.parse(readFileSync(projectSettings, "utf-8"))).toEqual({ defaultProvider: "azure" });
 	});
 
 	it("keeps stdout empty for --mode json --help while routing startup chatter to stderr", async () => {
