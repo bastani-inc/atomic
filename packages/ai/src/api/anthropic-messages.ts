@@ -96,6 +96,7 @@ import {
 } from "../utils/transcript.ts";
 import { convertAnthropicAssistantContent } from "./anthropic-assistant-content.ts";
 import { takeAnthropicSerializedBody } from "./anthropic-serialized-body.ts";
+import { toAnthropicInputSchema } from "./anthropic-tool-schema.ts";
 import {
 	ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE,
 	getJsonSchemaToolParameters,
@@ -2955,64 +2956,6 @@ function shouldUseFineGrainedToolStreamingBeta(
 	return getCurrentTools(context.messages).length > 0 && !getAnthropicCompat(model).supportsEagerToolInputStreaming;
 }
 
-type ToolSchemaObject = {
-	type?: string | string[];
-	properties?: Record<string, unknown>;
-	required?: string[];
-	additionalProperties?: unknown;
-	anyOf?: ToolSchemaObject[];
-	$defs?: unknown;
-	definitions?: unknown;
-};
-
-function projectObjectUnionForAnthropic(
-	schema: ToolSchemaObject,
-): { properties: Record<string, unknown>; required: string[] } | undefined {
-	if (schema.properties !== undefined || !Array.isArray(schema.anyOf) || schema.anyOf.length === 0) return undefined;
-	const branches = schema.anyOf;
-	if (
-		!branches.every(
-			(branch) =>
-				(branch.type === undefined ||
-					branch.type === "object" ||
-					(Array.isArray(branch.type) &&
-						branch.type.length > 0 &&
-						branch.type.every((type) => type === "object"))) &&
-				branch.properties !== undefined,
-		)
-	)
-		return undefined;
-
-	const variantsByKey = new Map<string, unknown[]>();
-	for (const branch of branches) {
-		for (const [key, propertySchema] of Object.entries(branch.properties ?? {})) {
-			const variants = variantsByKey.get(key);
-			if (variants === undefined) {
-				variantsByKey.set(key, [propertySchema]);
-				continue;
-			}
-			const serialized = JSON.stringify(propertySchema);
-			if (!variants.some((variant) => variant === propertySchema || JSON.stringify(variant) === serialized)) {
-				variants.push(propertySchema);
-			}
-		}
-	}
-
-	const properties: Record<string, unknown> = Object.fromEntries(
-		[...variantsByKey].flatMap(([key, variants]) => {
-			const first = variants[0];
-			return first === undefined ? [] : [[key, variants.length === 1 ? first : { anyOf: variants }]];
-		}),
-	);
-
-	return {
-		properties,
-		required: (branches[0]?.required ?? []).filter((key) =>
-			branches.every((branch) => (branch.required ?? []).includes(key)),
-		),
-	};
-}
-
 function convertTools(
 	tools: Tool[],
 	isOAuthToken: boolean,
@@ -3029,28 +2972,7 @@ function convertTools(
 				? undefined
 				: resolveJsonSchemaStrictSampling(tool, supportsStrictTools, ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE);
 		const parameters = getJsonSchemaToolParameters(tool, strict, ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE);
-		const schema = parameters as ToolSchemaObject;
-		// Anthropic rejects top-level combinators, so project object-union fields for advertising only.
-		// Local runtime validation still enforces the complete authored union without mutating it.
-		const projectedUnion = projectObjectUnionForAnthropic(schema);
-		const legacyInputSchema = {
-			type: "object" as const,
-			properties: projectedUnion?.properties ?? schema.properties ?? {},
-			required: projectedUnion?.required ?? schema.required ?? [],
-			// Keep shared definitions so property $refs still resolve, and additionalProperties so the
-			// model knows whether extra arguments are allowed. Other root keywords stay out:
-			// Anthropic rejects root anyOf/oneOf/allOf with a 400.
-			...(schema.additionalProperties === undefined ? {} : { additionalProperties: schema.additionalProperties }),
-			...(schema.$defs === undefined ? {} : { $defs: schema.$defs }),
-			...(schema.definitions === undefined ? {} : { definitions: schema.definitions }),
-		};
-		const inputSchema =
-			strict === true && projectedUnion === undefined
-				? {
-						...(parameters as Record<string, unknown>),
-						...legacyInputSchema,
-					}
-				: legacyInputSchema;
+		const inputSchema = toAnthropicInputSchema(parameters, strict === true);
 
 		return {
 			name: isOAuthToken ? toClaudeCodeName(tool.name) : tool.name,

@@ -86,6 +86,7 @@ import {
 	type TranscriptContext,
 	withoutInitialSystemMessage,
 } from "../utils/transcript.ts";
+import { hasRootCombinator, toAnthropicInputSchema } from "./anthropic-tool-schema.ts";
 import {
 	ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE,
 	getJsonSchemaToolParameters,
@@ -1704,7 +1705,8 @@ function convertToolConfig(
 	// `none` is never a forced choice, so this return can never skip a rejection above.
 	if (!tools?.length || toolChoice === "none") return { toolConfig: undefined, hasPreferredStrictTools: false };
 
-	const strictProfile = isAnthropicClaudeModel(model) ? ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE : undefined;
+	const isClaude = isAnthropicClaudeModel(model);
+	const strictProfile = isClaude ? ANTHROPIC_STRICT_JSON_SCHEMA_PROFILE : undefined;
 	let hasPreferredStrictTools = false;
 	const bedrockTools: BedrockTool[] = tools.map((tool) => {
 		const preferred = prefersJsonSchemaStrictSampling(tool);
@@ -1713,11 +1715,15 @@ function convertToolConfig(
 				? undefined
 				: resolveJsonSchemaStrictSampling(tool, supportsStrictMode, strictProfile);
 		if (strict === true && preferred) hasPreferredStrictTools = true;
+		const parameters = getJsonSchemaToolParameters(tool, strict, strictProfile);
+		// Claude on Bedrock rejects a root anyOf, oneOf or allOf as the Anthropic API does, so send what that API gets.
+		const inputSchema =
+			isClaude && hasRootCombinator(parameters) ? toAnthropicInputSchema(parameters, strict === true) : parameters;
 		return {
 			toolSpec: {
 				name: tool.name,
 				description: tool.description,
-				inputSchema: { json: getJsonSchemaToolParameters(tool, strict, strictProfile) as unknown as DocumentType },
+				inputSchema: { json: inputSchema as unknown as DocumentType },
 				...(strict === true ? { strict: true } : {}),
 			},
 		};
