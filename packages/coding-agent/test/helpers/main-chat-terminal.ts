@@ -10,6 +10,7 @@ import { vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
 import type { ExtensionFactory } from "../../src/core/extensions/index.ts";
+import { SessionManager } from "../../src/core/session-manager.js";
 import type { Settings } from "../../src/core/settings-manager.js";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.js";
 import { createHarness, getMessageText } from "../suite/harness.js";
@@ -40,6 +41,11 @@ const ROOT = fileURLToPath(new URL("../../../../", import.meta.url)).replace(/\/
  */
 const COLUMNS = 79;
 const ROWS = 30;
+/**
+ * Short fixed virtual cwd for the in-memory sessions so long worktree paths never wrap the 79-column startup banner
+ * and always mask cleanly to `<path>` in `normalizedFrame`.
+ */
+const MAIN_CHAT_CWD = "/tmp/main-chat";
 
 export interface Gate {
 	readonly entered: PromiseWithResolvers<void>;
@@ -159,6 +165,8 @@ export async function startMainChat(
 	let setResponses: (responses: FauxResponseStep[]) => void;
 	if (host === "isolated") {
 		const created = await createEngineHostPair({
+			sessionManager: SessionManager.inMemory(MAIN_CHAT_CWD),
+			hostSessionManager: SessionManager.inMemory(MAIN_CHAT_CWD),
 			tools,
 			engineUi: options.engineUi,
 			engineExtensions: options.extensions,
@@ -172,6 +180,7 @@ export async function startMainChat(
 		setResponses = (responses) => created.engine.setResponses(responses);
 	} else {
 		const harness = await createHarness({
+			sessionManager: SessionManager.inMemory(MAIN_CHAT_CWD),
 			tools,
 			extensionFactories: options.extensions,
 			settings: options.settings,

@@ -5,9 +5,11 @@ import { Type } from "typebox";
 import { afterEach, describe, test } from "vitest";
 import { isSubagentChildSession } from "../../src/core/agent-session-tasks.js";
 import { SESSION_HISTORY_TOOL_NAME } from "../../src/core/compaction/index.js";
+import { SessionManager } from "../../src/core/session-manager.js";
 import { createHarness, type Harness } from "./harness.js";
 
-const chunk = Array.from({ length: 300 }, (_, line) => `line ${line} of a large file the subagent read`).join("\n");
+const RESTRICTED_HISTORY_CWD = "/tmp/session-history-restricted";
+const chunk = Array.from({ length: 500 }, (_, line) => `line ${line} of a large file the subagent read`).join("\n");
 
 const readChunk: AgentTool = {
 	name: "read_chunk",
@@ -35,10 +37,12 @@ describe("an agent without read or search after a clear", () => {
 		const ended = new AbortController();
 		const toolsPerRequest: string[][] = [];
 		const harness = await createHarness({
+			cwd: RESTRICTED_HISTORY_CWD,
+			sessionManager: SessionManager.inMemory(RESTRICTED_HISTORY_CWD),
 			models: [{ id: "faux-1", contextWindow: 32_000, maxTokens: 1_000 }],
 			tools: [readChunk],
 			settings: {
-				compaction: { enabled: true, reserveTokens: 29_500 },
+				compaction: { enabled: true, reserveTokens: 28_000 },
 				retry: { enabled: false },
 				sessionSummary: { enabled: false },
 			},
@@ -93,7 +97,9 @@ describe("an agent without read or search after a clear", () => {
 		]);
 		await harness.session.prompt("Read the file and summarize it");
 
-		const [end] = harness.eventsOfType("compaction_end");
+		const compactions = harness.eventsOfType("compaction_end");
+		assert.equal(compactions.length, 1, "only the first post-tool clear runs");
+		const [end] = compactions;
 		assert.equal(end?.result?.form, "cleared", "the post-tool clear ran in the subagent");
 		assert.ok(end?.result?.compactedText.includes(SESSION_HISTORY_TOOL_NAME));
 		assert.equal(harness.session.getLastAssistantText(), "recovered and done");

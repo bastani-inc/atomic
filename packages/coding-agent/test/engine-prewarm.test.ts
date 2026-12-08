@@ -821,21 +821,26 @@ describe("adopting a prewarmed engine child", () => {
 		async ({ ending, childBody }) => {
 			const { script, dir } = writeTwoRoleScript(childBody);
 			const host = join(dir, "host.mjs");
+			const exitFile = join(dir, "exit-host");
 			const prewarmModule = new URL("../src/modes/interactive-engine/engine-prewarm.ts", import.meta.url).href;
 			writeFileSync(
 				host,
-				`import { prewarmInteractiveEngine, waitForPrewarmedEngineReady } from ${JSON.stringify(prewarmModule)};\n` +
+				`import { existsSync } from "node:fs";\n` +
+					`import { prewarmInteractiveEngine, waitForPrewarmedEngineReady } from ${JSON.stringify(prewarmModule)};\n` +
 					`prewarmInteractiveEngine([], { host: { stdinIsTTY: true, stdoutIsTTY: true, cpus: 8 }, launch: { command: "bun", args: [${JSON.stringify(script)}], cwd: ${JSON.stringify(tmpdir())}, env: { ...process.env }, detached: ${JSON.stringify(process.platform !== "win32")} }, buildIdentity: "v1:0.0.0:host-build" });\n` +
 					`void waitForPrewarmedEngineReady(${ENGINE_START_OR_EXIT_WAIT_MS});\n` +
-					`setInterval(() => {}, 1000);\n` +
-					`if (${JSON.stringify(ending === "exits")}) setTimeout(() => process.exit(0), 300);\n`,
+					(ending === "exits"
+						? `setInterval(() => { if (existsSync(${JSON.stringify(exitFile)})) process.exit(0); }, 20);\n`
+						: `setInterval(() => {}, 1000);\n`),
 			);
 			const hostProcess = spawn("bun", [host], { stdio: ["ignore", "ignore", "inherit"] });
 			children.push(hostProcess);
 			const pidFile = join(dir, "prewarmed-pid");
 			await vi.waitFor(() => assert.ok(existsSync(pidFile)), { timeout: ENGINE_START_OR_EXIT_WAIT_MS });
 			const prewarmedPid = Number(readFileSync(pidFile, "utf8"));
-			if (ending === "is killed") hostProcess.kill("SIGKILL");
+			assert.ok(Number.isInteger(prewarmedPid) && prewarmedPid > 1);
+			if (ending === "exits") writeFileSync(exitFile, "");
+			else hostProcess.kill("SIGKILL");
 			await vi.waitFor(() => assert.equal(running(hostProcess.pid!), false), {
 				timeout: ENGINE_START_OR_EXIT_WAIT_MS,
 			});
