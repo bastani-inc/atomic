@@ -4,7 +4,11 @@ sidebarTitle: "RPC extension UI"
 description: "Handle extension dialogs, notifications, status bars, widgets, questionnaires, and OAuth prompts over the RPC transport."
 ---
 
-This guide is for developers building Remote Procedure Call (RPC) clients that display extension prompts, status bars, notifications, widgets, or interactive OAuth sign-in flows. By the end of this page, you can handle every `extension_ui_request` method on stdout, send valid `extension_ui_response` frames on stdin, and opt in to `ask_user_question` questionnaires.
+This guide is for developers building Remote Procedure Call (RPC) clients that display extension prompts, status bars, notifications, widgets, or interactive OAuth sign-in flows. With this page, you can do these tasks:
+
+- Handle all `extension_ui_request` methods on stdout.
+- Send valid `extension_ui_response` frames on stdin.
+- Opt in to `ask_user_question` questionnaires.
 
 For process startup, framing, and shutdown, see [Drive Atomic over RPC](/rpc). For TypeScript `RpcClient` and Node.js examples, see [Connect with RPC clients](/rpc/examples). For all non-UI RPC commands and events, see [RPC protocol reference](/rpc/protocol).
 
@@ -19,7 +23,13 @@ Extension UI requests fall into three categories:
 - **OAuth sign-in methods (`oauth_auth`, `oauth_device_code`, `oauth_progress`, `oauth_info`, `oauth_prompt`, `oauth_select`, `oauth_manual_code`, `oauth_manual_code_cancel`):** Drive interactive OAuth sign-in during `login_provider`. `oauth_prompt`, `oauth_select`, and `oauth_manual_code` expect an `extension_ui_response` with `value`; the other OAuth methods are fire-and-forget.
 
 <Note>
-When a standard dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) carries a `timeout` (in milliseconds) or an `AbortSignal`, Atomic resolves it automatically with its default value (`undefined` for `select`, `input`, and `editor`; `false` for `confirm`; `{ answers: [], cancelled: true }` for `questionnaire`) if the timeout expires or the signal aborts, and sends a matching `cancel` notification. Clients don't need their own timers. Although `editor` doesn't serialize `timeout` on the wire request, Atomic still enforces `opts.timeout` locally and emits `cancel` if it expires.
+A standard dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) can have a `timeout` (in milliseconds) or an `AbortSignal`. If the timeout expires or the signal aborts, Atomic resolves the dialog automatically with its default value, and sends a matching `cancel` notification. The default values are these:
+
+- `undefined` for `select`, `input`, and `editor`.
+- `false` for `confirm`.
+- `{ answers: [], cancelled: true }` for `questionnaire`.
+
+Clients do not need their own timers. Although `editor` does not serialize `timeout` on the wire request, Atomic still enforces `opts.timeout` locally and emits `cancel` if it expires.
 </Note>
 
 ## Unsupported and degraded methods in plain RPC mode
@@ -125,7 +135,7 @@ Expected response: `extension_ui_response` with `value` (the edited string) or `
 
 ### cancel
 
-Closes the dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) with the matching `id` and stops reading input for it. The request has already ended on the agent side, so don't send a response. Ignore a `cancel` for a dialog that is already closed.
+Closes the dialog (`select`, `confirm`, `input`, `editor`, or `questionnaire`) with the matching `id` and stops reading input for it. The request has already ended on the agent side, so do not send a response. Ignore a `cancel` for a dialog that is already closed.
 
 Example request:
 
@@ -185,7 +195,7 @@ Example response:
 }
 ```
 
-Atomic rejects answers that don't match the questions (such as an unknown option label) and fails the `ask_user_question` tool call.
+Atomic rejects answers that do not match the questions (such as an unknown option label) and fails the `ask_user_question` tool call.
 
 ### notify
 
@@ -271,7 +281,11 @@ Example request:
 During [`login_provider`](/rpc/protocol#login_provider) with `"authType": "oauth"`, Atomic emits OAuth UI requests containing `type: "extension_ui_request"`, `id`, `provider`, `loginId`, and `method`.
 
 <Warning>
-Don't send `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`. Atomic converts `cancelled: true` to `undefined`, and both `oauth_prompt` and `oauth_manual_code` coalesce `undefined` to an empty string (`""`), submitting an empty answer instead of cancelling sign-in (only `oauth_select` receives `undefined`). To cancel an OAuth sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) with the matching `provider` and `loginId`. Unlike standard dialogs, cancelling an OAuth flow doesn't emit a `method: "cancel"` notification for `oauth_prompt` or `oauth_select`, so close any open prompt when you send `cancel_login_provider` or when `login_provider` responds.
+Do not send `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`. Atomic changes `cancelled: true` to `undefined`. `oauth_prompt` and `oauth_manual_code` change `undefined` to an empty string (`""`). As a result, they submit an empty answer, and do not cancel sign-in. Only `oauth_select` gets `undefined`.
+
+To cancel an OAuth sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) with the matching `provider` and `loginId`.
+
+Standard dialogs emit a `method: "cancel"` notification when they are cancelled. A cancelled OAuth flow does not emit it for `oauth_prompt` or `oauth_select`. For this reason, close open prompts when you send `cancel_login_provider`, or when `login_provider` responds.
 </Warning>
 
 The following table lists all eight OAuth UI methods, their payload fields, and whether Atomic expects a response:
@@ -307,7 +321,7 @@ Send responses for dialog methods (`select`, `confirm`, `input`, `editor`, `ques
 Atomic handles responses according to these rules:
 
 - Atomic silently ignores responses with an unknown or already-resolved `id`.
-- For `select`, `input`, and `editor`, a non-cancelled response without `value` resolves to `undefined`. `select` doesn't validate `value` against the original `options` list, so send one of the offered options.
+- For `select`, `input`, and `editor`, a non-cancelled response without `value` resolves to `undefined`. `select` does not validate `value` against the original `options` list, so send one of the offered options.
 - For `confirm`, a non-cancelled response without `confirmed` resolves to `false`.
 - For `questionnaire`, see [questionnaire](#questionnaire) for answer validation.
 - For `oauth_prompt` and `oauth_manual_code`, send `value` as a string; to cancel sign-in, send [`cancel_login_provider`](/rpc/protocol#cancel_login_provider) instead of `cancelled: true`.
@@ -336,7 +350,7 @@ Use a cancellation response to dismiss a standard dialog (`select`, `confirm`, `
 {"type": "extension_ui_response", "id": "uuid-3", "cancelled": true}
 ```
 
-Standard dialogs resolve to `undefined` (for `select`, `input`, and `editor`), `false` (for `confirm`), or `{ answers: [], cancelled: true }` (for `questionnaire`). Don't use `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`; send `cancel_login_provider` instead.
+Standard dialogs resolve to `undefined` (for `select`, `input`, and `editor`), `false` (for `confirm`), or `{ answers: [], cancelled: true }` (for `questionnaire`). Do not use `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`; send `cancel_login_provider` instead.
 
 ## Troubleshoot RPC extension UI {#troubleshooting}
 
@@ -344,7 +358,7 @@ Use the following table to resolve common extension UI issues over RPC:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `ask_user_question` fails in RPC mode without sending a `questionnaire` request | The client didn't opt in to questionnaires after startup. | Send `set_extension_ui_capabilities` with `{ "questionnaire": true }` right after starting the RPC process. |
+| `ask_user_question` fails in RPC mode without sending a `questionnaire` request | The client did not opt in to questionnaires after startup. | Send `set_extension_ui_capabilities` with `{ "questionnaire": true }` right after starting the RPC process. |
 | Cancelling an `oauth_prompt` or `oauth_manual_code` submits an empty string | The client sent `{ "cancelled": true }` instead of `cancel_login_provider`. | Send `cancel_login_provider` with the matching `provider` and `loginId`, and close the open prompt immediately. |
 | Extension throws `Component-factory widgets are unavailable in this RPC host.` | The extension passed a component factory to `ctx.ui.setWidget()` under plain RPC. | Pass a `string[]` widget instead, or guard terminal UI (TUI) components with `ctx.mode === "tui"`. |
 | A second dialog overwrites the active dialog and hangs the first request | Two extensions issued dialogs concurrently. | Queue incoming dialogs in your client and remove queued entries if a matching `cancel` arrives. |

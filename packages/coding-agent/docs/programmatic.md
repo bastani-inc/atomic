@@ -23,7 +23,7 @@ Each mode matches a different lifecycle:
 
 - **Print mode:** Runs one or more prompts (including piped stdin or `@file` inputs), writes the final response as plain text to stdout, and exits.
 - **JSON event stream:** Runs prompts in sequence, writes every session event as newline-delimited JSON (NDJSON) to stdout, and exits.
-- **RPC mode:** Keeps an Atomic subprocess running over stdin and stdout JSON Lines (JSONL) so you can send follow-up prompts, steer or cancel turns, switch models, and answer extension dialogs and OAuth prompts.
+- **RPC mode:** Keeps an Atomic subprocess running over stdin and stdout JSON Lines (JSONL). Then you can send follow-up prompts, steer or cancel turns, and change models. You can also answer extension dialogs and OAuth prompts.
 - **TypeScript SDK:** Runs the agent runtime in-process inside Node.js with direct control over extensions, skills, tools, models, workspaces, and [session storage](/sdk/storage).
 
 ## Before you begin
@@ -66,7 +66,7 @@ atomic --mode json "List the TypeScript files in src/" 2>/dev/null \
   '
 ```
 
-Atomic prints one JSON object per line on stdout—including loading events, a `session` header, streaming deltas, and a final `agent_settled` event—and `jq` extracts the assistant's text, for example:
+Atomic writes one JSON object on each line of stdout. These include loading events, a `session` header, streaming deltas, and a final `agent_settled` event. `jq` extracts the text of the assistant, for example:
 
 ```text
 src/index.ts
@@ -145,7 +145,7 @@ Use these guides to configure sessions, session storage, decisions, and HTTP str
     Run Atomic behind a Next.js App Router endpoint and stream NDJSON transcript updates to a browser.
   </Card>
   <Card title="SDK API reference" href="/sdk/reference">
-    Look up session options, runtime methods, resource loaders, run modes, error classes, and exports.
+    Find session options, runtime methods, resource loaders, run modes, error classes, and exports.
   </Card>
   <Card title="Compactors and blueprints" href="/compaction/custom-compactors">
     Plug in custom remote compactors or configure repeatable environment blueprints for cross-machine resume.
@@ -161,7 +161,7 @@ Use these guides to drive Atomic from external processes, scripts, or CI pipelin
     Configure startup flags, command concurrency lanes, strict JSONL framing, shutdown signals, and a Python client.
   </Card>
   <Card title="RPC protocol reference" href="/rpc/protocol">
-    Look up every RPC command, streamed event, structured error code, and JSON wire type.
+    Find all RPC commands, streamed events, structured error codes, and JSON wire types.
   </Card>
   <Card title="Handle extension UI over RPC" href="/rpc/extension-ui">
     Implement dialogs, notifications, widgets, questionnaires, and interactive OAuth prompts over RPC.
@@ -183,7 +183,7 @@ Use these guides when building custom interactive terminal UIs or importing Atom
     Build custom interactive components, overlays, status bars, and common extension UI patterns.
   </Card>
   <Card title="TUI API reference" href="/tui/reference">
-    Look up component, focus, keyboard input, and rendering contracts for interactive extensions.
+    Find component, focus, keyboard input, and rendering contracts for interactive extensions.
   </Card>
   <Card title="Standalone libraries" href="/libraries">
     Use the six core `@bastani/atomic-*` packages (`ai`, `agent-core`, `tui`, `codemode`, `schema`, and `telemetry`) directly.

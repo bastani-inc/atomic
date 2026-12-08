@@ -95,16 +95,16 @@ Scripts run as the body of an `async` function, so `return` and top-level `await
 - **`text(value)` and `console.*`:** `text()` appends a text item to `result.output` (JSON-stringifying non-strings); `console.log`, `info`, `warn`, `error`, and `debug` append text items with `console: true`.
 - **`image(urlOrItem)`:** Appends an image item from a base64 `data:` URL, `{ image_url }`, or an image block (`{ type: "image", data, mimeType }`). `image()` rejects remote URLs.
 - **`exit()`:** Ends the script immediately with a successful result (`value: undefined`), preserving output and store writes.
-- **`globals`:** Optional host helpers callable as top-level functions (or dotted `namespace.member` on a frozen object) that the sandbox omits from `result.calls`. You can't shadow reserved names (`tools`, `ALL_TOOLS`, `console`, `text`, `image`, `exit`, `globalThis`, `store`, and `load`). Set `spread: true` to receive all call arguments as an array, and `signature` to customize the generated declaration.
-- **`modelOnlyTools`:** Optional names of your host's model-only tools, the tools it offers only as direct calls and never to scripts. A script that `execute()` runs and that reads one, such as `tools.contact_supervisor`, fails with `contact_supervisor can't be called from a script; call it directly as a tool.` instead of a "does not exist" error; a name that is also a built-in object property or a promise or JSON hook (`toString`, `then`, `toJSON`) reads as usual instead. These names aren't callable, aren't `in tools`, and aren't listed in `ALL_TOOLS`. A registered tool with the same name stays callable.
+- **`globals`:** Optional host helpers callable as top-level functions (or dotted `namespace.member` on a frozen object) that the sandbox omits from `result.calls`. You cannot shadow reserved names (`tools`, `ALL_TOOLS`, `console`, `text`, `image`, `exit`, `globalThis`, `store`, and `load`). Set `spread: true` to receive all call arguments as an array, and `signature` to customize the generated declaration.
+- **`modelOnlyTools`:** Optional names of your host's model-only tools, the tools it offers only as direct calls and never to scripts. A script that `execute()` runs can read one, such as `tools.contact_supervisor`. Then it fails with `contact_supervisor can't be called from a script; call it directly as a tool.`, not with a "does not exist" error. A name that is also a built-in object property, or a promise or JSON hook (`toString`, `then`, `toJSON`), reads as usual. These names are not callable, are not `in tools`, and are not listed in `ALL_TOOLS`. A registered tool with the same name stays callable.
 - **`store(key, value)` and `load(key)`:** Synchronous JSON key-value store across runs (see [Store](#store)).
-- **Frozen built-in prototypes:** The sandbox freezes built-in prototypes (`Object.prototype`, `Array.prototype`, and others) before running a script; monkey-patching throws a `TypeError`, while instance overrides of `constructor`, `name`, `message`, `toString`, `toLocaleString`, `valueOf`, and `toJSON` remain allowed.
+- **Frozen built-in prototypes:** Before it runs a script, the sandbox freezes built-in prototypes (`Object.prototype`, `Array.prototype`, and others). Monkey-patching throws a `TypeError`. Instance overrides of `constructor`, `name`, `message`, `toString`, `toLocaleString`, `valueOf`, and `toJSON` are still allowed.
 - **No ambient capabilities:** Scripts have no timers, `fetch`, `process`, `require`, modules, or `WebAssembly`. `eval` and `Function` evaluate only inside the same VM.
 
 When `timeoutMs` is omitted, `CodemodeSandbox` defaults to `300,000` ms (5 minutes). Pass `timeoutMs: Infinity` to disable the deadline so scripts run until completion or `signal` cancellation. A script that awaits a promise nothing can settle fails immediately instead of hanging. Set `memoryLimitBytes` to cap the VM heap (`InternalError: out of memory` when exceeded).
 
 <Note>
-**Stopping workers and concurrency limits:** Cancellations, timeouts, and `close()` ask the worker to stop and unref it without waiting for exit. On Bun, long-running built-ins such as `String.prototype.indexOf` might not poll QuickJS's interrupt handler and can delay process exit until the built-in returns. Use `onWorkerStarted(exited)` to hold concurrency slots until actual worker exit, or `acquireWorker()` (called synchronously before each worker starts; throw to deny admission, or return a release callback) to enforce shared admission limits across sandbox instances.
+**Stopping workers and concurrency limits:** Cancellations, timeouts, and `close()` ask the worker to stop and unref it without waiting for exit. On Bun, long-running built-ins such as `String.prototype.indexOf` might not poll QuickJS's interrupt handler and can delay process exit until the built-in returns. To hold concurrency slots until the worker actually exits, use `onWorkerStarted(exited)`. To apply shared admission limits across sandbox instances, use `acquireWorker()`. The sandbox calls it synchronously before each worker starts. Throw to deny admission, or return a release callback.
 </Note>
 
 ## Store
@@ -124,7 +124,7 @@ if (result.ok) {
 }
 ```
 
-`load()` returns a copy so mutations don't affect stored data, and storing `undefined` deletes a key. Individual values cap at `MAX_STORE_VALUE_CHARS` (256 KiB / 262,144 JSON characters), and total stored data caps at `MAX_STORE_TOTAL_CHARS` (1 MiB / 1,048,576 characters); exceeding either throws a `RangeError` inside the script.
+`load()` returns a copy so mutations do not affect stored data, and storing `undefined` deletes a key. Individual values have a limit of `MAX_STORE_VALUE_CHARS` (256 KiB / 262,144 JSON characters). Total stored data has a limit of `MAX_STORE_TOTAL_CHARS` (1 MiB / 1,048,576 characters). If you go above either limit, the script gets a `RangeError`.
 
 ## Parse optional source headers
 
@@ -141,7 +141,7 @@ The header supports two snake_case fields:
 - **`max_output_tokens`:** Non-negative safe integer (`>= 0`), returned as `options.maxOutputTokens`.
 - **`timeout_ms`:** Positive safe integer, returned as `options.timeoutMs`.
 
-`parseCodemodeSource()` returns `{ code, options: { maxOutputTokens?, timeoutMs? } }` and replaces line 1 with a blank line so stack-trace line numbers match the input. Empty input, invalid JSON, unknown fields, header-only input, or a header after line 1 throws `CodemodeSourceError`. `CODEMODE_SOURCE_GRAMMAR` exports a Lark grammar for grammar-constrained tool calling (both are also exported from `@bastani/atomic-codemode/source`). The sandbox doesn't enforce parsed options automatically; apply them in your caller.
+`parseCodemodeSource()` returns `{ code, options: { maxOutputTokens?, timeoutMs? } }` and replaces line 1 with a blank line so stack-trace line numbers match the input. Empty input, invalid JSON, unknown fields, header-only input, or a header after line 1 throws `CodemodeSourceError`. `CODEMODE_SOURCE_GRAMMAR` exports a Lark grammar for grammar-constrained tool calling (both are also exported from `@bastani/atomic-codemode/source`). The sandbox does not enforce parsed options automatically; apply them in your caller.
 
 ## Generate model-facing declarations
 
@@ -166,7 +166,7 @@ declare const tools: {
 };
 ```
 
-Property descriptions render as `//` comments, and extra JSON Schema constraints render as tags (such as `// @integer @minimum 1 @default 20`, dropped first if a declaration hits the size limit). Local `$ref` targets (`#/$defs/...`, `#/definitions/...`) expand inline; recursive and remote references render as `unknown`. Schemas shape declarations only and don't validate runtime values.
+Property descriptions render as `//` comments. Extra JSON Schema constraints render as tags, such as `// @integer @minimum 1 @default 20`. If a declaration reaches the size limit, Atomic drops these tags first. Local `$ref` targets (`#/$defs/...`, `#/definitions/...`) expand inline; recursive and remote references render as `unknown`. Schemas shape declarations only and do not validate runtime values.
 
 ## Inspect results and errors
 
@@ -299,7 +299,7 @@ Call the returned runner inside each sandbox tool's `execute` callback, and thro
 
 ## Run deterministically for replay
 
-`sandbox.start(code, options)` runs a script deterministically so a host that sleeps sessions and wakes them on fresh machines can replay runs from a log of call results (`execute()` is unaffected):
+`sandbox.start(code, options)` runs a script deterministically. As a result, a host that puts sessions to sleep and wakes them on new machines can replay runs from a log of call results. `execute()` is not affected:
 
 - **Time:** `Date.now()` starts at `startedAt` and advances monotonically from each delivered result's `now`; `performance.now()` counts from `startedAt`.
 - **Randomness, timezone, and garbage collection:** `Math.random()` uses `seed`, timezone is fixed to UTC, and the VM omits `WeakRef` and `FinalizationRegistry`.
@@ -357,11 +357,11 @@ Replace the following:
 
 - `QUICKJS_WASM_PATH`: filesystem path to the bundled `quickjs.wasm` file.
 
-For Bun compiled executables, add the worker file as an extra build entry point and pass its relative source path as a string (such as `"./src/codemode-worker.ts"`).
+For Bun compiled executables, add the worker file as an extra build entry point. Give its relative source path as a string, such as `"./src/codemode-worker.ts"`.
 
 ## Deploy on Cloudflare Workers {#usage-on-cloudflare-workers}
 
-Cloudflare Workers can't spawn Node.js worker threads or compile WebAssembly at runtime. Pair `RemoteCodemodeSandbox` (from `@bastani/atomic-codemode/portable`, which has zero Node.js imports) with `CodemodeSandboxDurableObject` (from `@bastani/atomic-codemode/cloudflare`) in a **separate** Worker so synchronous QuickJS compute bursts never block your agent session's Durable Object.
+Cloudflare Workers cannot spawn Node.js worker threads or compile WebAssembly at runtime. Use `RemoteCodemodeSandbox` (from `@bastani/atomic-codemode/portable`, which has zero Node.js imports) with `CodemodeSandboxDurableObject` (from `@bastani/atomic-codemode/cloudflare`) in a **separate** Worker. As a result, synchronous QuickJS compute bursts never block the Durable Object of your agent session.
 
 A complete deployment example lives in [`packages/codemode/examples/cloudflare`](https://github.com/bastani-inc/atomic/tree/main/packages/codemode/examples/cloudflare).
 
@@ -476,7 +476,7 @@ Keep these Cloudflare runtime limits in mind:
 
 ## Architecture and runtime notes
 
-Each `CodemodeSandbox.execute()` spawns a worker thread that instantiates a fresh QuickJS WebAssembly module with its own linear memory, importing only a minimal WebAssembly System Interface (WASI) shim (clock, random, discarded stdio) and one host-call bridge. Tool calls cross to the host thread over worker messages. Timeouts and cancellations set a shared interrupt flag polled by QuickJS and call `worker.terminate()`.
+Each `CodemodeSandbox.execute()` starts a worker thread that makes a new QuickJS WebAssembly module with its own linear memory. The module imports only a minimal WebAssembly System Interface (WASI) shim (clock, random, discarded stdio), and one host-call bridge. Tool calls cross to the host thread over worker messages. Timeouts and cancellations set a shared interrupt flag polled by QuickJS and call `worker.terminate()`.
 
 Keep these runtime characteristics in mind:
 
@@ -490,12 +490,12 @@ The following table lists common sandbox failures and fixes:
 
 | Symptom | Cause | How to fix |
 | --- | --- | --- |
-| `result.error.kind` is `"sandbox"` with `Failed to load QuickJS` or `Failed to start worker` | Running inside a bundled executable where `quickjs.wasm` or the worker file isn't adjacent to the bundle. | Pass explicit `wasm: loadQuickJSWasm(...)` and `workerUrl` to `CodemodeSandbox`. |
+| `result.error.kind` is `"sandbox"` with `Failed to load QuickJS` or `Failed to start worker` | Running inside a bundled executable where `quickjs.wasm` or the worker file is not adjacent to the bundle. | Pass explicit `wasm: loadQuickJSWasm(...)` and `workerUrl` to `CodemodeSandbox`. |
 | `result.error.kind` is `"timeout"` on Cloudflare Workers before `timeoutMs` | Synchronous compute exceeded `DEFAULT_INTERRUPT_BUDGET` (`100,000` polls). | Break up tight loops or subclass `CodemodeSandboxDurableObject` to increase `maxInterruptBudget` within your Worker's `cpu_ms` limit. |
 | Script fails with `InternalError: out of memory` | Allocations exceeded `memoryLimitBytes` (or `DEFAULT_REMOTE_MEMORY_LIMIT_BYTES` on Workers). | Reduce data kept in VM memory or raise `memoryLimitBytes`. |
 | Script fails with `RangeError` mentioning output or store limits | Output exceeded `MAX_OUTPUT_CHARS` (16 MiB) / `MAX_OUTPUT_ITEMS` (100,000), or `store()` exceeded `MAX_STORE_VALUE_CHARS` (256 KiB) / `MAX_STORE_TOTAL_CHARS` (1 MiB). | Summarize or filter tool output inside the script and clear unused keys with `store(key, undefined)`. |
 | `CodemodeSourceError` thrown by `parseCodemodeSource()` | Input is empty, has only an `@options` header, puts `// @options:` after line 1, or uses unsupported keys. | Place `// @options:` on line 1 with only `max_output_tokens` and `timeout_ms`, followed by JavaScript source. |
-| `Invalid global name` error on sandbox construction | A `globals` entry shadows a reserved global (`tools`, `ALL_TOOLS`, `console`, `text`, `image`, `exit`, `globalThis`, `store`, `load`) or isn't a valid identifier. | Rename the global helper or namespace it (for example, `host.helper`). |
+| `Invalid global name` error on sandbox construction | A `globals` entry shadows a reserved global (`tools`, `ALL_TOOLS`, `console`, `text`, `image`, `exit`, `globalThis`, `store`, `load`) or is not a valid identifier. | Rename the global helper or namespace it (for example, `host.helper`). |
 
 ## Next steps
 
