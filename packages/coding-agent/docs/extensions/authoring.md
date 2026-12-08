@@ -4,7 +4,12 @@ sidebarTitle: "Write an extension"
 description: "Structure an extension, manage state across reloads and restarts, build custom tools, and customize terminal rendering."
 ---
 
-This guide is for developers authoring Atomic extensions in TypeScript or JavaScript. By the end of this page, you can structure an extension, manage state across reloads and restarts, register custom tools, override built-in tools, and customize terminal user interface (TUI) tool rendering.
+This guide is for developers authoring Atomic extensions in TypeScript or JavaScript. With this page, you can do these tasks:
+
+- Structure an extension.
+- Manage state across reloads and restarts.
+- Register custom tools, and override built-in tools.
+- Customize terminal user interface (TUI) tool rendering.
 
 For extension discovery locations, available imports, and worker isolation, see [Build extensions](/extensions). For lifecycle event payloads, see [Extension events](/extensions/events). For exact method signatures, see [Extension API reference](/extensions/api-reference).
 
@@ -13,7 +18,7 @@ For extension discovery locations, available imports, and worker isolation, see 
 Before writing an extension, confirm the following:
 
 - Atomic is installed and available on your `PATH`.
-- You've read [Build extensions](/extensions) to understand extension discovery paths and worker isolation.
+- You have read [Build extensions](/extensions) to understand extension discovery paths and worker isolation.
 
 ## Extension factory basics
 
@@ -81,7 +86,7 @@ Models registered here become available during normal startup and in `atomic --l
 
 ## Long-lived resources and shutdown
 
-Extension factories can run during commands that never start a full session, such as `atomic --help` or `atomic --list-models`. Don't start child processes, sockets, file watchers, or timers directly inside the factory function.
+Extension factories can run during commands that never start a full session, such as `atomic --help` or `atomic --list-models`. Do not start child processes, sockets, file watchers, or timers directly inside the factory function.
 
 Start background resources inside `session_start` or inside the command, tool, or event handler that needs them. Register an idempotent `session_shutdown` handler to close every resource you open.
 
@@ -146,7 +151,7 @@ Choose the store that matches how long your extension's state must survive. The 
 | Live in-memory handles (pools, registries, counters) | `sessionScopedExtensionState()` | Yes | No (resets on process restart) |
 
 <Note>
-**Module caching across `/reload`:** Running `/reload` re-evaluates your extension and any local files you edited, resetting module-scoped variables when those files change (unchanged files in Bun single-file builds might keep module-scoped variables). Atomic's bundled core packages—including the `@earendil-works/pi-coding-agent` compatibility alias—always resolve to the running host's instances across `/reload` so `instanceof` checks keep working. Restart Atomic after updating Atomic itself.
+**Module caching across `/reload`:** `/reload` evaluates your extension and the local files that you edited again. When those files change, it resets module-scoped variables. Unchanged files in Bun single-file builds can keep module-scoped variables. The bundled core packages of Atomic, also the `@earendil-works/pi-coding-agent` compatibility alias, always resolve to the instances of the running host across `/reload`. As a result, `instanceof` checks continue to work. Restart Atomic after updating Atomic itself.
 </Note>
 
 For state that must follow conversation branches, store a snapshot in tool result `details` and rebuild it in `session_start`:
@@ -183,7 +188,7 @@ export default function (atomic: ExtensionAPI) {
 
 ### Session-scoped in-memory state
 
-Import `sessionScopedExtensionState` from `@bastani/atomic` when an extension must keep a live object across `/reload`—such as a registry, abort controller, connection pool, or handle that can't be rebuilt from the transcript:
+When an extension must keep a live object across `/reload`, import `sessionScopedExtensionState` from `@bastani/atomic`. Examples are a registry, abort controller, connection pool, or handle that you cannot build again from the transcript:
 
 ```typescript
 import {
@@ -214,10 +219,10 @@ export default function (atomic: ExtensionAPI) {
 
 Follow these rules when using `sessionScopedExtensionState()`:
 
-- **Required scope:** Pass the extension's `atomic.events` object (or the session `EventBus` directly). Every `/reload` of the same session reconnects to the same stored object, while separate sessions stay independent. Don't pass a plain object; an unregistered scope won't reconnect after reload.
-- **Session-wide key namespace:** Keys are shared across all extensions in the session. Two extensions passing the same key receive the first extension's object, and the second factory doesn't run. Prefix every key with a unique extension identifier.
+- **Required scope:** Pass the extension's `atomic.events` object (or the session `EventBus` directly). Every `/reload` of the same session reconnects to the same stored object, while separate sessions stay independent. Do not pass a plain object; an unregistered scope will not reconnect after reload.
+- **Session-wide key namespace:** Keys are shared across all extensions in the session. Two extensions passing the same key receive the first extension's object, and the second factory does not run. Prefix every key with a unique extension identifier.
 - **Key versioning:** Append a version suffix and bump it when the stored shape changes (for example `"my-extension:counter:v1"` to `"my-extension:counter:v2"`). The new key ignores older incompatible state.
-- **Reload behavior:** `/reload` creates a new `atomic.events` wrapper backed by the same session bus. Calling `sessionScopedExtensionState()` with the same key returns the existing object without running `create` again. Failed reloads don't undo mutations made to this object during factory setup, so keep factory setup idempotent and avoid mutating shared state until `session_start`. Use `atomic.appendEntry()` when data must survive a full restart.
+- **Reload behavior:** `/reload` creates a new `atomic.events` wrapper backed by the same session bus. Calling `sessionScopedExtensionState()` with the same key returns the existing object without running `create` again. Failed reloads do not undo mutations made to this object during factory setup, so keep factory setup idempotent and avoid mutating shared state until `session_start`. Use `atomic.appendEntry()` when data must survive a full restart.
 - **Shutdown:** `session_shutdown` still runs for resources you opened. Close sockets, watchers, or timers there; the next `session_start` or first use can recreate them inside the same session-scoped object.
 
 ## Custom tools
@@ -227,7 +232,7 @@ Register tools the model can call with `atomic.registerTool()`. Use `defineTool(
 Tool name collisions follow two rules:
 
 - Within one extension, registering the same tool name twice keeps the last registration and emits a warning.
-- Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool can't be shadowed.
+- Across multiple extensions, the **first** loaded extension wins. The mandatory bundled `intercom` tool cannot be shadowed.
 
 Two optional metadata fields control how your tool appears in the default system prompt:
 
@@ -242,7 +247,7 @@ Some models include a leading `@` prefix in file path arguments. Built-in tools 
 
 `parameters` is required, including for no-argument tools (`Type.Object({})`). Registration rejects missing, null, array, and primitive values before they can break provider requests.
 
-If a root schema is an `anyOf` or `oneOf` union, give every branch an explicit `type: "object"` (xAI rejects non-object root branches with `tool parameter root must be an object type`). Prefer a plain `Type.Object` root with optional properties when a union isn't needed.
+If a root schema is an `anyOf` or `oneOf` union, give every branch an explicit `type: "object"` (xAI rejects non-object root branches with `tool parameter root must be an object type`). Prefer a plain `Type.Object` root with optional properties when a union is not needed.
 
 Use `StringEnum` from `@bastani/atomic` (also exported from `@bastani/atomic-ai`) for string enums instead of `Type.Union` with `Type.Literal`, which Google's API rejects.
 
@@ -414,19 +419,25 @@ async execute() {
 }
 ```
 
-Use `truncateHead` when the beginning matters, `truncateTail` when the end matters, tell the model where full output was saved, and document truncation limits in the tool description. To spill and bound arbitrary extension text using the same mechanism Atomic uses for oversized tool results, `@bastani/atomic` also exports `boundOversizedText()`. See [examples/extensions/truncated-tool.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/truncated-tool.ts).
+Follow these rules:
+
+- Use `truncateHead` when the beginning is important, and `truncateTail` when the end is important.
+- Tell the model where the full output was saved.
+- Document truncation limits in the tool description.
+
+`@bastani/atomic` also exports `boundOversizedText()`. It spills and limits arbitrary extension text with the same mechanism that Atomic uses for oversized tool results. See [examples/extensions/truncated-tool.ts](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/truncated-tool.ts).
 
 ### Structured results and nested tools
 
-Declare `outputSchema` when a tool returns machine-readable data, and return a matching `structuredContent` alongside model-facing `content`. Script callers receive `structuredContent`; tools without an `outputSchema` return text to scripts. A `tool_result` handler that redacts text must also replace `structuredContent`; replacing only `content` drops `structuredContent` so redacted data can't leak.
+Declare `outputSchema` when a tool returns machine-readable data, and return a matching `structuredContent` alongside model-facing `content`. Script callers receive `structuredContent`; tools without an `outputSchema` return text to scripts. A `tool_result` handler that redacts text must also replace `structuredContent`; replacing only `content` drops `structuredContent` so redacted data cannot leak.
 
 Inside `execute()`, `ctx` is an `ExtensionToolContext`:
 
 - `ctx.tools` lists callable tools allowed by the session.
-- `ctx.executeTool(name, args, { signal, onUpdate })` invokes another tool through the normal argument preparation, validation, permission hooks, and result hooks, returning an `AgentToolCallOutcome`. Nested calls can't bypass session allowlists, exclusions, or `model-only` exposure.
-- If your orchestrator calls a tool with `concurrency: "exclusive"`, mark the orchestrator `concurrency: "exclusive"` as well. A shared tool can't upgrade a nested call to exclusive access and receives an error before the target runs.
+- `ctx.executeTool(name, args, { signal, onUpdate })` invokes another tool through the normal argument preparation, validation, permission hooks, and result hooks, returning an `AgentToolCallOutcome`. Nested calls cannot bypass session allowlists, exclusions, or `model-only` exposure.
+- If your orchestrator calls a tool with `concurrency: "exclusive"`, mark the orchestrator `concurrency: "exclusive"` as well. A shared tool cannot upgrade a nested call to exclusive access and receives an error before the target runs.
 
-Nested execution events and the nested tool's `ctx` include `parentToolCallId`. Nested calls don't create separate transcript messages; the parent reports their outcomes and can attach bounded `nestedCalls` metadata. Report only the parent's own usage because nested usage aggregates automatically.
+Nested execution events and the nested tool's `ctx` include `parentToolCallId`. Nested calls do not create separate transcript messages; the parent reports their outcomes and can attach bounded `nestedCalls` metadata. Report only the parent's own usage because nested usage aggregates automatically.
 
 ### Tool exposure
 
@@ -442,11 +453,11 @@ Nested execution events and the nested tool's `ctx` include `parentToolCallId`. 
 
 Additional exposure and metadata options work as follows:
 
-- Use `model-only` for interactive or orchestration tools that scripts shouldn't invoke freely. You can expose a restricted subset to scripts with `scriptAccess: { description, outputSchema?, refuse(params) }`. `refuse` runs after validation and before permission hooks, returning an error reason string or `undefined` to allow execution. Direct model calls are unaffected.
+- Use `model-only` for interactive or orchestration tools that scripts should not invoke freely. You can expose a restricted subset to scripts with `scriptAccess: { description, outputSchema?, refuse(params) }`. `refuse` runs after validation and before permission hooks, returning an error reason string or `undefined` to allow execution. Direct model calls are unaffected.
 - `codemode` tools appear in the codemode tool catalog; `deferred` tools stay discoverable without occupying the inline catalog. Session allowlists and exclusions always take precedence.
 - `direct` and `model-only` tools activate by default. Set `defaultActive: false` to keep a tool inactive until activated with `atomic.setActiveTools()`.
 - `namespace: { name, description, instructions? }` groups related tools and optional namespace-level guidance.
-- Optional `annotations` carry advisory hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`) that don't enforce permissions.
+- Optional `annotations` carry advisory hints (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint`) that do not enforce permissions.
 - Set `writesFiles: true` on tools that modify files so turns calling them record a [worktree snapshot](/worktree-snapshots) like `bash`, `edit`, and `write`.
 
 ### Multiple tools
@@ -474,7 +485,7 @@ Use the following options for schema-enforced structured output, constrained too
 
 ### Structured output helper
 
-For a schema-backed decision, register a tool built with `createStructuredOutputTool({ schema, name?, capture?, output?, timeoutMs? })` from `@bastani/atomic`. It marks the tool with `structuredOutput: true` so print mode emits its validated JSON result even under a custom tool name (normal sessions don't register `structured_output` by default; include custom names in explicit tool allowlists).
+For a schema-backed decision, register a tool built with `createStructuredOutputTool({ schema, name?, capture?, output?, timeoutMs? })` from `@bastani/atomic`. It marks the tool with `structuredOutput: true`. As a result, print mode emits its validated JSON result, also with a custom tool name. By default, normal sessions do not register `structured_output`. Include custom names in explicit tool allowlists.
 
 Pass `capture: createStructuredOutputCapture()` to inspect `{ called, value }` in memory, `output: { outputPath }` to write validated JSON with `0o600` permissions, and optional `timeoutMs` to override `httpIdleTimeoutMs`. See [Structured decisions](/sdk/structured-decisions) for model fallback, classifier routing, and repair behavior.
 
@@ -502,15 +513,15 @@ Supported values are:
 - `{ type: "grammar", variants: { openai_lark?: string, openai_regex?: string } }`: Requests an OpenAI custom grammar tool (Lark wins when both non-empty variants are set).
 - `false`: Explicitly opts out while preserving `false` during public tool inspection.
 
-If Anthropic rejects a request because strict tools exceed its grammar-size, tool-count, or union-parameter limits, Atomic retries once with `prefer` tools using ordinary schemas while keeping `require` tools strict (never retried after streaming starts).
+Anthropic can reject a request because strict tools are larger than its grammar-size, tool-count, or union-parameter limits. Then Atomic tries again one time. `prefer` tools use ordinary schemas, and `require` tools stay strict. Atomic never tries again after streaming starts.
 
 Built-in `read`, `edit`, `write`, `bash`, and `powershell` default to `{ type: "json_schema", strict: "prefer" }`. Grammar tools require an object schema with one required string property and apply only when model metadata advertises `supportsOpenAIGrammarTools` (alias `supportsGrammarTools`). See [Custom models](/models/reference#constrained-tool-sampling) and [Remote Procedure Call (RPC) protocol](/rpc/protocol#get_available_models).
 
 ### Detachable long waits
 
-A tool that only waits on external work (such as a CI job or deployment) can set `detachable: true` or `detachable: (args) => boolean`. When running inside a background subagent that suspends while waiting, a call still running past the detachment delay continues independently, releases the subagent, and wakes it when the result arrives.
+A tool that only waits on external work (such as a CI job or deployment) can set `detachable: true` or `detachable: (args) => boolean`. In a background subagent that suspends while it waits, a call that still runs after the detachment delay continues independently. It releases the subagent, and wakes it when the result arrives.
 
-If the tool must finish recording a durable handoff (such as sending an external request or storing a job ID) before it can safely detach, also set `detachmentRequiresReady: true` and call `markToolCallReadyForDetachment(signal)` (exported from `@bastani/atomic`, alongside `toolCallNeedsDetachmentHandoff(signal)`) after the handoff is saved. Atomic won't detach the call until that readiness callback fires.
+The tool can need to record a durable handoff before it can safely detach. Examples are an external request, or a stored job ID. Then also set `detachmentRequiresReady: true`. After the handoff is saved, call `markToolCallReadyForDetachment(signal)`. `@bastani/atomic` exports it, and also `toolCallNeedsDetachmentHandoff(signal)`. Atomic will not detach the call until that readiness callback fires.
 
 After a call detaches, Atomic drops `onUpdate` progress updates and `ctx` answers only `cwd`. Because a restarted session can re-run a detached call with the same ID and arguments, mark a tool `detachable` only when re-running it is safe. Built-in `bash` detaches only `{ action: "wait" }` calls without `budgetMs`.
 
@@ -548,7 +559,7 @@ See [examples/extensions/tool-override.ts](https://github.com/bastani-inc/atomic
 When overriding a built-in tool, keep these rules in mind:
 
 - **Renderer inheritance:** Execution and rendering overrides are independent per slot. If your override omits `renderCall` or `renderResult`, Atomic keeps the built-in renderer for that slot (syntax highlighting, diffs, and framing).
-- **Prompt metadata:** `promptSnippet` and `promptGuidelines` aren't inherited from the built-in tool. Set them explicitly or reuse the exported `*ToolSystemPromptContribution` constants from `@bastani/atomic`.
+- **Prompt metadata:** `promptSnippet` and `promptGuidelines` are not inherited from the built-in tool. Set them explicitly or reuse the exported `*ToolSystemPromptContribution` constants from `@bastani/atomic`.
 - **Matching `details` shapes:** Match the built-in tool's `details` type so built-in renderers and session logic work. Import exported detail types and factories from `@bastani/atomic`:
   - `read`: `ReadToolDetails` (`createReadToolDefinition`)
   - `bash`: `BashToolDetails` (`createBashToolDefinition`)
@@ -562,7 +573,7 @@ When overriding a built-in tool, keep these rules in mind:
 
 ### Keep render state in an override {#render-state-in-an-override}
 
-The built-in tool definitions keep no render state of their own, so `context.state` in their renderers has the type `unknown`. If your override's `renderCall` or `renderResult` keeps state between renders of one call, declare that state's type and pass it as the third type argument of `ToolDefinition`:
+The built-in tool definitions keep no render state of their own, so `context.state` in their renderers has the type `unknown`. The `renderCall` or `renderResult` of your override can keep state between renders of one call. Then declare the type of that state, and give it as the third type argument of `ToolDefinition`:
 
 ```typescript
 import { type BashToolDetails, createBashToolDefinition, type ToolDefinition } from "@bastani/atomic";
@@ -615,7 +626,7 @@ atomic.registerTool({
 
 Keep these details in mind when wiring remote operations:
 
-- `ReadOperations` can provide `stat` and `listDir` for remote directory reads, and optional `createReadStream` (returning an async iterable of `Uint8Array` chunks, such as a Node `Readable` without encoding) so line ranges of large files stream without reading the whole file into memory. `:conflicts` views and notebooks still read the full file. Archive, SQLite, internal-resource, and notebook helpers stay local.
+- `ReadOperations` can give `stat` and `listDir` for remote directory reads. It can also give an optional `createReadStream`, which returns an async iterable of `Uint8Array` chunks, such as a Node `Readable` without encoding. Then line ranges of large files stream, and Atomic does not read the full file into memory. `:conflicts` views and notebooks still read the full file. Archive, SQLite, internal-resource, and notebook helpers stay local.
 - **Exported operations interfaces:** `ReadOperations`, `WriteOperations`, `EditOperations`, `BashOperations`, `PowerShellOperations`, `LsOperations`, and `FindOperations`.
 - Built-in `search` always scans the local filesystem; override `execute()` to search a remote host.
 - For `user_bash` handlers, call `createLocalBashOperations()` to reuse Atomic's local shell spawning and process-tree cleanup.
@@ -665,7 +676,7 @@ atomic.registerTool({
 
 - `args`: Current tool call arguments.
 - `state`: Shared row-local state across `renderCall` and `renderResult`.
-- `lastComponent`: Previously returned component for that slot, if any. Read it during the call: after the call returns, the context no longer holds it, so a component you return can keep `context` without keeping every component drawn before it.
+- `lastComponent`: Previously returned component for that slot, if any. Read it during the call. After the call returns, the context no longer holds it. As a result, a component that you return can keep `context`, and does not keep all components drawn before it.
 - `invalidate()`: Requests a rerender of this tool row.
 - `toolCallId`, `cwd`, `executionStarted`, `argsComplete`, `isPartial`, `expanded`, `showImages`, and `isError`.
 - `durationMs`: Recorded execution time of the final result (`undefined` while running, when skipped, or on older saved results).
@@ -733,7 +744,7 @@ renderResult(result, { expanded }, theme, context) {
 }
 ```
 
-Don't import `keyHint()`, `keyHintIfBound()`, or `keyText()` from `@bastani/atomic` inside renderers; use the injected context methods so they read Atomic's active keybinding configuration. `rawKeyHint(key, description)` formats a literal key string and is safe to import.
+Do not import `keyHint()`, `keyHintIfBound()`, or `keyText()` from `@bastani/atomic` inside renderers; use the injected context methods so they read Atomic's active keybinding configuration. `rawKeyHint(key, description)` formats a literal key string and is safe to import.
 
 In fullscreen mode, clicking a hint from `keyHint()` or `rawKeyHint()` sends the named key (except `app.tools.expand` inside an expandable block, which toggles that block alone). Hints embed zero-width markers that the renderer strips before writing to the terminal; use `keyText()` for plain text such as notifications or logs.
 
@@ -771,4 +782,4 @@ The following table lists common extension authoring mistakes and how to fix the
 
 ## Next steps
 
-Continue with [Extension events](/extensions/events) to hook into the session lifecycle, or look up context properties and registration methods in the [Extension API reference](/extensions/api-reference).
+To hook into the session lifecycle, continue with [Extension events](/extensions/events). To find context properties and registration methods, see the [Extension API reference](/extensions/api-reference).

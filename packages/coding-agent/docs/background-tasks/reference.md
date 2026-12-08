@@ -4,7 +4,16 @@ sidebarTitle: "Background tasks"
 description: "Tool observation and wait semantics, slash-command routing in subagent views, heartbeat sampling limits, process cleanup, and task SDK errors."
 ---
 
-For agent, extension, and SDK authors who need exact behavior, this reference specifies the tool observation contracts, subagent slash-command routing, agent panel layout rules, heartbeat sampling bounds, process-tree cleanup behavior, and `@bastani/atomic` SDK error classes for background tasks. For everyday interactive usage, see [Manage background tasks](/background-tasks).
+This reference is for agent, extension, and SDK authors who need exact behavior. For background tasks, it specifies these items:
+
+- Tool observation contracts.
+- Subagent slash-command routing.
+- Agent panel layout rules.
+- Heartbeat sampling limits.
+- Process-tree cleanup behavior.
+- `@bastani/atomic` SDK error classes.
+
+For everyday interactive usage, see [Manage background tasks](/background-tasks).
 
 ## Observation and wait matrix {#choose-how-long-to-wait}
 
@@ -25,14 +34,14 @@ The following table lists the observation behavior for every supported tool call
 Observation follows these behavioral rules:
 
 - **Cancelling a launch versus cancelling `action: "wait"`.** Pressing `Esc` (or aborting the call's `AbortSignal`) during the initial foreground wait of `bash`, `powershell`, or `history://` `read`/`search` cancels the underlying command or scan. Cancelling `{ action: "wait", id }` on an already-running task ends only the wait and leaves the task running with its original deadline.
-- **Incremental output paging on running shells.** Calling `bash` or `powershell` with `{ action: "wait", id }` on a running shell returns at most **8 KiB** of newly produced output per call (trimmed to a valid UTF-8 character boundary and advancing the wait offset). When more output is buffered, Atomic appends `[Additional output not shown; wait again to retrieve retained output.]`. Waiting on a settled shell returns all retained output (subject to standard truncation with a full-output file path).
+- **Incremental output paging on running shells.** A call to `bash` or `powershell` with `{ action: "wait", id }` on a running shell returns a maximum of **8 KiB** of new output for each call. Atomic trims the output to a valid UTF-8 character boundary, and advances the wait offset. When more output is buffered, Atomic appends `[Additional output not shown; wait again to retrieve retained output.]`. A wait on a settled shell returns all retained output. Standard truncation with a full-output file path applies.
 - **Timed-out shell waits.** Waiting on a shell stopped by its `timeout` returns `isError: true` and reports `Task <id> was cancelled (timed out after <N> seconds).`.
 - **Unknown and evicted IDs.** Waiting on an unknown shell ID fails with `No background task "<id>" in this session`. Waiting on an evicted shell ID fails with `TaskEvicted: Task "<id>" finished and is no longer kept in this session`. Waiting on an unknown or expired history task fails with `Unknown history task <id>: it was never started here, or it ended long ago`.
-- **SDK host default wait policy.** Custom SDK hosts can override automatic wait budgets or set `tasks.wait.kind: "until-settled"` so omitted foreground budgets wait until completion, while explicit per-call `budgetMs` values still take precedence (see [Supervised command SDK](/sdk/reference#supervised-command-sdk)).
+- **SDK host default wait policy.** Custom SDK hosts can override automatic wait budgets. They can also set `tasks.wait.kind: "until-settled"`, so that omitted foreground budgets wait until completion. Explicit per-call `budgetMs` values still have priority. See [Supervised command SDK](/sdk/reference#supervised-command-sdk).
 
 ## Stop tasks and `CancelReceipt` {#stop-a-shell-task-from-a-tool-call}
 
-Use the `kill` tool to stop shell or history tasks owned by your session, or use `Ctrl+X Ctrl+K` in the UI to stop all running shells and subagents.
+To stop shell or history tasks that your session owns, use the `kill` tool. To stop all running shells and subagents, use `Ctrl+X Ctrl+K` in the UI.
 
 ### `kill` tool contract
 
@@ -46,12 +55,15 @@ Use the `kill` tool to stop shell or history tasks owned by your session, or use
   - If a command finished before `kill` ran, its original outcome is preserved. Stopping a task never erases its output or completion notice.
 - **History tasks (`history-N`).** Stops the scan, sends no completion notice, and returns plain text with `details: undefined` (no `CancelReceipt`).
 - **Subagent tasks.** Calling `kill` with a subagent task ID fails with `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` Use `subagent({ action: "quit", id })` or `subagent({ action: "pause", id })` instead.
-- **Interactive stop-all (`Ctrl+X Ctrl+K`).** Stops every running or queued background subagent and shell owned by the session (including shells started by subagents). It doesn't stop background `history://` tasks.
-- **Windows supervision.** Native Windows refuses background shell launches it can't supervise, and legacy Windows Subsystem for Linux (WSL) `bash.exe` stdin transport isn't supported (run Atomic inside WSL for POSIX Bash).
+- **Interactive stop-all (`Ctrl+X Ctrl+K`).** Stops every running or queued background subagent and shell owned by the session (including shells started by subagents). It does not stop background `history://` tasks.
+- **Windows supervision.** Native Windows refuses background shell launches that it cannot supervise. Legacy Windows Subsystem for Linux (WSL) `bash.exe` stdin transport is not supported. For POSIX Bash, run Atomic inside WSL.
 
 ## Commands while viewing a subagent {#commands-while-viewing-a-subagent}
 
-Slash commands route differently depending on whether you view a subagent on the **main chat screen** (from the agent panel or `/tasks`) or inside a **subagent's own chat surface** inside `/tasks`.
+Slash commands route differently in these two cases:
+
+- You see a subagent on the **main chat screen**, from the agent panel or `/tasks`.
+- You see a subagent in **its own chat surface** in `/tasks`.
 
 ### Main-screen subagent view
 
@@ -91,15 +103,15 @@ The panel and inspector apply these column, row, and preview rules:
 
 - **Model column.** Displays `provider/model-id` and reasoning level, capped at **40 columns** (truncating the model ID while keeping the reasoning level). Updates on model fallback, resume, or effort change; blank when unknown.
 - **Responsive breakpoints.** Task titles shorten first. Narrower than **100 columns** (or when a row lacks space for task and elapsed time), the model column hides. Narrower than **70 columns**, token counts hide. If fewer than **8 columns** remain for the task title, the title hides.
-- **Row caps.** Up to **4** rows appear while the prompt has focus (`+N more` counts omitted rows, including nested shells, while keeping the viewed subagent and its running shells visible). Focusing the panel displays up to **8** rows at a time. The `main` row never counts toward either cap.
+- **Row caps.** A maximum of **4** rows appear while the prompt has focus. `+N more` counts omitted rows, also nested shells. The subagent that you see, and its running shells, stay visible. Focusing the panel displays up to **8** rows at a time. The `main` row never counts toward either cap.
 - **Stopped-row dimming.** Finished subagents leave the panel immediately unless viewed (a viewed finished row stays until you switch away or dismiss it with `x`). Stopped, paused, or interrupted subagents stay while other work runs, dim after **30 seconds**, and leave after nothing else is running.
-- **Selection memory.** The panel remembers your last selected row (`main`, subagent, or a subagent opened from `/tasks` with `Enter` or click) and scroll position across visits. Leaving `/tasks` with `Esc` doesn't change the remembered row.
-- **Shell output previews and large saved entries.** `/tasks` shell output pages show the last **8 KiB** of retained output starting on a valid UTF-8 character boundary (trailing blank lines trimmed; unframed narrower than **24 columns**). Shell detail pages display up to 10 wrapped lines from that 8 KiB tail. Database-backed subagent transcripts page on scroll; any single saved entry exceeding **1 MiB** shows its position and byte count so you can read it through `history://` or export.
+- **Selection memory.** The panel remembers your last selected row (`main`, subagent, or a subagent opened from `/tasks` with `Enter` or click) and scroll position across visits. Leaving `/tasks` with `Esc` does not change the remembered row.
+- **Shell output previews and large saved entries.** `/tasks` shell output pages show the last **8 KiB** of retained output, from a valid UTF-8 character boundary. Atomic trims trailing blank lines. Narrower than **24 columns**, the output has no frame. Shell detail pages display up to 10 wrapped lines from that 8 KiB tail. Database-backed subagent transcripts load pages when you scroll. A single saved entry larger than **1 MiB** shows its position and byte count. As a result, you can read it through `history://` or an export.
 - **Keybinding IDs.** Customize task shortcuts in `keybindings.json` (see [Keybindings](/keybindings)), including `app.list.stop` (`x`), `app.tasks.openWaited` (`Alt+W`), `app.session.resume`, and `app.session.new` / `tree` / `fork`.
 
 ### Extension panel sources
 
-Extensions can contribute custom rows to the agent panel and `/tasks` through [`atomic.registerAgentPanelSource()`](/extensions/api-reference#atomic-registeragentpanelsource-source). If an extension source throws or returns invalid rows, Atomic hides that source's invalid rows and logs a warning once per source while keeping other rows and chat usable; fix the extension and run `/reload` to re-register.
+Extensions can contribute custom rows to the agent panel and `/tasks` through [`atomic.registerAgentPanelSource()`](/extensions/api-reference#atomic-registeragentpanelsource-source). An extension source can throw, or return invalid rows. Then Atomic hides the invalid rows of that source, and logs a warning one time for each source. Other rows and the chat stay usable. To register again, correct the extension, and run `/reload`.
 
 ## Heartbeat sampling and batching {#heartbeat-sampling-and-batching}
 
@@ -107,12 +119,21 @@ Task heartbeats follow these eligibility, sampling, batching, and routing rules:
 
 - **Eligible states.** Only running shells and subagents emit heartbeats. Queued, stopping, completed, failed, killed, paused, quit, and `history://` tasks never emit heartbeats.
 - **Cadence rules.** The interval (`heartbeatMs`, default `tasks.heartbeatMs` = `900000` ms / 15 minutes; `0` disables; minimum `60000` ms) counts from when the task started running. In parallel `subagent` calls, a per-task `heartbeatMs` overrides the top-level value. Resumed subagents keep their original launch's `heartbeatMs` (falling back to the chat default only if omitted originally).
-- **Shell sampling.** Shell output is sampled every **30 seconds** from the trailing **2 KiB** of output, reporting total output size, time since last output, and up to **6** non-empty trailing lines (each capped at **160 characters**).
-- **Subagent fields.** Subagent heartbeats report agent name, elapsed time, time since last activity, current or last tool call, turn count, tool-call count, active model (and fallback mismatch `model <ran>, not the requested <requested>` when fallback occurred), and attention states (`input-needed` or `no recent activity`).
-- **Batching and caps.** Tasks destined for the same launching chat coming due within `min(1 minute, cadence / 4)` share one heartbeat (for example, 15 seconds on a 1-minute cadence); tasks from different chats are never combined in one batch. One heartbeat describes up to **8** tasks in full, lists up to **20** more by name, and summarizes any beyond 28 as `; and N more`. In chat, a collapsed heartbeat card lists up to 5 tasks and counts the rest.
-- **Backpressure and idle wake.** Each launching chat tracks unread-heartbeat backpressure and 30-second rechecks independently, holding at most **1** unread heartbeat per chat without blocking other chats. While an unread heartbeat waits in a chat, that chat's due tasks recheck every **30 seconds**; missed intervals never stack or replay. Heartbeats queue without interrupting streaming text and wake an idle main chat (including after an `Esc` interrupt) unless `tasks.heartbeatWakesIdleSession` is `false` or you queued a draft and interrupted with `Ctrl+C`. Heartbeats also yield an active `action: "wait"` call in the receiving chat while the task continues.
-- **Routing.** Each task's heartbeats route to its launching chat: main-session shells and subagents heartbeat into main chat, while subagent-launched shells heartbeat only into their launching subagent's chat even though the main session supervises their process lifecycle.
-- **Unavailable subagents.** If a launching subagent is paused (`Esc` or `subagent` `pause`/`quit`), released while waiting, completed, closed, or otherwise unavailable when a shell's heartbeat comes due, that transient heartbeat is dropped and the shell advances to its next boundary—never queued for resume, waking a released subagent, or falling back to main chat. If the subagent resumes while its shell is still running, later heartbeats deliver to the resumed subagent on its next boundary; shell completion notices remain tracked and delivered separately to the launching subagent.
+- **Shell sampling.** Atomic samples shell output every **30 seconds** from the trailing **2 KiB** of output. It reports the total output size, the time since the last output, and a maximum of **6** non-empty trailing lines. Each line has a maximum of **160 characters**.
+- **Subagent fields.** Subagent heartbeats report these fields:
+  - Agent name, elapsed time, and time since the last activity.
+  - Current or last tool call, turn count, and tool-call count.
+  - Active model. After a fallback, also the fallback mismatch `model <ran>, not the requested <requested>`.
+  - Attention states (`input-needed` or `no recent activity`).
+- **Batching and caps.** Tasks for the same launching chat that come due in `min(1 minute, cadence / 4)` share one heartbeat. For example, this is 15 seconds on a 1-minute cadence. Tasks from different chats are never combined in one batch. One heartbeat describes a maximum of **8** tasks in full. It lists a maximum of **20** more by name, and summarizes the tasks after 28 as `; and N more`. In chat, a collapsed heartbeat card lists up to 5 tasks and counts the rest.
+- **Backpressure and idle wake.** Each launching chat tracks unread-heartbeat backpressure and 30-second rechecks independently. It holds a maximum of **1** unread heartbeat for each chat, and does not block other chats. While an unread heartbeat waits in a chat, that chat's due tasks recheck every **30 seconds**; missed intervals never stack or replay. Heartbeats queue, and do not interrupt streaming text. They wake an idle main chat, also after an `Esc` interrupt. The exceptions are when `tasks.heartbeatWakesIdleSession` is `false`, or when you queued a draft and interrupted with `Ctrl+C`. Heartbeats also yield an active `action: "wait"` call in the receiving chat while the task continues.
+- **Routing.** The heartbeats of each task go to its launching chat:
+  - Main-session shells and subagents send heartbeats to the main chat.
+  - Shells that a subagent started send heartbeats only to the chat of that subagent. This is true although the main session supervises their process lifecycle.
+- **Unavailable subagents.** A launching subagent can be unavailable when the heartbeat of a shell comes due. Examples are paused (`Esc` or `subagent` `pause`/`quit`), released while it waits, completed, or closed.
+  - Then Atomic drops that temporary heartbeat, and the shell moves to its next boundary. Atomic never queues it for resume, never wakes a released subagent for it, and never sends it to the main chat.
+  - If the subagent resumes while its shell still runs, later heartbeats go to the resumed subagent on its next boundary.
+  - Atomic tracks shell completion notices, and delivers them separately to the launching subagent.
 
 ## Lifetime, retention, and process cleanup {#lifetime-retention-and-cleanup}
 
@@ -130,9 +151,9 @@ The following table lists the output, concurrency, and retention limits for back
 | Shell commands running at once | Four per CPU, at least 32 (`tasks.maxShellCommands`); one session or subagent runs at most half (`tasks.maxShellCommandsPerSession`) | Queues new launches, which start by themselves when a command ends (counts every session's and subagent's shells; excludes stopping shells). See [Shell command slots](/background-tasks#shell-command-slots). |
 | Shell commands queued per session | `1,024` | Refuses a launch past it with a message saying how to free room. |
 | Concurrent `history://` tasks per session | `4` | Refuses new history scans until one finishes or stops; separate from the shell command slots. |
-| Background `history://` task time | 2 minutes from the start of its tool call, shared by every `history://` URL that call names | Stops the task with what it found and a `continue with` URL for each URL it didn't finish. |
+| Background `history://` task time | 2 minutes from the start of its tool call, shared by every `history://` URL that call names | Stops the task with what it found and a `continue with` URL for each URL it did not finish. |
 | Finished tasks retained per session | `256` (`FINISHED_TASK_RETENTION`) | Evicts the oldest finished task after its completion notice is delivered. Deletes evicted shell output files and keeps conversation notices and saved subagent sessions. |
-| Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so notices that are never delivered can't keep records and output files. |
+| Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so notices that are never delivered cannot keep records and output files. |
 | Closed sessions that keep finished tasks | `1` | Keeps the finished tasks of the session that closed last. When another session closes, Atomic evicts the earlier closed session's finished tasks and deletes their shell output files. |
 | Output files a stopped process left behind (a crash) | The newest ones only your account can read, written within the past 24 hours, up to `64 MiB` in all | Each Atomic process deletes the rest when it runs its first command. Another account's files never count against the `64 MiB`. If Atomic deletes the output file, the reopened session still shows the interrupted shell's notice, but without its output. Windows never shows this output. |
 | Finished `history://` tasks retained | `16` | Kept in memory so late `action: "wait"` calls still return the result. |
@@ -141,12 +162,16 @@ The following table lists the output, concurrency, and retention limits for back
 
 Process-tree containment and cleanup vary by platform and teardown state:
 
-- **Linux and macOS.** Each shell command runs in its own session so teardown stops child processes across process groups while leaving intentionally detached processes (such as `setsid` daemons) alone after they close stdout and stderr. On Linux with a user-owned **cgroup v2** hierarchy, Atomic also places background shells in cgroups for tighter process-tree containment. Set `ATOMIC_TASK_CGROUP=0` to disable cgroup v2 containment (for example, in containers with restrictive cgroup policies).
+- **Linux and macOS.** Each shell command runs in its own session. As a result, teardown stops child processes across process groups. It does not stop intentionally detached processes, such as `setsid` daemons, after they close stdout and stderr. On Linux with a user-owned **cgroup v2** hierarchy, Atomic also places background shells in cgroups for tighter process-tree containment. Set `ATOMIC_TASK_CGROUP=0` to disable cgroup v2 containment (for example, in containers with restrictive cgroup policies).
 - **Windows.** Atomic uses Windows Job objects to stop process trees cleanly. On native Windows, Suspend (`Alt+Z`) opens a PowerShell subshell while background tasks keep running until you exit back to Atomic.
-- **Apps and browsers across calls.** This teardown also ends apps and browsers that a call opened and left running: apps that `agent-desktop launch` opens on Windows and Linux, and the `agent-browser` daemon on Windows. To keep an app or browser running across calls, start it in a background call that stays open—such as `agent-desktop launch notepad; sleep infinity` in `bash` or `agent-desktop launch notepad; Start-Sleep -Seconds 86400` in `powershell`—with `wait: { kind: "background" }`. It runs until you stop that task with `kill` or the session ends.
-- **Ended-process note.** When a `bash` or `powershell` command exits on its own and teardown ends leftover processes, Atomic appends one line (such as `Ended 1 process this call started (notepad.exe).`) followed by the background-call pattern (suggesting `sleep 86400` on macOS, where `/bin/sleep` rejects `infinity`). The line appears on the call's own result or a later `action: "wait"` result (`this command started`), and is omitted for commands stopped by `timeout`, `Esc`, `kill`, or session close.
-- **Which ended processes appear.** Lists up to three running processes in the call's Job object (Windows) or session (Linux and macOS) and counts the rest (`and 2 more`)—never the shell itself, exited processes or zombies, `conhost.exe`, or `setsid` processes. On Windows, a native program launched with `&` in Git Bash keeps a `bash.exe` running beside it until exit, so the note names both.
-- **Unconfirmed teardown and admission waits.** If a shell exits while a descendant keeps stdout or stderr open, Atomic preserves the shell's exit code and output (discarding later writes) and waits up to **15 seconds** in the background—and up to **15 seconds** more on session close—to confirm process-tree teardown (`cleanup.kind: "quarantined"`). While waiting for confirmation, that shell holds its concurrency permit. New shell launches blocked only by pending-cleanup permits wait up to **5 seconds** before failing with `TaskCleanupAdmissionTimeoutError`.
+- **Apps and browsers across calls.** This teardown also ends apps and browsers that a call opened and left running. Examples are apps that `agent-desktop launch` opens on Windows and Linux, and the `agent-browser` daemon on Windows.
+
+  To keep an app or browser running across calls, start it in a background call that stays open, with `wait: { kind: "background" }`. Use `agent-desktop launch notepad; sleep infinity` in `bash`, or `agent-desktop launch notepad; Start-Sleep -Seconds 86400` in `powershell`. It runs until you stop that task with `kill` or the session ends.
+- **Ended-process note.** A `bash` or `powershell` command can exit by itself while teardown ends leftover processes. Then Atomic appends one line, such as `Ended 1 process this call started (notepad.exe).` After it, Atomic shows the background-call pattern. On macOS, it suggests `sleep 86400`, because `/bin/sleep` rejects `infinity`.
+
+  The line appears on the own result of the call, or on a later `action: "wait"` result (`this command started`). Atomic does not add it for commands that `timeout`, `Esc`, `kill`, or session close stopped.
+- **Which ended processes appear.** The note lists a maximum of three running processes in the Job object (Windows) or session (Linux and macOS) of the call. It counts the remaining processes (`and 2 more`). It never lists the shell itself, exited processes or zombies, `conhost.exe`, or `setsid` processes. On Windows, a native program launched with `&` in Git Bash keeps a `bash.exe` running beside it until exit, so the note names both.
+- **Unconfirmed teardown and admission waits.** A shell can exit while a descendant keeps stdout or stderr open. Then Atomic keeps the exit code and output of the shell, and discards later writes. To confirm process-tree teardown (`cleanup.kind: "quarantined"`), it waits a maximum of **15 seconds** in the background, and a maximum of **15 seconds** more on session close. While waiting for confirmation, that shell holds its concurrency permit. New shell launches that only pending-cleanup permits block wait a maximum of **5 seconds**. Then they fail with `TaskCleanupAdmissionTimeoutError`.
 - **Temporary worktrees on close.** Closing or switching sessions waits for subagent execution, output, and recovery notices while remaining batch Git worktree cleanup continues in the background (see [Temporary worktrees](/subagents#temporary-worktrees)).
 
 ## Task SDK errors
@@ -164,7 +189,7 @@ Thrown (or wrapped as `cause` on `TaskToolError` with `code: "TaskEvicted"`) whe
 
 ### `TaskCleanupError` and `TaskCleanupAdmissionTimeoutError`
 
-Thrown when shell process-tree teardown can't be confirmed within the confirmation window, or when a new command waits 5 seconds behind unconfirmed-cleanup permits:
+Thrown when shell process-tree teardown cannot be confirmed within the confirmation window, or when a new command waits 5 seconds behind unconfirmed-cleanup permits:
 
 - `code`: `"task_cleanup_unconfirmed"` (both classes)
 - `retryable`: `true` (`isRetryableTaskError(error)` returns `true`)
@@ -180,7 +205,7 @@ The following table lists every `TaskToolError` code:
 
 | `code` | Meaning | `retryable` |
 | --- | --- | --- |
-| `UnknownTask` | Task ID doesn't exist in this session. | `false` |
+| `UnknownTask` | Task ID does not exist in this session. | `false` |
 | `ScopeMismatch` | Task ID belongs to a different session. | `false` |
 | `TaskEvicted` | Finished task's record was evicted under the [retention limits](#output-and-retention-limits) (`cause`: `TaskEvictedError`). | `false` |
 | `OwnerClosed` | Session's task owner has closed. | `false` |
@@ -201,9 +226,9 @@ The following table lists every `TaskMessageError` code:
 | `code` | Meaning | `retryable` |
 | --- | --- | --- |
 | `task-unavailable` | Task is no longer available to receive messages. | `false` |
-| `messages-unsupported` | Task kind doesn't accept transcript messages (for example, a shell task). | `false` |
+| `messages-unsupported` | Task kind does not accept transcript messages (for example, a shell task). | `false` |
 | `delivery-refused` | Target agent refused delivery; check availability and retry. | `true` |
-| `delivery-unconfirmed` | Delivery acknowledgement wasn't confirmed (`TaskMessageTimeoutError` sets `phase: "delivery-acknowledgement"`, `timeoutMs`, `elapsedMs`). Check the transcript before retrying. | `false` |
+| `delivery-unconfirmed` | Delivery acknowledgement was not confirmed (`TaskMessageTimeoutError` sets `phase: "delivery-acknowledgement"`, `timeoutMs`, `elapsedMs`). Check the transcript before retrying. | `false` |
 
 Helpers: `isTaskMessageError(error)`, `isTaskMessageTimeoutError(error)`, `isRetryableTaskMessageError(error)`, `findTaskMessageError(error)`, `rehydrateTaskMessageError(serialized)`.
 
