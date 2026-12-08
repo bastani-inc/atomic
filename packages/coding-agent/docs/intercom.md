@@ -43,7 +43,7 @@ Confirm the following before sending your first message:
     Run `/name planner` in one terminal and `/name worker` in another so each session has a readable target name.
   </Step>
   <Step title="Open the Intercom overlay">
-    Press `Alt+M` or run `/intercom` to open the session list overlay (`Alt+M` is bound by the Intercom extension rather than `keybindings.json`; `/intercom` always works as a fallback).
+    To open the session list overlay, press `Alt+M`, or run `/intercom`. The Intercom extension binds `Alt+M`, not `keybindings.json`. `/intercom` always works as a fallback.
   </Step>
   <Step title="Select a session and send">
     Use `↑` and `↓` to pick a target session, press `Enter`, type your message, and press `Enter` to send (or `Esc` to cancel). Confirm that the notification reports delivery and the message appears in the target session's chat.
@@ -54,7 +54,7 @@ Sent messages are saved in session history.
 
 ### Send and ask from the agent
 
-Agents discover peers and exchange messages through the `intercom` tool. Chat displays a short preview and delivery status. When an expand hint appears, press `Ctrl+O` (or your custom expand binding) to read the full message and delivery details; in fullscreen mode, you can also click to expand it. When a message wakes a subagent, expand the notice in the launching chat to see the full message, sender, and woken subagent.
+Agents discover peers and exchange messages through the `intercom` tool. Chat displays a short preview and delivery status. When an expand hint appears, press `Ctrl+O` or your custom expand binding to read the full message and delivery details. In fullscreen mode, you can also click to expand it. When a message wakes a subagent, expand the notice in the launching chat to see the full message, sender, and woken subagent.
 
 The following examples cover listing sessions, sending, broadcasting, asking, cancelling, checking status, and sending attachments:
 
@@ -162,23 +162,23 @@ Found the issue: UserService.validate() does not check for null input.
 Should I patch it or leave it for you?
 ```
 
-Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. With more than one pending ask, pass the ask's ID as `replyTo`; a run ID, task ID, or tool-call ID isn't an ask ID. Expand the ask's card in chat (`Ctrl+O`) to see its ID beside the reply hint.
+Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. With more than one pending ask, pass the ask's ID as `replyTo`; a run ID, task ID, or tool-call ID is not an ask ID. Expand the ask's card in chat (`Ctrl+O`) to see its ID beside the reply hint.
 
 When a message arrives, delivery timing depends on the recipient's mode:
 
 - **Idle sessions:** Any idle session (interactive or SDK) starts a new turn immediately.
-- **Busy interactive main sessions:** Incoming messages wait until the session becomes idle, or arrive together as one steering batch at its next step after at most 30 seconds (checked every 500 ms), just like task notices.
-- **Busy sessions without a UI (`-p`, `--mode json`, SDK):** The session reads each incoming message at its next step without waiting for idle, so a busy `atomic -p` main session can answer a subagent's question in the same run.
-- **Finished print runs (`-p`, `--mode json`):** After a print run finishes its prompts, arriving messages don't start new turns. Saved sessions record the message without replying to asks; `--no-session` runs fail incoming asks because the recipient ended before replying, and subagents stop when the print run exits.
+- **Busy interactive main sessions:** Incoming messages wait until the session becomes idle. Or, after a maximum of 30 seconds, they arrive together as one steering batch at its next step. Atomic checks every 500 ms. Task notices work the same way.
+- **Busy sessions without a UI (`-p`, `--mode json`, SDK):** The session reads each incoming message at its next step, and does not wait for idle. As a result, a busy `atomic -p` main session can answer the question of a subagent in the same run.
+- **Finished print runs (`-p`, `--mode json`):** After a print run finishes its prompts, arriving messages do not start new turns. Saved sessions record the message, and do not reply to asks. `--no-session` runs fail incoming asks, because the recipient ended before it replied. Subagents stop when the print run exits.
 - **Isolating headless runs:** Any session in the run's Intercom group can steer it this way. To keep a headless run isolated, start it in its own group (for example `ATOMIC_INTERCOM_GROUP=nightly-check atomic -p "PROMPT"`), or give an SDK session its own `intercom` group.
 
 Attachment content appears inside the model-visible body, and messages are stored in session history.
 
-The recipient saves each message before confirming `delivered` to the sender, batching messages that arrive mid-save into its next write in arrival order. If a busy recipient closes or crashes before displaying a saved message, resuming it with `atomic --session SESSION_ID` or `/resume` replays unread messages once in arrival order when the sender is still connected. Messages from a gone sender are recorded once without starting a turn, and `--no-session` runs can't recover unread messages after exit.
+The recipient saves each message before it confirms `delivered` to the sender. Messages that arrive during a save go into its next write, in arrival order. A busy recipient can close or crash before it shows a saved message. If the sender is still connected, a resume with `atomic --session SESSION_ID` or `/resume` replays unread messages one time, in arrival order. Messages from a gone sender are recorded once without starting a turn, and `--no-session` runs cannot recover unread messages after exit.
 
 ### Delivery modes for working subagents
 
-Working subagents act on incoming `send` and `ask` messages in their active session according to the sender's case-sensitive `delivery` option (busy interactive main sessions wait until idle, or until a message has waited 30 seconds; busy sessions without a UI read it at their next step). The following table lists the three delivery modes:
+Working subagents act on incoming `send` and `ask` messages in their active session, as the case-sensitive `delivery` option of the sender tells. Busy interactive main sessions wait until idle, or until a message waited 30 seconds. Busy sessions without a UI read it at their next step. The following table lists the three delivery modes:
 
 | `delivery` | When a working subagent receives it | Use it for |
 | --- | --- | --- |
@@ -186,7 +186,7 @@ Working subagents act on incoming `send` and `ask` messages in their active sess
 | `"followUp"` | After the subagent finishes and stops, or, while other messages keep it working, after three turns they started. | Low-priority notes or follow-up tasks. |
 | `"interrupt"` | Immediately; cancels the current model call or cancellable tool call, then runs the message next. | Urgent corrections or stop orders. |
 
-Any sender can set `delivery` per `send` or `ask` call, and an idle recipient starts a turn under any mode. For example, `intercom({ action: "send", to: "worker", message: "Stop; the spec changed", delivery: "interrupt" })` cancels the worker's active cancellable tool call. Tools that ignore cancellation finish first, and completed side effects aren't undone.
+Any sender can set `delivery` per `send` or `ask` call, and an idle recipient starts a turn under any mode. For example, `intercom({ action: "send", to: "worker", message: "Stop; the spec changed", delivery: "interrupt" })` cancels the worker's active cancellable tool call. Tools that ignore cancellation finish first, and completed side effects are not undone.
 
 Messages from one sender always arrive in order, whether delivered immediately, queued for idle, or replayed on resume. Subagent `pause` and `quit`, session cancellation, host stop, and permanent cancellation take precedence over later messages.
 
@@ -194,9 +194,9 @@ Messages from one sender always arrive in order, whether delivered immediately, 
 
 Sending or asking a completed or failed subagent resumes it automatically. The call returns immediately with the message queued, the launching session resumes the subagent, and the subagent receives the message as its next prompt. Messages to a paused or quit subagent wait in a queue with no time limit until the launching session continues it.
 
-Queued messages survive broker restarts and deliver once in order. If delivery becomes impossible—because the subagent was cancelled, the launching session ended, or the launching session stayed away for seven consecutive days—the sender receives one delivery failure (see [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent)).
+Queued messages survive broker restarts and deliver once in order. Delivery can become impossible. The subagent was cancelled, the launching session ended, or the launching session was not available for seven consecutive days. Then the sender gets one delivery failure. See [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent).
 
-A subagent whose run is ending refuses a message that arrives too late without interrupting its work. Refusals preserve the reply thread: an `ask` receives a failed-ask message (or an inline error while waiting), and a `send` delivers an **Intercom delivery failed** notice with a `Sent:` timestamp without starting a standalone turn.
+A subagent whose run is ending refuses a message that arrives too late without interrupting its work. Refusals keep the reply thread. An `ask` gets a failed-ask message, or an inline error while it waits. A `send` delivers an **Intercom delivery failed** notice with a `Sent:` timestamp, and does not start a standalone turn.
 
 A refused `ask` reports only the recipient's state, such as `Subagent could not admit intercom ask: Subagent execution is terminal and cannot accept messages`. For any other refusal, the asker reads `Recipient could not admit intercom ask: the recipient could not take the message` (`Subagent could not admit intercom ask: the recipient could not take the message` for a subagent), keeping the underlying error private to the recipient.
 
@@ -241,7 +241,7 @@ The following table matches common coordination patterns to the right Intercom a
 
 | Pattern | Action | Why |
 | --- | --- | --- |
-| **Task delegation** | Planner uses `send` | Fire-and-forget. The planner doesn't need to wait for an answer. |
+| **Task delegation** | Planner uses `send` | Fire-and-forget. The planner does not need to wait for an answer. |
 | **Clarification request** | Worker uses `ask` | The worker needs an answer and keeps doing unblocked work until the reply arrives. |
 | **Discovery escalation** | Worker uses `ask` | The worker requests approval before changing direction. |
 | **Completion report** | Worker uses `ask` | The planner might have follow-up instructions or the next task. |
@@ -272,7 +272,7 @@ Coordinate with other local Atomic sessions on related codebases. Use `/skill:in
 
 ## Escalate subagent decisions with `contact_supervisor`
 
-By default (`intercomBridge.mode: "always"` in [Subagent `config.json` reference](/subagents/reference#subagent-config-json-reference)), every subagent launched by a session with Intercom active receives the subagent-only `contact_supervisor` tool alongside `intercom`. Atomic wires up the supervisor target automatically; normal sessions never see `contact_supervisor`.
+By default (`intercomBridge.mode: "always"` in [Subagent `config.json` reference](/subagents/reference#subagent-config-json-reference)), every subagent launched by a session with Intercom active receives the subagent-only `contact_supervisor` tool alongside `intercom`. Atomic connects the supervisor target automatically; normal sessions never see `contact_supervisor`.
 
 Setting `intercomBridge.mode` to `"off"` (or `"fork-only"` for fresh subagents) limits `contact_supervisor` to agents that explicitly list it in their frontmatter tools.
 
@@ -292,9 +292,9 @@ The following table summarizes how each `reason` behaves:
 | --- | --- | --- |
 | `need_decision` | Waits inside the requesting subagent (up to 10 minutes) for the supervisor's correlated reply, then continues in that same subagent. | The subagent is blocked, uncertain, needs approval, or faces a product, API, or scope decision. |
 | `interview_request` | Waits inside the requesting subagent (up to 10 minutes) for structured answers from the supervisor, then continues in that same subagent. | The subagent needs multiple machine-readable answers in one exchange. |
-| `progress_update` | Sends an update to the supervisor without waiting for a reply or disrupting siblings. Waits at most about one second for save confirmation; if unconfirmed in that second, the subagent continues and receives a saved chat notice (quoting the update) if delivery later fails or ends with an unknown outcome (don't resend). Under multi-node routing, queues automatically (`queued: true`) when the supervisor has no live session. | Meaningful progress or unexpected discoveries change the plan. |
+| `progress_update` | Sends an update to the supervisor without waiting for a reply or disrupting siblings. Waits at most about one second for save confirmation; if unconfirmed in that second, the subagent continues and receives a saved chat notice (quoting the update) if delivery later fails or ends with an unknown outcome (do not resend). Under multi-node routing, queues automatically (`queued: true`) when the supervisor has no live session. | Meaningful progress or unexpected discoveries change the plan. |
 
-Don't use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
+Do not use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
 
 The following examples show a blocking decision request and a progress update, which waits for no reply:
 
@@ -319,7 +319,7 @@ contact_supervisor({
 
 ### Answer a subagent as the supervisor
 
-The supervisor receives the question with child and run identity, a reply hint, and its pending ask ID. Answer through `intercom({ action: "reply", message: "..." })`. If several questions are pending, pass that ID as `replyTo` (`intercom({ action: "pending" })` lists every pending ask). Your answer returns as the subagent's tool result; don't launch a replacement subagent just to answer it.
+The supervisor receives the question with child and run identity, a reply hint, and its pending ask ID. Answer through `intercom({ action: "reply", message: "..." })`. If several questions are pending, pass that ID as `replyTo` (`intercom({ action: "pending" })` lists every pending ask). Your answer returns as the subagent's tool result; do not launch a replacement subagent only to answer it.
 
 ### Structured interview replies
 
@@ -369,7 +369,11 @@ Questions arrive without reordering or rewriting. Reply with plain JSON or a fen
 The subagent's tool result keeps the raw reply text and populates `details.structuredReply` when the JSON matches the expected question IDs and options. If parsing or validation fails, `details.structuredReply` is omitted and `details.structuredReplyParseError` describes the error while keeping the raw reply text.
 
 <Note>
-**Embedded SDK sessions without background task management.** When an embedded SDK session launches a single subagent directly without background task management, a blocking `need_decision` or `interview_request` ends that subagent instead of waiting in place. The caller receives terminal run metadata, ordered attachments, the original delegated task (including any structured interview questions), and a fresh-start `[TASK_CONTEXT]` `subagent(...)` call to launch with the supervisor's answer.
+**Embedded SDK sessions without background task management.** An embedded SDK session can launch a single subagent directly, without background task management. Then a blocking `need_decision` or `interview_request` ends that subagent, and does not wait in place. The caller gets these items:
+
+- Terminal run metadata, and ordered attachments.
+- The original delegated task, with its structured interview questions.
+- A fresh-start `[TASK_CONTEXT]` `subagent(...)` call to launch with the answer of the supervisor.
 </Note>
 
 ## Troubleshoot Intercom
@@ -378,10 +382,10 @@ The following table lists common messaging issues and how to resolve them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| A running Atomic session doesn't appear in `intercom list` | Print (`-p`), JSON, RPC, SDK, or untrusted-folder sessions connect on first use rather than at startup, or the session is in a different group. | Run `intercom({ action: "status" })` in that session and confirm both sessions share a group. |
+| A running Atomic session does not appear in `intercom list` | Print (`-p`), JSON, RPC, SDK, or untrusted-folder sessions connect on first use rather than at startup, or the session is in a different group. | Run `intercom({ action: "status" })` in that session and confirm both sessions share a group. |
 | Pattern `send` is refused with a match list | Name globs matching more than one session require `broadcast: true`. | Pick one exact target name, or resend with `broadcast: true`. |
-| A send, ask, reply, or `contact_supervisor` call says `outcome unknown, it may still arrive` (`outcome: "unknown"`) | The message might have reached its recipient: the recipient didn't confirm saving within the receipt window, began exiting on the same broker before confirming, might have received an earlier retry, or the broker forwarded/stored it and then couldn't record the outcome (for example, shared storage stopped answering). | Don't send it again yet: a new send is a new message, so the recipient could receive it twice. Check with the recipient first. |
-| An `ask` to a subagent fails with `Subagent "SUBAGENT_NAME" finished … and can't reply in this mode` | The ask reached the subagent as its run ended (or while finished and still connected) in a session that can't hold an ask for resume, such as an `atomic -p` run. | Read its result in the launching session's completion notice. To ask more, call `subagent({ action: "resume", id, message })` from the launching session with its Intercom name as `id`. |
+| A send, ask, reply, or `contact_supervisor` call says `outcome unknown, it may still arrive` (`outcome: "unknown"`) | The message might have reached its recipient: the recipient did not confirm saving within the receipt window, began exiting on the same broker before confirming, might have received an earlier retry, or the broker forwarded/stored it and then could not record the outcome (for example, shared storage stopped answering). | Do not send it again yet: a new send is a new message, so the recipient could receive it twice. Check with the recipient first. |
+| An `ask` to a subagent fails with `Subagent "SUBAGENT_NAME" finished … and can't reply in this mode` | The ask reached the subagent as its run ended (or while finished and still connected) in a session that cannot hold an ask for resume, such as an `atomic -p` run. | Read its result in the launching session's completion notice. To ask more, call `subagent({ action: "resume", id, message })` from the launching session with its Intercom name as `id`. |
 | `Already waiting for a supervisor reply` | A subagent can hold only one blocking `contact_supervisor` wait at a time. | Wait for the open supervisor reply, or use `progress_update` / ordinary peer `intercom` calls instead. |
 | Message rejected as over 1 MiB or 8 MiB | Text exceeds 1 MiB or text plus attachments exceeds 8 MiB. | Write large payloads to a file and send its path instead. |
 

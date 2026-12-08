@@ -4,7 +4,12 @@ sidebarTitle: "Use the SDK"
 description: "Embed Atomic agent sessions in Node.js 24.20 or newer apps with programmatic control over models, tools, session storage, workspaces, and human input."
 ---
 
-This guide is for Node.js and TypeScript developers embedding Atomic inside custom UIs, backend services, or automated pipelines. By the end of this page, you can create and drive an `AgentSession`, configure workspaces, session storage, and human input, release idle sessions for later wake-up, and handle SDK lifecycle errors.
+This guide is for Node.js and TypeScript developers embedding Atomic inside custom UIs, backend services, or automated pipelines. With this page, you can do these tasks:
+
+- Make and control an `AgentSession`.
+- Configure workspaces, session storage, and human input.
+- Release idle sessions for a later wake-up.
+- Handle SDK lifecycle errors.
 
 If you want to drive Atomic from another language or isolate it in a subprocess, see [Drive Atomic over RPC](/rpc). To compare all programmatic modes, see [Choose an integration mode](/programmatic). For complete option lists and export signatures, see [SDK API reference](/sdk/reference).
 
@@ -39,7 +44,7 @@ Follow these steps to install `@bastani/atomic` and run your first in-process se
 
 <Steps>
   <Step title="Install @bastani/atomic">
-    Install the package with your package manager. Dependency install scripts aren't required:
+    Install the package with your package manager. Dependency install scripts are not required:
 
     ```bash
     npm install @bastani/atomic
@@ -97,7 +102,7 @@ Keep these runtime building blocks in mind as you expand your host:
 
 ### Share Atomic's TypeBox registry {#sharing-atomics-typebox-registry}
 
-Atomic ships its own TypeBox instance. If your app imports `typebox` directly, custom formats, settings, or locales won't reach Atomic's tool validation.
+Atomic ships its own TypeBox instance. If your app imports `typebox` directly, custom formats, settings, or locales will not reach Atomic's tool validation.
 
 Import TypeBox from `@bastani/atomic/typebox` or its subpaths instead:
 
@@ -117,7 +122,7 @@ The following sections cover the core capabilities for configuring, isolating, a
 
 ### Create a session
 
-`createAgentSession()` creates an `AgentSession` with bundled subagents, Model Context Protocol (MCP), web access, and Intercom enabled by default, plus standard user, project, and package discovery unless you pass a custom `resourceLoader`.
+`createAgentSession()` makes an `AgentSession`. By default, bundled subagents, Model Context Protocol (MCP), web access, and Intercom are enabled. Standard user, project, and package discovery also applies, unless you give a custom `resourceLoader`.
 
 The following example shows default creation alongside a custom tool and session storage selection:
 
@@ -180,7 +185,7 @@ Workspace bindings follow these rules:
 - **Errors:** Invalid options throw `WorkspaceConfigError`. Binding failures throw `WorkspaceBindingError` with `code` set to `wrong-repository`, `wrong-branch`, `conflicting-worktree-input`, `invalid-repository`, `unknown-base`, `cwd-outside-worktree`, `git-unavailable`, `git-failed`, `filesystem-failed`, `drift`, `writer-conflict`, or `incomplete-worktree`. See [Workspace](/sdk/reference#workspace) for the full helper and error-class list.
 
 <Warning>
-Read-only workspaces aren't an OS sandbox. Shell tools (`bash`, `powershell`) can still run and modify files unless you disable them with `tools` or `excludedTools` or isolate the process in a container or VM.
+Read-only workspaces are not an OS sandbox. Shell tools (`bash`, `powershell`) can still run and change files. To prevent this, disable them with `tools` or `excludedTools`, or isolate the process in a container or VM.
 </Warning>
 
 ### Enforce shared resource admission {#shared-resource-admission}
@@ -242,8 +247,8 @@ pool.onClose(stopSharing);
 These three functions coordinate rate limits without echo loops:
 
 - `observeProviderRateLimits(listener)` calls `listener` each time the process records or extends a limit, and returns a function that stops observing.
-- `providerRateLimitObservations()` returns active limits that haven't ended yet, so newly started processes can catch up.
-- `applyProviderRateLimitObservation(observation)` applies a limit from another process. It only extends a limit, ignores expired limits, counts no failure, and doesn't notify observers (preventing echo loops).
+- `providerRateLimitObservations()` returns active limits that have not ended yet, so newly started processes can catch up.
+- `applyProviderRateLimitObservation(observation)` applies a limit from another process. It only extends a limit, ignores expired limits, counts no failure, and does not notify observers (preventing echo loops).
 
 The following table lists the fields on `ProviderRateLimitObservation`:
 
@@ -261,7 +266,11 @@ Pass observations unchanged. Without `origin`, a wait covers every model on the 
 
 ### Choose session storage
 
-By default, sessions save to local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. Override session storage per session with `sessionStore`, `storage`, or an explicit `sessionManager`. See [Storage](/storage) for CLI session storage setup, [Worktree snapshots](/worktree-snapshots) for repository snapshots, and [Configure session storage](/sdk/storage) for complete recipes across all four session storage options, `createAgentSessionRuntime()` wiring, `SessionManager` operations, `JsonlSessionStore` `exactDirectory` behavior, adapter resolution, ownership rules, and `StorageError` handling.
+By default, sessions save to local SQLite at `~/.atomic/workflows/journal.sqlite` with the `session_` table prefix. Override session storage per session with `sessionStore`, `storage`, or an explicit `sessionManager`. For more information, see these pages:
+
+- [Storage](/storage): CLI session storage setup.
+- [Worktree snapshots](/worktree-snapshots): repository snapshots.
+- [Configure session storage](/sdk/storage): complete recipes for all four session storage options, `createAgentSessionRuntime()` wiring, `SessionManager` operations, `JsonlSessionStore` `exactDirectory` behavior, adapter resolution, ownership rules, and `StorageError` handling.
 
 The following table summarizes the four session storage options:
 
@@ -320,7 +329,7 @@ try {
 
 Keep these session storage rules in mind:
 
-- **`sessionStore` versus `storage`:** `sessionStore` accepts a `SessionStore` instance (`SqlSessionStore`, `JsonlSessionStore`, `MemorySessionStore`) or a tagged selection (`{ kind: "sqlite" | "jsonl" | "memory" | "database" | "adapter", ... }`). `storage` uses the `settings.json` shape (`{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`) and doesn't support JSONL.
+- **`sessionStore` versus `storage`:** `sessionStore` accepts a `SessionStore` instance (`SqlSessionStore`, `JsonlSessionStore`, `MemorySessionStore`) or a tagged selection (`{ kind: "sqlite" | "jsonl" | "memory" | "database" | "adapter", ... }`). `storage` uses the `settings.json` shape (`{ path, prefix? }`, `{ database, prefix? }`, `{ memory: true }`, or `{ adapter, options?, secrets?, prefix? }`) and does not support JSONL.
 - **Precedence:** Atomic resolves session storage in order from `sessionManager`, `sessionStore`, `storage`, process flags and variables (`ATOMIC_SESSIONS_STORAGE` and `ATOMIC_STORAGE`), settings (`sessions.storage` before `storage`), and default SQLite. Memory is never an automatic fallback.
 - **Ownership and mutations:** Atomic closes stores it opened from selection objects during `dispose()`, while leaving caller-owned `SessionStore`, `SessionManager`, and `database` instances open. Await every `SessionManager` write and every `atomic.appendEntry`, `setSessionName`, `setLabel`, `setThinkingLevel`, and `cycleThinkingLevel` call; there is no `flush()` method. `ExtensionContext.sessionSignal` aborts when reload or shutdown starts so extensions can cancel waits while finishing in-flight writes.
 
@@ -353,9 +362,14 @@ async function attachApplication(humanInput: HostInput) {
 Implement `HostInput` according to these contracts:
 
 - **Routing and cancellation:** Every method receives `{ requestId, sessionId, signal, timeout? }`. Route prompts by `sessionId` (child sessions inherit explicit `humanInput`; see [Session-local task prompts](/sdk/reference#session-local-task-prompts)) and dismiss UI immediately when `signal` aborts. Abort, reload, and disposal invalidate pending replies, including late replies from callbacks that ignored `signal`.
-- **Return contracts:** `confirm` returns a boolean; `select` returns one of the supplied options or `undefined`; `input` and `editor` return a string or `undefined` (preserving whitespace and empty strings). Malformed replies reject with an `Error` tagged with `code: "InvalidHostInput"`; `false`, cancellation, and errors never approve.
-- **Omission rules:** Omitting `humanInput` at creation leaves no input handler unless `uiContext` supplies dialogs. Without either, dialogs reject with an `Error` tagged with `code: "HumanInputUnavailable"`, and `ask_user_question` returns `{ answers: [], cancelled: true, error: "no_ui" }`. Omitting `humanInput` on `bindExtensions()` keeps the active adapter; passing `null` withdraws it. `ui.custom` isn't part of `HostInput`.
-- **Diagnostics and caches:** `onDiagnostic` receives session-attributed notices (it doesn't intercept `console.*`). MCP OAuth Proof Key for Code Exchange (PKCE) state and web-provider config caches remain session-local, while durable MCP tokens persist by server name.
+- **Return contracts:**
+  - `confirm` returns a boolean.
+  - `select` returns one of the supplied options, or `undefined`.
+  - `input` and `editor` return a string or `undefined`. They keep whitespace and empty strings.
+
+  Malformed replies reject with an `Error` tagged with `code: "InvalidHostInput"`; `false`, cancellation, and errors never approve.
+- **Omission rules:** Omitting `humanInput` at creation leaves no input handler unless `uiContext` supplies dialogs. Without either, dialogs reject with an `Error` tagged with `code: "HumanInputUnavailable"`, and `ask_user_question` returns `{ answers: [], cancelled: true, error: "no_ui" }`. Omitting `humanInput` on `bindExtensions()` keeps the active adapter; passing `null` withdraws it. `ui.custom` is not part of `HostInput`.
+- **Diagnostics and caches:** `onDiagnostic` receives session-attributed notices (it does not intercept `console.*`). MCP OAuth Proof Key for Code Exchange (PKCE) state and web-provider config caches remain session-local, while durable MCP tokens persist by server name.
 
 ### Read stored session summaries
 
@@ -363,7 +377,13 @@ Read `session.sessionSummary` (`summary` and `summarizedThroughId`) or inspect `
 
 ### Save and restore worktree snapshots {#worktree-snapshots}
 
-Worktree snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, passing `snapshots` to `createAgentSession({ sessionManager, snapshots })` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. If snapshots are off, storage isn't configured or is unreachable, or the snapshot came from another OS, `createAgentSession()` still opens the session conversation-only with a plain notice and writes no snapshot data anywhere.
+Worktree snapshots are opt-in and off by default on fresh installs and after upgrading from 0.10.x. When you request them on with a valid `snapshots.storage` URL, give `snapshots` to `createAgentSession({ sessionManager, snapshots })`. Then it restores the disk-image snapshot of the session on the same OS, and returns `snapshotRestore` with `session`.
+
+In these cases, `createAgentSession()` still opens only the conversation of the session, with a plain notice, and writes no snapshot data:
+
+- Snapshots are off.
+- Storage is not configured, or Atomic cannot reach it.
+- The snapshot came from a different OS.
 
 The following example reopens a saved session with disk-image snapshots enabled and saves a final release snapshot on close:
 
@@ -394,7 +414,12 @@ Configure snapshot and blueprint behavior with these options:
 - **Background blueprint builds:** By default in the SDK (`resume.waitForBlueprint: "tools"`), `createAgentSession()` returns immediately while blueprint setup runs in the background and gates tool calls. Call `await blueprintBuildSettled(sessionId)` to wait explicitly, register `onBlueprintBuildFinished(listener)` for warnings, or set `resume.waitForBlueprint: "prompt"` to block startup (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
 - **Standalone and session helpers:** Use `prepareSnapshotBase()`, `initSnapshotWorktree()`, `saveSnapshot()`, `restoreSnapshot()`, `rollbackSnapshot()`, `forkSnapshot()`, `listSnapshots()`, `snapshotHead()`, `snapshotStatus()`, `session.snapshots`, `latestResumeTimings()`, `formatResumeTimings()`, and `session.exportToJsonl()`.
 
-For snapshot setup, mount helpers, error codes, and retention details, see [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), [Worktree snapshots reference](/worktree-snapshots/reference), and [Resume sessions on any machine](/guides/resume-on-any-machine).
+For snapshot setup, mount helpers, error codes, and retention details, see these pages:
+
+- [Save and restore worktree snapshots](/worktree-snapshots)
+- [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)
+- [Worktree snapshots reference](/worktree-snapshots/reference)
+- [Resume sessions on any machine](/guides/resume-on-any-machine)
 
 ### Isolate Intercom groups and reach {#intercom-group-and-reach}
 
@@ -411,7 +436,7 @@ await session.intercom.setReachable(["doc-1907", "doc-2011"]);
 Intercom policies follow these rules:
 
 - **Home group and one-way reach:** `group` sets the session's home group, overriding `ATOMIC_INTERCOM_GROUP`, Intercom config, and project groups. `reachable` lists up to 1,000 one-way target groups (targets can reply to asks, not initiate messages). Subagents with `group: "x"` live under `<group>/x` and never inherit `reachable`.
-- **Validation:** Atomic trims surrounding whitespace from group names. Names can't be empty, can't exceed 1,024 characters, and can't use the reserved names `"auto"` or `"true"` (case-insensitively). Atomic removes duplicates and self-references in `reachable` automatically.
+- **Validation:** Atomic trims surrounding whitespace from group names. Names cannot be empty, cannot exceed 1,024 characters, and cannot use the reserved names `"auto"` or `"true"` (case-insensitively). Atomic removes duplicates and self-references in `reachable` automatically.
 - **Live updates:** `setReachable()` updates live policy on the broker and leaves newly unreachable groups. Calling it on a session created without `intercom`, or passing an invalid group name or more than 1,000 reachable groups, throws `IntercomPolicyError` (which extends `TypeError`).
 
 ### Configure subagent children {#subagent-children}
@@ -510,7 +535,7 @@ interface AgentSession {
 
 `AgentSession` also exposes `stopTurns()`, `sendUserMessage()`, `sendCustomMessage()`, `executeBash()`, `abortBash()`, `exportToJsonl()`, `exportToHtml()`, `getSessionStats()`, `getContextUsage()`, `setActiveToolsByName()`, `setScopedModels()`, `reload()`, and cache-warming controls (`cacheWarmingStatus`, `setCacheWarmingMode()`). See [AgentSession and AgentSessionRuntime](/sdk/reference#agentsession-and-agentsessionruntime) for every method.
 
-Always `await session.dispose()` in `finally` (60-second drain limit). If any cleanup step fails or stalls, `dispose()` rejects with an `AggregateError` tagged with `code: "ShutdownFailed"` (inspect `error.errors` for the individual causes). Pass `{ pauseQueuedMessages: true }` when aborting before disposal so arriving background notices don't start another turn:
+Always `await session.dispose()` in `finally` (60-second drain limit). If any cleanup step fails or stalls, `dispose()` rejects with an `AggregateError` tagged with `code: "ShutdownFailed"` (inspect `error.errors` for the individual causes). Pass `{ pauseQueuedMessages: true }` when aborting before disposal so arriving background notices do not start another turn:
 
 ```typescript
 try {
@@ -529,7 +554,7 @@ Keep these model and extension rules in mind while driving a session:
 
 #### Subscribe to external event streams
 
-To subscribe a session to external event streams without cluttering the main conversation context (`maxConcurrent` defaults to `4`, with optional `name` and `maxRate`), pass an `EventSource` to `session.subscribe()`:
+To subscribe a session to external event streams without extra content in the main conversation context, give an `EventSource` to `session.subscribe()`. `maxConcurrent` is `4` by default. `name` and `maxRate` are optional:
 
 ```typescript
 import { githubReviews } from "@bastani/atomic";
@@ -554,7 +579,12 @@ Event subscriptions follow these rules:
 
 #### Drain work on reload and shutdown {#finishing-admitted-work}
 
-Disposal and reload drain admitted callbacks, model refreshes, and `atomic.exec()` subprocesses. Register cleanup before acquiring resources, pass timeouts or abort signals to subprocesses, unsubscribe `atomic.events.on()` listeners when finished, and never await disposal from inside a cleanup handler.
+Disposal and reload drain admitted callbacks, model refreshes, and `atomic.exec()` subprocesses. Follow these rules:
+
+- Register cleanup before you get resources.
+- Give timeouts or abort signals to subprocesses.
+- Unsubscribe `atomic.events.on()` listeners when you are done.
+- Never await disposal from inside a cleanup handler.
 
 Keep these shutdown details in mind:
 
@@ -564,7 +594,12 @@ Keep these shutdown details in mind:
 
 #### Compact context and navigate the session tree {#compaction-and-tree-navigation}
 
-`session.compact({ query?, compactionModel? })` stops active runs, clears context or replaces it with output from a configured compactor model such as `morph/morph-compactor`, appends a `verbatim-lines` `compaction` entry, and returns `VerbatimCompactionResult` (`form: "cleared" | "compacted"`).
+`session.compact({ query?, compactionModel? })` does these steps:
+
+1. Stops active runs.
+2. Clears the context, or replaces it with output from a configured compactor model, such as `morph/morph-compactor`.
+3. Appends a `verbatim-lines` `compaction` entry.
+4. Returns `VerbatimCompactionResult` (`form: "cleared" | "compacted"`).
 
 To trigger compaction with a focus query, run:
 
@@ -619,11 +654,16 @@ const runtime = await createAgentSessionRuntime(createRuntime, {
 });
 ```
 
-After any replacement, `runtime.session` points to the new session. Re-subscribe to events, call `bindExtensions()` again, call `runtime.takeResumeNotices()` to display resume warnings, and call `startPendingRecovery("resume")` after `switchSession()`. Pass `interactive: true` to `createAgentSessionRuntime()` only when attaching an interactive UI (by default `false`, so resumed worktree blueprint builds run behind the first turn unless `resume.waitForBlueprint` is set).
+After any replacement, `runtime.session` points to the new session. Re-subscribe to events, call `bindExtensions()` again, call `runtime.takeResumeNotices()` to display resume warnings, and call `startPendingRecovery("resume")` after `switchSession()`. Give `interactive: true` to `createAgentSessionRuntime()` only when you attach an interactive UI. The default is `false`. As a result, resumed worktree blueprint builds run behind the first turn, unless `resume.waitForBlueprint` is set.
 
 ### Release idle sessions {#releasing-idle-sessions}
 
-In a host that sleeps sessions and wakes them on fresh machines—or in a long-lived server managing many idle conversations—call `session.release()` to free in-memory resources (agent loop, extensions, tools, timers, MCP, and Intercom connections) and `runtime.rehydrate(sessionId)` to restore them on demand:
+A host can put sessions to sleep and wake them on new machines. A long-lived server can manage many idle conversations. In these hosts, use these calls:
+
+- `session.release()` releases in-memory resources: the agent loop, extensions, tools, timers, MCP, and Intercom connections.
+- `runtime.rehydrate(sessionId)` restores them when you need them.
+
+
 
 ```typescript
 const released = await session.release(); // { sessionId, cwd, sessionFile? }
@@ -635,9 +675,15 @@ await live.release();
 Release and rehydration follow these rules:
 
 - **Auto-release:** Pass `releaseWhenIdle: { afterMs }` (`0` to `2,147,483,647` ms; invalid values throw `AgentReleaseConfigError`) to `createAgentSession()` or `createAgentSessionFromServices()`. Combining `releaseWhenIdle` with `SessionManager.inMemory()` rejects immediately in `createAgentSession()` with `AgentRehydrateError` (`code: "not-reopenable"`) before constructing the session. If the session is busy when the timer fires, Atomic reschedules for another `afterMs` instead of failing. Wakes are coordinated by the process-wide `agentWakeDispatcher()` (`handle`, `deliver`, `onUnobservedFailure`, `whenIdle`, `stats()`).
-- **Lifecycle:** `release()` emits `session_released` before closing and rejects with retryable `session-busy` if streaming, compacting, running shells or background tasks, or holding queued messages. `rehydrate()` opens at the active context window (`readHistory()` and `readEntry()` fetch older entries), shares matching-`cwd` `services`, runs alongside `runtime.session` without replacing it, deduplicates concurrent calls, and closes on `runtime.dispose()`.
-- **Memory:** After `release()` resolves, Atomic no longer holds the live session: its agent loop, loaded context, extensions, tools, and listeners are freed once your code drops its own references to the session. The history stays wherever the session store keeps it: on disk for SQLite, JSONL, and PostgreSQL, and in RAM for a directly constructed `MemorySessionStore` or when a spill to disk fails (see the next rule). Each `rehydrate()` loads the same context again, so releasing and rehydrating a session any number of times doesn't grow the engine's JavaScript heap. One exception: shared `services` keep the first session that loaded their extensions. Create that session first and keep it open, as `runtime.session` is.
-- **In-memory store spilling:** A directly constructed `new MemorySessionStore()` keeps released session history in RAM. Opening a memory store through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })` enables disk spilling to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/` with integrity checks (`SessionSpillError` on missing or corrupt files; see [Storage errors](/storage#storage-errors)). Spill files clean up on exit and sweep on restart after crashes; hosts running in worker threads must close stores before `worker.terminate()`. Custom stores can implement `releaseSession(id)`, `readEntryRange(id, query)`, and `readForkWindow(id, entryId)`.
+- **Lifecycle:**
+  - `release()` emits `session_released` before it closes. It rejects with retryable `session-busy` if the session streams, compacts, runs shells or background tasks, or holds queued messages.
+  - `rehydrate()` opens at the active context window. `readHistory()` and `readEntry()` get older entries. It shares `services` with a matching `cwd`, and runs with `runtime.session` without replacing it. It combines concurrent calls into one, and closes on `runtime.dispose()`.
+- **Memory:** After `release()` resolves, Atomic no longer holds the live session. When your code drops its own references to the session, its agent loop, loaded context, extensions, tools, and listeners are released.
+  - The history stays where the session store keeps it. This is on disk for SQLite, JSONL, and PostgreSQL. It is in RAM for a directly constructed `MemorySessionStore`, or when a spill to disk fails (see the next rule).
+  - Each `rehydrate()` loads the same context again. As a result, when you release and rehydrate a session many times, the JavaScript heap of the engine does not grow.
+
+  One exception: shared `services` keep the first session that loaded their extensions. Create that session first and keep it open, as `runtime.session` is.
+- **In-memory store spilling:** A directly constructed `new MemorySessionStore()` keeps released session history in RAM. A memory store that you open through `resolveSessionStore(cwd, { agentDir, sessionStore: { kind: "memory" } })` enables disk spilling. It spills to private owner-only files (`0700`/`0600`) under `<agentDir>/released-history/`, with integrity checks. Missing or corrupt files cause `SessionSpillError`. See [Storage errors](/storage#storage-errors). Atomic removes spill files on exit, and on restart after crashes. Hosts that run in worker threads must close stores before `worker.terminate()`. Custom stores can implement `releaseSession(id)`, `readEntryRange(id, query)`, and `readForkWindow(id, entryId)`.
 
 Release and wake errors throw `AgentRehydrateError` (guards `isAgentRehydrateError`, `isAgentReleaseConfigError`, `isRetryableAgentRehydrateError`; cross-process `serializeAgentRehydrateError` and `rehydrateAgentRehydrateError`). The following table lists every error code:
 
@@ -673,10 +719,10 @@ interface PromptOptions {
 Prompt and queue methods behave as follows:
 
 - **Basic versus streaming prompts:** `prompt()` expands file-based prompt templates and runs extension commands immediately, even while streaming. Calling `prompt()` while streaming without `streamingBehavior` throws `AgentSessionBusyError` (`code: "agent_session_busy"`, guard `isAgentSessionBusyError`). Prompts arriving during compaction queue automatically.
-- **`startTurnOnly`:** When `true`, `prompt()` starts a turn only if the session is idle and queued messages aren't paused. Otherwise it sends and queues nothing, calls `preflightResult(true, "handled")`, and resolves with `undefined`.
+- **`startTurnOnly`:** When `true`, `prompt()` starts a turn only if the session is idle and queued messages are not paused. Otherwise it sends and queues nothing, calls `preflightResult(true, "handled")`, and resolves with `undefined`.
 - **`preflightResult(success, disposition?)`:** Fires once before `prompt()` settles (`true` with `"handled"`, `"queued"`, or `"started"`; `false` on preflight rejection).
-- **`steer()` and `followUp()`:** Accept `(text, images?, options?)` and return `Promise<"handled" | "queued">`. They queue during streaming, start a turn immediately if idle with existing messages (staying queued on empty or aborted sessions), expand templates, and reject extension commands.
-- **Queue control:** `clearQueue()` returns `{ steering, followUp, typed?, images? }` (`typed` preserves pre-hook text so re-submitting doesn't rerun hooks). `pauseQueuedMessages()` holds queues across an abort boundary; `resumeQueuedMessages()` releases the hold once (returning `true` if held work existed) without starting a turn.
+- **`steer()` and `followUp()`:** Accept `(text, images?, options?)` and return `Promise<"handled" | "queued">`. During streaming, they queue. If the session is idle and has messages, they start a turn immediately. On empty or aborted sessions, they stay queued. They expand templates, and reject extension commands.
+- **Queue control:** `clearQueue()` returns `{ steering, followUp, typed?, images? }` (`typed` preserves pre-hook text so re-submitting does not rerun hooks). `pauseQueuedMessages()` holds queues across an abort boundary; `resumeQueuedMessages()` releases the hold once (returning `true` if held work existed) without starting a turn.
 
 ### Inspect `Agent` and `AgentState`
 
@@ -686,7 +732,16 @@ Access the underlying [`@bastani/atomic-agent-core`](/libraries/agent-core) `Age
 
 ### Collect transcripts from events
 
-Subscribe with `session.subscribe((event) => ...)` for `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`, `agent_start`, `agent_end`, `agent_settled`, `turn_start`, `turn_end`, `queue_update`, `compaction_start`, `compaction_end`, `session_storage_reconnect`, `delivery_overdue` and `delivery_recovered` (see [Delivery reports](/json#delivery-reports)), and retry or fallback events. Never mutate `message_start`'s live partial object; seed mid-turn subscribers from `session.agent.state.streamingMessage`.
+Use `session.subscribe((event) => ...)` to subscribe to these events:
+
+- `message_start`, `message_update`, and `message_end`.
+- `tool_execution_start`, `tool_execution_update`, and `tool_execution_end`.
+- `agent_start`, `agent_end`, `agent_settled`, `turn_start`, `turn_end`, and `queue_update`.
+- `compaction_start`, `compaction_end`, and `session_storage_reconnect`.
+- `delivery_overdue` and `delivery_recovered`. See [Delivery reports](/json#delivery-reports).
+- Retry or fallback events.
+
+Never change the live partial object of `message_start`. For subscribers that start during a turn, use `session.agent.state.streamingMessage` as the initial value.
 
 To reduce events into ordered JSON-serializable parts (`text`, `thinking`, and `toolCall` paired with its `result`), use `createTranscript()`:
 
@@ -807,28 +862,28 @@ Use these sections when handling SDK errors, upgrading in place, or moving off o
 ### Error classes versus `.code`-tagged errors
 
 <Note>
-`NativeModuleUnavailableError` is an exported class (`code: "NativeModuleUnavailable"`). By contrast, `ShutdownFailed`, `HumanInputUnavailable`, `InvalidHostInput`, `BuiltinUnavailable`, and `SessionClosed` aren't exported classes; they are standard `Error` (or `AggregateError` for `ShutdownFailed`) instances tagged with string `.code` properties. Branch on `(error as { code?: string }).code` instead of `instanceof`.
+`NativeModuleUnavailableError` is an exported class (`code: "NativeModuleUnavailable"`). `ShutdownFailed`, `HumanInputUnavailable`, `InvalidHostInput`, `BuiltinUnavailable`, and `SessionClosed` are not exported classes. They are standard `Error` instances, or `AggregateError` for `ShutdownFailed`, with string `.code` properties. Branch on `(error as { code?: string }).code` instead of `instanceof`.
 </Note>
 
 ### Update Atomic while your process runs
 
-When `npm install`, `pnpm add`, or `bun add` replaces `@bastani/atomic` while a Node.js host is running, modules already loaded stay in memory while newly imported modules load from disk.
+`npm install`, `pnpm add`, or `bun add` can replace `@bastani/atomic` while a Node.js host runs. Then the modules that are already loaded stay in memory, and new imports load from disk.
 
-`createAgentSession()` verifies `@bastani/atomic-natives` before opening a session and throws `NativeModuleUnavailableError` when it can't load or doesn't match the running release:
+`createAgentSession()` verifies `@bastani/atomic-natives` before opening a session and throws `NativeModuleUnavailableError` when it cannot load or does not match the running release:
 
 - If the native module was missing on disk, later calls retry after it is installed.
-- If a native module from another release was already loaded, `createAgentSession()` continues throwing `NativeModuleUnavailableError` until the process restarts (updating its message after the matching release is reinstalled).
+- If a native module from a different release was already loaded, `createAgentSession()` continues to throw `NativeModuleUnavailableError` until the process restarts. After you install the matching release again, the error message changes.
 
 Restart the host process after an in-place update if it launched on an older Atomic release or before importing `@bastani/atomic/rpc-entry`.
 
 ### Upgrade from Node.js 22 hosts {#node-22-hosts}
 
-Atomic requires Node.js 24.20.0 or newer and doesn't run on Node.js 22. To upgrade a Node.js 22 host:
+Atomic requires Node.js 24.20.0 or newer and does not run on Node.js 22. To upgrade a Node.js 22 host:
 
 1. Check your installed version with `node --version`.
 2. Install Node.js 24.20.0 or newer from [nodejs.org](https://nodejs.org/en/download), or with `nvm install 24`, `fnm install 24`, or `mise use -g node@24`.
 3. Reinstall project dependencies with `npm install`.
-4. Remove `--experimental-async-context-frame` from your startup command if you passed it on Node.js 22 (Node.js 24 refuses to start with that flag).
+4. If you used `--experimental-async-context-frame` on Node.js 22, remove it from your startup command. Node.js 24 does not start with that flag.
 
 See [Node.js version](/getting-started/installation#nodejs-version) for details.
 
@@ -839,7 +894,7 @@ When upgrading an older Node.js host, apply these changes:
 - **Builtins load automatically:** Remove manual registration of shipped builtin extensions. Disable them selectively with `builtins` and restrict tools with `tools` or `excludedTools` (`tools: []` excludes Intercom too).
 - **Host input:** Supply all five `HostInput` methods (`confirm`, `select`, `input`, `editor`, `questionnaire`) on `extensionBindings.humanInput`, honoring abort signals and returning literal `true` only on explicit approval. Omission rejects with `code: "HumanInputUnavailable"`.
 - **Removed `workflows` builtin:** Remove `workflows` from `builtins`; Atomic removed workflow SDK exports. Convert older workflow files into skills (see [Migrating workflows](/orchestration/migrating-workflows)).
-- **Async disposal:** Always `await session.dispose()` in `finally`. Disposal can reject with `AggregateError` (`code: "ShutdownFailed"`) after attempting all cleanup; don't swallow it or call `process.exit()`.
+- **Async disposal:** Always `await session.dispose()` in `finally`. Disposal can reject with `AggregateError` (`code: "ShutdownFailed"`) after attempting all cleanup; do not swallow it or call `process.exit()`.
 - **Diagnostics and packaging:** Capture operational events through `extensionBindings.onDiagnostic`. If creation fails with `code: "BuiltinUnavailable"`, reinstall the full package instead of copying only `dist/index.js`.
 - **Removed experimental client:** Atomic removed `@bastani/atomic/client`. Embed `createAgentSession()` directly or drive [RPC mode](/rpc) (`--mode rpc` or `@bastani/atomic/rpc-entry`).
 
@@ -853,14 +908,14 @@ Use the following table to resolve common SDK errors:
 | `Error` with `code: "HumanInputUnavailable"` | An extension or tool opened a dialog without `extensionBindings.humanInput` or `uiContext`. | Supply all five `HostInput` methods in `extensionBindings.humanInput`, or exclude `ask_user_question` in headless services. |
 | `AggregateError` with `code: "ShutdownFailed"` | One or more cleanup steps failed or stalled during `dispose()` or reload. | Inspect `error.errors`, ensure `atomic.exec()` calls use timeouts or abort signals, and abort with `{ pauseQueuedMessages: true }` before disposal. |
 | `NativeModuleUnavailableError` | `@bastani/atomic-natives` is missing or mismatched after an in-place package update. | Reinstall `@bastani/atomic` and restart the Node.js process. |
-| Custom TypeBox formats don't apply to tools | Your app imported `typebox` directly instead of Atomic's bundled instance. | Import TypeBox from `@bastani/atomic/typebox` and its subpaths. |
+| Custom TypeBox formats do not apply to tools | Your app imported `typebox` directly instead of Atomic's bundled instance. | Import TypeBox from `@bastani/atomic/typebox` and its subpaths. |
 | `AgentRehydrateError` (`code: "not-reopenable"`) | You enabled `releaseWhenIdle` or called `release()` on `SessionManager.inMemory()`. | Use SQLite, JSONL, PostgreSQL, or a caller-owned `MemorySessionStore`. |
 
 ## Next steps
 
 <Columns cols={2}>
   <Card title="SDK API reference" href="/sdk/reference">
-    Look up every factory option, `AgentSession` and `AgentSessionRuntime` method, run mode, and export.
+    Find all factory options, `AgentSession` and `AgentSessionRuntime` methods, run modes, and exports.
   </Card>
   <Card title="Configure session storage" href="/sdk/storage">
     Wire SQLite, JSONL, in-memory, and PostgreSQL session storage with explicit ownership and error handling.
