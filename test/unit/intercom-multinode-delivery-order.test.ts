@@ -2366,3 +2366,252 @@ test("sends from one sender straight to a live child on another broker keep send
 	}
 	assert.ok(recovered > 6, `the burst recovered from an outage beginning at ${recovered} points`);
 });
+
+test("a shared-route reply through the outbox does not overtake earlier plain local sends whose deliveredMessages.durable() sync is still in flight, while consecutive plain local sends still batch", async () => {
+	const { nodes } = await cluster(2);
+	const a = nodes[0]!;
+	const sender = await a.connect("sender-fifo");
+	const target = await a.connect("target-fifo");
+
+	// Record a shared pendingAsks route (as when the ask arrived from another broker before target moved to a).
+	const askId = randomUUID();
+	await a.opened.state.pendingAsks.record({
+		senderSessionId: target.info.id,
+		targetSessionId: sender.info.id,
+		messageId: askId,
+	});
+
+	// Hold a.deliveredMessages.durable() (simulating a slower local WAL fsync than the shared SQLite outbox).
+	const durableGate = deferred<void>();
+	const origDurable = a.deliveredMessages.durable.bind(a.deliveredMessages);
+	const origSettled = a.deliveredMessages.settled.bind(a.deliveredMessages);
+	let holdDurable = true;
+	let gatedBatchPromise: Promise<void> | undefined;
+	vi.spyOn(a.deliveredMessages, "durable").mockImplementation(() => {
+		const real = origDurable();
+		if (!holdDurable) return real;
+		if (real === undefined) return undefined;
+		gatedBatchPromise ??= Promise.all([real, durableGate.promise]).then(() => undefined);
+		return gatedBatchPromise;
+	});
+	vi.spyOn(a.deliveredMessages, "settled").mockImplementation(() => {
+		const real = origSettled();
+		if (!holdDurable) return real;
+		if (real === undefined) return undefined;
+		return Promise.all([real, durableGate.promise]).then(() => undefined);
+	});
+
+	const m1 = makeMessage("local-seq-1");
+	const m2 = makeMessage("local-seq-2");
+	const m3 = makeMessage("local-seq-3-reply", { replyTo: askId });
+	const m4 = makeMessage("local-seq-4");
+
+	a.send(sender, target.info.id, m1);
+	a.send(sender, target.info.id, m2);
+	a.send(sender, target.info.id, m3, { requirePendingReply: true, expectedRecipientId: target.info.id });
+	a.send(sender, target.info.id, m4);
+
+	// Wait until m1 AND m2 have both reserved in deliveredMessages while durableGate is STILL held (proving consecutive
+	// plain local sends still coalesce into the same fsync batch without serializing on individual fsyncs!).
+	await vi.waitFor(
+		() => {
+			assert.notEqual(
+				a.deliveredMessages.lookup(
+					m1.id,
+					buildMessageSendSignature(target.info.id, m1, sender.registrationReturnAddress ?? sender.info.id),
+				),
+				"miss",
+			);
+			assert.notEqual(
+				a.deliveredMessages.lookup(
+					m2.id,
+					buildMessageSendSignature(target.info.id, m2, sender.registrationReturnAddress ?? sender.info.id),
+				),
+				"miss",
+			);
+		},
+		{ timeout: WAIT_MS, interval: 15 },
+	);
+
+	// Give the shared SQLite outbox plenty of time to enqueue & claim m3 if it failed to wait for m1..m2's durable write.
+	await new Promise<void>((resolve) => setTimeout(resolve, 120));
+	const m3OutcomeWhileHeld = outcomeOf(sender, m3.id);
+	assert.equal(
+		m3OutcomeWhileHeld,
+		undefined,
+		`unexpected m3 outcome while held: ${JSON.stringify(m3OutcomeWhileHeld)}`,
+	);
+	assert.deepEqual(
+		receivedTexts(target),
+		[],
+		"shared-route outbox reply m3 must NOT overtake earlier local sends m1..m2 while their durable sync is pending",
+	);
+
+	// Release the local durable sync: m1 and m2 deliver first, then m3 via outbox, then m4!
+	holdDurable = false;
+	durableGate.resolve();
+
+	// Acknowledge m3 receipt when it arrives on target (target has acknowledgesReceipt: true).
+	await vi.waitFor(
+		() => {
+			for (const frame of (target.socket as FakeSocket).frames) {
+				if (frame.type === "message" && frame.message.id === m3.id) {
+					a.router.received(target, m3.id);
+				}
+			}
+			assert.equal(receivedTexts(target).length, 4);
+		},
+		{ timeout: WAIT_MS, interval: 15 },
+	);
+	assert.deepEqual(receivedTexts(target), ["local-seq-1", "local-seq-2", "local-seq-3-reply", "local-seq-4"]);
+});
+
+test("claimFor re-checks recipient session identity after awaiting deliveredMessages.settled() and never writes to a replaced session", async () => {
+	const { nodes } = await cluster(2);
+	const [a, b] = [nodes[0]!, nodes[1]!];
+	const remoteSender = await b.connect("remote-sender");
+	const targetReturn = randomUUID();
+	const target1 = await a.connect("target-swap", { returnAddress: targetReturn });
+	const targetId = target1.info.id;
+
+	// Hold a.deliveredMessages.settled() while a remote outbox row arrives for target1.
+	const settledGate = deferred<void>();
+	let holdSettled = true;
+	vi.spyOn(a.deliveredMessages, "settled").mockImplementation(() => (holdSettled ? settledGate.promise : undefined));
+
+	const msg = makeMessage("for-target-1-only");
+	b.send(remoteSender, targetId, msg);
+
+	// Wait until outbox row is claimed on a and parked awaiting settledGate, then replace target1 with a new session
+	// (same returnAddress/identity, distinct socket object).
+	await new Promise<void>((resolve) => setTimeout(resolve, 120));
+	assert.deepEqual(receivedTexts(target1), []);
+	a.leave(target1);
+	const target2 = await a.connect("target-swap-new", { returnAddress: targetReturn });
+
+	// Release settledGate: claimFor must see session !== recipient (target1 was replaced), release claim unwritten,
+	// and never write directly onto target1's departed socket; a subsequent scan delivers cleanly to target2.
+	holdSettled = false;
+	settledGate.resolve();
+	await vi.waitFor(
+		() => {
+			for (const frame of (target2.socket as FakeSocket).frames) {
+				if (frame.type === "message" && frame.message.id === msg.id) a.router.received(target2, msg.id);
+			}
+			assert.ok(receivedTexts(target2).includes("for-target-1-only"));
+		},
+		{ timeout: WAIT_MS, interval: 15 },
+	);
+	assert.deepEqual(receivedTexts(target1), [], "departed target1 socket must receive nothing after replacement");
+	assert.deepEqual(receivedTexts(target2), ["for-target-1-only"]);
+});
+
+test("SendOrderGate.markCommitting wakes plain local waiters to preserve batching while keeping outbox/unbounded waiters parked even past localBound until finish", async () => {
+	const { SendOrderGate } = await import("../../packages/intercom/broker/send-order-gate.js");
+	const gate = new SendOrderGate();
+
+	const t1 = gate.begin({ senderKey: "s1", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	const t2 = gate.begin({ senderKey: "s1", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	const t3 = gate.begin({ senderKey: "s1", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	gate.markUnbounded(t3);
+
+	let t2Released = false;
+	let t3Released = false;
+	const localBound = deferred<"expired">();
+	const w2 = gate.waitForEarlier(t2, { targetIdentity: "T1" });
+	assert.ok(w2 !== undefined);
+	void w2.then(() => {
+		t2Released = true;
+	});
+	const w3 = gate.waitForEarlier(t3, { targetIdentity: "T1", localBound: localBound.promise });
+	assert.ok(w3 !== undefined);
+	void w3.then(() => {
+		t3Released = true;
+	});
+
+	// markCommitting(t1) wakes plain local t2 immediately so it joins the same deliveredMessages batch,
+	// while keeping unbounded/outbox t3 parked.
+	gate.markCommitting(t1);
+	await w2;
+	assert.equal(t2Released, true, "plain local waiter wakes on markCommitting");
+	gate.markCommitting(t2);
+
+	// Even if localBound expires while t1..t2 are still syncing locally, t3 must NOT overtake them.
+	localBound.resolve("expired");
+	await new Promise<void>((resolve) => setTimeout(resolve, 10));
+	assert.equal(t3Released, false, "unbounded/outbox waiter must not bypass committing local sends on localBound");
+
+	// Only once both t1 and t2 finish their durable writes does t3 proceed.
+	gate.finish(t1);
+	await new Promise<void>((resolve) => setTimeout(resolve, 10));
+	assert.equal(t3Released, false);
+	gate.finish(t2);
+	await w3;
+	assert.equal(t3Released, true);
+	gate.finish(t3);
+	assert.equal(gate.activeSenders, 0);
+
+	// Regression: an unbounded committing predecessor (e.g. a local reply finishing durable sync) followed by another
+	// unbounded local ticket with a localBound must await finish without microtask-spinning on awaitUnbounded().
+	const u1 = gate.begin({ senderKey: "s2", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	gate.markUnbounded(u1);
+	gate.markCommitting(u1);
+	const u2 = gate.begin({ senderKey: "s2", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	gate.markUnbounded(u2);
+	const uBound = deferred<"expired">();
+	let u2Released = false;
+	const wu2 = gate.waitForEarlier(u2, { targetIdentity: "T1", localBound: uBound.promise });
+	assert.ok(wu2 !== undefined);
+	void wu2.then(() => {
+		u2Released = true;
+	});
+	// A timer must fire cleanly (proving waitLoop is suspended on finishedWait, not spinning microtasks!).
+	await new Promise<void>((resolve) =>
+		setTimeout(() => {
+			assert.equal(u2Released, false);
+			gate.finish(u1);
+			resolve();
+		}, 20),
+	);
+	await wu2;
+	assert.equal(u2Released, true);
+	gate.finish(u2);
+	assert.equal(gate.activeSenders, 0);
+});
+
+test("claimFor releases claimed-but-unwritten outbox rows when router closes while awaiting deliveredMessages.settled()", async () => {
+	const { nodes } = await cluster(2);
+	const [a, b] = [nodes[0]!, nodes[1]!];
+	const remoteSender = await b.connect("remote-close-sender");
+	const target = await a.connect("target-close");
+
+	const settledGate = deferred<void>();
+	const enteredSettled = deferred<void>();
+	let holdSettled = true;
+	vi.spyOn(a.deliveredMessages, "settled").mockImplementation(() => {
+		if (!holdSettled) return undefined;
+		enteredSettled.resolve();
+		return settledGate.promise;
+	});
+
+	const msg = makeMessage("released-on-close");
+	b.send(remoteSender, target.info.id, msg);
+	await enteredSettled.promise;
+
+	// Close router a while claimFor is parked awaiting settledGate, then release settledGate.
+	const closing = a.router.close();
+	holdSettled = false;
+	settledGate.resolve();
+	await closing;
+
+	assert.deepEqual(receivedTexts(target), [], "closed router must not write claimed row");
+	// Claim must have been released back to queued (unwritten) rather than stranded as claimed until stale timeout.
+	await vi.waitFor(
+		async () => {
+			const row = await b.opened.state.outbox.read(msg.id);
+			assert.equal(row.status, "found");
+			assert.equal(row.row.state, "queued", "claimed-but-unwritten row must be released on close");
+		},
+		{ timeout: WAIT_MS, interval: 15 },
+	);
+});

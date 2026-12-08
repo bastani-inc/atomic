@@ -439,7 +439,7 @@ export interface MultiNodeHost {
 	 * the records it is answered from are durable (`durable`, when the cache has one).
 	 */
 	readonly deliveredMessages: Pick<DeliveredMessageCache, "lookupForTarget" | "lookupQuestionTarget"> &
-		Partial<Pick<DeliveredMessageCache, "durable">>;
+		Partial<Pick<DeliveredMessageCache, "durable" | "settled">>;
 	/** Route a held send again as its sender, exactly like a new send (local delivery or the outbox). */
 	dispatch(socket: BrokerConnectedSession["socket"], clientMessage: SendClientMessage, senderId: string): void;
 	revokeReleasedReservation(reservationKey: string, ownerSessionId: string): void;
@@ -3995,7 +3995,7 @@ export class MultiNodeRouter {
 			const progress = this.sendProgress.get(request.clientMessage);
 			if (progress !== undefined) this.stopProgress(progress);
 			if (ownsTicket) {
-				this.sendOrder.finish(ticket);
+				if (ticket.phase !== "committing") this.sendOrder.finish(ticket);
 				const waiter = this.waiters.get(request.message.id);
 				if (waiter !== undefined) waiter.routed = true;
 			}
@@ -4424,6 +4424,18 @@ export class MultiNodeRouter {
 				if (progress.hadProgress) this.scheduleProgressHold(progress);
 			}
 			await this.routeSendSafely(frame.reentrant, ticket, false);
+			return;
+		}
+		// `handleBrokerSend` schedules `afterDurable(forward)` on `deliveredMessages.durable()` and returns synchronously.
+		// Mark `ticket` as `"committing"` so consecutive plain local sends still join the same fsync batch while later
+		// outbox/unbounded/remote sends wait until `forward()` has written to `target.socket` before overtaking it.
+		const pendingDurable = this.host.deliveredMessages.durable?.();
+		if (pendingDurable !== undefined && !this.closed) {
+			this.sendOrder.markCommitting(ticket);
+			const finishTicket = (): void => {
+				this.sendOrder.finish(ticket);
+			};
+			void pendingDurable.then(finishTicket, finishTicket);
 		}
 	}
 
@@ -4778,7 +4790,7 @@ export class MultiNodeRouter {
 							await this.waitForEarlierLocal(ticket, localSession);
 							if (this.closed) return;
 							this.extendBeforeLocalReceiptWait(request, localSession);
-							request.notFound();
+							await this.commitLocalNotFound(request, ticket);
 							return;
 						}
 					}
@@ -6878,23 +6890,35 @@ export class MultiNodeRouter {
 		}
 		this.heldIdentities.delete(identity);
 		if (claimed.status !== "claimed") return;
+		const releaseUnwrittenTail = async (fromIndex: number): Promise<void> => {
+			const tail = claimed.rows.slice(fromIndex);
+			const released = await this.releaseClaims(
+				tail.map((pending) => pending.claim),
+				{ unwritten: true },
+			);
+			if (this.closed) return;
+			for (let remaining = 0; remaining < tail.length; remaining++) {
+				if (released[remaining]?.status === "released") await this.wakeOrigin(tail[remaining]!.row);
+			}
+			if (this.localSessionFor(identity) !== undefined) void this.scanIdentity(identity);
+		};
+		const recipientStillCurrent = (): boolean => !this.closed && this.localSessionFor(identity) === recipient;
 		for (let index = 0; index < claimed.rows.length; index++) {
 			const { row, claim } = claimed.rows[index]!;
-			const session = this.localSessionFor(identity);
-			if (session === undefined || session !== recipient) {
-				// The recipient left or was replaced while this batch was being delivered: release this row and every
-				// later row in the batch unwritten so a reconnected session never receives a later row ahead of an earlier
-				// released row.
-				const tail = claimed.rows.slice(index);
-				const released = await this.releaseClaims(
-					tail.map((pending) => pending.claim),
-					{ unwritten: true },
-				);
-				for (let remaining = 0; remaining < tail.length; remaining++) {
-					if (released[remaining]?.status === "released") await this.wakeOrigin(tail[remaining]!.row);
-				}
-				if (this.localSessionFor(identity) !== undefined) void this.scanIdentity(identity);
+			if (!recipientStillCurrent()) {
+				await releaseUnwrittenTail(index).catch((error: Error) => this.report(error));
 				return;
+			}
+			const session = recipient;
+			// Drain any in-flight local `deliveredMessages` sync before handoff/socket write so an outbox delivery never
+			// overtakes an earlier local `afterDurable(forward)` write, then re-verify the recipient did not change.
+			const pendingLocal = this.host.deliveredMessages.settled?.() ?? this.host.deliveredMessages.durable?.();
+			if (pendingLocal !== undefined) {
+				await pendingLocal.catch(() => {});
+				if (!recipientStillCurrent()) {
+					await releaseUnwrittenTail(index).catch((error: Error) => this.report(error));
+					return;
+				}
 			}
 			if (row.frame.type === "released_child_reply") {
 				const handoffRefusal = await releasedReplyHandoffRefusal(this.state, row.frame);
@@ -6902,6 +6926,10 @@ export class MultiNodeRouter {
 					const failed = await this.state.outbox.markFailed(claim, handoffRefusal);
 					if (failed.status === "failed") await this.wakeOrigin(row);
 					continue;
+				}
+				if (!recipientStillCurrent()) {
+					await releaseUnwrittenTail(index).catch((error: Error) => this.report(error));
+					return;
 				}
 				this.handOverReleasedReply({ claim, row, session, identity, released: { handoffId: randomUUID(), frame: row.frame } });
 				continue;
@@ -6917,6 +6945,10 @@ export class MultiNodeRouter {
 					await this.wakeOrigin(row);
 				}
 				continue;
+			}
+			if (!recipientStillCurrent()) {
+				await releaseUnwrittenTail(index).catch((error: Error) => this.report(error));
+				return;
 			}
 			// The handoff boundary. Nothing is written to the recipient until the reply's claim on its route, and this
 			// broker's delivery claim on its row, both still hold, and the claim records that a handoff may have started.
@@ -6937,6 +6969,10 @@ export class MultiNodeRouter {
 					const failed = await this.state.outbox.markFailed(claim, REPLY_ROUTE_CLAIM_LOST_REASON);
 					if (failed.status === "failed") await this.wakeOrigin(row);
 					continue;
+				}
+				if (!recipientStillCurrent()) {
+					await releaseUnwrittenTail(index).catch((error: Error) => this.report(error));
+					return;
 				}
 			}
 			const handedOverMark = this.host.returnPaths?.mark();
