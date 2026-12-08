@@ -2550,4 +2550,68 @@ test("SendOrderGate.markCommitting wakes plain local waiters to preserve batchin
 	assert.equal(t3Released, true);
 	gate.finish(t3);
 	assert.equal(gate.activeSenders, 0);
+
+	// Regression: an unbounded committing predecessor (e.g. a local reply finishing durable sync) followed by another
+	// unbounded local ticket with a localBound must await finish without microtask-spinning on awaitUnbounded().
+	const u1 = gate.begin({ senderKey: "s2", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	gate.markUnbounded(u1);
+	gate.markCommitting(u1);
+	const u2 = gate.begin({ senderKey: "s2", rawTarget: "t1", arrivedRegSeq: 1, isLocal: true, targetIdentity: "T1" });
+	gate.markUnbounded(u2);
+	const uBound = deferred<"expired">();
+	let u2Released = false;
+	const wu2 = gate.waitForEarlier(u2, { targetIdentity: "T1", localBound: uBound.promise });
+	assert.ok(wu2 !== undefined);
+	void wu2.then(() => {
+		u2Released = true;
+	});
+	// A timer must fire cleanly (proving waitLoop is suspended on finishedWait, not spinning microtasks!).
+	await new Promise<void>((resolve) =>
+		setTimeout(() => {
+			assert.equal(u2Released, false);
+			gate.finish(u1);
+			resolve();
+		}, 20),
+	);
+	await wu2;
+	assert.equal(u2Released, true);
+	gate.finish(u2);
+	assert.equal(gate.activeSenders, 0);
+});
+
+test("claimFor releases claimed-but-unwritten outbox rows when router closes while awaiting deliveredMessages.settled()", async () => {
+	const { nodes } = await cluster(2);
+	const [a, b] = [nodes[0]!, nodes[1]!];
+	const remoteSender = await b.connect("remote-close-sender");
+	const target = await a.connect("target-close");
+
+	const settledGate = deferred<void>();
+	const enteredSettled = deferred<void>();
+	let holdSettled = true;
+	vi.spyOn(a.deliveredMessages, "settled").mockImplementation(() => {
+		if (!holdSettled) return undefined;
+		enteredSettled.resolve();
+		return settledGate.promise;
+	});
+
+	const msg = makeMessage("released-on-close");
+	b.send(remoteSender, target.info.id, msg);
+	await enteredSettled.promise;
+
+	// Close router a while claimFor is parked awaiting settledGate, then release settledGate.
+	const closing = a.router.close();
+	holdSettled = false;
+	settledGate.resolve();
+	await closing;
+
+	assert.deepEqual(receivedTexts(target), [], "closed router must not write claimed row");
+	// Claim must have been released back to queued (unwritten) rather than stranded as claimed until stale timeout.
+	await vi.waitFor(
+		async () => {
+			const row = await b.opened.state.outbox.read(msg.id);
+			assert.equal(row.status, "found");
+			assert.equal(row.row.state, "queued", "claimed-but-unwritten row must be released on close");
+		},
+		{ timeout: WAIT_MS, interval: 15 },
+	);
 });

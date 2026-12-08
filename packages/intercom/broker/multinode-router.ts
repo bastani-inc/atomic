@@ -6896,32 +6896,29 @@ export class MultiNodeRouter {
 				tail.map((pending) => pending.claim),
 				{ unwritten: true },
 			);
+			if (this.closed) return;
 			for (let remaining = 0; remaining < tail.length; remaining++) {
 				if (released[remaining]?.status === "released") await this.wakeOrigin(tail[remaining]!.row);
 			}
 			if (this.localSessionFor(identity) !== undefined) void this.scanIdentity(identity);
 		};
+		const ensureRecipientStillCurrent = async (fromIndex: number): Promise<boolean> => {
+			if (this.closed || this.localSessionFor(identity) !== recipient) {
+				await releaseUnwrittenTail(fromIndex).catch((error: Error) => this.report(error));
+				return false;
+			}
+			return true;
+		};
 		for (let index = 0; index < claimed.rows.length; index++) {
 			const { row, claim } = claimed.rows[index]!;
-			const session = this.localSessionFor(identity);
-			if (session === undefined || session !== recipient) {
-				// The recipient left or was replaced while this batch was being delivered: release this row and every
-				// later row in the batch unwritten so a reconnected session never receives a later row ahead of an earlier
-				// released row.
-				await releaseUnwrittenTail(index);
-				return;
-			}
+			if (!(await ensureRecipientStillCurrent(index))) return;
+			const session = recipient;
 			// Drain any in-flight local `deliveredMessages` sync before handoff/socket write so an outbox delivery never
 			// overtakes an earlier local `afterDurable(forward)` write, then re-verify the recipient did not change.
 			const pendingLocal = this.host.deliveredMessages.settled?.() ?? this.host.deliveredMessages.durable?.();
 			if (pendingLocal !== undefined) {
 				await pendingLocal.catch(() => {});
-				if (this.closed) return;
-				const currentSession = this.localSessionFor(identity);
-				if (currentSession === undefined || currentSession !== recipient) {
-					await releaseUnwrittenTail(index);
-					return;
-				}
+				if (!(await ensureRecipientStillCurrent(index))) return;
 			}
 			if (row.frame.type === "released_child_reply") {
 				const handoffRefusal = await releasedReplyHandoffRefusal(this.state, row.frame);
@@ -6930,6 +6927,7 @@ export class MultiNodeRouter {
 					if (failed.status === "failed") await this.wakeOrigin(row);
 					continue;
 				}
+				if (!(await ensureRecipientStillCurrent(index))) return;
 				this.handOverReleasedReply({ claim, row, session, identity, released: { handoffId: randomUUID(), frame: row.frame } });
 				continue;
 			}
@@ -6945,6 +6943,7 @@ export class MultiNodeRouter {
 				}
 				continue;
 			}
+			if (!(await ensureRecipientStillCurrent(index))) return;
 			// The handoff boundary. Nothing is written to the recipient until the reply's claim on its route, and this
 			// broker's delivery claim on its row, both still hold, and the claim records that a handoff may have started.
 			if (claimedRoute !== undefined) {
@@ -6965,6 +6964,7 @@ export class MultiNodeRouter {
 					if (failed.status === "failed") await this.wakeOrigin(row);
 					continue;
 				}
+				if (!(await ensureRecipientStillCurrent(index))) return;
 			}
 			const handedOverMark = this.host.returnPaths?.mark();
 			const handedOverAt = this.firstHandedOverAt.get(row.messageId) ?? this.host.returnPaths?.handOverTime();

@@ -451,7 +451,8 @@ export class SendOrderGate {
 					current.waitingOn = earlier;
 					current.lastBlocker = earlier;
 					if (bounded && boundPromise !== undefined) await Promise.race([wait, boundPromise]);
-					else if (current.isLocal && hasBound) await Promise.race([wait, this.awaitUnbounded(earlier)]);
+					else if (earlier.phase !== "committing" && !earlier.unbounded && current.isLocal && hasBound)
+						await Promise.race([wait, this.awaitUnbounded(earlier)]);
 					else await wait;
 					current.waitingOn = undefined;
 					waited = true;
