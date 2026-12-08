@@ -207,7 +207,38 @@ export function getJsonSchemaToolParameters(
 	strict: boolean | undefined,
 	profile?: StrictJsonSchemaProfile,
 ): Tool["parameters"] {
-	return (strict === true ? makeStrictJsonSchema(tool.parameters, profile) : tool.parameters) as Tool["parameters"];
+	const parameters = strict === true ? makeStrictJsonSchema(tool.parameters, profile) : tool.parameters;
+	return typeRootObjectUnionBranches(parameters as JsonSchemaObject) as Tool["parameters"];
+}
+
+const ROOT_UNION_KEYS = ["anyOf", "oneOf"] as const;
+
+function isUntypedSchemaObject(branch: unknown): branch is JsonSchemaObject {
+	return (
+		typeof branch === "object" &&
+		branch !== null &&
+		!Array.isArray(branch) &&
+		!("type" in branch) &&
+		!("$ref" in branch)
+	);
+}
+
+/**
+ * A root `type: "object"` schema whose `anyOf`/`oneOf` branches carry only constraints, such as
+ * `{ required: ["url"] }`, already validates objects alone. xAI still rejects it with
+ * `invalid_client_tool_schema` unless every branch declares `type: "object"`, so name the type each branch inherits.
+ * The schema accepts the same values, and the authored schema is never mutated.
+ */
+function typeRootObjectUnionBranches(schema: JsonSchemaObject): JsonSchemaObject {
+	if (schema.type !== "object") return schema;
+	let typed: JsonSchemaObject | undefined;
+	for (const key of ROOT_UNION_KEYS) {
+		const branches = schema[key];
+		if (!Array.isArray(branches) || !branches.some(isUntypedSchemaObject)) continue;
+		typed ??= { ...schema };
+		typed[key] = branches.map((branch) => (isUntypedSchemaObject(branch) ? { type: "object", ...branch } : branch));
+	}
+	return typed ?? schema;
 }
 
 export interface GrammarConstrainedSampling {
