@@ -37,6 +37,9 @@ interface SettingsLoad {
 	error: Error | null;
 }
 
+/** Consent settings that only the user's global settings decide; a project file cannot change them. */
+const GLOBAL_ONLY_CONSENT_SETTINGS = ["enableAnalytics", "enableInstallTelemetry"] as const;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -208,6 +211,31 @@ export class SettingsManager {
 			(settings, overrides) => deepMergeSettings(settings, overrides),
 			deepMergeSettings(globalSettings, project),
 		);
+	}
+
+	/**
+	 * Whether install telemetry is on with these global settings. A project file cannot change it: only the global
+	 * settings and runtime overrides apply. When neither sets enableInstallTelemetry, it follows enableAnalytics.
+	 */
+	private installTelemetryFrom(globalSettings: Settings): boolean {
+		const explicit = this.overrides.reduce<boolean | undefined>(
+			(value, layer) => (typeof layer.enableInstallTelemetry === "boolean" ? layer.enableInstallTelemetry : value),
+			typeof globalSettings.enableInstallTelemetry === "boolean" ? globalSettings.enableInstallTelemetry : undefined,
+		);
+		return explicit ?? globalSettings.enableAnalytics === true;
+	}
+
+	/** {@link installTelemetryFrom} with the consent keys of the global settings file as `fileSettings` holds them. */
+	private installTelemetryWithGlobalFile(fileSettings: Settings): boolean {
+		const globalSettings: Settings = { ...this.globalSettings };
+		for (const key of GLOBAL_ONLY_CONSENT_SETTINGS) {
+			const value = fileSettings[key];
+			if (typeof value === "boolean") globalSettings[key] = value;
+			else if (Object.hasOwn(fileSettings, key) || this.storage.getFieldOrigin?.("global", key) === "primary") {
+				delete globalSettings[key];
+			}
+		}
+		return this.installTelemetryFrom(globalSettings);
 	}
 
 	/** Create a SettingsManager that loads from files */
@@ -420,7 +448,15 @@ export class SettingsManager {
 				invalidKey: value.key,
 			}),
 		);
-		return invalid;
+		if (scope !== "project") return invalid;
+		const globalOnly = GLOBAL_ONLY_CONSENT_SETTINGS.filter((key) => Object.hasOwn(load.settings, key)).map(
+			(key): SettingsError => ({
+				scope,
+				error: new Error(`"${key}" is a global setting; ignoring the project value.`),
+				invalidKey: key,
+			}),
+		);
+		return [...invalid, ...globalOnly];
 	}
 
 	private static invalidSettingIdentity({ scope, path, error }: SettingsError): string {
@@ -1042,8 +1078,7 @@ export class SettingsManager {
 			this.save();
 			return {
 				transitioned: true,
-				enableInstallTelemetry:
-					typeof this.settings.enableInstallTelemetry === "boolean" ? this.settings.enableInstallTelemetry : true,
+				enableInstallTelemetry: this.installTelemetryFrom(this.globalSettings),
 			};
 		}
 		this.globalSettings.lastChangelogVersion = version;
@@ -1060,21 +1095,7 @@ export class SettingsManager {
 						return undefined;
 					}
 					const { raw, saved, migrated } = SettingsManager.readSavedFile(currentPrimary);
-					const lockedGlobal: Settings = { ...this.globalSettings };
-					if (Object.hasOwn(migrated, "enableInstallTelemetry")) {
-						if (typeof migrated.enableInstallTelemetry === "boolean") {
-							lockedGlobal.enableInstallTelemetry = migrated.enableInstallTelemetry;
-						} else {
-							delete lockedGlobal.enableInstallTelemetry;
-						}
-					} else if (this.storage.getFieldOrigin?.("global", "enableInstallTelemetry") === "primary") {
-						delete lockedGlobal.enableInstallTelemetry;
-					}
-					const lockedEffective = this.mergeEffectiveSettingsFrom(lockedGlobal);
-					lockedEnableInstallTelemetry =
-						typeof lockedEffective.enableInstallTelemetry === "boolean"
-							? lockedEffective.enableInstallTelemetry
-							: true;
+					lockedEnableInstallTelemetry = this.installTelemetryWithGlobalFile(migrated);
 					if (migrated.lastChangelogVersion === version) {
 						transitioned = false;
 						return undefined;
@@ -1124,7 +1145,7 @@ export function recordLastChangelogVersion(
 			enableInstallTelemetry:
 				typeof (manager as { getEnableInstallTelemetry?(): boolean }).getEnableInstallTelemetry === "function"
 					? (manager as { getEnableInstallTelemetry(): boolean }).getEnableInstallTelemetry()
-					: true,
+					: false,
 		};
 	}
 	return (

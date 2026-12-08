@@ -631,7 +631,8 @@ export const SettingsSchema = Type.Object(
 		theme: Type.Optional(Type.String()),
 		enableAnalytics: Type.Optional(
 			Type.Boolean({
-				description: "Opt in to analytics data sharing. Storage only; Atomic does not transmit analytics.",
+				description:
+					"Opt in to analytics data sharing. When enableInstallTelemetry is unset, also turns on the version-adoption ping and provider attribution headers. Global setting only.",
 			}),
 		),
 		trackingId: Type.Optional(
@@ -754,8 +755,8 @@ export const SettingsSchema = Type.Object(
 		),
 		enableInstallTelemetry: Type.Optional(
 			Type.Boolean({
-				description: "Send an anonymous version-adoption ping on eligible interactive launches.",
-				default: SETTINGS_DEFAULTS.enableInstallTelemetry,
+				description:
+					"Send an anonymous version-adoption ping on eligible interactive launches, and provider attribution headers. When unset, follows enableAnalytics. Global setting only.",
 			}),
 		),
 		packages: Type.Optional(

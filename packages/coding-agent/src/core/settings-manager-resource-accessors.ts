@@ -217,7 +217,8 @@ const resourceAccessors: SettingsManagerResourceAccessors = {
 	},
 
 	getEnableInstallTelemetry() {
-		return settingsInternals(this).settings.enableInstallTelemetry ?? SETTINGS_DEFAULTS.enableInstallTelemetry;
+		const state = settingsInternals(this);
+		return state.installTelemetryFrom(state.globalSettings);
 	},
 
 	setEnableInstallTelemetry(enabled) {

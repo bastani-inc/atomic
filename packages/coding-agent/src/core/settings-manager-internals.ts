@@ -13,6 +13,8 @@ export interface SettingsManagerInternals {
 	markModified(field: keyof Settings, nestedKey?: string): void;
 	markProjectModified(field: keyof Settings, nestedKey?: string): void;
 	mergeEffectiveSettings(): Settings;
+	installTelemetryFrom(globalSettings: Settings): boolean;
+	installTelemetryWithGlobalFile(fileSettings: Settings): boolean;
 	save(): void;
 	saveProjectSettings(settings: Settings): void;
 }

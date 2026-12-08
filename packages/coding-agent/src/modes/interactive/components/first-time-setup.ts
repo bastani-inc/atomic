@@ -1,5 +1,7 @@
 import { Container, getKeybindings, Spacer, Text } from "@bastani/atomic-tui";
-import { APP_NAME } from "../../../config.js";
+import { APP_NAME, getSettingsPath } from "../../../config.js";
+import { shortenHomePath } from "../../../utils/paths.ts";
+import { singleLineDisplayText } from "../../../utils/terminal-text.ts";
 import { type TerminalTheme, theme } from "../theme/theme.js";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, rawKeyHint } from "./keybinding-hints.js";
@@ -27,7 +29,7 @@ const ANALYTICS = [
 export class FirstTimeSetupComponent extends Container {
 	private step: "theme" | "analytics" = "theme";
 	private themeIndex: number;
-	private analyticsIndex = 0;
+	private analyticsIndex = ANALYTICS.findIndex((option) => !option.value);
 	private readonly options: FirstTimeSetupOptions;
 	constructor(options: FirstTimeSetupOptions) {
 		super();
@@ -57,7 +59,14 @@ export class FirstTimeSetupComponent extends Container {
 				new Text(
 					theme.fg(
 						"muted",
-						"This choice and a random tracking ID are stored locally in settings.json.\nAtomic does not transmit analytics data in this release. You can change this setting anytime.",
+						[
+							`Atomic stores this choice in ${singleLineDisplayText(shortenHomePath(getSettingsPath()))}.`,
+							"If you share, Atomic also stores a random tracking ID in that file.",
+							"If you share, Atomic also sends one anonymous version ping on the first interactive launch after an install or an update.",
+							"If you share, Atomic also tells model providers such as OpenRouter that requests come from Atomic.",
+							"Atomic sends no other analytics data in this release.",
+							"To change your choice later, edit enableAnalytics in that file.",
+						].join("\n"),
 					),
 					1,
 					0,

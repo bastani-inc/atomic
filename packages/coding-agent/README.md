@@ -346,7 +346,7 @@ Atomic runs two independent startup network checks:
 - **Version-adoption telemetry:** Measures whether releases reach real interactive launches and which versions stay in use. Atomic sends one bodyless `GET` request to `https://atomic-version-adoption.bastani-atomic.workers.dev/v1/version-adoption?version=<version>` with the standard `atomic/<version> (<platform>; <runtime>; <arch>)` User-Agent (no UUID, cookie, auth header, or user data).
   - **When it fires:** Interactive mode only, on the first launch with fresh settings or the first launch after upgrading to a version with changelog entries. It doesn't fire on every launch, on npm install, on reinstalls that keep settings, or in `-p`/RPC modes.
   - **What is stored:** Only UTC date, version, and an aggregate count. Cloudflare, the hosting provider, processes transient connection metadata (IP, TLS) to serve the request.
-  - **Opt out:** Set `"enableInstallTelemetry": false` in `settings.json` or `ATOMIC_TELEMETRY=0` (`PI_TELEMETRY=0`). Set `ATOMIC_TELEMETRY=1`, `true`, or `yes` to force it on. This setting doesn't affect update checks.
+  - **Consent:** Atomic sends the ping only if you share anonymous usage data in the first-run setup (`"enableAnalytics": true`). **Don't share** is the default. To override that choice, set `"enableInstallTelemetry"` to `true` or `false` in the global `settings.json`. `ATOMIC_TELEMETRY=0` (`PI_TELEMETRY=0`) disables the ping, and `ATOMIC_TELEMETRY=1`, `true`, or `yes` enables it. These settings do not change update checks.
 
 Pass `--offline` or set `ATOMIC_OFFLINE=1` (`PI_OFFLINE=1`) to disable all startup network calls (update checks, package update checks, and version-adoption telemetry). Setting `ATOMIC_OFFLINE=0` or `false` keeps Atomic online.
 

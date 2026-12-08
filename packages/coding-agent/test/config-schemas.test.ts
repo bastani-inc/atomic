@@ -648,7 +648,7 @@ describe("settings.json schema", () => {
 		assert.equal(settings.getCollapseChangelog(), defaults.collapseChangelog);
 		assert.equal(settings.getDebug(), defaults.debug);
 		assert.equal(defaults.debug, false);
-		assert.equal(settings.getEnableInstallTelemetry(), defaults.enableInstallTelemetry);
+		assert.equal(settings.getEnableInstallTelemetry(), false);
 		assert.equal(settings.getEnableSkillCommands(), defaults.enableSkillCommands);
 		assert.equal(settings.getShowImages(), defaults.terminal.showImages);
 		assert.equal(settings.getImageWidthCells(), defaults.terminal.imageWidthCells);
