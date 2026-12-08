@@ -8,7 +8,7 @@ description: "Build dialogs, host-native pickers and forms, status widgets, cust
 
 This guide is for extension authors building interactive terminal user interface (TUI) elements in Atomic. Use `ctx.ui` methods and custom renderers to prompt for input, display status panels and widgets, mount floating overlays, and control how extension messages appear.
 
-Check `ctx.hasUI` (or `ctx.mode === "tui"`) before rendering terminal UI, and check `ctx.hasHumanInput` before calling dialogs in extensions that might run outside interactive mode (including Remote Procedure Call (RPC), JSON, and print modes). For reusable layout and component patterns (`SelectList`, `BorderedLoader`, `SettingsList`, widgets, autocomplete, and custom footers), see [TUI components](/tui).
+Before you render terminal UI, check `ctx.hasUI` (or `ctx.mode === "tui"`). Some extensions can run outside interactive mode, for example in Remote Procedure Call (RPC), JSON, and print modes. In these extensions, check `ctx.hasHumanInput` before you call dialogs. For reusable layout and component patterns (`SelectList`, `BorderedLoader`, `SettingsList`, widgets, autocomplete, and custom footers), see [TUI components](/tui).
 
 ## Before you begin
 
@@ -18,7 +18,7 @@ Before building custom UI, confirm the following:
 - You know how to structure and load an extension (see [Write an extension](/extensions/authoring)).
 
 <Warning>
-In **default interactive CLI mode** (`atomic`), extensions run in an isolated background worker process so slow code can't freeze keyboard input. Dialogs, `ctx.ui.custom()`, widgets, status text, notifications, and host-native pickers and forms work normally. Synchronous TUI callbacks, theme switching, working-indicator customization, and `registerMarkdownTransformer()` require an **embedded in-process TUI** host created with the SDK. There is no CLI flag to disable worker isolation.
+In **default interactive CLI mode** (`atomic`), extensions run in an isolated background worker process so slow code cannot freeze keyboard input. Dialogs, `ctx.ui.custom()`, widgets, status text, notifications, and host-native pickers and forms work normally. Synchronous TUI callbacks, theme switching, working-indicator customization, and `registerMarkdownTransformer()` require an **embedded in-process TUI** host created with the SDK. There is no CLI flag to disable worker isolation.
 </Warning>
 
 ## UI API compatibility matrix
@@ -37,12 +37,12 @@ The following table compares every UI API across Atomic's four runtimes:
 | `hostQuestionnaire()` | Omitted (interactive TUI renders questionnaire directly) | Omitted | Supported when client advertises `questionnaire` capability; else resolves `undefined` | Omitted (`undefined`) |
 | `requestRender()`, `getHostCustomUiState()`, `onHostCustomUiStateChange()`, `focusHostInlineCustomUi()`, `onWidgetRelease()` | Supported | Supported | No-op or default idle state | No-op or omitted |
 | `pasteToEditor(text)` | Delegates to `setEditorText(text)` (**replaces** editor text; no paste collapse) | Full paste handling and large-paste collapse | Delegates to `setEditorText(text)` | No-op |
-| `getToolsExpanded()` / `setToolsExpanded()` | Boolean local to the extension worker (doesn't read or change host TUI state) | Reads and switches live TUI expansion | Boolean local to the RPC process | `false` / no-op |
+| `getToolsExpanded()` / `setToolsExpanded()` | Boolean local to the extension worker (does not read or change host TUI state) | Reads and switches live TUI expansion | Boolean local to the RPC process | `false` / no-op |
 | `getChatRenderSettings()` | Reads host `hideThinkingBlock`, `fullscreenScrollbar`, `fullscreenWheelScrollLines`, `showImages`, `imageWidthCells`, and tool and message renderers; uses the extension worker's local `toolOutputExpanded` and fixed `hiddenThinkingLabel: "Thinking..."` and `markdownTransformers: []` | Full live TUI settings | Static defaults | Static defaults |
 | `setWorkingMessage()`, `setWorkingVisible()`, `setWorkingIndicator()`, `setHiddenThinkingLabel()` | Silent no-op | Supported | Silent no-op | Silent no-op |
 | `setTheme()`, `getAllThemes()`, `getTheme()` | `setTheme()` returns `{ success: false, error: "Theme switching not supported in RPC mode" }`; `getAllThemes()` returns `[]`; `getTheme()` returns `undefined` | Supported | Same as worker | `setTheme()` returns `{ success: false, error: "UI not available" }`; `[]` / `undefined` |
-| `onTerminalInput()`, `getEditorText()`, `setEditorComponent()`, `addAutocompleteProvider()`, `setHeader()`, `setFooter()` | Emits a one-time warning and doesn't run (`getEditorText()` returns `""`) | Supported | Silent no-op (`getEditorText()` returns `""`) | Silent no-op (`getEditorText()` returns `""`) |
-| `atomic.registerMarkdownTransformer()` | Doesn't run | Supported | Doesn't run | Doesn't run |
+| `onTerminalInput()`, `getEditorText()`, `setEditorComponent()`, `addAutocompleteProvider()`, `setHeader()`, `setFooter()` | Emits a one-time warning and does not run (`getEditorText()` returns `""`) | Supported | Silent no-op (`getEditorText()` returns `""`) | Silent no-op (`getEditorText()` returns `""`) |
+| `atomic.registerMarkdownTransformer()` | Does not run | Supported | Does not run | Does not run |
 
 ## Dialogs
 
@@ -67,9 +67,17 @@ ctx.ui.notify("Done!", "info"); // "info" | "warning" | "error"
 
 Notifications emitted during extension loading or startup appear under the startup `RESOURCES` line.
 
-Use `notify()` for anything you want to display. While the interactive TUI is on screen, an extension's `console.*` output and writes through `process.stdout` and `process.stderr` never reach the screen or the chat: they go to the [debug log](/development#debugging) while debug mode is on, and `/debug` shows the most recent entries. A stream redirected to a file or pipe keeps its output.
+Use `notify()` for anything you want to display. While the interactive TUI is on screen, some output never goes to the screen or the chat. This output is the `console.*` output of an extension, and writes through `process.stdout` and `process.stderr`. While debug mode is on, they go to the [debug log](/development#debugging). `/debug` shows the most recent entries. A stream redirected to a file or pipe keeps its output.
 
-Avoid writes that bypass those streams in an extension, because they still reach the terminal: child processes started with inherited stdio, `fs.writeSync(1, ...)` or `fs.writeSync(2, ...)`, loggers that write directly to file descriptors (such as pino with sonic-boom), `Bun.write(Bun.stdout, ...)`, and another native addon's own output (such as a Rust panic message). Atomic holds messages from its own native panic hook while the TUI is on screen and keeps them with the rest.
+In an extension, do not use writes that bypass those streams, because they still go to the terminal:
+
+- Child processes started with inherited stdio.
+- `fs.writeSync(1, ...)` or `fs.writeSync(2, ...)`.
+- Loggers that write directly to file descriptors, such as pino with sonic-boom.
+- `Bun.write(Bun.stdout, ...)`.
+- The own output of a different native addon, such as a Rust panic message.
+
+Atomic holds messages from its own native panic hook while the TUI is on screen, and keeps them with the remaining output.
 
 ### Timed dialogs with countdown
 
@@ -91,7 +99,9 @@ When a dialog times out or your own `signal` aborts, each method returns its can
 - `input()` and `editor()` return `undefined`.
 
 <Note>
-In default interactive CLI mode and RPC mode, `select()`, `confirm()`, and `input()` forward `timeout` to display a live countdown, whereas `editor()` cancels locally after `timeout` ms without rendering a countdown. If the session closes, cancels all pending input, or swaps its input host while a dialog is waiting, the promise rejects with an error whose `code` is `"HumanInputCancelled"` (or `"SessionClosed"` if the session already closed).
+In default interactive CLI mode and RPC mode, `select()`, `confirm()`, and `input()` send `timeout` to show a live countdown. `editor()` cancels locally after `timeout` ms, and does not show a countdown.
+
+While a dialog waits, the session can close, cancel all pending input, or change its input host. Then the promise rejects with an error whose `code` is `"HumanInputCancelled"`. If the session already closed, the `code` is `"SessionClosed"`.
 </Note>
 
 ### Manual dismissal with `AbortSignal`
@@ -148,7 +158,10 @@ picker?.error("Could not refresh list");
 const selectedPath = await picker?.result;
 ```
 
-Each `HostSessionPickerRow` accepts standard session metadata (`path`, `id`, `cwd`, `createdAt`, `modifiedAt`, `messageCount`, `firstMessage`, optional `summary`, `allMessagesText`, and `name`) plus optional synthetic display fields (`title`, `detail`, `messageColor`: `"success" | "warning" | "accent" | "error"`, and `canDelete`).
+Each `HostSessionPickerRow` accepts these fields:
+
+- Standard session metadata: `path`, `id`, `cwd`, `createdAt`, `modifiedAt`, `messageCount`, `firstMessage`, and optional `summary`, `allMessagesText`, and `name`.
+- Optional synthetic display fields: `title`, `detail`, `messageColor` (`"success" | "warning" | "accent" | "error"`), and `canDelete`.
 
 The returned `HostSessionPickerHandle` exposes `result`, `update(rows)`, `error(message)`, and `close()`. See [Host-native session picker](/tui/reference#host-native-session-picker).
 
@@ -186,11 +199,11 @@ const values = await ctx.ui.hostInputForm?.({
 });
 ```
 
-`HostInputFormField` supports `name`, `type`, `initialValue`, and optional `description`, `required`, `choices` (for `"select"`), and `placeholder`. `hostInputForm()` resolves to a `Record<string, string>` or `undefined` on cancel, and rejects with `"The host could not read this input form."` if the host can't read the form. See [Host-native input form](/tui/reference#host-native-input-form).
+`HostInputFormField` supports `name`, `type`, `initialValue`, and optional `description`, `required`, `choices` (for `"select"`), and `placeholder`. `hostInputForm()` resolves to a `Record<string, string>` or `undefined` on cancel, and rejects with `"The host could not read this input form."` if the host cannot read the form. See [Host-native input form](/tui/reference#host-native-input-form).
 
 ### Native questionnaire (`ctx.ui.hostQuestionnaire`)
 
-In headless RPC mode, optional `ctx.ui.hostQuestionnaire?(params, signal)` delegates a full `ask_user_question` questionnaire as one RPC request when the client advertises `questionnaire` capability. It returns the `QuestionnaireResult`, or `undefined` when the host can't display it (so the caller renders the questionnaire itself).
+In headless RPC mode, optional `ctx.ui.hostQuestionnaire?(params, signal)` delegates a full `ask_user_question` questionnaire as one RPC request when the client advertises `questionnaire` capability. It returns the `QuestionnaireResult`, or `undefined` when the host cannot display it (so the caller renders the questionnaire itself).
 
 ## Status, widgets, and editor controls
 
@@ -263,7 +276,7 @@ const unsubscribeRelease = ctx.ui.onWidgetRelease?.("my-scrollable", () => {
 For widgets driven by reactive snapshots or periodic timers, `@bastani/atomic` also exports `installReactiveWidget()` and `decideReactiveWidgetAction()` to coalesce mount, unmount, and redraw updates cleanly.
 
 <Note>
-Inline custom UIs opened with `{ purpose: "navigation" }` temporarily hide all `setWidget()` widgets above and below the editor (including the agent panel) along with queued-message and pending-shell previews. Widgets keep updating in the background and reappear after the navigation view closes. Overlays and `"prompt"` custom UIs don't hide widgets.
+Inline custom UIs opened with `{ purpose: "navigation" }` temporarily hide all `setWidget()` widgets above and below the editor, also the agent panel. They also hide queued-message and pending-shell previews. Widgets keep updating in the background and reappear after the navigation view closes. Overlays and `"prompt"` custom UIs do not hide widgets.
 </Note>
 
 ### Editor text and host UI state
@@ -295,7 +308,7 @@ const renderSettings = ctx.ui.getChatRenderSettings();
 ### In-process TUI only
 
 <Note>
-The following APIs require direct access to the terminal UI process and **work only in embedded in-process TUI sessions** created with the SDK. In default interactive CLI mode, working-indicator, hidden-thinking, and theme calls are silent no-ops or stubs, while header, footer, editor-read, and raw terminal input calls emit a warning and skip.
+The following APIs require direct access to the terminal UI process and **work only in embedded in-process TUI sessions** created with the SDK. In default interactive CLI mode, working-indicator, hidden-thinking, and theme calls are silent no-ops or stubs. Header, footer, editor-read, and raw terminal input calls emit a warning, and Atomic skips them.
 </Note>
 
 #### Working indicator, working message, and collapsed thinking label {#working-indicator-and-collapsed-thinking-label}
@@ -387,7 +400,7 @@ if (lightTheme) ctx.ui.setTheme(lightTheme);
 ## Autocomplete providers
 
 <Note>
-`ctx.ui.addAutocompleteProvider()` requires an **embedded in-process TUI** host. In default interactive CLI mode, calling it emits a warning and doesn't register the provider.
+`ctx.ui.addAutocompleteProvider()` requires an **embedded in-process TUI** host. In default interactive CLI mode, calling it emits a warning and does not register the provider.
 </Note>
 
 Use `ctx.ui.addAutocompleteProvider()` to layer custom completions on top of built-in slash-command and path completion. Return the complete result from the wrapped provider, including its metadata. Slash-command suggestions can set `completeOnConfirm: false` so **Enter** submits the typed command literally until you navigate the list, while **Tab** still accepts the highlighted item:
@@ -496,11 +509,11 @@ The following table lists every option supported by `ctx.ui.custom()`:
 
 Follow these rules in `handleInput()` so scrolling and escape hatches keep working:
 
-- `handleInput(data)` must return `true` when it consumes an input and `false` or `undefined` when it doesn't.
-- In fullscreen mode, an unhandled viewport key continues to the transcript. If a component doesn't reply in time, the key also falls through to the transcript.
+- `handleInput(data)` must return `true` when it consumes an input and `false` or `undefined` when it does not.
+- In fullscreen mode, an unhandled viewport key continues to the transcript. If a component does not reply in time, the key also falls through to the transcript.
 - An async `handleInput()` is judged when its promise settles: only a resolved `true` consumes the key, while `false`, `undefined`, and rejections fall through.
 - A component without `handleInput` declines all keys so viewport keys continue scrolling the transcript behind it.
-- Set `{ handlesCtrlC: true }` whenever your component binds `Ctrl+C` itself. Otherwise Atomic closes the component on the first `Ctrl+C` so a hung component can't trap the keyboard. See [Responsive UI and crash recovery](/extensions#interactive-callback-isolation).
+- Set `{ handlesCtrlC: true }` whenever your component binds `Ctrl+C` itself. Otherwise Atomic closes the component on the first `Ctrl+C` so a hung component cannot trap the keyboard. See [Responsive UI and crash recovery](/extensions#interactive-callback-isolation).
 
 See [TUI components](/tui) for the full component API.
 
@@ -539,8 +552,8 @@ const result = await ctx.ui.custom<string | null>(
 Keep these constraints in mind when reserving transcript rows:
 
 - Set `overlayOptions.anchor` to `bottom-left`, `bottom-center`, or `bottom-right`; Atomic rejects `row` and nonzero `offsetY`.
-- A reserving overlay always passes fullscreen transcript scroll keys and vertical mouse wheel input through to the transcript, even when a nested input has focus, while keeping all other keyboard and mouse input.
-- Embed `OVERLAY_ACTIVE_ROW_MARKER` from `@bastani/atomic` once per frame on the active row so it stays visible when the dialog is cropped (zero visible width, stripped before terminal output):
+- A reserving overlay always sends fullscreen transcript scroll keys and vertical mouse wheel input to the transcript, also when a nested input has focus. It keeps all other keyboard and mouse input.
+- Embed `OVERLAY_ACTIVE_ROW_MARKER` from `@bastani/atomic` one time in each frame on the active row. As a result, the row stays visible when the dialog is cropped. The marker has zero visible width, and Atomic removes it before terminal output:
 
 ```typescript
 import { OVERLAY_ACTIVE_ROW_MARKER } from "@bastani/atomic";
@@ -592,7 +605,7 @@ export default function (atomic: ExtensionAPI) {
 
 Keep these details in mind when building a custom editor:
 
-- Extend `CustomEditor` (not base `Editor`) so built-in shortcuts such as Escape, `Ctrl+D`, model switching, and prompt navigation (`Down` to focus the agent panel, `Left` to return from a subagent to `main`) keep working through `super.handleInput(data)`.
+- Extend `CustomEditor`, not the base `Editor`. As a result, built-in shortcuts continue to work through `super.handleInput(data)`. Examples are Escape, `Ctrl+D`, model switching, and prompt navigation: `Down` to focus the agent panel, and `Left` to go back from a subagent to `main`.
 - Pass `{ embedWorkingStatus: true }` as the fourth `CustomEditor` constructor argument to draw the working indicator inside the editor's top border instead of a standalone row.
 - Capture `const previous = ctx.ui.getEditorComponent()` before calling `setEditorComponent()` to wrap another extension's editor, and pass `undefined` to restore the default editor.
 - If your custom editor implements `setAutocompleteMaxVisible()`, Atomic initializes it from `autocompleteMaxVisible` in settings.
@@ -627,7 +640,7 @@ atomic.registerMessageRenderer("my-extension", (message, options, theme) => {
 - **`null`:** Suppresses the message completely (zero rows, no spacer, and no default fallback box). Useful for hiding rehydrated messages whose backing state no longer exists.
 - **`undefined`:** Falls back to Atomic's default boxed `[customType]` rendering.
 
-In fullscreen mode, clicking a custom message switches `expanded` for that message alone (just as `Ctrl+O` switches every block) and calls your renderer again. In an embedded in-process TUI, a component can intercept clicks first by returning `{ handled: true }` from `handleMouse`; in default interactive CLI mode, the worker sends rendered rows without custom mouse callbacks. A tool's title row always switches first.
+In fullscreen mode, a click on a custom message switches `expanded` for only that message, as `Ctrl+O` switches all blocks. Then Atomic calls your renderer again. In an embedded in-process TUI, a component can intercept clicks first: it returns `{ handled: true }` from `handleMouse`. In default interactive CLI mode, the worker sends rendered rows without custom mouse callbacks. A tool's title row always switches first.
 
 Send matching messages with `atomic.sendMessage()`:
 
@@ -695,10 +708,10 @@ The following table lists common extension UI issues and how to fix them:
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `setFooter()`, `setHeader()`, `setEditorComponent()`, or `addAutocompleteProvider()` warns and doesn't run | Default interactive CLI mode isolates extensions in a worker process. | Use `setStatus()`, `setWidget()`, `ctx.ui.custom()`, or host-native pickers/forms, or embed an in-process TUI with the SDK. |
+| `setFooter()`, `setHeader()`, `setEditorComponent()`, or `addAutocompleteProvider()` warns and does not run | Default interactive CLI mode isolates extensions in a worker process. | Use `setStatus()`, `setWidget()`, `ctx.ui.custom()`, or host-native pickers/forms, or embed an in-process TUI with the SDK. |
 | Dialog or `ctx.ui.custom()` rejects with `HumanInputUnavailable` | Called in print (`-p`) or JSON (`--mode json`) mode without a `humanInput` adapter. | Check `ctx.hasHumanInput` (or `ctx.hasUI`) before opening interactive prompts. |
-| `console.log()` output doesn't appear in interactive chat | Atomic captures `console.*`, `stdout`, and `stderr` while the TUI owns the screen. | Use `ctx.ui.notify()` for user-facing messages, or run with `--debug` and inspect `/debug`. |
-| `Ctrl+C` closes a custom component before its handler runs | `handlesCtrlC: true` wasn't passed to `ctx.ui.custom()`. | Pass `{ handlesCtrlC: true }` whenever your component handles its own `Ctrl+C` shortcut. |
+| `console.log()` output does not appear in interactive chat | Atomic captures `console.*`, `stdout`, and `stderr` while the TUI owns the screen. | Use `ctx.ui.notify()` for user-facing messages, or run with `--debug` and inspect `/debug`. |
+| `Ctrl+C` closes a custom component before its handler runs | `handlesCtrlC: true` was not passed to `ctx.ui.custom()`. | Pass `{ handlesCtrlC: true }` whenever your component handles its own `Ctrl+C` shortcut. |
 
 ## Next steps
 
