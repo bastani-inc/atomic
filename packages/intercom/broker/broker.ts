@@ -2809,6 +2809,7 @@ class IntercomBroker {
                   lookupForTarget: (...args) => this.deliveredMessages.lookupForTarget(...args),
                   lookupQuestionTarget: (...args) => this.deliveredMessages.lookupQuestionTarget(...args),
                   durable: () => this.deliveredMessages.durable(),
+                  settled: () => this.deliveredMessages.settled(),
                 },
                 dispatch: (socket, clientMessage, senderId) => this.dispatchSend(socket, clientMessage, senderId),
                 revokeReleasedReservation: (key, ownerSessionId) => this.revokeReleasedReservation(key, ownerSessionId),

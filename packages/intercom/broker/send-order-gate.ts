@@ -27,7 +27,7 @@ function createDeferredWait(): DeferredWait {
 	return { promise, resolve };
 }
 
-export type SendOrderPhase = "resolving" | "resolved" | "done";
+export type SendOrderPhase = "resolving" | "resolved" | "committing" | "done";
 
 export interface SendOrderTicket {
 	readonly senderKey: string;
@@ -48,6 +48,7 @@ interface InternalTicket extends SendOrderTicket {
 	lastBlocker?: InternalTicket;
 	targetKnownWait?: DeferredWait;
 	unboundedWait?: DeferredWait;
+	committingWait?: DeferredWait;
 	finishedWait?: DeferredWait;
 }
 
@@ -192,6 +193,24 @@ export class SendOrderGate {
 	}
 
 	/**
+	 * Transition a local send ticket to `"committing"` once `handleBrokerSend` has reserved in `deliveredMessages` and
+	 * scheduled its async `afterDurable(forward)` write. Wakes plain-local follow-on sends immediately so consecutive
+	 * local sends still coalesce into the same fsync batch, while keeping outbox/unbounded/remote sends parked until
+	 * {@link finish} runs after `forward()` writes to `target.socket`.
+	 */
+	markCommitting(ticket: SendOrderTicket): void {
+		const internal = ticket as InternalTicket;
+		if (internal.phase === "done" || internal.phase === "committing") return;
+		internal.phase = "committing";
+		const targetWait = internal.targetKnownWait;
+		internal.targetKnownWait = undefined;
+		targetWait?.resolve();
+		const committingWait = internal.committingWait;
+		internal.committingWait = undefined;
+		committingWait?.resolve();
+	}
+
+	/**
 	 * Transition a local send ticket in place to remote resolution when local handoff falls back re-entrantly
 	 * because the local target disconnected, was fenced, or lost an alias. Keeps the original arrival `seq`.
 	 */
@@ -252,6 +271,9 @@ export class SendOrderGate {
 		const unboundedWait = internal.unboundedWait;
 		internal.unboundedWait = undefined;
 		unboundedWait?.resolve();
+		const committingWait = internal.committingWait;
+		internal.committingWait = undefined;
+		committingWait?.resolve();
 		const finishedWait = internal.finishedWait;
 		internal.finishedWait = undefined;
 		finishedWait?.resolve();
@@ -275,6 +297,8 @@ export class SendOrderGate {
 				ticket.targetKnownWait = undefined;
 				ticket.unboundedWait?.resolve();
 				ticket.unboundedWait = undefined;
+				ticket.committingWait?.resolve();
+				ticket.committingWait = undefined;
 				ticket.finishedWait?.resolve();
 				ticket.finishedWait = undefined;
 			}
@@ -286,13 +310,23 @@ export class SendOrderGate {
 		earlier: InternalTicket,
 		current: InternalTicket,
 		options: WaitForEarlierOptions,
-	): "skip" | "target" | "finish" {
+	): "skip" | "target" | "commit" | "finish" {
 		if (earlier.phase === "done") return "skip";
-		if (earlier.phase === "resolved") {
+		if (earlier.phase === "committing") {
+			// Plain local follow-on sends share the same `DeliveredMessageCache` FIFO batch; outbox/unbounded/remote sends
+			// must wait until `earlier`'s `afterDurable(forward)` has written to `target.socket` (`phase === "done"`).
+			if (current.isLocal && !current.unbounded) return "skip";
 			const same =
 				earlier.targetIdentity === options.targetIdentity ||
 				(earlier.targetIdentity !== undefined && options.sameTargetAs?.includes(earlier.targetIdentity) === true);
 			return same ? "finish" : "skip";
+		}
+		if (earlier.phase === "resolved") {
+			const same =
+				earlier.targetIdentity === options.targetIdentity ||
+				(earlier.targetIdentity !== undefined && options.sameTargetAs?.includes(earlier.targetIdentity) === true);
+			if (!same) return "skip";
+			return current.isLocal && !current.unbounded && earlier.isLocal && !earlier.unbounded ? "commit" : "finish";
 		}
 		// Earlier remote send is still resolving its target identity.
 		if (earlier.previousTargetIdentity === options.targetIdentity) return "target";
@@ -308,6 +342,9 @@ export class SendOrderGate {
 	}
 
 	private isBounded(current: InternalTicket, earlier: InternalTicket, hasBound: boolean): boolean {
+		// A `"committing"` ticket is finishing a local `deliveredMessages` sync (independent of the shared store),
+		// so `localBound` must not let a later outbox/reply send bypass it before `forward()` writes to `target.socket`.
+		if (earlier.phase === "committing") return false;
 		return current.isLocal && (!earlier.isLocal || earlier.unbounded) && hasBound;
 	}
 
@@ -356,6 +393,12 @@ export class SendOrderGate {
 		return ticket.unboundedWait.promise;
 	}
 
+	private awaitCommittingOrFinished(ticket: InternalTicket): Promise<void> {
+		if (ticket.phase === "committing" || ticket.phase === "done" || this.closed) return Promise.resolve();
+		ticket.committingWait ??= createDeferredWait();
+		return ticket.committingWait.promise;
+	}
+
 	private awaitFinished(ticket: InternalTicket): Promise<void> {
 		if (ticket.phase === "done" || this.closed) return Promise.resolve();
 		ticket.finishedWait ??= createDeferredWait();
@@ -380,7 +423,12 @@ export class SendOrderGate {
 					const kind = this.waitKind(earlier, current, options);
 					if (kind === "skip") continue;
 					const bounded = this.isBounded(current, earlier, hasBound);
-					const wait = kind === "target" ? this.awaitTargetKnown(earlier) : this.awaitFinished(earlier);
+					const wait =
+						kind === "target"
+							? this.awaitTargetKnown(earlier)
+							: kind === "commit"
+								? this.awaitCommittingOrFinished(earlier)
+								: this.awaitFinished(earlier);
 					if (bounded && localBoundExpired) {
 						const remainingMs = this.extensionRemainingMs(earlier, options);
 						if (remainingMs <= 0) continue;
