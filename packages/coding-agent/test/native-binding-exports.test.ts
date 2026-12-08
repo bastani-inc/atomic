@@ -69,6 +69,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"makeFolderPrivate",
 	"monotonicClockMs",
 	"mountHelperRequest",
+	"mountLinuxLoopVerified",
 	"nativeVersion",
 	"openWorktreeFolder",
 	"pendingStdinInput",
