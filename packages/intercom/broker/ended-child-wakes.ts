@@ -49,6 +49,17 @@ export const ENDED_CHILD_QUEUE_BYTES_MAX = 32 * 1024 * 1024;
 export const ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX = 256 * 1024 * 1024;
 
 /**
+ * Durable wake queue: a send's server deadline passed before commit, so its write was rolled back or never started
+ * (proven non-committed) and its sender receives the existing retryable failure before the client send timeout.
+ */
+export class EndedChildQueueDeadlineError extends Error {
+	constructor() {
+		super("send deadline exceeded");
+		this.name = "EndedChildQueueDeadlineError";
+	}
+}
+
+/**
  * Durable wake queue: the store has no room left for a message (its file reached its page limit, or the disk is full):
  * that write alone is refused, nothing else. `reason`, once set, is what its sender is told.
  */

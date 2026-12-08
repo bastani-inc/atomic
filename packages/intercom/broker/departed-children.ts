@@ -101,6 +101,11 @@ export type DepartedChildAdmission =
 	| { readonly kind: "refused"; readonly error: IntercomRecipientGoneError };
 
 /** #5999: what becomes of a send that asks to wake an ended subagent. */
+export type DurableWakeCommitOutcome =
+	| { readonly status: "queued"; readonly wake?: EndedChildWakeRequest }
+	| { readonly status: "child_live" }
+	| { readonly status: "gone"; readonly reason: string };
+
 export type EndedChildWakeAdmission =
 	/** No subagent its owner resumes for a message answers to the target: decided as before. */
 	| { readonly kind: "none" }
@@ -119,6 +124,15 @@ export type EndedChildWakeAdmission =
 			readonly kept?: Promise<unknown>;
 			/** A retry of a message already queued (its `queued` answer was lost): answered again, nothing else. */
 			readonly duplicate?: true;
+	  }
+	/**
+	 * Durable deadline-bounded write in flight: stays invisible to in-memory queues, registration drains, duplicate
+	 * lookups, and owner wakes until SQLite commits.
+	 */
+	| {
+			readonly kind: "committing";
+			readonly target: string;
+			readonly kept: Promise<DurableWakeCommitOutcome>;
 	  }
 	/** A wake bound refused it: the child's ended refusal, and `reason` saying why it was not woken. */
 	| { readonly kind: "refused"; readonly error: IntercomRecipientGoneError; readonly reason: string }
@@ -198,7 +212,7 @@ export interface DepartedChildrenJournal {
 	 * A message joined the child's queue; resolves once it is kept, and its sender is answered after that. Undefined when
 	 * nothing but memory keeps it.
 	 */
-	queued(held: HeldSend, departure: JournalDeparture): Promise<unknown> | undefined;
+	queued(held: HeldSend, departure: JournalDeparture, deadlineAt?: number): Promise<unknown> | undefined;
 	wake(departure: JournalDeparture, wake: JournalWake | undefined): void;
 	ownerAway(departures: readonly JournalDeparture[], since: number | undefined): void;
 	rekeyOwner(departure: JournalDeparture, ownerSessionId: string): void;
@@ -319,6 +333,8 @@ interface Departure {
 	readonly held: HeldSend[];
 	/** #5999: sends answered `queued` that wait for the child's wake, in admission order. */
 	readonly queued: HeldSend[];
+	/** Durable wake queue: count of in-flight writes not yet committed (counted toward cap, invisible to drains). */
+	inFlightCount: number;
 	/** #5999: the bytes of the messages in `queued`. */
 	queuedBytes: number;
 	wake?: PendingWake;
@@ -449,11 +465,21 @@ export class DepartedChildren {
 	 * The owner reports these subagents ended. Returns the sends held for them, each with its refusal, and the sends
 	 * of any subagent forgotten to make room, for ordinary routing.
 	 */
-	mark(ownerSessionId: string, children: readonly EndedChildMark[]): {
+	mark(
+		ownerSessionId: string,
+		children: readonly EndedChildMark[],
+		deadlineOf?: (held: HeldSend) => number | undefined,
+	): {
 		readonly refused: HeldSendRefusal[];
 		readonly evicted: HeldSend[];
 		/** #5999: held sends that asked to wake their subagent and are now queued for it; each sender is told why. */
 		readonly queued: Array<{ readonly held: HeldSend; readonly target: string; readonly kept?: Promise<unknown> }>;
+		/** Durable deadline-bounded writes still committing (invisible until commit). */
+		readonly committing: Array<{
+			readonly held: HeldSend;
+			readonly target: string;
+			readonly kept: Promise<DurableWakeCommitOutcome>;
+		}>;
 		/** #5999: wakes to ask the owner for. */
 		readonly wakes: EndedChildWakeRequest[];
 		/**
@@ -466,6 +492,11 @@ export class DepartedChildren {
 		const uncounted: HeldSend[] = [];
 		const evicted: HeldSend[] = [];
 		const queued: Array<{ readonly held: HeldSend; readonly target: string; readonly kept?: Promise<unknown> }> = [];
+		const committing: Array<{
+			readonly held: HeldSend;
+			readonly target: string;
+			readonly kept: Promise<DurableWakeCommitOutcome>;
+		}> = [];
 		const wakes: EndedChildWakeRequest[] = [];
 		for (const child of children) {
 			const entry = this.entry(ownerSessionId, child.childName, child.group, child.aliases);
@@ -517,11 +548,16 @@ export class DepartedChildren {
 			const notWoken: HeldSend[] = [];
 			for (const held of waiting) {
 				const wakeSender = this.wakeSenders.get(held);
-				const admission = wakeSender === undefined ? undefined : this.admitWakeFor(departure, wakeSender, held);
+				const admission =
+					wakeSender === undefined
+						? undefined
+						: this.admitWakeFor(departure, wakeSender, held, false, false, deadlineOf?.(held));
 				if (admission === undefined || admission.kind === "none") notWoken.push(held);
 				else if (admission.kind === "uncounted") uncounted.push(held);
 				else if (admission.kind === "refused") refused.push({ held, error: admission.error, reason: admission.reason });
-				else {
+				else if (admission.kind === "committing") {
+					committing.push({ held, target: admission.target, kept: admission.kept });
+				} else {
 					queued.push({ held, target: admission.target, ...(admission.kept === undefined ? {} : { kept: admission.kept }) });
 					if (admission.wake !== undefined) wakes.push(admission.wake);
 				}
@@ -530,7 +566,7 @@ export class DepartedChildren {
 			this.heldTotal += notWoken.length;
 			refused.push(...this.refuseHeld(departure, departure.verdict));
 		}
-		return { refused, evicted, queued, wakes, uncounted };
+		return { refused, evicted, queued, committing, wakes, uncounted };
 	}
 
 	/** Decide a send that found no live recipient. `canHold` is false for a client that cannot wait for a verdict. */
@@ -573,11 +609,13 @@ export class DepartedChildren {
 		ownerHolds = false,
 		/** Durable wake queue: it already waited for the store to count what it kept; decided now, as it stands. */
 		counted = false,
+		/** Monotonic server deadline: when supplied on a durable store, commit runs before in-memory visibility. */
+		deadlineAt?: number,
 	): EndedChildWakeAdmission {
 		if (this.wakes === undefined || !sendWakesEndedRecipient(held.clientMessage)) return { kind: "none" };
 		const departure = this.visible(target, sender);
 		if (departure === undefined) return { kind: "none" };
-		return this.admitWakeFor(departure, sender, held, ownerHolds, counted);
+		return this.admitWakeFor(departure, sender, held, ownerHolds, counted, deadlineAt);
 	}
 
 	/**
@@ -791,6 +829,7 @@ export class DepartedChildren {
 		held: HeldSend,
 		ownerHolds = false,
 		counted = false,
+		deadlineAt?: number,
 	): EndedChildWakeAdmission {
 		const hooks = this.wakes;
 		const verdict = departure.verdict;
@@ -820,7 +859,7 @@ export class DepartedChildren {
 		const waiting = Math.max(departure.queuedBytes, stored?.child ?? 0);
 		const kept = Math.max(this.queuedBytesTotal, stored?.total ?? 0);
 		const full =
-			departure.queued.length >= MAX_HELD_SENDS
+			departure.queued.length + departure.inFlightCount >= MAX_HELD_SENDS
 				? `${MAX_HELD_SENDS} messages already wait for it`
 				: bytes > ENDED_CHILD_QUEUE_BYTES_MAX
 					? `it takes ${mebibytes(bytes)} where it is kept, more than the ${mebibytes(ENDED_CHILD_QUEUE_BYTES_MAX)} that can wait for one subagent`
@@ -843,6 +882,58 @@ export class DepartedChildren {
 				error,
 				reason: `${error.message} The message was not queued for it: Intercom is still counting the messages it keeps for subagents that ended; send it again shortly.`,
 			};
+		}
+		const refusedFull = (error: unknown): never => {
+			if (!(error instanceof EndedChildQueueFullError)) throw error;
+			const gone = this.errorFor(departure, ended, target);
+			throw new EndedChildQueueFullError(
+				error,
+				`${gone.message} The message was not queued for it: Intercom already keeps ${mebibytes(ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX)} of messages for subagents that ended.`,
+			);
+		};
+		// When a server deadline is active on a durable store, commit to SQLite BEFORE making the row visible in memory
+		// (`departure.queued`, `queuedIds`, drain, duplicate detection, or owner wake) so a deadline rollback never
+		// leaks an uncommitted row or spurious wake.
+		if (deadlineAt !== undefined && hooks.journal !== undefined) {
+			if (performance.now() >= deadlineAt) {
+				const error = this.errorFor(departure, ended, target);
+				return {
+					kind: "refused",
+					error,
+					reason: `Intercom could not keep this message for ${target} until it is continued (send deadline exceeded); it was not queued. Send it again.`,
+				};
+			}
+			// Pre-check wake budget without mutating `departure.wake` or timers yet.
+			if (
+				messages === "wake" &&
+				verdict !== undefined &&
+				ownerHere &&
+				departure.wake === undefined &&
+				departure.deferredWakeTimer === undefined &&
+				!ownerHolds
+			) {
+				const chain = wakeChainOf(held) ?? sender.wakeKey;
+				const checked = hooks.budget?.check(departure.key, chain) ?? { ok: true as const, depth: 1 };
+				if (!checked.ok) {
+					const error = this.errorFor(departure, ended, target);
+					return { kind: "refused", error, reason: `${error.message} It was not resumed for this message: ${checked.why}.` };
+				}
+			}
+			const written = hooks.journal.queued(held, this.journalDeparture(departure), deadlineAt);
+			if (written !== undefined) {
+				departure.inFlightCount += 1;
+				const committed = written.catch(refusedFull).then(
+					() => {
+						departure.inFlightCount -= 1;
+						return this.commitDurableWake(departure, target, sender, held, messages, ownerHolds);
+					},
+					(error: unknown) => {
+						departure.inFlightCount -= 1;
+						throw error;
+					},
+				);
+				return { kind: "committing", target: queue, kept: committed };
+			}
 		}
 		let wake: EndedChildWakeRequest | undefined;
 		// A child stopped on purpose is not woken: the message waits for its owner to continue it. Nor is one whose owner is
@@ -870,14 +961,6 @@ export class DepartedChildren {
 		this.enqueue(departure, held, sender, messages);
 		// The store may have no room left for it after all (its file's backstop): its sender is told as for a full queue.
 		const written = hooks.journal?.queued(held, this.journalDeparture(departure));
-		const refusedFull = (error: unknown): never => {
-			if (!(error instanceof EndedChildQueueFullError)) throw error;
-			const gone = this.errorFor(departure, ended, target);
-			throw new EndedChildQueueFullError(
-				error,
-				`${gone.message} The message was not queued for it: Intercom already keeps ${mebibytes(ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX)} of messages for subagents that ended.`,
-			);
-		};
 		const keptAs = written?.catch(refusedFull);
 		return {
 			kind: "queued",
@@ -885,6 +968,61 @@ export class DepartedChildren {
 			...(wake === undefined ? {} : { wake }),
 			...(keptAs === undefined ? {} : { kept: keptAs }),
 		};
+	}
+
+	/** Make a durable write visible in memory strictly after SQLite commits. */
+	private commitDurableWake(
+		departure: Departure,
+		target: string,
+		sender: WakeSender,
+		held: HeldSend,
+		messages: EndedChildMessages,
+		ownerHolds: boolean,
+	): DurableWakeCommitOutcome {
+		const hooks = this.wakes;
+		if (this.byKey.get(departure.key) !== departure) {
+			// Child registered and took over while the durable write was committing: deliver directly to the live child.
+			markQueuedForWake(held, messages);
+			return { status: "child_live" };
+		}
+		const verdict = departure.verdict;
+		const restored = verdict === undefined ? departure.restored : undefined;
+		const currentMessages = verdict?.kind === "ended" ? verdict.messages : restored?.messages;
+		if (hooks === undefined || currentMessages === undefined) {
+			const reason =
+				verdict !== undefined
+					? this.errorFor(departure, verdict, target).message
+					: `Subagent "${departure.childName}" ended before the message could be delivered.`;
+			return { status: "gone", reason };
+		}
+		if (this.queuedIds.has(held.messageId)) return { status: "queued" };
+		const ownerHere = !this.orphans.has(departure) && hooks.ownerLive(departure.ownerSessionId);
+		let wake: EndedChildWakeRequest | undefined;
+		if (
+			currentMessages === "wake" &&
+			verdict !== undefined &&
+			ownerHere &&
+			departure.wake === undefined &&
+			departure.deferredWakeTimer === undefined &&
+			!ownerHolds
+		) {
+			const started = this.startWake(departure, sender, held);
+			if (started.kind === "refused") {
+				const error = this.errorFor(departure, verdict, target);
+				return { status: "gone", reason: `${error.message} It was not resumed for this message: ${started.why}.` };
+			}
+			if (started.kind === "wake") wake = started.wake;
+		}
+		if (
+			currentMessages === "wake" &&
+			ownerHere &&
+			departure.queueTimer === undefined &&
+			departure.deferredWakeTimer === undefined
+		) {
+			this.armQueueTimer(departure, ENDED_CHILD_WAKE_START_MAX_MS, "it did not start in time");
+		}
+		this.enqueue(departure, held, sender, currentMessages);
+		return wake === undefined ? { status: "queued" } : { status: "queued", wake };
 	}
 
 	/** Durable wake queue: put `held` at the end of the child's queue, counted and findable by its message id. */
@@ -1266,6 +1404,7 @@ export class DepartedChildren {
 				targets: new Set([normalizeReservationTarget(childName)]),
 				held: [],
 				queued: [],
+				inFlightCount: 0,
 				queuedBytes: 0,
 			};
 			this.byKey.set(key, departure);
@@ -1290,11 +1429,6 @@ export class DepartedChildren {
 		const members = this.byTarget.get(target);
 		if (members === undefined) this.byTarget.set(target, new Set([departure]));
 		else members.add(departure);
-	}
-
-	/** Whether `sender` is authorized to see a departed subagent matching `target` (owner or reachable group). */
-	canReach(target: string, sender: HoldSender): boolean {
-		return this.visible(target, sender) !== undefined;
 	}
 
 	private visible(target: string, sender: HoldSender): Departure | undefined {

@@ -11,6 +11,7 @@ import {
 import {
 	ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX,
 	ENDED_QUEUE_LOCK_WAIT_MS,
+	EndedChildQueueDeadlineError,
 	EndedChildQueueFullError,
 } from "./ended-child-wakes.js";
 export { ENDED_QUEUE_LOCK_WAIT_MS };
@@ -131,9 +132,10 @@ export interface EndedChildQueueStore {
 	whenCounted(): Promise<void>;
 	/**
 	 * Write one queued message, and a wake the bounds counted for it; `duplicate` when its id is already kept. Refused with
-	 * {@link EndedChildQueueFullError} when the store has no room left for it.
+	 * {@link EndedChildQueueFullError} when the store has no room left for it, or {@link EndedChildQueueDeadlineError}
+	 * when `deadlineAt` passes before commit (proven non-committed).
 	 */
-	add(entry: EndedQueueEntry, budget?: EndedWakeBudgetEvent): Promise<"added" | "duplicate">;
+	add(entry: EndedQueueEntry, budget?: EndedWakeBudgetEvent, deadlineAt?: number): Promise<"added" | "duplicate">;
 	/**
 	 * The messages reached their child, or their sender was told they failed. A delete that fails is tried again, in
 	 * steps that run only while the database is idle; its message counts until it goes.
@@ -284,6 +286,7 @@ class OrderedWrites {
 		readonly write: (tx: SqliteExecutor) => Promise<unknown>;
 		readonly resolve: (value: unknown) => void;
 		readonly reject: (error: unknown) => void;
+		readonly deadlineAt?: number;
 	}> = [];
 	private running: Promise<void> | undefined;
 	private brokenUntil = Number.NEGATIVE_INFINITY;
@@ -297,11 +300,17 @@ class OrderedWrites {
 		private readonly database: SqliteDatabase,
 		private readonly domain: string,
 		private readonly lockWaitMs = ENDED_QUEUE_LOCK_WAIT_MS,
+		private readonly now: () => number = () => performance.now(),
 	) {}
 
-	run<T>(write: (tx: SqliteExecutor) => Promise<T>): Promise<T> {
+	run<T>(write: (tx: SqliteExecutor) => Promise<T>, deadlineAt?: number): Promise<T> {
 		return new Promise<T>((resolve, reject) => {
-			this.pending.push({ write, resolve: resolve as (value: unknown) => void, reject });
+			this.pending.push({
+				write,
+				resolve: resolve as (value: unknown) => void,
+				reject,
+				...(deadlineAt === undefined ? {} : { deadlineAt }),
+			});
 			this.running ??= this.drain();
 		});
 	}
@@ -320,8 +329,51 @@ class OrderedWrites {
 		// would leave a settled promise there for good, and no later write would ever start a drain.
 		await Promise.resolve();
 		while (this.pending.length > 0) {
-			const batch = this.pending.splice(0);
-			if (performance.now() < this.brokenUntil) {
+			const head = this.pending[0]!;
+			if (head.deadlineAt !== undefined) {
+				// Isolate deadline-bounded admissions in their own outer transaction so the pre-commit deadline check runs
+				// immediately before outer COMMIT with zero nested-savepoint coupling and exact remaining lock wait.
+				const item = this.pending.shift()!;
+				const deadlineAt = item.deadlineAt as number;
+				const remainingMs = deadlineAt - this.now();
+				if (remainingMs <= 0) {
+					item.reject(new EndedChildQueueDeadlineError());
+					continue;
+				}
+				if (this.now() < this.brokenUntil) {
+					item.reject(this.brokenBy);
+					continue;
+				}
+				const lockWaitMs = Math.min(this.lockWaitMs, Math.max(1, Math.floor(remainingMs)));
+				try {
+					const value = await this.database.transaction(
+						async (tx) => {
+							if (this.now() >= deadlineAt) throw new EndedChildQueueDeadlineError();
+							const written = await item.write(tx);
+							if (this.now() >= deadlineAt) throw new EndedChildQueueDeadlineError();
+							return written;
+						},
+						{ lockWaitMs, concurrency: { kind: "serial", domain: this.domain } },
+					);
+					item.resolve(value);
+				} catch (error) {
+					if (error instanceof EndedChildQueueDeadlineError) {
+						item.reject(error);
+						continue;
+					}
+					const refused = refusalOf(error);
+					if (!(refused instanceof EndedChildQueueFullError)) {
+						this.brokenUntil = this.now() + this.lockWaitMs;
+						this.brokenBy = error;
+					}
+					item.reject(refused);
+				}
+				continue;
+			}
+			// Coalesce consecutive non-deadline writes while preserving strict FIFO order ahead of any deadline write.
+			const nextDeadlineIdx = this.pending.findIndex((entry) => entry.deadlineAt !== undefined);
+			const batch = nextDeadlineIdx === -1 ? this.pending.splice(0) : this.pending.splice(0, nextDeadlineIdx);
+			if (this.now() < this.brokenUntil) {
 				for (const item of batch) item.reject(this.brokenBy);
 				continue;
 			}
@@ -363,7 +415,7 @@ class OrderedWrites {
 					this.pending.unshift(...batch);
 					continue;
 				}
-				this.brokenUntil = performance.now() + this.lockWaitMs;
+				this.brokenUntil = this.now() + this.lockWaitMs;
 				this.brokenBy = error;
 				for (const item of batch) item.reject(error);
 			}
@@ -1123,7 +1175,7 @@ export async function openSqlEndedChildQueueStore(
 		whenCounted() {
 			return countedAll;
 		},
-		add(entry, budget) {
+		add(entry, budget, deadlineAt) {
 			const messageId = entry.messageId;
 			// Counted before its row is written. One counted already (a delete before this one may still be going) is held
 			// as added again, so that delete does not release it.
@@ -1166,7 +1218,7 @@ export async function openSqlEndedChildQueueStore(
 						budget.depth,
 					);
 				return changes === 0 ? "duplicate" : "added";
-			});
+			}, deadlineAt);
 			return written.then(
 				(result) => {
 					// Its row is there now; one an earlier add of the same message, refused, released counts again.
@@ -1181,8 +1233,10 @@ export async function openSqlEndedChildQueueStore(
 					// that had failed.
 					if (before === undefined) ledger.release(messageId);
 					else if (ledger.get(messageId)?.state === "reserved") ledger.mark(messageId, before);
-					recountSoon();
-					retrySoon();
+					if (!(error instanceof EndedChildQueueDeadlineError)) {
+						recountSoon();
+						retrySoon();
+					}
 					throw error;
 				},
 			);
