@@ -26,7 +26,9 @@ Atomic loads, validates, and saves `settings.json` using these rules:
 - **Scope merging and legacy `.pi` files.** Within one scope, `.atomic` overrides `.pi` for each file. For example, `steeringMode` in `.atomic` overrides `steeringMode` in `.pi`. An array set to `[]` in `.atomic` clears the `.pi` array in that scope. Across global and project scopes, `packages`, `extensions`, `skills`, `prompts`, and `themes` combine and do not replace each other. In a project, `"packages": []` in `.atomic/settings.json` clears only a legacy `.pi/settings.json` in that project, not the global `~/.atomic/agent/settings.json`. Arrays that are not resources (`enabledModels`, `fallbackModels`, `npmCommand`, `resume.cache`) replace the global array.
 
 <Note>
-**Validation and invalid values.** When Atomic loads settings, it checks the type of **top-level keys and top-level list entries**. Atomic ignores a value of the wrong type and shows a warning one time. Atomic does not change your file. A field of the wrong type inside an object setting gives no warning at load time. Examples are `retry.maxRetries`, `compaction.enabled`, `terminal.showImages`, and `search.contextBefore`. Atomic uses the default for such a field, or the setting reader gets the value as it is. To find these mistakes, use `$schema` in your editor.
+**Validation and invalid values.** When Atomic loads settings, it checks the type of **top-level keys and top-level list entries**. Atomic ignores a value of the wrong type and shows a warning one time. Atomic does not change your file.
+
+A field of the wrong type inside an object setting gives no warning at load time. Examples are `retry.maxRetries`, `compaction.enabled`, `terminal.showImages`, and `search.contextBefore`. Atomic uses the default for such a field, or the setting reader gets the value as it is. To find these mistakes, use `$schema` in your editor.
 
 A few settings fail strictly instead of falling back:
 

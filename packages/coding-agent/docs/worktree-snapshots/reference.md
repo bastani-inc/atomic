@@ -10,7 +10,9 @@ Use this reference if you integrate Atomic's disk-image worktree snapshots from 
 
 Across the SDK, RPC, CLI, environment variables, and `settings.json`, worktree snapshots use one switch name—`on`—everywhere (`snapshots.on` in `settings.json`, `snapshots: { on: true }` in the SDK, `set_snapshots { on }` in RPC, and `on` in status and `get_state.snapshots` JSON). `on` records whether snapshots were requested on, and `active` records whether snapshots are effectively on (`true` only when `on` is `true` and valid `snapshots.storage` is configured).
 
-Atomic ignores a leftover 0.10.x `snapshots.enabled` key in `settings.json`. That key never counts as requested. If you give `enabled` to the SDK options or to RPC `set_snapshots`, Atomic refuses it with a typed error that tells you to use `on`. When `active` is `false`, Atomic writes no snapshot data. Atomic shows one plain notice with `configError: { code, message }`. The notice names the surface that requested snapshots and its fix. The session then continues as usual.
+Atomic ignores a leftover 0.10.x `snapshots.enabled` key in `settings.json`. That key never counts as requested. If you give `enabled` to the SDK options or to RPC `set_snapshots`, Atomic refuses it with a typed error that tells you to use `on`.
+
+When `active` is `false`, Atomic writes no snapshot data. Atomic shows one plain notice with `configError: { code, message }`. The notice names the surface that requested snapshots and its fix. The session then continues as usual.
 
 Every provenance field on `SnapshotStatusReport` (`source`, `storageSource`, `baseStorageSource`, `chainSource`, `imageSizeBytesSource`, `maxDiffBytesSource`, `chunkSizeBytesSource`, `compressionSource`, `keepGenerationsSource`) and `get_state.snapshots` (`source`, `storageSource`, `chainSource`) uses one lowercase enum: `"rpc"`, `"sdk"`, `"cli"`, `"env"`, `"project"`, `"global"`, or `"default"`.
 
