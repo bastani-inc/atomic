@@ -184,7 +184,7 @@ If you mount only `/root/.atomic/agent`, you lose the session history when the c
 - Set [`ATOMIC_CODING_AGENT_DIR`](/environment-variables) to a subdirectory that is not the default, such as `/root/.atomic/agent/state`.
 
 <Warning>
-Do not bind-mount your host `~/.atomic` or `~/.atomic/agent` into a running container. This makes host credentials, settings, and sessions available to the container. OS file locks on `settings.json`, `auth.json`, `trust.json`, and session claims also fail across host and container mounts of the same directory. See [Locks in the agent directory](/storage#locks-in-the-agent-directory). Give each container its own agent directory, and share session storage through a remote database. See [Sharing storage across hosts](/storage#sharing-storage-across-hosts) and [SDK session storage](/sdk/storage).
+Do not bind-mount your host `~/.atomic` or `~/.atomic/agent` into a running container. This makes host credentials, settings, and sessions available to the container. OS file locks on `settings.json`, `auth.json`, `trust.json`, and session claims also do not work across host and container mounts of the same directory. See [Locks in the agent directory](/storage#locks-in-the-agent-directory). Give each container its own agent directory, and share session storage through a remote database. See [Sharing storage across hosts](/storage#sharing-storage-across-hosts) and [SDK session storage](/sdk/storage).
 </Warning>
 
 ### Container runtime, network, and continuous integration (CI) options
