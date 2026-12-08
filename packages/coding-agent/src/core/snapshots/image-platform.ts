@@ -48,7 +48,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, join, parse, posix, resolve } from "node:path";
+import { basename, dirname, extname, join, parse, posix, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
@@ -2515,6 +2515,7 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 			readFile("/proc/self/mountinfo", "utf8"),
 			liveDir !== undefined ? readMountIdOfFd(liveDir.fd) : Promise.resolve(undefined),
 		]);
+		if (!resolved) return "mounted-device:unknown";
 		const rows: Array<{ readonly id: string; readonly device: string; readonly source: string }> = [];
 		for (const line of mountInfo.split("\n")) {
 			if (!line) continue;
@@ -2526,8 +2527,8 @@ async function getLinuxMountedBackingImage(mountPoint: string): Promise<string |
 			const right = line.slice(sep + 3).split(" ");
 			rows.push({ id: left[0] ?? "", device: left[2] ?? "", source: right[1] ?? "" });
 		}
-		// Only a confirmed resolved target + readable mountinfo + zero matching rows confirms absent.
-		if (rows.length === 0) return resolved ? undefined : "mounted-device:unknown";
+		// Confirmed resolved target + readable mountinfo + zero matching rows confirms absent.
+		if (rows.length === 0) return undefined;
 		if (liveMntId === undefined) return "mounted-device:unknown";
 		const matched = rows.find((row) => row.id === liveMntId);
 		if (matched === undefined || matched.source === "") return "mounted-device:unknown";
@@ -2592,7 +2593,29 @@ async function resolvePosixMountLookupTarget(
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException | undefined)?.code;
 		const reason = error instanceof Error ? error.message : String(error);
-		if (code !== "ENOENT") return { target: abs, resolved: false, reason };
+		if (code !== "ENOENT") {
+			// When the caller is already inside `abs` and an ancestor lost traverse permission (EACCES),
+			// `/proc/self/cwd` still yields the exact kernel-canonical path of the held working directory.
+			if (code === "EACCES" && process.platform === "linux") {
+				try {
+					const cwd = process.cwd();
+					if (isSameOrInsidePath(abs, cwd)) {
+						const rel = relative(abs, cwd);
+						const realCwd = await readlink("/proc/self/cwd");
+						if (!realCwd.endsWith(" (deleted)")) {
+							if (rel === "") return { target: realCwd, resolved: true };
+							const suffix = `/${rel}`;
+							if (realCwd.endsWith(suffix) && realCwd.length > suffix.length) {
+								return { target: realCwd.slice(0, -suffix.length), resolved: true };
+							}
+						}
+					}
+				} catch {
+					// Fall through to unresolved.
+				}
+			}
+			return { target: abs, resolved: false, reason };
+		}
 		// Confirm the leaf itself is genuinely missing (not a dangling symlink) and resolve its nearest existing ancestor.
 		const missing: string[] = [];
 		let cur = abs;
@@ -2655,6 +2678,7 @@ async function resolveWindowsMountLookupTarget(
 
 async function readLinuxWorktreeMountState(mountPoint: string): Promise<BuiltInMountState> {
 	const { target, resolved } = await resolvePosixMountLookupTarget(mountPoint);
+	if (!resolved) return "unknown";
 	try {
 		const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
 		for (const line of mountInfo.split("\n")) {
@@ -2664,7 +2688,7 @@ async function readLinuxWorktreeMountState(mountPoint: string): Promise<BuiltInM
 			const left = line.slice(0, sep).split(" ");
 			if (left[4] !== undefined && mountInfoPath(left[4]) === target) return "mounted";
 		}
-		return resolved ? "detached" : "unknown";
+		return "detached";
 	} catch {
 		return "unknown";
 	}
@@ -4094,11 +4118,13 @@ function createLinuxMountController(): SnapshotMountController {
 			const mountState = await readLinuxWorktreeMountState(mountPoint);
 			if (mountState === "detached") return;
 			if (mountState === "unknown") {
-				throw new SnapshotError({
+				const refusal = new SnapshotError({
 					code: "io",
 					message: `Atomic couldn't confirm whether "${mountPoint}" is mounted, so it did not unmount it.`,
 					retryable: true,
 				});
+				detachIdentityRefusals.add(refusal);
+				throw refusal;
 			}
 			// Escape our own process cwd before unmounting so CLI saves/restores invoked from inside
 			// the mounted worktree do not pin the mount with EBUSY.
@@ -10842,9 +10868,14 @@ async function failedDetachError(
 	afterMount?: (mountDelta: WindowsMountAttemptDelta | undefined) => Promise<void>,
 	expectedIdentity?: FileIdentity,
 ): Promise<SnapshotError> {
-	if (typeof controller.isMounted !== "function") return error;
-	const stillMounted = await controller.isMounted(context.mountPoint).catch(() => undefined);
-	if (stillMounted === true) return error;
+	if (builtInLinuxControllers.has(controller)) {
+		const state = await readLinuxWorktreeMountState(context.mountPoint);
+		if (state !== "detached") return error;
+	} else {
+		if (typeof controller.isMounted !== "function") return error;
+		const stillMounted = await controller.isMounted(context.mountPoint).catch(() => undefined);
+		if (stillMounted === true) return error;
+	}
 	onDetached?.();
 	const shown = await stat(context.mountPoint, { bigint: true }).catch(() => undefined);
 	const bareFolder =
@@ -10899,8 +10930,19 @@ export async function remountAfterFailedRelease(
 	} = {},
 ): Promise<SnapshotError> {
 	try {
-		const mounted =
-			typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : false;
+		let mounted: boolean;
+		if (builtInLinuxControllers.has(controller)) {
+			const state = await readLinuxWorktreeMountState(context.mountPoint);
+			if (state === "unknown") {
+				return withMoreMessage(
+					error,
+					`Atomic couldn't confirm whether "${context.mountPoint}" is detached, so it did not mount "${context.imagePath}" over it.`,
+				);
+			}
+			mounted = state === "mounted";
+		} else {
+			mounted = typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : false;
+		}
 		const written = mounted
 			? undefined
 			: await mountKeepingDetachedWrites(

@@ -784,6 +784,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.mountCalls = [];
 			state.umountCalls = [];
 			state.mkdirMocked.add(mnt);
+			state.realpathMap.set(mnt, mnt);
 			state.readdirMap.set(imgDir, []);
 			state.readQueue.set("/proc/self/mountinfo", ["21 1 8:1 / / rw - ext4 /dev/sda1 rw\n", mountInfoAfterMount]);
 			state.readDefault.set("/proc/self/mountinfo", mountInfoAfterMount);
@@ -910,6 +911,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.nativeMountOmitted = false;
 			state.sudoAvailable = false; // No sudo at all: effective CAP_SYS_ADMIN alone suffices!
 			state.mkdirMocked.add(mnt);
+			state.realpathMap.set(mnt, mnt);
 			state.readdirMap.set(imgDir, []);
 			state.readQueue.set("/proc/self/mountinfo", [
 				"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
@@ -1199,20 +1201,46 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		);
 		assert.equal(state.umountCalls.length, 0, "unreadable mountinfo must never authorize pathname umount");
 
-		// 6. Unresolvable mountPoint (EACCES on realpath) with zero matching rows -> unknown (NEVER undefined!),
-		//    and unmount refuses WITHOUT invoking umount!
-		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
-		state.realpathMap.set(mnt, errnoError("EACCES", mnt));
-		assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
-		assert.equal(await controller.isMounted!(mnt), false);
-		await assert.rejects(
-			controller.unmount({ imagePath: IMAGE_FILE, mountPoint: mnt, format: "xfs-raw" }),
-			/couldn't confirm whether/u,
-		);
-		assert.equal(state.umountCalls.length, 0, "unresolvable mountPoint must never authorize pathname umount");
+		// 6. Unresolvable mountPoint (EACCES on realpath) with BOTH zero matching rows AND a same-spelling row in
+		//    /proc/self/mountinfo -> unknown (NEVER undefined, NEVER "mounted"), unmount refuses WITHOUT calling umount,
+		//    and remountAfterFailedRelease refuses WITHOUT mounting over the unverified target!
+		for (const table of [
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n400 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		]) {
+			state.umountCalls = [];
+			state.mountCalls = [];
+			state.nativeMountCalls = [];
+			state.readDefault.set("/proc/self/mountinfo", table);
+			state.realpathMap.set(mnt, errnoError("EACCES", mnt));
+			assert.equal(await controller.mountedImagePath!(mnt), "mounted-device:unknown");
+			assert.equal(await controller.isMounted!(mnt), false);
+			await assert.rejects(
+				controller.unmount({ imagePath: IMAGE_FILE, mountPoint: mnt, format: "xfs-raw" }),
+				/couldn't confirm whether/u,
+			);
+			assert.equal(state.umountCalls.length, 0, "unresolvable mountPoint must never authorize pathname umount");
+			const remountRefused = await remountAfterFailedRelease(
+				controller,
+				{
+					imagePath: IMAGE_FILE,
+					mountPoint: mnt,
+					format: "xfs-raw",
+					chain: "main",
+					generation: 2,
+					baseId: "base-1",
+				},
+				new SnapshotError({ code: "io", message: "upload failed", retryable: true }),
+				{ expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO } },
+			);
+			assert.match(remountRefused.message, /couldn't confirm whether .* is detached/u);
+			assert.equal(state.mountCalls.length, 0, "unknown mount state must never authorize recovery mount");
+			assert.equal(state.nativeMountCalls.length, 0, "unknown mount state must never invoke native mount");
+		}
 
 		// 7. Confirmed resolved target + readable mountinfo + zero rows -> returns undefined.
 		state.realpathMap.set(mnt, mnt);
+		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
 		assert.equal(await controller.mountedImagePath!(mnt), undefined);
 		assert.equal(await controller.isMounted!(mnt), false);
 	});
