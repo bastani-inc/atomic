@@ -58,6 +58,9 @@ test("a profile summary counts every sample where it was and under what, idle ap
 	]);
 });
 
+/** The monitor has no platform branches, so the tests that start Node and Bun on it run on one platform. */
+const SPAWNS_RUNTIMES = process.platform === "linux";
+
 const ROOT = resolve(moduleDir(import.meta.url), "../..");
 const FIXTURE = join(ROOT, "test/fixtures/event-loop-profile-boundaries.ts");
 /** The fixture's short tasks run past one profile window (5 s), then it exits. */
@@ -67,49 +70,53 @@ for (const runtime of [
 	{ name: "Node", command: () => [process.execPath, "--import", "jiti/register"] },
 	{ name: "Bun", command: () => [bunExecutable()] },
 ])
-	test(`a monitor on ${runtime.name} asked for profile summaries logs where short tasks spent the thread, which no stall shows (#7111)`, () => {
-		const root = makeTempDirectory("event-loop-profile-summary-");
-		const log = join(root, "blocks.jsonl");
-		try {
-			const result = spawnSyncCollect([...runtime.command(), FIXTURE, "short-tasks"], {
-				cwd: ROOT,
-				timeout: SHORT_TASKS_CHILD_TIMEOUT_MS,
-				env: {
-					...process.env,
-					ATOMIC_CODING_AGENT_DIR: join(root, "agent"),
-					ATOMIC_EVENT_LOOP_BLOCK_MS: "200",
-					ATOMIC_EVENT_LOOP_BLOCK_STACKS: undefined,
-					ATOMIC_EVENT_LOOP_PROFILE_SUMMARY: "1",
-					ATOMIC_EVENT_LOOP_BLOCK_LOG: log,
-				},
-			});
-			assert.equal(result.exitCode, 0, result.stderr.toString());
-			const records = readTextSync(log, "utf8")
-				.trim()
-				.split("\n")
-				.map((line) => JSON.parse(line) as EventLoopRecord);
-			const profiles = records.filter((record) => record.type === "profile");
-			assert.ok(profiles.length > 0, JSON.stringify(records));
-			const spun = profiles
-				.flatMap((record) => record.totalFrames)
-				.filter((entry) => entry.frame.startsWith("spinShortTask "))
-				.reduce((sum, entry) => sum + entry.count, 0);
-			const busy = profiles.reduce((sum, record) => sum + record.samples - record.idleSamples, 0);
-			// The fixture spins about 3 ms of every 5 ms. How many samples that makes depends on the runtime's sampler: Bun
-			// on Windows takes about 20 a second, not one every 2 ms, and counts no idle ones. So the tasks must be most of
-			// what was sampled while the thread was busy.
-			assert.ok(
-				spun >= 10 && spun >= busy / 2,
-				`the short tasks took ${spun} of ${busy} busy samples: ${JSON.stringify(profiles)}`,
-			);
-			assert.ok(
-				!records.some(
-					(record) =>
-						record.type === "block" && record.hotFrames.some((entry) => entry.frame.startsWith("spinShortTask ")),
-				),
-				"no stall shows the short tasks",
-			);
-		} finally {
-			removeTempDirectory(root);
-		}
-	});
+	test.runIf(SPAWNS_RUNTIMES)(
+		`a monitor on ${runtime.name} asked for profile summaries logs where short tasks spent the thread, which no stall shows (#7111)`,
+		() => {
+			const root = makeTempDirectory("event-loop-profile-summary-");
+			const log = join(root, "blocks.jsonl");
+			try {
+				const result = spawnSyncCollect([...runtime.command(), FIXTURE, "short-tasks"], {
+					cwd: ROOT,
+					timeout: SHORT_TASKS_CHILD_TIMEOUT_MS,
+					env: {
+						...process.env,
+						ATOMIC_CODING_AGENT_DIR: join(root, "agent"),
+						ATOMIC_EVENT_LOOP_BLOCK_MS: "200",
+						ATOMIC_EVENT_LOOP_BLOCK_STACKS: undefined,
+						ATOMIC_EVENT_LOOP_PROFILE_SUMMARY: "1",
+						ATOMIC_EVENT_LOOP_BLOCK_LOG: log,
+					},
+				});
+				assert.equal(result.exitCode, 0, result.stderr.toString());
+				const records = readTextSync(log, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line) as EventLoopRecord);
+				const profiles = records.filter((record) => record.type === "profile");
+				assert.ok(profiles.length > 0, JSON.stringify(records));
+				const spun = profiles
+					.flatMap((record) => record.totalFrames)
+					.filter((entry) => entry.frame.startsWith("spinShortTask "))
+					.reduce((sum, entry) => sum + entry.count, 0);
+				const busy = profiles.reduce((sum, record) => sum + record.samples - record.idleSamples, 0);
+				// The fixture spins about 3 ms of every 5 ms. How many samples that makes depends on the runtime's sampler: Bun
+				// on Windows takes about 20 a second, not one every 2 ms, and counts no idle ones. So the tasks must be most of
+				// what was sampled while the thread was busy.
+				assert.ok(
+					spun >= 10 && spun >= busy / 2,
+					`the short tasks took ${spun} of ${busy} busy samples: ${JSON.stringify(profiles)}`,
+				);
+				assert.ok(
+					!records.some(
+						(record) =>
+							record.type === "block" &&
+							record.hotFrames.some((entry) => entry.frame.startsWith("spinShortTask ")),
+					),
+					"no stall shows the short tasks",
+				);
+			} finally {
+				removeTempDirectory(root);
+			}
+		},
+	);

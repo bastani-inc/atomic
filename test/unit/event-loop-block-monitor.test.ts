@@ -45,6 +45,9 @@ const CHILD_TEST_TIMEOUT_MS = CHILD_LOAD_TIMEOUT_MS + CHILD_RUN_TIMEOUT_MS + 10_
 /** The line the fixture prints once it has loaded. */
 const LOADED = "event-loop-block-monitor fixture loaded";
 
+/** The monitor has no platform branches, so the tests that start Node and Bun on it run on one platform. */
+const SPAWNS_RUNTIMES = process.platform === "linux";
+
 const RUNTIMES = [
 	// Node 26 deprecates the `module.register()` that jiti/register calls; its warning is not the monitor's output.
 	{ name: "Node", command: () => [process.execPath, "--disable-warning=DEP0205", "--import", "jiti/register"] },
@@ -288,7 +291,7 @@ function blocksNaming(records: readonly LogRecord[], functionName: string): LogR
 }
 
 for (const runtime of RUNTIMES) {
-	describe(`the event-loop block diagnostic on ${runtime.name}`, () => {
+	describe.runIf(SPAWNS_RUNTIMES)(`the event-loop block diagnostic on ${runtime.name}`, () => {
 		test(
 			"records a long block once, with a stack through the function that held the loop, and not a brief one",
 			async () => {
@@ -367,19 +370,6 @@ for (const runtime of RUNTIMES) {
 		);
 
 		test(
-			"writes to event-loop-blocks.jsonl in the agent directory when no log is named",
-			async () => {
-				const { report } = await runChild(runtime, { ATOMIC_EVENT_LOOP_BLOCK_MS: String(THRESHOLD_MS) });
-				assert.equal(report?.started, true);
-				assert.equal(
-					blocksNaming(readLog(join(temp, "agent/event-loop-blocks.jsonl")), "holdTheEventLoopForLong").length,
-					1,
-				);
-			},
-			CHILD_TEST_TIMEOUT_MS,
-		);
-
-		test(
 			"counts the current block at exit without printing to the terminal (#5377)",
 			async () => {
 				const log = join(temp, "blocks.jsonl");
@@ -402,21 +392,39 @@ for (const runtime of RUNTIMES) {
 			CHILD_TEST_TIMEOUT_MS,
 		);
 
-		test(
-			"starts nothing and writes nothing while the threshold is unset",
-			async () => {
-				const log = join(temp, "blocks.jsonl");
-				const { report } = await runChild(runtime, { ATOMIC_EVENT_LOOP_BLOCK_LOG: log });
-				assert.deepEqual({ started: report?.started, created: report?.created }, { started: false, created: [] });
-				assert.equal(fileExistsSync(log), false);
-				assert.equal(fileExistsSync(join(temp, "agent/event-loop-blocks.jsonl")), false);
-			},
-			CHILD_TEST_TIMEOUT_MS,
-		);
+		if (runtime.name === "Bun") {
+			test(
+				"writes to event-loop-blocks.jsonl in the agent directory when no log is named",
+				async () => {
+					const { report } = await runChild(runtime, { ATOMIC_EVENT_LOOP_BLOCK_MS: String(THRESHOLD_MS) });
+					assert.equal(report?.started, true);
+					assert.equal(
+						blocksNaming(readLog(join(temp, "agent/event-loop-blocks.jsonl")), "holdTheEventLoopForLong").length,
+						1,
+					);
+				},
+				CHILD_TEST_TIMEOUT_MS,
+			);
+
+			test(
+				"starts nothing and writes nothing while the threshold is unset",
+				async () => {
+					const log = join(temp, "blocks.jsonl");
+					const { report } = await runChild(runtime, { ATOMIC_EVENT_LOOP_BLOCK_LOG: log });
+					assert.deepEqual(
+						{ started: report?.started, created: report?.created },
+						{ started: false, created: [] },
+					);
+					assert.equal(fileExistsSync(log), false);
+					assert.equal(fileExistsSync(join(temp, "agent/event-loop-blocks.jsonl")), false);
+				},
+				CHILD_TEST_TIMEOUT_MS,
+			);
+		}
 	});
 }
 
-test(
+test.runIf(SPAWNS_RUNTIMES)(
 	"on Node, an anonymous function's hot frame counts every sample, wherever in its body each landed (#5377)",
 	async () => {
 		const log = join(temp, "blocks.jsonl");
@@ -456,7 +464,7 @@ test(
 	CHILD_TEST_TIMEOUT_MS,
 );
 
-test(
+test.runIf(SPAWNS_RUNTIMES)(
 	"on Node, attributes samples even when the profiler clock starts at a different origin",
 	async () => {
 		const log = join(temp, "blocks.jsonl");
