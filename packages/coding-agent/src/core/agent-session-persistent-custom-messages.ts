@@ -6,6 +6,7 @@ import type { DrainedAgentQueues } from "./agent-session-types.js";
 import { customMessageExcludesContext } from "./agent-session-types.js";
 import type { PendingRecoveryDelivery } from "./extensions/index.js";
 import type { CustomMessage, StageAdmittedCustomMessage } from "./messages.ts";
+import { SessionBranchTracker } from "./session-branch-tracker.ts";
 import { appendFailureWroteNothing } from "./session-manager-append-errors.ts";
 import { SessionDeletedError } from "./session-manager-errors.js";
 import { SessionConflictError, SessionNotFoundError } from "./storage/session/errors.js";
@@ -56,6 +57,26 @@ const displayedExcludedCards = new WeakMap<AgentSession, Set<string>>();
 const failedCardWrites = new WeakMap<AgentSession["sessionManager"], () => Promise<void>>();
 const uncertainCardKeys = new WeakMap<AgentSession["sessionManager"], Set<string>>();
 const pendingCardWrites = new WeakMap<AgentSession["sessionManager"], Map<string, Promise<DurableDisplayCard>>>();
+const reconciledIntentsByManager = new WeakMap<
+	AgentSession["sessionManager"],
+	SessionBranchTracker<Set<string | undefined>>
+>();
+
+function persistedReconciledIntents(manager: AgentSession["sessionManager"]): ReadonlySet<string | undefined> {
+	let tracker = reconciledIntentsByManager.get(manager);
+	if (tracker === undefined) {
+		tracker = new SessionBranchTracker<Set<string | undefined>>(
+			() => new Set(),
+			(intents, entry) => {
+				if (entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE) {
+					intents.add(completedReconciliationIntent(entry.details));
+				}
+			},
+		);
+		reconciledIntentsByManager.set(manager, tracker);
+	}
+	return tracker.read(manager);
+}
 
 function displayedCards(session: AgentSession): Set<string> {
 	let displayed = displayedExcludedCards.get(session);
@@ -482,16 +503,13 @@ function registerProtectedAdmission(
 	prepared: readonly PreparedCard[],
 	delivery: ProtectedDelivery,
 ): ProtectedAdmission {
-	const registered = new Set(
+	const persisted = persistedReconciledIntents(owner.sessionManager);
+	const queued = new Set(
 		protectedMessages(owner).map((entry) => completedReconciliationIntent(entry.message.details)),
 	);
-	for (const entry of owner.sessionManager.getBranch()) {
-		if (entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE)
-			registered.add(completedReconciliationIntent(entry.details));
-	}
 	const unread = prepared.filter((entry) => {
-		if (registered.has(entry.intentEntryId)) return false;
-		registered.add(entry.intentEntryId);
+		if (persisted.has(entry.intentEntryId) || queued.has(entry.intentEntryId)) return false;
+		queued.add(entry.intentEntryId);
 		return true;
 	});
 	const cards = unread.map((entry) => entry.card);

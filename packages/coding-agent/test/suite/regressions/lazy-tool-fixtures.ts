@@ -1,7 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parse } from "acorn";
+import { simple as walk } from "acorn-walk";
+import { transformSync } from "esbuild";
 
 export const repoRoot = resolve(__dirname, "../../../../..");
 const subprocessTimeoutMs = 10_000;
@@ -31,35 +43,145 @@ export function createRepositoryFixtureDir(name: string): string {
 	return mkdtempSync(join(fixtureRoot, `${name}-`));
 }
 
+const closureCache = new Map<string, readonly string[]>();
+
+function isWithinRoot(rootDir: string, targetPath: string): { ok: boolean; rel: string } {
+	const rel = relative(rootDir, targetPath).replace(/\\/g, "/");
+	return { ok: !isAbsolute(rel) && rel !== ".." && !rel.startsWith("../"), rel };
+}
+
+function moduleCandidates(candidateBase: string, specifier: string): string[] {
+	if (specifier.endsWith(".mjs")) return [candidateBase, `${candidateBase.slice(0, -4)}.mts`];
+	if (specifier.endsWith(".cjs")) return [candidateBase, `${candidateBase.slice(0, -4)}.cts`];
+	if (specifier.endsWith(".js")) return [candidateBase, `${candidateBase.slice(0, -3)}.ts`];
+	if (/\.[cm]?ts$/.test(specifier)) return [candidateBase];
+	return [
+		candidateBase,
+		`${candidateBase}.ts`,
+		`${candidateBase}.mts`,
+		`${candidateBase}.cts`,
+		`${candidateBase}.js`,
+		`${candidateBase}.mjs`,
+		`${candidateBase}.cjs`,
+		resolve(candidateBase, "index.ts"),
+		resolve(candidateBase, "index.mts"),
+		resolve(candidateBase, "index.js"),
+		resolve(candidateBase, "index.mjs"),
+	];
+}
+
+function resolveLocalModule(
+	packageDir: string,
+	canonicalPackageDir: string,
+	fromRel: string,
+	specifier: string,
+): string | undefined {
+	if (!specifier.startsWith("./") && !specifier.startsWith("../")) return undefined;
+	const candidateBase = resolve(packageDir, dirname(fromRel), specifier);
+	for (const candidate of moduleCandidates(candidateBase, specifier)) {
+		if (!existsSync(candidate) || !statSync(candidate).isFile()) continue;
+		const lexical = isWithinRoot(packageDir, candidate);
+		const canonical = isWithinRoot(canonicalPackageDir, realpathSync(candidate));
+		if (!lexical.ok || !canonical.ok) {
+			throw new Error(`lazy-tool fixture import escapes package root: "${specifier}" from ${fromRel}`);
+		}
+		return lexical.rel;
+	}
+	throw new Error(`lazy-tool fixture could not resolve local import "${specifier}" from ${fromRel}`);
+}
+
+function scanRuntimeLocalSpecifiers(source: string, filename: string): string[] {
+	const loader = /\.[cm]?ts$/.test(filename) ? "ts" : "js";
+	const { code } = transformSync(source, { loader, format: "esm" });
+	const ast = parse(code, { ecmaVersion: "latest", sourceType: "module" });
+	const specifiers: string[] = [];
+	const record = (value: unknown): void => {
+		if (typeof value === "string" && (value.startsWith("./") || value.startsWith("../"))) specifiers.push(value);
+	};
+	walk(ast, {
+		ImportDeclaration(node) {
+			record(node.source.value);
+		},
+		ExportNamedDeclaration(node) {
+			if (node.source) record(node.source.value);
+		},
+		ExportAllDeclaration(node) {
+			record(node.source.value);
+		},
+		ImportExpression(node) {
+			if (node.source.type === "Literal") record(node.source.value);
+		},
+	});
+	return specifiers;
+}
+
+/**
+ * Collect the full transitive runtime local-import closure of `entryRel` inside `packageDir`, stopping at any
+ * intentionally stubbed file in `stubFiles`. Results are cached per `(packageDir, entryRel, stubFiles)`.
+ */
+export function collectLocalImportClosure(
+	packageDir: string,
+	entryRel: string,
+	stubFiles: ReadonlySet<string>,
+): readonly string[] {
+	const resolvedPkgDir = resolve(packageDir);
+	const canonicalPkgDir = realpathSync(resolvedPkgDir);
+	const cacheable = isWithinRoot(resolve(repoRoot, "packages"), resolvedPkgDir).ok;
+	const key = `${resolvedPkgDir}\0${entryRel}\0${[...stubFiles].sort().join("\0")}`;
+	if (cacheable) {
+		const cached = closureCache.get(key);
+		if (cached) return cached;
+	}
+	const visited = new Set<string>();
+	const queue = [entryRel];
+	while (queue.length > 0) {
+		const rel = queue.shift()!;
+		if (visited.has(rel) || stubFiles.has(rel)) continue;
+		const entryFull = resolve(resolvedPkgDir, rel);
+		if (!isWithinRoot(canonicalPkgDir, realpathSync(entryFull)).ok) {
+			throw new Error(`lazy-tool fixture entry escapes package root: "${rel}"`);
+		}
+		visited.add(rel);
+		const source = readFileSync(entryFull, "utf-8");
+		for (const specifier of scanRuntimeLocalSpecifiers(source, rel)) {
+			const target = resolveLocalModule(resolvedPkgDir, canonicalPkgDir, rel, specifier);
+			if (target !== undefined && !visited.has(target) && !stubFiles.has(target)) queue.push(target);
+		}
+	}
+	const result = [...visited].sort();
+	if (cacheable) closureCache.set(key, result);
+	return result;
+}
+
+/** Copy `entryRel` and its whole local import closure from `packageDir` into `tempDir`, writing `stubs` in place. */
+export function copyPackageFixtureWithStubs(
+	packageDir: string,
+	tempDir: string,
+	entryRel: string,
+	stubs: Readonly<Record<string, string>>,
+): void {
+	const stubFiles = new Set(Object.keys(stubs));
+	const closure = collectLocalImportClosure(packageDir, entryRel, stubFiles);
+	for (const rel of closure) {
+		const destination = join(tempDir, rel);
+		mkdirSync(dirname(destination), { recursive: true });
+		writeFileSync(destination, readFileSync(resolve(packageDir, rel), "utf-8"));
+	}
+	for (const [rel, content] of Object.entries(stubs)) {
+		const destination = join(tempDir, rel);
+		mkdirSync(dirname(destination), { recursive: true });
+		writeFileSync(destination, content);
+	}
+}
+
 export function runWebFixture<T>(heavySource: string, scriptBody: string): T {
 	const tempDir = createRepositoryFixtureDir("web-lazy-hardening");
 	try {
 		writeFileSync(join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
-		const indexSource = readFileSync(resolve(repoRoot, "packages/web-access/index.ts"), "utf-8");
-		writeFileSync(join(tempDir, "index.ts"), indexSource);
-		// #3105: the lightweight wrapper now routes owner diagnostics through this sibling.
-		writeFileSync(
-			join(tempDir, "diagnostics.ts"),
-			readFileSync(resolve(repoRoot, "packages/web-access/diagnostics.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "lifecycle-lease.ts"),
-			readFileSync(resolve(repoRoot, "packages/web-access/lifecycle-lease.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "result-renderers.ts"),
-			"export function renderWebAccessToolResult() { return undefined; }\n",
-		);
-		writeFileSync(
-			join(tempDir, "message-renderers.ts"),
-			readFileSync(resolve(repoRoot, "packages/web-access/message-renderers.ts"), "utf-8"),
-		);
-		writeFileSync(join(tempDir, "index-heavy.ts"), heavySource);
-		for (const [, specifier] of indexSource.matchAll(/from "\.\/([\w./-]+)\.js"/g)) {
-			if (!existsSync(join(tempDir, `${specifier}.ts`))) {
-				throw new Error(`lazy-tool web-access fixture is missing packages/web-access/${specifier}.ts`);
-			}
-		}
+		copyPackageFixtureWithStubs(resolve(repoRoot, "packages/web-access"), tempDir, "index.ts", {
+			"result-renderers.ts": "export function renderWebAccessToolResult() { return undefined; }\n",
+			"index-heavy.ts": heavySource,
+		});
 		const extensionUrl = pathToFileURL(join(tempDir, "index.ts")).href;
 		const script = `
 ${waitForGateSource}
@@ -92,128 +214,12 @@ export function runIntercomFixture<T>(heavySource: string, scriptBody: string): 
 	const tempDir = createRepositoryFixtureDir("intercom-lazy-hardening");
 	try {
 		writeFileSync(join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
-		const indexSource = readFileSync(resolve(repoRoot, "packages/intercom/index.ts"), "utf-8");
-		writeFileSync(join(tempDir, "index.ts"), indexSource);
-		// #3105: retain the production diagnostic routing in isolated lazy fixtures.
-		writeFileSync(
-			join(tempDir, "diagnostics.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/diagnostics.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "context-owner.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/context-owner.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "config.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/config.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "lifecycle-lease.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/lifecycle-lease.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "lazy-tool-execution.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/lazy-tool-execution.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "lazy-subagent-ack.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/lazy-subagent-ack.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "lazy-heavy-proxy.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/lazy-heavy-proxy.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "recoverable-disconnect.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/recoverable-disconnect.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "retry-policy.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/retry-policy.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "reconnect-backoff.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/reconnect-backoff.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "session-recovery.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/session-recovery.ts"), "utf-8"),
-		);
-		writeFileSync(join(tempDir, "types.ts"), readFileSync(resolve(repoRoot, "packages/intercom/types.ts"), "utf-8"));
-		writeFileSync(
-			join(tempDir, "durable-inbox.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/durable-inbox.ts"), "utf-8"),
-		);
-		for (const file of [
-			"detachable-calls.ts",
-			"released-reply-format.ts",
-			"intercom-utils.ts",
-			"message-display.ts",
-			"group.ts",
-			"hosted-session-timeout-error.ts",
-			"ask-wait.ts",
-			"intercom-arguments.ts",
-			"codemode-access.ts",
-			"reach-errors.ts",
-			"startup-join.ts",
-			"finished-asks.ts",
-			"outbound-asks.ts",
-			"reply-tracker.ts",
-			"session-identity.ts",
-			"session-target.ts",
-			"tool-metadata.ts",
-		])
-			writeFileSync(join(tempDir, file), readFileSync(resolve(repoRoot, "packages/intercom", file), "utf-8"));
-		mkdirSync(join(tempDir, "broker"), { recursive: true });
-		writeFileSync(
-			join(tempDir, "broker", "client-message-validation.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/broker/client-message-validation.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "broker", "released-child-errors.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/broker/released-child-errors.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "broker", "recipient-gone-errors.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/broker/recipient-gone-errors.ts"), "utf-8"),
-		);
-		for (const file of [
-			"hosted-session-errors.ts",
-			"hosted-sessions.ts",
-			"released-child-receipts.ts",
-			"delivery-failure-reason.ts",
-		])
-			writeFileSync(
-				join(tempDir, "broker", file),
-				readFileSync(resolve(repoRoot, "packages/intercom/broker", file), "utf-8"),
-			);
-		writeFileSync(
-			join(tempDir, "broker", "released-reply-errors.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/broker/released-reply-errors.ts"), "utf-8"),
-		);
-		writeFileSync(
-			join(tempDir, "result-renderers.ts"),
-			"export function renderContactSupervisorCall() { return undefined; }\nexport function renderIntercomCall() { return undefined; }\nexport function renderIntercomToolResult() { return undefined; }\n",
-		);
-		mkdirSync(join(tempDir, "ui"), { recursive: true });
-		writeFileSync(
-			join(tempDir, "ui", "inline-message.ts"),
-			"export function renderIntercomCustomMessage() { return undefined; }\n",
-		);
-		writeFileSync(
-			join(tempDir, "ui", "wake-notice.ts"),
-			readFileSync(resolve(repoRoot, "packages/intercom/ui/wake-notice.ts"), "utf-8"),
-		);
-		writeFileSync(join(tempDir, "index-heavy.ts"), heavySource);
-		// This list is hand-maintained, and a lightweight module added to the wrapper
-		// without a copy here fails as a Bun module-resolution error inside a spawned
-		// subprocess — once already, in `dc34574522`, taking out every Intercom case in
-		// both #1704 files on CI. Fail here instead, naming the missing file.
-		for (const [, specifier] of indexSource.matchAll(/from "\.\/([\w./-]+)\.js"/g)) {
-			if (!existsSync(join(tempDir, `${specifier}.ts`))) {
-				throw new Error(`lazy-tool Intercom fixture is missing packages/intercom/${specifier}.ts`);
-			}
-		}
+		copyPackageFixtureWithStubs(resolve(repoRoot, "packages/intercom"), tempDir, "index.ts", {
+			"result-renderers.ts":
+				"export function renderContactSupervisorCall() { return undefined; }\nexport function renderIntercomCall() { return undefined; }\nexport function renderIntercomToolResult() { return undefined; }\n",
+			"ui/inline-message.ts": "export function renderIntercomCustomMessage() { return undefined; }\n",
+			"index-heavy.ts": heavySource,
+		});
 		const extensionUrl = pathToFileURL(join(tempDir, "index.ts")).href;
 		const script = `
 ${waitForGateSource}

@@ -1,5 +1,14 @@
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { runGateTimeoutFixture, runIntercomFixture, runWebFixture } from "./lazy-tool-fixtures.js";
+import {
+	collectLocalImportClosure,
+	copyPackageFixtureWithStubs,
+	createRepositoryFixtureDir,
+	runGateTimeoutFixture,
+	runIntercomFixture,
+	runWebFixture,
+} from "./lazy-tool-fixtures.js";
 
 describe("lazy tool lifecycle leases (#1704 round 2)", () => {
 	it("reports a named monotonic deadline when a subprocess gate never opens", () => {
@@ -405,5 +414,78 @@ console.log(JSON.stringify({ resolvedExact, rejectedExact, activeFailure, succes
 			success: { status: "success" },
 			user: { cancelled: true, cancelReason: "user" },
 		});
+	});
+
+	it("copies the full transitive local import closure while stopping at stubs and rejecting package-root escapes", () => {
+		const srcDir = createRepositoryFixtureDir("closure-src");
+		const dstDir = createRepositoryFixtureDir("closure-dst");
+		try {
+			mkdirSync(join(srcDir, "sub", "dir"), { recursive: true });
+			writeFileSync(
+				join(srcDir, "index.ts"),
+				[
+					"// import './ignored-comment.js';",
+					'import type { OnlyType } from "./type-only.js";',
+					'import { val } from "./sub/mid.js";',
+					'export const loadHeavy = () => import("./index-heavy.js");',
+					"export const out: OnlyType = val;",
+				].join("\n"),
+			);
+			writeFileSync(join(srcDir, "type-only.ts"), "export type OnlyType = number;\n");
+			writeFileSync(join(srcDir, "sub", "mid.ts"), 'export { leaf as val } from "./dir";\n');
+			writeFileSync(join(srcDir, "sub", "dir", "index.ts"), 'export { leaf } from "../../leaf.js";\n');
+			writeFileSync(join(srcDir, "leaf.ts"), "export const leaf = 42;\n");
+			writeFileSync(join(srcDir, "index-heavy.ts"), 'import "./heavy-only.js";\n');
+			writeFileSync(join(srcDir, "heavy-only.ts"), "export const heavy = true;\n");
+
+			const closure = collectLocalImportClosure(srcDir, "index.ts", new Set(["index-heavy.ts"]));
+			expect(closure).toEqual(["index.ts", "leaf.ts", "sub/dir/index.ts", "sub/mid.ts"]);
+
+			copyPackageFixtureWithStubs(srcDir, dstDir, "index.ts", {
+				"index-heavy.ts": "export const stubbed = true;\n",
+			});
+			expect(existsSync(join(dstDir, "leaf.ts"))).toBe(true);
+			expect(existsSync(join(dstDir, "sub", "dir", "index.ts"))).toBe(true);
+			expect(existsSync(join(dstDir, "heavy-only.ts"))).toBe(false);
+			expect(existsSync(join(dstDir, "type-only.ts"))).toBe(false);
+			expect(readFileSync(join(dstDir, "index-heavy.ts"), "utf-8")).toBe("export const stubbed = true;\n");
+
+			// An import resolving to a real file outside packageDir must fail closed.
+			const nestedPkg = join(srcDir, "pkg");
+			mkdirSync(nestedPkg, { recursive: true });
+			writeFileSync(join(srcDir, "outside.ts"), "export const secret = 1;\n");
+			writeFileSync(join(nestedPkg, "escape.ts"), 'import "../outside.js";\n');
+			expect(() => collectLocalImportClosure(nestedPkg, "escape.ts", new Set())).toThrow(/escapes package root/);
+
+			// Extension-specific mapping: .mjs -> .mts and .cjs -> .cts even when a same-stem .ts exists.
+			writeFileSync(join(nestedPkg, "ext-entry.ts"), 'import "./mod.mjs";\nimport "./legacy.cjs";\n');
+			writeFileSync(join(nestedPkg, "mod.ts"), "export const wrong = true;\n");
+			writeFileSync(join(nestedPkg, "mod.mts"), "export const rightMts = true;\n");
+			writeFileSync(join(nestedPkg, "legacy.ts"), "export const wrongCts = true;\n");
+			writeFileSync(join(nestedPkg, "legacy.cts"), "export const rightCts = true;\n");
+			expect(collectLocalImportClosure(nestedPkg, "ext-entry.ts", new Set())).toEqual([
+				"ext-entry.ts",
+				"legacy.cts",
+				"mod.mts",
+			]);
+
+			// A symlink inside packageDir targeting a file outside packageDir must fail closed.
+			let symlinkCreated = false;
+			try {
+				symlinkSync(join(srcDir, "outside.ts"), join(nestedPkg, "linked-outside.ts"), "file");
+				symlinkCreated = true;
+			} catch (error) {
+				if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+			}
+			if (symlinkCreated) {
+				writeFileSync(join(nestedPkg, "via-symlink.ts"), 'import "./linked-outside.js";\n');
+				expect(() => collectLocalImportClosure(nestedPkg, "via-symlink.ts", new Set())).toThrow(
+					/escapes package root/,
+				);
+			}
+		} finally {
+			rmSync(srcDir, { recursive: true, force: true });
+			rmSync(dstDir, { recursive: true, force: true });
+		}
 	});
 });
