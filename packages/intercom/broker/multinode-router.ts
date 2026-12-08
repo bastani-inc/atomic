@@ -116,6 +116,7 @@ import {
 	authorizeSharedReply,
 	type BrokerConnectedSession,
 	deliveryTargetIdentity,
+	isSharedReplyAuthorized,
 	messageFrameFor,
 	type RemoteSendRequest,
 	mayUseReturnPath,
@@ -4424,8 +4425,9 @@ export class MultiNodeRouter {
 			)
 				return false;
 			if (
-				request.message.replyTo !== undefined &&
-				this.host.pendingQuestions.matchesReply(request.from.info.id, target.info.id, request.message.replyTo)
+				(request.message.replyTo !== undefined &&
+					this.host.pendingQuestions.matchesReply(request.from.info.id, target.info.id, request.message.replyTo)) ||
+				isSharedReplyAuthorized(request.clientMessage)
 			)
 				return false;
 			return !returnPaths.allows(request.from, returnPathParty(target), request.message.id);
@@ -4809,7 +4811,11 @@ export class MultiNodeRouter {
 		const replyTo = request.message.replyTo;
 		if (!request.requirePendingReply || replyTo === undefined) return false;
 		if (!this.sameLocalTarget(target)) return false;
-		if (this.host.pendingQuestions.matchesReply(request.from.info.id, target.info.id, replyTo)) return false;
+		if (
+			this.host.pendingQuestions.matchesReply(request.from.info.id, target.info.id, replyTo) ||
+			isSharedReplyAuthorized(request.clientMessage)
+		)
+			return false;
 		// A retry of a reply already delivered here is answered by the local path.
 		if (this.host.deliveredMessages.lookupForTarget(request.message.id, request.signature, deliveryTargetIdentity(target)) !== "miss")
 			return false;

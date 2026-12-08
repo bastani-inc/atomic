@@ -432,6 +432,11 @@ export function authorizeSharedReply(
   sharedReplyAuthorizations.set(clientMessage, authorization);
 }
 
+/** #4997: whether `clientMessage` already carries a one-shot shared-route authorization for local delivery. */
+export function isSharedReplyAuthorized(clientMessage: SendClientMessage): boolean {
+  return sharedReplyAuthorizations.has(clientMessage);
+}
+
 /** Durable wake queue: the sender of `clientMessage` as the broker took it, once it has. */
 export function senderAtReceipt(clientMessage: SendClientMessage): BrokerConnectedSession | undefined {
   return sendersAtReceipt.get(clientMessage);
