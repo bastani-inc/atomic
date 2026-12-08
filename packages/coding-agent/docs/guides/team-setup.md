@@ -4,7 +4,12 @@ sidebarTitle: "Set up teams and CI"
 description: "Share Intercom across a team through PostgreSQL while keeping personal sessions local, and configure CI runners with environment variables."
 ---
 
-Use this guide to share one PostgreSQL database across a team so teammates can coordinate over Intercom while keeping personal sessions local, and to configure continuous integration (CI) runners with environment variables and runner caches. For initial PostgreSQL schema and role setup, see [PostgreSQL setup](/storage/postgres). For [worktree snapshots](/worktree-snapshots) and resuming sessions across fresh machines, see [Resume sessions on any machine](/guides/resume-on-any-machine).
+Use this guide to do two tasks:
+
+- Share one PostgreSQL database across a team. Teammates can then coordinate over Intercom, and keep personal sessions local.
+- Configure continuous integration (CI) runners with environment variables and runner caches.
+
+For the initial PostgreSQL schema and role setup, see [PostgreSQL setup](/storage/postgres). For [worktree snapshots](/worktree-snapshots) and resuming sessions across fresh machines, see [Resume sessions on any machine](/guides/resume-on-any-machine).
 
 ## Choose a session storage and Intercom layout
 
@@ -25,7 +30,7 @@ atomic storage status
 
 The first line names the profile, for example `Profile: team (sessions on this machine; Intercom on the shared database)`. When Atomic can work out the Intercom group that sessions started in the current folder join, an `Intercom group:` line names it. The storage report for sessions and Intercom follows.
 
-For scripts, run `atomic storage status --json`. Its `profile` field is `{ profile, sessions, intercom }`, or `null` with the reason in `profileError` when a `storage` selection is invalid, and `projectGroup` names the Intercom group. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database doesn't answer. If a settings file can't be read or parsed, it prints that error instead of a report and exits `1`.
+For scripts, run `atomic storage status --json`. Its `profile` field is `{ profile, sessions, intercom }`, or `null` with the reason in `profileError` when a `storage` selection is invalid, and `projectGroup` names the Intercom group. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database does not answer. If a settings file cannot be read or parsed, it prints that error instead of a report and exits `1`.
 
 ## Join a team
 
@@ -105,15 +110,15 @@ Keep these lifecycle details in mind:
 
 ## Project groups
 
-When multi-node Intercom routing is enabled, sessions without an explicit group automatically join `project:OWNER/REPO`, derived from the Git repository's `origin` remote (falling back to the repository directory name without `origin`, or the working directory name outside Git).
+When multi-node Intercom routing is enabled, sessions without an explicit group automatically join `project:OWNER/REPO`. Atomic gets this name from the `origin` remote of the Git repository. Without `origin`, it uses the name of the repository directory. Outside Git, it uses the name of the working directory.
 
-Sessions in different repositories on the same database can't see or message each other unless they join a shared group. An explicit group (`ATOMIC_INTERCOM_GROUP`, Intercom `config.json` `group`, or an inherited subagent group) always overrides the project group. Joining `default` explicitly while multi-node routing is on prints a warning because every teammate on the shared database can message `default`.
+Sessions in different repositories on the same database cannot see or message each other unless they join a shared group. An explicit group (`ATOMIC_INTERCOM_GROUP`, Intercom `config.json` `group`, or an inherited subagent group) always overrides the project group. Joining `default` explicitly while multi-node routing is on prints a warning because every teammate on the shared database can message `default`.
 
 For remote URL casing rules, Git lookup errors, and multi-node checks, see [Run Intercom across machines](/intercom/operations#running-intercom-across-machines) and [Project groups](/intercom/operations#project-groups).
 
 ## CI and swarms {#ci-and-swarms}
 
-CI runners don't need a `settings.json` file. Configure shared session storage and Intercom for the process and its children with environment variables, as listed in the following table:
+CI runners do not need a `settings.json` file. Configure shared session storage and Intercom for the process and its children with environment variables, as listed in the following table:
 
 | Variable | Value |
 | --- | --- |
@@ -148,12 +153,18 @@ jobs:
 ```
 
 <Tip>
-Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step that runs Atomic. Atomic strips storage `secrets` environment variables from shell commands and tools it starts (see [Choose which variables shell commands get](/security#shell-environment)), and step scoping keeps other workflow steps from seeing the password. On Azure, AWS, or Google Cloud, set `"options": { "auth": "azure-entra" }` (or `"aws-iam"`, `"gcp-iam"`) to authenticate with the runner's cloud identity instead of a password (see [Cloud identities](/storage/postgres#cloud-identities)).
+Store `ATOMIC_DB_PASSWORD` in an encrypted secret and scope it only to the step that runs Atomic. Atomic removes storage `secrets` environment variables from the shell commands and tools that it starts. See [Choose which variables shell commands get](/security#shell-environment). The step scope prevents other workflow steps from seeing the password.
+
+On Azure, AWS, or Google Cloud, you can authenticate with the cloud identity of the runner instead of a password. To do this, set `"options": { "auth": "azure-entra" }`, or `"aws-iam"` or `"gcp-iam"`. See [Cloud identities](/storage/postgres#cloud-identities).
 </Tip>
 
 ### Cache dependencies between runs {#caching-between-runs}
 
-Hosted CI runners start with an empty home directory. Use `atomic blueprint cache-key` to emit cache keys and paths for detected package stores, any extra `resume.cache` store paths in `.atomic/settings.json`, and Atomic's compiled extension cache (see [Caches for runners](/guides/resume-on-any-machine#caches-for-runners)).
+Hosted CI runners start with an empty home directory. `atomic blueprint cache-key` writes cache keys and paths for these items. See [Caches for runners](/guides/resume-on-any-machine#caches-for-runners).
+
+- The package stores that Atomic finds.
+- The extra `resume.cache` store paths in `.atomic/settings.json`.
+- The compiled extension cache of Atomic.
 
 Save caches only from a trusted job on the default branch (`push`, `schedule`, or `workflow_dispatch`), and restore them read-only in agent jobs with `actions/cache/restore`. Install your project's dependencies and any required Atomic packages before saving, and run `atomic --list-models` to warm the compiled extension cache.
 
@@ -242,7 +253,7 @@ const layout = await getTeamProfile({ cwd: process.cwd() });
 // layout: { profile: "team", sessions: "...", intercom: "..." }
 ```
 
-To pass the team database to an embedded `createAgentSession({ storage })` call, keep the password in memory with `inMemorySecret(password)`. Because in-memory secrets serialize as `[redacted]`, spawned `atomic` subprocesses can't reopen the store from them—pass an `{ "env": "ATOMIC_DB_PASSWORD" }` reference inside `ATOMIC_STORAGE` instead (see [SDK session storage](/sdk/storage) and [Errors from `atomic storage join`](/storage/errors#team-setup-errors)).
+To pass the team database to an embedded `createAgentSession({ storage })` call, keep the password in memory with `inMemorySecret(password)`. In-memory secrets serialize as `[redacted]`. As a result, `atomic` subprocesses that Atomic starts cannot open the store again from them. Give an `{ "env": "ATOMIC_DB_PASSWORD" }` reference in `ATOMIC_STORAGE` instead. See [SDK session storage](/sdk/storage) and [Errors from `atomic storage join`](/storage/errors#team-setup-errors).
 
 ## Security
 
@@ -253,12 +264,12 @@ Anyone with read access to the shared PostgreSQL database can read everything st
 Follow these safeguards for shared team and CI databases:
 
 - Give each team its own database or `--prefix` so teams never share tables or Intercom routing.
-- Use a dedicated PostgreSQL runtime role with only the privileges Atomic requires, rotate passwords on offboarding, and prefer cloud identities (`--auth`) where supported (see [PostgreSQL setup](/storage/postgres)).
+- Use a dedicated PostgreSQL runtime role with only the privileges that Atomic needs. Rotate passwords when a person leaves the team. Where possible, use cloud identities (`--auth`). See [PostgreSQL setup](/storage/postgres).
 - In the `team` profile, personal sessions stay off the shared database only because `sessions.storage` selects local SQLite. Share individual sessions intentionally with `/share` or `atomic storage export` and `atomic storage import`.
 
 ### Migrate from libSQL or Turso
 
-Atomic 0.10.11 and later don't support libSQL or `ATOMIC_PROFILE=ci`. Follow [Moving off libSQL](/storage#moving-off-libsql) to export existing sessions and move to PostgreSQL or local SQLite.
+Atomic 0.10.11 and later do not support libSQL or `ATOMIC_PROFILE=ci`. Follow [Moving off libSQL](/storage#moving-off-libsql) to export existing sessions and move to PostgreSQL or local SQLite.
 
 ## Troubleshoot team and CI setup
 
@@ -266,9 +277,9 @@ The following table lists common team and CI setup issues and how to resolve the
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `atomic storage status` exits with code `1` | The `storage` selection is invalid, the PostgreSQL storage adapter isn't installed, or the database isn't reachable. | Run `atomic install npm:@bastani/atomic-storage-postgres` and verify the URL, password, and network access. |
-| Teammates in the same repo can't see each other in `intercom list` | Their Git `origin` URLs differ in casing, their broker predates the config change, or `--prefix` values don't match. | Match remote URL casing (or set `ATOMIC_INTERCOM_GROUP`), align `--prefix`, and run `atomic intercom restart`. |
-| Spawned `atomic` subprocesses can't connect using `inMemorySecret` | In-memory secrets serialize as `[redacted]` across child processes. | Pass `{ "env": "ATOMIC_DB_PASSWORD" }` inside `ATOMIC_STORAGE` for subprocesses. |
+| `atomic storage status` exits with code `1` | The `storage` selection is invalid, the PostgreSQL storage adapter is not installed, or the database is not reachable. | Run `atomic install npm:@bastani/atomic-storage-postgres` and verify the URL, password, and network access. |
+| Teammates in the same repo cannot see each other in `intercom list` | Their Git `origin` URLs differ in casing, their broker predates the config change, or `--prefix` values do not match. | Match remote URL casing (or set `ATOMIC_INTERCOM_GROUP`), align `--prefix`, and run `atomic intercom restart`. |
+| Spawned `atomic` subprocesses cannot connect using `inMemorySecret` | In-memory secrets serialize as `[redacted]` across child processes. | Pass `{ "env": "ATOMIC_DB_PASSWORD" }` inside `ATOMIC_STORAGE` for subprocesses. |
 
 ## Next steps
 

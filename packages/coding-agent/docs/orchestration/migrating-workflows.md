@@ -49,7 +49,7 @@ Confirm the following before you convert a workflow:
   </Step>
 </Steps>
 
-At startup, Atomic can list up to 20 legacy `.ts`, `.js`, `.mjs`, and `.cjs` files found directly inside workflow directories. It never converts files automatically. If your file isn't listed, pass its path directly.
+At startup, Atomic can list up to 20 legacy `.ts`, `.js`, `.mjs`, and `.cjs` files found directly inside workflow directories. It never converts files automatically. If your file is not listed, pass its path directly.
 
 If you saved `/skill:workflow-files` in a prompt or alias, replace it with `/skill:workflow`.
 
@@ -67,7 +67,7 @@ The following table shows where Atomic saves each converted skill:
 
 ## What conversion preserves
 
-A stage in an earlier workflow was a named job, such as classifying one report. You don't need to write or run the retired TypeScript API to migrate it.
+A stage in an earlier workflow was a named job, such as classifying one report. You do not need to write or run the retired TypeScript API to migrate it.
 
 The following table maps each legacy workflow construct to its equivalent in the converted skill:
 
@@ -81,7 +81,7 @@ The following table maps each legacy workflow construct to its equivalent in the
 | Nested `ctx.workflow` | Separately converted skill called by name (the main session still owns all subagent launches). |
 | Structured outputs, `ctx.exit`, and blocked states | Per-subagent output files validated in codemode, stopping on failure or missing prerequisites. |
 
-Running the converted skill starts fresh work; earlier workflow run IDs can't resume retired checkpoints. Before repeating external side effects, check what already ran (see [What survives interruption](/orchestration#what-survives-interruption)).
+Running the converted skill starts fresh work; earlier workflow run IDs cannot resume retired checkpoints. Before repeating external side effects, check what already ran (see [What survives interruption](/orchestration#what-survives-interruption)).
 
 ### Before and after example
 
@@ -128,7 +128,7 @@ description: Classify an incoming report as bug, feature, or question with evide
 
 ### Pinned stages
 
-When an earlier stage pinned `fallbackModels`, exact `tools`, or Model Context Protocol (MCP) servers, conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global) without overwriting existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
+An earlier stage can pin `fallbackModels`, exact `tools`, or Model Context Protocol (MCP) servers. Then the conversion writes a companion agent file in `.atomic/agents/` (project) or `~/.atomic/agent/agents/` (global). It does not overwrite existing agents. Conversion never copies MCP secrets into agent definitions and asks before adding any MCP server to your config.
 
 The following example shows a companion agent generated for a pinned stage:
 
@@ -169,14 +169,14 @@ Review the scoring rules and isolation in the generated skill before running it.
 
 ## Clean up old workflow data on disk
 
-Old workflow directories are safe to leave alone. To reclaim disk space, back up `~/.atomic/workflows/` and stop any older Atomic binaries first, then remove only these workflow-only subdirectories:
+Old workflow directories are safe to leave alone. To get disk space back, first make a backup of `~/.atomic/workflows/`, and stop all older Atomic binaries. Then remove only these subdirectories, which only workflows use:
 
 - `~/.atomic/workflows/runs/`
 - `~/.atomic/workflows/pool/`
 - `~/.atomic/workflows/journal/`
 
 <Warning>
-Don't delete `~/.atomic/workflows/journal.sqlite` or its sidecar files (they store your Atomic sessions), the entire `~/.atomic/workflows/` directory, shared databases, or your workflow source files. Custom session storage paths might differ. See [Workflow data from earlier releases](/storage#workflow-data-from-earlier-releases) for what Atomic keeps and ignores.
+Do not delete `~/.atomic/workflows/journal.sqlite` or its sidecar files (they store your Atomic sessions), the entire `~/.atomic/workflows/` directory, shared databases, or your workflow source files. Custom session storage paths might differ. See [Workflow data from earlier releases](/storage#workflow-data-from-earlier-releases) for what Atomic keeps and ignores.
 </Warning>
 
 ## Troubleshoot migration
@@ -185,10 +185,10 @@ The following table lists common migration issues and how to resolve them:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `/skill:SKILL_NAME` doesn't appear after `/reload` | The skill name doesn't match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
-| Workflow file isn't offered for conversion | The project is untrusted, or the file sits in a nested subfolder or beyond the 20-file startup list. | Trust the project (see [Project trust](/security#project-trust)) or pass the file path directly to `/skill:workflow`. |
+| `/skill:SKILL_NAME` does not appear after `/reload` | The skill name does not match `name` in `SKILL.md`, or the skill lives outside scanned folders. | Check the `name` field in `SKILL.md` and confirm the folder is listed in [Skill locations](/skills#locations). |
+| Workflow file is not offered for conversion | The project is untrusted, or the file sits in a nested subfolder or beyond the 20-file startup list. | Trust the project (see [Project trust](/security#project-trust)) or pass the file path directly to `/skill:workflow`. |
 | Conversion stops because a skill already exists | Atomic never overwrites an existing skill. | Choose a new skill name or remove the old skill first. |
-| A run is interrupted mid-migration | Earlier workflow checkpoints can't be resumed. | Check `/tasks` in the original chat and verify any files written before restarting the skill. |
+| A run is interrupted mid-migration | Earlier workflow checkpoints cannot be resumed. | Check `/tasks` in the original chat and verify any files written before restarting the skill. |
 
 ## Next steps
 
