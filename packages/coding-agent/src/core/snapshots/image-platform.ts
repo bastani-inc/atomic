@@ -2727,10 +2727,17 @@ async function verifiedLinuxLoopDevPath(device: bigint): Promise<string | undefi
 	return devPath;
 }
 
-/** Verifies in the kernel via system `losetup` that loop block device `loopDev` backs `expected` `(dev, ino)`. */
-async function loopDeviceBacksInode(loopDev: bigint, expected: FileIdentity, signal?: AbortSignal): Promise<boolean> {
+/**
+ * Verifies in the kernel via system `losetup` that loop block device `loopDev` backs `expected` `(dev, ino)`, returning
+ * the verified `/dev/loopN` path when confirmed or `undefined` otherwise.
+ */
+async function verifiedLoopDevBackingInode(
+	loopDev: bigint,
+	expected: FileIdentity,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
 	const devPath = await verifiedLinuxLoopDevPath(loopDev);
-	if (devPath === undefined) return false;
+	if (devPath === undefined) return undefined;
 	const listed = await runLinuxSystemTool(
 		"losetup",
 		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO", devPath],
@@ -2740,11 +2747,18 @@ async function loopDeviceBacksInode(loopDev: bigint, expected: FileIdentity, sig
 		if (signal?.aborted) throw error;
 		return undefined;
 	});
-	if (listed === undefined) return false;
+	if (listed === undefined) return undefined;
 	const parsed = parseLoopBackingInode(listed.stdout);
-	if (parsed === undefined) return false;
+	if (parsed === undefined) return undefined;
 	const expectedNums = deviceNumbers(expected.dev);
-	return parsed.major === expectedNums.major && parsed.minor === expectedNums.minor && parsed.ino === expected.ino;
+	return parsed.major === expectedNums.major && parsed.minor === expectedNums.minor && parsed.ino === expected.ino
+		? devPath
+		: undefined;
+}
+
+/** Verifies in the kernel via system `losetup` that loop block device `loopDev` backs `expected` `(dev, ino)`. */
+async function loopDeviceBacksInode(loopDev: bigint, expected: FileIdentity, signal?: AbortSignal): Promise<boolean> {
+	return (await verifiedLoopDevBackingInode(loopDev, expected, signal)) !== undefined;
 }
 
 /**
@@ -3458,7 +3472,7 @@ type LinuxLoopLetGoOutcome =
 			readonly status: "held";
 			readonly carriedOver: boolean;
 			readonly originalDeviceMatched: boolean;
-			readonly lastHeldAtMs: number;
+			readonly lastHeldAtIso: string;
 	  }
 	| { readonly status: "unconfirmed" };
 
@@ -3475,7 +3489,7 @@ async function waitForLinuxLoopDeviceLetGo(
 	let unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
 	let lastCheckedKey: string | undefined;
 	let lastObservedHeld = false;
-	let lastHeldAtMs: number | undefined;
+	let lastHeldAtIso: string | undefined;
 	let lastHeldOnOriginalDevice = false;
 	let heldCarriedOver = false;
 	let consecutiveProbeFailures = 0;
@@ -3494,7 +3508,7 @@ async function waitForLinuxLoopDeviceLetGo(
 	};
 	const clearHeld = (): void => {
 		lastObservedHeld = false;
-		lastHeldAtMs = undefined;
+		lastHeldAtIso = undefined;
 		lastHeldOnOriginalDevice = false;
 		heldCarriedOver = false;
 	};
@@ -3513,7 +3527,7 @@ async function waitForLinuxLoopDeviceLetGo(
 		if (outcome.kind === "held") {
 			const observedAt = performance.now();
 			lastObservedHeld = true;
-			lastHeldAtMs = observedAt;
+			lastHeldAtIso = new Date().toISOString();
 			lastHeldOnOriginalDevice = outcome.originalDeviceMatched;
 			heldCarriedOver = false;
 			consecutiveProbeFailures = 0;
@@ -3591,8 +3605,9 @@ async function waitForLinuxLoopDeviceLetGo(
 			const sameByPath = named !== undefined && named.dev === image.dev && named.ino === image.ino;
 			if (sameByPath) {
 				const observedAt = performance.now();
+				const observedIso = new Date().toISOString();
 				lastObservedHeld = true;
-				lastHeldAtMs = observedAt;
+				lastHeldAtIso = observedIso;
 				lastHeldOnOriginalDevice = true;
 				heldCarriedOver = false;
 				consecutiveProbeFailures = 0;
@@ -3601,7 +3616,7 @@ async function waitForLinuxLoopDeviceLetGo(
 						status: "held",
 						carriedOver: false,
 						originalDeviceMatched: true,
-						lastHeldAtMs: observedAt,
+						lastHeldAtIso: observedIso,
 					};
 				}
 			} else {
@@ -3631,12 +3646,12 @@ async function waitForLinuxLoopDeviceLetGo(
 			}
 		}
 		if (performance.now() >= deadline) {
-			return lastObservedHeld && lastHeldAtMs !== undefined
+			return lastObservedHeld && lastHeldAtIso !== undefined
 				? {
 						status: "held",
 						carriedOver: heldCarriedOver,
 						originalDeviceMatched: lastHeldOnOriginalDevice,
-						lastHeldAtMs,
+						lastHeldAtIso,
 					}
 				: { status: "unconfirmed" };
 		}
@@ -3663,30 +3678,63 @@ export async function linuxLoopDeviceLetGo(
 	return undefined;
 }
 
-function formatLastSeenAttachedAge(ageMs: number): string {
-	const roundedMs = Math.max(0, Math.round(ageMs));
-	if (roundedMs < 1_000) return `${roundedMs} ms ago`;
-	const seconds = roundedMs / 1_000;
-	return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} s ago`;
-}
-
-async function verifyDeviceStillBacksImage(device: bigint, image: FileIdentity): Promise<boolean> {
+async function verifyDeviceStillBacksImage(device: bigint, image: FileIdentity): Promise<string | undefined> {
 	const timeout = createTimeoutSignal(LINUX_LOOP_LET_GO_WAIT_MS);
 	try {
-		return await loopDeviceBacksInode(device, image, timeout.signal).catch(() => false);
+		return await verifiedLoopDevBackingInode(device, image, timeout.signal).catch(() => undefined);
 	} finally {
 		timeout.clear();
 	}
+}
+
+type LinuxLoopReleaseRefusalEvidence =
+	| { readonly kind: "mounted"; readonly holders: readonly [string, ...string[]] }
+	| { readonly kind: "attached"; readonly loopDevice: string }
+	| { readonly kind: "last-observed"; readonly lastSeenAt: string }
+	| { readonly kind: "unconfirmed" };
+
+function linuxLoopReleaseRefusalError(mountPoint: string, evidence: LinuxLoopReleaseRefusalEvidence): SnapshotError {
+	let message: string;
+	switch (evidence.kind) {
+		case "mounted":
+			message =
+				`Detaching the worktree at "${mountPoint}" didn't end its file system: it is still mounted in another ` +
+				`mount namespace or folder, held by ${evidence.holders.join(", ")}, so its image can still change. ` +
+				"Nothing was saved. Stop the programs that hold it (such as a container or sandbox started while the " +
+				"worktree was mounted), then run the command again.";
+			break;
+		case "attached":
+			message =
+				`Detaching the worktree at "${mountPoint}" didn't release its image: the image is still attached to ` +
+				`${evidence.loopDevice}, so it can still change. Nothing was saved. Stop any programs or close any open ` +
+				"references using it, then run the command again.";
+			break;
+		case "last-observed":
+			message =
+				`Atomic couldn't confirm the image was released for the worktree at "${mountPoint}" ` +
+				`(last seen attached at ${evidence.lastSeenAt}), so its image could still change. Nothing was saved. ` +
+				"Check for programs or open references still using the image, then run the command again.";
+			break;
+		case "unconfirmed":
+			message =
+				`Atomic couldn't confirm that detaching the worktree at "${mountPoint}" ended its file system, so its ` +
+				"image could still change. Nothing was saved. Run the command again.";
+			break;
+	}
+	return new SnapshotError({ code: "busy", message, retryable: true });
 }
 
 /**
  * Waits for `image` to have no remaining Linux loop-device attachment after detaching `device`, returning `undefined`
  * once detachment is confirmed or a `busy` `SnapshotError` refusal otherwise.
  *
- * Holder process names from `device` are included only when `device` was freshly confirmed as holding `image` and
- * re-verified at message time (before scanning `/proc` and again after if any holders were found) to still back the
- * exact same `(dev, ino)`. Carried-over or uncorroborated holds report when a loop attachment was last seen without
- * naming foreign processes or unverified loop devices.
+ * The refusal message is determined strictly from what was verified at message time:
+ * 1. Verified mount holders in another mount namespace (with `device` re-verified as backing `image` both before and
+ *    after the namespace scan) -> names those holders.
+ * 2. Loop attachment of `image` re-verified on `device` both before and after the scan, but no mount holder found or
+ *    the namespace scan failed -> states that the image is still attached to `/dev/loopN` without asserting a mount.
+ * 3. Carried-over held result, non-original loop minor, or failed message-time re-verification -> states that Atomic
+ *    couldn't confirm the image was released with when it was last seen attached, naming neither holders nor a loop.
  */
 export async function confirmLinuxLoopDetachedOrRefusal(
 	mountPoint: string,
@@ -3697,20 +3745,39 @@ export async function confirmLinuxLoopDetachedOrRefusal(
 	const outcome = await waitForLinuxLoopDeviceLetGo(device, image, imagePath);
 	if (outcome.status === "detached") return undefined;
 	if (outcome.status === "unconfirmed") {
-		return mountedElsewhereError(mountPoint, [], "unconfirmed");
+		return linuxLoopReleaseRefusalError(mountPoint, { kind: "unconfirmed" });
 	}
-	const lastSeenAgo = () => formatLastSeenAttachedAge(Math.max(0, performance.now() - outcome.lastHeldAtMs));
 	if (outcome.carriedOver || !outcome.originalDeviceMatched) {
-		return mountedElsewhereError(mountPoint, [], "last-observed-held", lastSeenAgo());
+		return linuxLoopReleaseRefusalError(mountPoint, {
+			kind: "last-observed",
+			lastSeenAt: outcome.lastHeldAtIso,
+		});
 	}
-	if (!(await verifyDeviceStillBacksImage(device, image))) {
-		return mountedElsewhereError(mountPoint, [], "last-observed-held", lastSeenAgo());
+	const preDevPath = await verifyDeviceStillBacksImage(device, image);
+	if (preDevPath === undefined) {
+		return linuxLoopReleaseRefusalError(mountPoint, {
+			kind: "last-observed",
+			lastSeenAt: outcome.lastHeldAtIso,
+		});
 	}
-	const holders = await linuxNamespacesHoldingDevice(device).catch(() => []);
-	if (holders.length > 0 && !(await verifyDeviceStillBacksImage(device, image))) {
-		return mountedElsewhereError(mountPoint, [], "last-observed-held", lastSeenAgo());
+	const holders = await linuxNamespacesHoldingDevice(device).catch(() => undefined);
+	const postDevPath = await verifyDeviceStillBacksImage(device, image);
+	if (postDevPath === undefined) {
+		return linuxLoopReleaseRefusalError(mountPoint, {
+			kind: "last-observed",
+			lastSeenAt: outcome.lastHeldAtIso,
+		});
 	}
-	return mountedElsewhereError(mountPoint, holders, "held");
+	if (holders !== undefined && holders.length > 0) {
+		return linuxLoopReleaseRefusalError(mountPoint, {
+			kind: "mounted",
+			holders: holders as [string, ...string[]],
+		});
+	}
+	return linuxLoopReleaseRefusalError(mountPoint, {
+		kind: "attached",
+		loopDevice: postDevPath,
+	});
 }
 
 /** How many processes' mount tables the look for other mount namespaces reads at once. */
@@ -3874,34 +3941,16 @@ async function linuxNamespacesHoldingDevice(device: bigint, limit = 6): Promise<
 
 /**
  * The refusal of a release save whose worktree's file system lives on in another mount namespace, found before the
- * save changed anything (`before`: the worktree is still mounted), or after its unmount here: corroborated as still
- * held on the worktree's loop device (`held`), last observed attached before a failed/aborted check or on an
- * uncorroborated device (`last-observed-held`), or not shown to have ended (`unconfirmed`). After the unmount, the
- * caller mounts the worktree again.
+ * save changed anything (`before`: the worktree is still mounted).
  */
-function mountedElsewhereError(
-	mountPoint: string,
-	holders: readonly string[],
-	when: "before" | "held" | "last-observed-held" | "unconfirmed",
-	lastSeenAttachedAgo?: string,
-): SnapshotError {
+function mountedElsewhereError(mountPoint: string, holders: readonly string[], when: "before"): SnapshotError {
 	const heldBy = holders.length > 0 ? `, held by ${holders.join(", ")}` : "";
 	const message =
 		when === "before"
 			? `The worktree at "${mountPoint}" is also mounted in another mount namespace${heldBy}, so detaching it here ` +
 				"wouldn't end its file system and the save could miss what is written there. Nothing was saved and the " +
 				"worktree is still mounted. Stop those programs, then run the command again."
-			: when === "held"
-				? `Detaching the worktree at "${mountPoint}" didn't end its file system: it is still mounted in another ` +
-					`mount namespace or folder${heldBy}, so its image can still change. Nothing was saved. Stop the programs ` +
-					"that hold it (such as a container or sandbox started while the worktree was mounted), then run the " +
-					"command again."
-				: when === "last-observed-held"
-					? `Atomic couldn't confirm the image was released for the worktree at "${mountPoint}": a loop attachment ` +
-						`to its image was last seen ${lastSeenAttachedAgo ?? "recently"}, so its image could still change. ` +
-						"Nothing was saved. Check for programs or mounts still using the image, then run the command again."
-					: `Atomic couldn't confirm that detaching the worktree at "${mountPoint}" ended its file system, so its ` +
-						"image could still change. Nothing was saved. Run the command again.";
+			: "";
 	return new SnapshotError({ code: "busy", message, retryable: true });
 }
 
