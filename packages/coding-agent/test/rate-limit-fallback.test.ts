@@ -323,6 +323,12 @@ const cases = [
 	},
 ];
 
+/**
+ * The SDK test reads every header case; print mode and the main chat take the same fallback decision, so they run one
+ * case that retries the model first and one that falls back at once.
+ */
+const cliCases = cases.filter(({ name }) => name === "short Retry-After" || name === "over-cap Anthropic reset");
+
 test.each(cases)("SDK reaches the fallback after a 429 with $name (#6774)", async ({ headers, retryMs }) => {
 	const slowReset = retryMs === undefined;
 	const harness = await setupSdk(headers(), slowReset ? 1 : 0, { siblings: slowReset ? 1 : 0 });
@@ -726,7 +732,7 @@ async function setupCli(headers: Record<string, string>, options: Parameters<typ
 	return { ...fixture, cwd, args, env };
 }
 
-test.each(cases)(
+test.each(cliCases)(
 	"print mode reaches the fallback after a 429 with $name (#6774)",
 	async ({ headers, retryMs }) => {
 		const slowReset = retryMs === undefined;
@@ -773,7 +779,7 @@ test.each(["--no-fallback", "--model"])(
 	cliTimeoutMs + 5_000,
 );
 
-test.each(cases)(
+test.each(cliCases)(
 	"interactive main chat reaches the fallback after a 429 with $name (#6774)",
 	async ({ headers, retryMs }) => {
 		const slowReset = retryMs === undefined;
