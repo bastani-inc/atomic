@@ -23,8 +23,9 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-  # Each merge queue entry runs every job on the commit `main` gets if the entry merges, and reports
-  # `test (all platforms)` for it (docs/ci.md, "Merge queue").
+  # Each merge queue entry checks exact-head approvals first (failing fast before work jobs start when unapproved),
+  # then runs every work job on the commit `main` gets if the entry merges, and reports `test (all platforms)` for it
+  # (docs/ci.md, "Merge queue").
   merge_group:
     types: [checks_requested]
 
@@ -33,9 +34,36 @@ on:
 # See docs/ci.md for job time limits.
 # Use only Restricted `namespace-profile-atomic-ci-*` profiles, not inline `nscloud-*` labels, for fork safety.
 jobs:
+  # Exact-head approval gate (merge_group only): pull requests show no red approvals check while review is pending;
+  # when a PR is queued for `main`, this job checks out the rule from the base commit and rejects unapproved entries
+  # before model-data or any test job starts. Any change under .github/ or to scripts/exact-head-approvals.mjs also
+  # requires an exact-head Security Clean verdict. See docs/ci.md ("Merge queue").
+  approvals:
+    name: approvals (exact head)
+    if: ${{ github.event_name == 'merge_group' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 5
+    steps:
+      # The rule comes from the base commit, never from the queued commit, so a pull request can't weaken how its own
+      # approval is checked.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/exact-head-approvals.mjs
+          sparse-checkout-cone-mode: false
+      - name: Check the approvals of the exact head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/exact-head-approvals.mjs
+
   model-data:
     name: model-data (linux-x64)
-    if: ${{ !github.event.pull_request.draft }}
+    needs: [approvals]
+    if: ${{ !cancelled() && !github.event.pull_request.draft && (needs.approvals.result == 'success' || (github.event_name != 'merge_group' && needs.approvals.result == 'skipped')) }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.model-data.linux-amd64
     timeout-minutes: 4
     steps:
@@ -91,7 +119,7 @@ jobs:
   unit-tests:
     name: unit-tests (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -362,7 +390,7 @@ jobs:
   integration-tests:
     name: integration-tests (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -495,7 +523,7 @@ jobs:
   storage-conformance:
     name: storage-conformance (linux-x64)
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.storage-conformance.linux-amd64
     # The existing cap covers the combined suite and cold service setup.
     timeout-minutes: 30
@@ -691,7 +719,7 @@ jobs:
   agent-suite:
     name: agent-suite (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -898,7 +926,7 @@ jobs:
   packages-suite:
     name: packages-suite (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -953,7 +981,7 @@ jobs:
   release-archive:
     name: release-archive (${{ matrix.binary_platform }})
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     strategy:
       matrix:
         include:
@@ -1208,7 +1236,7 @@ jobs:
   static-checks:
     name: static-checks (linux-x64)
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     # Platform-independent checks run once on Linux. The CI project's native
     # global setup still builds a missing binding, so a cold job needs Rust.
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.static-checks.linux-amd64
@@ -1351,7 +1379,7 @@ jobs:
   blockdiff-xfs:
     name: blockdiff-xfs (linux-x64)
     needs: model-data
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ !cancelled() && needs.model-data.result == 'success' && !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1456,24 +1484,67 @@ jobs:
     # GitHub counts a skipped required check as satisfied, so in a draft this job is skipped under another name and
     # never reports the required context; see docs/ci.md ("Draft pull requests").
     name: ${{ github.event.pull_request.draft && 'test (draft, runs when marked ready)' || 'test (all platforms)' }}
-    needs: [model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks, blockdiff-xfs]
+    needs: [approvals, model-data, unit-tests, integration-tests, storage-conformance, agent-suite, packages-suite, release-archive, static-checks, blockdiff-xfs]
     if: ${{ always() && !github.event.pull_request.draft }}
     runs-on: namespace-profile-atomic-ci-linux-amd64-4x8;overrides.cache-tag=bastani-inc.atomic.ci.result-gate.linux-amd64
-    timeout-minutes: 1
+    permissions:
+      contents: read
+      pull-requests: read
+    timeout-minutes: 5
     steps:
       - name: Require every work job to have succeeded
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          APPROVALS_RESULT: ${{ needs.approvals.result }}
+          WORK_RESULTS: ${{ format('{0},{1},{2},{3},{4},{5},{6},{7},{8}', needs.model-data.result, needs.unit-tests.result, needs.integration-tests.result, needs.storage-conformance.result, needs.agent-suite.result, needs.packages-suite.result, needs.release-archive.result, needs.static-checks.result, needs.blockdiff-xfs.result) }}
         shell: bash
         run: |
           set -euo pipefail
-          results="${{ join(needs.*.result, ',') }}"
-          echo "work job results: $results"
-          if [ -z "$results" ]; then
+          echo "event: $EVENT_NAME; approvals: $APPROVALS_RESULT; work job results: $WORK_RESULTS"
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            if [ "$APPROVALS_RESULT" != "success" ]; then
+              echo "Exact-head approvals check did not succeed on merge_group: $APPROVALS_RESULT" >&2
+              exit 1
+            fi
+          else
+            case "$APPROVALS_RESULT" in
+              skipped|success) ;;
+              *)
+                echo "Unexpected approvals job result on $EVENT_NAME: $APPROVALS_RESULT" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          if [ -z "$WORK_RESULTS" ]; then
             echo "No work job results were reported; failing closed." >&2
             exit 1
           fi
-          case ",$results," in
-            *,failure,*|*,cancelled,*|*,skipped,*)
-              echo "A required work job did not succeed: $results" >&2
+          case ",$WORK_RESULTS," in
+            *,failure,*|*,cancelled,*|*,skipped,*|*,,*)
+              echo "A required work job did not succeed: $WORK_RESULTS" >&2
               exit 1
               ;;
           esac
+      # Re-check exact-head approvals right before reporting `test (all platforms)` on merge_group so a review
+      # dismissed or replaced with Changes requested while the test suites ran still ejects the entry.
+      - name: Check out exact-head approval rule from base commit
+        if: ${{ github.event_name == 'merge_group' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.merge_group.base_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            package.json
+            scripts/exact-head-approvals.mjs
+          sparse-checkout-cone-mode: false
+      - name: Set up Node.js for approval re-check
+        if: ${{ github.event_name == 'merge_group' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Re-check exact-head approvals before merge
+        if: ${{ github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/exact-head-approvals.mjs
