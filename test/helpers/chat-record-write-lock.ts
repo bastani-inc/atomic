@@ -22,8 +22,8 @@ import { holdSqliteWriteLock } from "./sqlite-lock-holder.js";
 const LOCK_HELD_MS = 3_000;
 const LONGEST_TURN_MS = 2_000;
 /**
- * Each case opens a session store in a new database, then holds the lock twice and starts a lock holder process for
- * each hold. On a loaded Windows runner a case took up to 57 s, 45 s of it opening the store.
+ * Each case opens a session store in a new database, then holds the lock (twice for the first case) and starts a lock
+ * holder process for each hold. On a loaded Windows runner a case took up to 57 s, 45 s of it opening the store.
  */
 export const CHAT_RECORD_LOCK_CASE_BUDGET_MS = 120_000;
 
@@ -89,15 +89,17 @@ export async function assertChatRecordWaitsWithoutStoppingTheEventLoop(which: Ch
 		if (which !== CHAT_RECORD_LOCK_CASES[0])
 			await scope.store.append(scope.owner, anchor, { kind: "line", level: "error", text: "Error: an earlier one" });
 
-		// Main's own write under the same lock: the baseline this process already keeps responsive.
-		const tree = await whileAnotherProcessHoldsTheLock(path, () =>
-			manager.appendMessage({ role: "user", content: "the second input", timestamp: 2 }),
-		);
-		assert.equal(tree.failure, undefined);
-		assert.ok(
-			tree.longestTurnMs < LONGEST_TURN_MS,
-			`main's append stopped the event loop for ${Math.round(tree.longestTurnMs)} ms`,
-		);
+		// Main's own write under the same lock: the baseline this process already keeps responsive. One case checks it.
+		if (which === CHAT_RECORD_LOCK_CASES[0]) {
+			const tree = await whileAnotherProcessHoldsTheLock(path, () =>
+				manager.appendMessage({ role: "user", content: "the second input", timestamp: 2 }),
+			);
+			assert.equal(tree.failure, undefined);
+			assert.ok(
+				tree.longestTurnMs < LONGEST_TURN_MS,
+				`main's append stopped the event loop for ${Math.round(tree.longestTurnMs)} ms`,
+			);
+		}
 
 		const record: ChatRecord =
 			which === CHAT_RECORD_LOCK_CASES[2]
@@ -106,7 +108,7 @@ export async function assertChatRecordWaitsWithoutStoppingTheEventLoop(which: Ch
 		const side = await whileAnotherProcessHoldsTheLock(path, () => scope.store.append(scope.owner, anchor, record));
 		assert.ok(
 			side.longestTurnMs < LONGEST_TURN_MS,
-			`saving ${which} stopped the event loop for ${Math.round(side.longestTurnMs)} ms (main's append: ${Math.round(tree.longestTurnMs)} ms)`,
+			`saving ${which} stopped the event loop for ${Math.round(side.longestTurnMs)} ms`,
 		);
 		assert.equal(side.failure, undefined);
 		assert.equal(side.settledWhileHeld, false, `${which} was saved while another process held the write lock`);
