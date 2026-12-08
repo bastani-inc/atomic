@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, beforeAll, test, vi } from "vitest";
@@ -243,3 +243,122 @@ test("an unopenable away-ask file does not retry durable opens on per-send deliv
 		removeTempDirectory(agentDir);
 	}
 }, 30_000);
+
+test(
+	"constructor-error fallback preserves dormant away asks across later durable recovery without restart (#4997)",
+	async () => {
+		const askId = randomUUID();
+		const group = `g-${randomUUID().slice(0, 8)}`;
+		const outcomes: string[] = [];
+		const watch = (client: TwoBrokerClient) => {
+			client.client.on("message", (_from: unknown, msg: { replyTo?: string; replyError?: string }) => {
+				if (msg.replyTo === askId) outcomes.push(msg.replyError === undefined ? "reply" : "failed");
+			});
+		};
+		// Stop broker b, replace its away-asks.sqlite with a directory so durable `new AwayAsks` throws in
+		// `openDeliveredMessages` (constructor error, NOT preparation timeout), and start broker b cleanly.
+		await harness.stopBroker("b", "SIGKILL");
+		const awayPath = getBrokerAwayAsksPath(harness.agentDir("b"));
+		rmSync(awayPath, { recursive: true, force: true });
+		mkdirSync(awayPath, { recursive: true });
+		const recoveryBroker = spawn(
+			process.execPath,
+			[getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+			{
+				env: {
+					...process.env,
+					ATOMIC_CODING_AGENT_DIR: harness.agentDir("b"),
+					[BROKER_STORE_OPEN_DELAY_ENV]: "0",
+				},
+				stdio: "ignore",
+			},
+		);
+		const socketPathB = getBrokerSocketPath(process.platform, harness.agentDir("b"));
+		const askerReturn = randomUUID();
+		const replierReturn = randomUUID();
+		const askerOnB = new IntercomClient(askerReturn, { brokerSocketPath: socketPathB });
+		const replierOnB = new IntercomClient(replierReturn, { brokerSocketPath: socketPathB });
+		askerOnB.on("error", () => {});
+		replierOnB.on("error", () => {});
+		try {
+			await vi.waitFor(async () => {
+				assert.equal(recoveryBroker.exitCode, null, "broker b exited unexpectedly");
+				const status = await queryIntercomBroker(harness.agentDir("b"));
+				assert.equal(status.state, "running");
+				assert.equal(status.report.multiNode.status, "unavailable");
+			}, WAIT);
+
+			// Connect two sessions on broker b while it runs in constructor-error fallback mode, record a local ask,
+			// and disconnect asker so the ask is kept in the in-memory fallback store.
+			const now = Date.now();
+			await askerOnB.connect({
+				name: `asker-fb-${randomUUID().slice(0, 8)}`,
+				model: "test",
+				cwd: harness.agentDir("b"),
+				pid: process.pid,
+				startedAt: now,
+				lastActivity: now,
+				status: "idle",
+				group,
+			});
+			await replierOnB.connect({
+				name: `replier-fb-${randomUUID().slice(0, 8)}`,
+				model: "test",
+				cwd: harness.agentDir("b"),
+				pid: process.pid,
+				startedAt: now,
+				lastActivity: now,
+				status: "idle",
+				group,
+			});
+			const askerId = askerOnB.sessionId!;
+			const replierId = replierOnB.sessionId!;
+			const sent = await askerOnB.send(replierId, { messageId: askId, text: "fallback-ask", expectsReply: true });
+			assert.equal(sent.delivered, true, sent.reason);
+			await askerOnB.disconnect({ resumable: true });
+			await vi.waitFor(
+				async () => assert.ok(!(await replierOnB.listSessions()).some((session) => session.id === askerId)),
+				WAIT,
+			);
+
+			// Remove the blocking directory WITHOUT restarting broker b: retryDurableAwayAsks() opens durable
+			// away-asks.sqlite, adopts the fallback ask via adoptFrom(), transitions multiNode to "on", and publishes it.
+			rmSync(awayPath, { recursive: true, force: true });
+			await vi.waitFor(async () => {
+				assert.equal(recoveryBroker.exitCode, null, "broker b exited during recovery");
+				const status = await queryIntercomBroker(harness.agentDir("b"));
+				assert.equal(status.state, "running");
+				assert.equal(status.report.multiNode.status, "on", JSON.stringify(status.report.multiNode));
+			}, WAIT);
+
+			// Reconnect asker on broker a under the same session id and return address, and reply from replier on b:
+			// the ask preserved across constructor-error recovery must deliver cleanly.
+			const askerOnA = await harness.connect("a", `asker-fb-a-${randomUUID().slice(0, 8)}`, {
+				group,
+				returnAddress: askerReturn,
+				preferredSessionId: askerId,
+				beforeConnect: watch,
+			});
+			assert.equal(askerOnA.sessionId, askerId);
+			const replied = await replierOnB.send(askerId, {
+				text: "answer-after-fallback-adoption",
+				replyTo: askId,
+				requirePendingReply: true,
+				expectedRecipientId: askerId,
+			});
+			assert.equal(replied.delivered, true, replied.reason);
+			await vi.waitFor(() => assert.deepEqual(outcomes, ["reply"]), WAIT);
+			await harness.disconnect(askerOnA);
+		} finally {
+			askerOnB.disconnect();
+			replierOnB.disconnect();
+			recoveryBroker.kill("SIGKILL");
+			await new Promise<void>((resolveExit) => {
+				if (recoveryBroker.exitCode !== null || recoveryBroker.signalCode !== null) resolveExit();
+				else recoveryBroker.once("close", () => resolveExit());
+			});
+			rmSync(awayPath, { recursive: true, force: true });
+		}
+	},
+	TWO_BROKER_HARNESS_START_TIMEOUT_MS + 30_000,
+);

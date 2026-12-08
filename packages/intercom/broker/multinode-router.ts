@@ -5145,12 +5145,21 @@ export class MultiNodeRouter {
 		}
 		this.pendingRouteSettlements.set(key, { question, mode: "clear" });
 		this.publishedOrders.delete(key);
-		this.host.pendingQuestions.recordPendingSharedSettlement(question, "clear");
+		try {
+			this.host.pendingQuestions.recordPendingSharedSettlement(question, "clear");
+		} catch (error) {
+			// Local journaling failure must never block authoritative shared `clearReply`; in-memory retry stays armed.
+			this.report(error);
+		}
 		try {
 			this.adopted.delete(key);
 			await this.state.pendingAsks.clearReply(route);
 			this.storeAnswered();
-			this.host.pendingQuestions.forgetPendingSharedSettlement(question);
+			try {
+				this.host.pendingQuestions.forgetPendingSharedSettlement(question);
+			} catch (error) {
+				this.report(error);
+			}
 			if (this.pendingRouteSettlements.get(key)?.mode === "clear") this.pendingRouteSettlements.delete(key);
 			this.pruneRouteEpoch(key);
 		} catch (error) {
@@ -5236,7 +5245,15 @@ export class MultiNodeRouter {
 			const key = askKey(question);
 			if (this.invalidAwayRoutes.has(key)) continue;
 			// Synchronously invalidate any stale queued `"release"` before enqueuing on `"away-routes"`.
-			if (this.host.pendingQuestions.isDormant(question)) {
+			let dormant = false;
+			try {
+				dormant = this.host.pendingQuestions.isDormant(question);
+			} catch (error) {
+				this.unpublishedAwayRoutes.set(key, question);
+				this.report(error);
+				continue;
+			}
+			if (dormant) {
 				const existing = this.pendingRouteSettlements.get(key);
 				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
 				if (this.routeEpochs.has(key)) this.bumpRouteEpoch(key);
@@ -5250,38 +5267,41 @@ export class MultiNodeRouter {
 		void publishing.finally(() => this.settling.delete(publishing));
 		// One move at a time, serialized with generation-fenced withdrawals on `"away-routes"`.
 		this.serial("away-routes", async () => {
-			const active = questions.filter((question) => {
-				const key = askKey(question);
-				if (!this.host.pendingQuestions.isDormant(question)) {
-					this.unpublishedAwayRoutes.delete(key);
-					return false;
-				}
-				return !this.invalidAwayRoutes.has(key);
-			});
-			if (active.length === 0) {
-				await this.syncMembershipSubject();
-				if (this.unpublishedAwayRoutes.size === 0 && this.pendingRouteSettlements.size === 0)
-					this.clearAwayRouteRetryTimer();
-				finished();
-				return;
-			}
-			this.publishingAwayRoutes += 1;
+			let incremented = false;
 			try {
+				const active: PendingQuestion[] = [];
+				for (const question of questions) {
+					const key = askKey(question);
+					if (this.invalidAwayRoutes.has(key)) continue;
+					try {
+						if (!this.host.pendingQuestions.isDormant(question)) {
+							this.unpublishedAwayRoutes.delete(key);
+							continue;
+						}
+						active.push(question);
+					} catch (error) {
+						this.unpublishedAwayRoutes.set(key, question);
+						this.report(error);
+					}
+				}
+				if (active.length === 0) return;
+				this.publishingAwayRoutes += 1;
+				incremented = true;
 				await this.syncMembershipSubject();
 				for (const question of active) {
 					if (this.closed) return;
 					const key = askKey(question);
-					// Durably fence (`publishing = 1`) before touching shared state; skip if already taken locally before fence.
-					if (!this.host.pendingQuestions.beginPublishingDormant(question)) {
-						this.unpublishedAwayRoutes.delete(key);
-						continue;
-					}
-					const ask = {
-						senderSessionId: question.senderSessionId,
-						targetSessionId: question.targetSessionId,
-						messageId: question.messageId,
-					};
 					try {
+						// Durably fence (`publishing = 1`) before touching shared state; skip if already taken locally before fence.
+						if (!this.host.pendingQuestions.beginPublishingDormant(question)) {
+							this.unpublishedAwayRoutes.delete(key);
+							continue;
+						}
+						const ask = {
+							senderSessionId: question.senderSessionId,
+							targetSessionId: question.targetSessionId,
+							messageId: question.messageId,
+						};
 						const recorded = await this.state.pendingAsks.record(ask, { advanceGeneration: true });
 						this.storeAnswered();
 						if (recorded.status === "invalid") {
@@ -5296,22 +5316,41 @@ export class MultiNodeRouter {
 						this.host.pendingQuestions.completePublishingDormant(question);
 						this.pruneRouteEpoch(key);
 					} catch (error) {
-						// Uncertain write: keep `publishing = 1` persisted locally so no local answer can occur while retrying.
-						if (this.host.pendingQuestions.isDormant(question)) this.unpublishedAwayRoutes.set(key, question);
+						// Uncertain local fence or shared write: retain in `unpublishedAwayRoutes` so the lease marker
+						// stays advertised and bounded retry reconciles without skipping remaining asks.
+						let stillDormant = true;
+						try {
+							stillDormant = this.host.pendingQuestions.isDormant(question);
+						} catch {
+							stillDormant = true;
+						}
+						if (stillDormant) this.unpublishedAwayRoutes.set(key, question);
 						this.report(error);
 					}
 				}
+			} catch (error) {
+				for (const question of questions) {
+					const key = askKey(question);
+					if (!this.invalidAwayRoutes.has(key)) this.unpublishedAwayRoutes.set(key, question);
+				}
+				this.report(error);
 			} finally {
-				this.publishingAwayRoutes -= 1;
-				await this.syncMembershipSubject();
-				if (
-					this.unpublishedAwayRoutes.size > 0 ||
-					this.pendingRouteSettlements.size > 0 ||
-					this.hasUnpublishedAwayRoutes() !== this.leaseAdvertisesUnpublishedAwayRoutes
-				)
+				try {
+					if (incremented) this.publishingAwayRoutes -= 1;
+					await this.syncMembershipSubject();
+					if (
+						this.unpublishedAwayRoutes.size > 0 ||
+						this.pendingRouteSettlements.size > 0 ||
+						this.hasUnpublishedAwayRoutes() !== this.leaseAdvertisesUnpublishedAwayRoutes
+					)
+						this.scheduleAwayRouteRetry();
+					else this.clearAwayRouteRetryTimer();
+				} catch (error) {
+					this.report(error);
 					this.scheduleAwayRouteRetry();
-				else this.clearAwayRouteRetryTimer();
-				finished();
+				} finally {
+					finished();
+				}
 			}
 		});
 		return publishing;
@@ -5321,19 +5360,36 @@ export class MultiNodeRouter {
 	private retryUnpublishedAwayRoutes(): void {
 		if (this.closed || this.retryingAwayRoutes) return;
 		const pending = new Map<string, PendingQuestion>();
+		let localReadFailed = false;
 		for (const [key, question] of this.unpublishedAwayRoutes) {
-			if (this.invalidAwayRoutes.has(key) || !this.host.pendingQuestions.isDormant(question)) {
+			if (this.invalidAwayRoutes.has(key)) {
 				this.unpublishedAwayRoutes.delete(key);
 				continue;
 			}
+			try {
+				if (!this.host.pendingQuestions.isDormant(question)) {
+					this.unpublishedAwayRoutes.delete(key);
+					continue;
+				}
+			} catch (error) {
+				localReadFailed = true;
+				this.report(error);
+			}
 			pending.set(key, question);
 		}
-		for (const question of this.host.pendingQuestions.movableDormant()) {
-			const key = askKey(question);
-			if (!this.invalidAwayRoutes.has(key)) pending.set(key, question);
+		try {
+			for (const question of this.host.pendingQuestions.movableDormant()) {
+				const key = askKey(question);
+				if (!this.invalidAwayRoutes.has(key)) pending.set(key, question);
+			}
+		} catch (error) {
+			localReadFailed = true;
+			this.report(error);
 		}
 		if (pending.size === 0 && this.pendingRouteSettlements.size === 0) {
-			if (this.hasUnpublishedAwayRoutes() === this.leaseAdvertisesUnpublishedAwayRoutes) {
+			if (localReadFailed) {
+				this.scheduleAwayRouteRetry();
+			} else if (this.hasUnpublishedAwayRoutes() === this.leaseAdvertisesUnpublishedAwayRoutes) {
 				this.clearAwayRouteRetryTimer();
 			} else {
 				void this.syncMembershipSubject();
@@ -5393,11 +5449,13 @@ export class MultiNodeRouter {
 		}> = [];
 		for (const question of questions) {
 			const key = askKey(question);
+			// Always retain confirmed-answer settlement tracking so answering a restored route locally still clears
+			// any shared copy held or published by a peer, even when no publish-time generation is known to withdraw.
+			this.adopted.add(key);
 			const order = this.publishedOrders.get(key);
 			if (order === undefined) continue;
 			this.publishedOrders.delete(key);
 			const epoch = this.bumpRouteEpoch(key);
-			this.adopted.add(key);
 			scheduled.push({ question, key, order, epoch });
 		}
 		if (scheduled.length === 0) return;

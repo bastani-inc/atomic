@@ -1100,3 +1100,160 @@ test("whenPublished waiters unregister on timeout or socket close and stay bound
 	assert.equal(directCalls, 0, "cancelled direct waiter never invoked");
 	assert.equal(frames.length, 0, "timed-out and closed-socket waiters never woke on late completion");
 });
+
+test("publishAwayRoutes resolves settling promise and retries when local isDormant or beginPublishingDormant throws (#4997)", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker");
+	const replier = await a!.connect("replier");
+	const q1 = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
+	const q2 = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
+	b!.pendingQuestions.keepDormant([q1, q2], asker.registrationReturnAddress, () => true);
+
+	// 1. One-off throw in `isDormant` inside `serial("away-routes")`: promise must resolve (not hang `settling`),
+	// lease keeps `unpublishedAwayRoutes`, and automatic retry publishes both routes.
+	const origIsDormant = b!.pendingQuestions.isDormant.bind(b!.pendingQuestions);
+	let failIsDormantInSerial = 0;
+	b!.pendingQuestions.isDormant = (question) => {
+		if (question.messageId === q1.messageId && ++failIsDormantInSerial === 2) {
+			throw new Error("transient local sqlite isDormant error");
+		}
+		return origIsDormant(question);
+	};
+	const firstPublish = b!.router.publishAwayRoutes([q1, q2]);
+	await firstPublish;
+	assert.equal(failIsDormantInSerial, 2, "isDormant threw inside serial callback without hanging publishAwayRoutes");
+
+	const routes = b!.opened.state.pendingAsks;
+	await vi.waitFor(
+		async () => {
+			assert.equal(
+				(
+					await routes.matchesReply({
+						replySenderSessionId: replier.info.id,
+						replyTargetSessionId: asker.info.id,
+						replyTo: q1.messageId,
+					})
+				).status,
+				"match",
+			);
+			assert.equal(
+				(
+					await routes.matchesReply({
+						replySenderSessionId: replier.info.id,
+						replyTargetSessionId: asker.info.id,
+						replyTo: q2.messageId,
+					})
+				).status,
+				"match",
+			);
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 50 },
+	);
+
+	// 2. One-off throw in `beginPublishingDormant` on q3: q4 publishes immediately, q3 stays advertised and retries.
+	const q3 = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
+	const q4 = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
+	b!.pendingQuestions.keepDormant([q3, q4], asker.registrationReturnAddress, () => true);
+	const origBegin = b!.pendingQuestions.beginPublishingDormant.bind(b!.pendingQuestions);
+	let failBeginOnce = true;
+	b!.pendingQuestions.beginPublishingDormant = (question) => {
+		if (question.messageId === q3.messageId && failBeginOnce) {
+			failBeginOnce = false;
+			throw new Error("transient local sqlite fence error");
+		}
+		return origBegin(question);
+	};
+	await b!.router.publishAwayRoutes([q3, q4]);
+	assert.equal(
+		(
+			await routes.matchesReply({
+				replySenderSessionId: replier.info.id,
+				replyTargetSessionId: asker.info.id,
+				replyTo: q4.messageId,
+			})
+		).status,
+		"match",
+		"q4 must not be skipped when q3's local fence throws",
+	);
+	await vi.waitFor(
+		async () => {
+			assert.equal(
+				(
+					await routes.matchesReply({
+						replySenderSessionId: replier.info.id,
+						replyTargetSessionId: asker.info.id,
+						replyTo: q3.messageId,
+					})
+				).status,
+				"match",
+			);
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 50 },
+	);
+});
+
+test("settleRestoredRoutes tracks confirmed-answer settlement even when this broker did not publish the shared generation (#4997)", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker");
+	const replier = await a!.connect("replier");
+	const ask = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
+	const route = {
+		replySenderSessionId: replier.info.id,
+		replyTargetSessionId: asker.info.id,
+		replyTo: ask.messageId,
+	};
+	// Peer broker a recorded the shared route, so broker b has no publishedOrders entry for it.
+	await a!.opened.state.pendingAsks.record(ask);
+	b!.pendingQuestions.record(ask.senderSessionId, ask.targetSessionId, ask.messageId);
+	b!.router.settleRestoredRoutes([ask]);
+
+	// No blind withdrawal happens on restore (peer's shared route stays intact until answered).
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
+	assert.equal((await a!.opened.state.pendingAsks.matchesReply(route)).status, "match");
+
+	// Answering locally on broker b must still clear and settle the shared route via answeredHere.
+	assert.equal(b!.pendingQuestions.clearReply(replier.info.id, asker.info.id, ask.messageId), true);
+	await vi.waitFor(
+		async () => {
+			assert.equal((await a!.opened.state.pendingAsks.matchesReply(route)).status, "no-match");
+			assert.equal(await a!.opened.state.pendingAsks.isSettled(route), true);
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 20 },
+	);
+
+	// Duplicate reply on peer broker a is permanently refused.
+	const dup = message({ replyTo: ask.messageId, content: { text: "duplicate-after-restore-answer" } });
+	a!.send(replier, asker.info.id, dup, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const refused = await waitFor(() => outcomeOf(replier, dup.id));
+	assert.equal(refused.type, "delivery_failed");
+	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
+	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, dup.id), []);
+
+	// Also verify local journaling failure (`recordPendingSharedSettlement` throwing) never suppresses shared `clearReply`.
+	const ask2 = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: randomUUID() };
+	const route2 = {
+		replySenderSessionId: replier.info.id,
+		replyTargetSessionId: asker.info.id,
+		replyTo: ask2.messageId,
+	};
+	await a!.opened.state.pendingAsks.record(ask2);
+	b!.pendingQuestions.record(ask2.senderSessionId, ask2.targetSessionId, ask2.messageId);
+	b!.router.settleRestoredRoutes([ask2]);
+	const origRecordPending = b!.pendingQuestions.recordPendingSharedSettlement.bind(b!.pendingQuestions);
+	b!.pendingQuestions.recordPendingSharedSettlement = () => {
+		throw new Error("local away-asks journal write failed");
+	};
+	try {
+		assert.equal(b!.pendingQuestions.clearReply(replier.info.id, asker.info.id, ask2.messageId), true);
+		await vi.waitFor(
+			async () => {
+				assert.equal((await a!.opened.state.pendingAsks.matchesReply(route2)).status, "no-match");
+				assert.equal(await a!.opened.state.pendingAsks.isSettled(route2), true);
+			},
+			{ timeout: CROSS_NODE_WAIT_MS, interval: 20 },
+		);
+	} finally {
+		b!.pendingQuestions.recordPendingSharedSettlement = origRecordPending;
+	}
+});

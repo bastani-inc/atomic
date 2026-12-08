@@ -455,18 +455,22 @@ class IntercomBroker {
         `Intercom broker keeps delivered messages and away asks in memory only: ${busy ?? "its Intercom directory was removed"}`,
       );
     // #4751: what waits for away sessions is kept with the same lifetime as the delivered-message authority.
+    const resolveReturnAddress = (sessionId: string): string | undefined =>
+      this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId);
     try {
       // #4829: live asks are written to it too, with their peers' return addresses, so they outlive this broker.
       const awayAsks = new AwayAsks(durable ? getBrokerAwayAsksPath() : undefined, undefined, undefined, durable);
       this.awayAsks = awayAsks;
       this.awayAsksDurable = durable;
-      this.pendingQuestions.useAwayStore(
-        awayAsks,
-        (sessionId) =>
-          this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
-      );
+      this.pendingQuestions.useAwayStore(awayAsks, resolveReturnAddress);
     } catch (error) {
       console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
+      // #4997: attach an explicit broker-owned in-memory fallback so later durable recovery (`retryDurableAwayAsks`)
+      // adopts every dormant/held row kept during the fallback window instead of overwriting a lazy index store.
+      const fallback = new AwayAsks();
+      this.awayAsks = fallback;
+      this.awayAsksDurable = false;
+      this.pendingQuestions.useAwayStore(fallback, resolveReturnAddress);
     }
     this.deliveredMessageCache = new DeliveredMessageCache(
       DELIVERED_MESSAGE_TTL_MS,
@@ -491,9 +495,10 @@ class IntercomBroker {
       this.awayFileNotReady !== undefined
     )
       return;
+    let awayAsks: AwayAsks | undefined;
     try {
       const previous = this.awayAsks;
-      const awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
+      awayAsks = new AwayAsks(getBrokerAwayAsksPath(), undefined, undefined, true);
       if (previous !== undefined) {
         awayAsks.adoptFrom(previous);
         previous.close();
@@ -506,6 +511,13 @@ class IntercomBroker {
           this.sessions.get(sessionId)?.registrationReturnAddress ?? this.sessionIdReclaim.retiredReturnAddress(sessionId),
       );
     } catch (error) {
+      if (awayAsks !== undefined && this.awayAsks !== awayAsks) {
+        try {
+          awayAsks.close();
+        } catch {
+          // Best-effort cleanup of the unopened destination handle; source remains attached.
+        }
+      }
       console.error(`Intercom broker keeps away asks in memory only: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
@@ -3654,7 +3666,7 @@ class IntercomBroker {
   ): PendingQuestion[] {
     // An ask whose other peer is away too, or is a subagent, stays this broker's alone, as before.
     const movable = new Set(
-      this.multiNode === undefined || !this.isTopLevel(departed)
+      this.multiNodeStatus === "off" || !this.isTopLevel(departed)
         ? []
         : questions.filter((question) =>
             [question.senderSessionId, question.targetSessionId].every(
