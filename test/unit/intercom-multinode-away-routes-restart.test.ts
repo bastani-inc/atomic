@@ -578,3 +578,278 @@ test("startup rollback failure after local answer persists across MultiNodeRoute
 	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
 	assert.deepEqual(messageFrames(asker, duplicate.id), []);
 });
+
+test("publication finishing between a valid reply's route lookup and lease read does not permanently refuse it on local or remote paths (#4997)", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker-on-peer");
+	const replier = await a!.connect("replier-on-peer");
+	const ask = message({ content: { text: "legitimate ask originating before the sessions moved" } });
+	const question = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: ask.id };
+	b!.pendingQuestions.keepDormant([question], asker.registrationReturnAddress, () => true);
+
+	const writing = Promise.withResolvers<void>();
+	const releaseWrite = Promise.withResolvers<void>();
+	const snapshotMiss = Promise.withResolvers<void>();
+	const releaseRead = Promise.withResolvers<void>();
+	const writer = b!.opened.state.pendingAsks;
+	const reader = a!.opened.state.pendingAsks;
+	const origRecord = writer.record.bind(writer);
+	const origMatches = reader.matchesReply.bind(reader);
+	let gated = false;
+	Object.assign(writer, {
+		record: async (...args: Parameters<typeof origRecord>) => {
+			if (args[0].messageId === ask.id) {
+				writing.resolve();
+				await releaseWrite.promise;
+			}
+			return origRecord(...args);
+		},
+	});
+	Object.assign(reader, {
+		matchesReply: async (route: Parameters<typeof origMatches>[0]) => {
+			const result = await origMatches(route);
+			if (route.replyTo === ask.id && !gated) {
+				gated = true;
+				assert.notEqual(result.status, "match");
+				snapshotMiss.resolve();
+				await releaseRead.promise;
+			}
+			return result;
+		},
+	});
+
+	const publishing = b!.router.publishAwayRoutes([question]);
+	try {
+		await writing.promise;
+		const reply = message({ replyTo: ask.id, content: { text: "reply-racing-publication" } });
+		a!.send(replier, asker.info.id, reply, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+		await snapshotMiss.promise;
+		releaseWrite.resolve();
+		await publishing;
+		const visible = await origMatches({
+			replyTo: ask.id,
+			replySenderSessionId: replier.info.id,
+			replyTargetSessionId: asker.info.id,
+		});
+		assert.equal(visible.status, "match");
+		releaseRead.resolve();
+
+		const answer = await waitFor(() => outcomeOf(replier, reply.id) ?? messageFrames(asker, reply.id)[0]);
+		if (answer.type === "message") {
+			a!.router.received(asker, reply.id);
+			assert.equal((await waitFor(() => outcomeOf(replier, reply.id))).type, "delivered");
+		} else {
+			assert.equal(answer.type, "delivery_failed");
+			assert.equal(answer.type === "delivery_failed" && answer.routeUnavailable, true, reasonOf(answer));
+		}
+	} finally {
+		releaseWrite.resolve();
+		releaseRead.resolve();
+		await publishing;
+	}
+});
+
+test("a failed or delayed withdrawal never deletes a newer republication of the same still-open ask (#4997)", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker-on-peer");
+	const replier = await a!.connect("replier-on-peer");
+	const ask = message({ content: { text: "legitimate ask now back on its original broker" } });
+	const question = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: ask.id };
+	const routes = b!.opened.state.pendingAsks;
+	const origRelease = routes.releaseRoute.bind(routes);
+	let releaseFailed = false;
+	Object.assign(routes, {
+		releaseRoute: async (...args: Parameters<typeof origRelease>) => {
+			if (args[0].replyTo === ask.id && !releaseFailed) {
+				releaseFailed = true;
+				throw new Error("one-off withdrawal error");
+			}
+			return origRelease(...args);
+		},
+	});
+	await routes.record(question);
+	const route = {
+		replyTo: ask.id,
+		replySenderSessionId: replier.info.id,
+		replyTargetSessionId: asker.info.id,
+	};
+	const firstMatch = await routes.matchesReply(route);
+	assert.equal(firstMatch.status, "match");
+	b!.pendingQuestions.record(question.senderSessionId, question.targetSessionId, question.messageId);
+	b!.router.settleRestoredRoutes([question]);
+	await vi.waitFor(() => assert.equal(releaseFailed, true), { timeout: CROSS_NODE_WAIT_MS, interval: 10 });
+
+	// Asker leaves again before the failed withdrawal retries: ask republishes through the conflict path.
+	const moved = b!.pendingQuestions.takeForSender(asker.info.id, { keepLiveRecords: true });
+	assert.deepEqual(moved, [question]);
+	b!.pendingQuestions.keepDormant(moved, asker.registrationReturnAddress, () => true);
+	await b!.router.publishAwayRoutes(moved);
+	assert.equal(b!.pendingQuestions.isDormant(question), false);
+	assert.equal((await routes.matchesReply(route)).status, "match", "route visible after republication");
+
+	// Even after waiting past the bounded retry backoff (1 s), any stale withdrawal must NOT remove the newer row.
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_400));
+	assert.equal(
+		(await routes.matchesReply(route)).status,
+		"match",
+		"stale withdrawal must not delete the republished route",
+	);
+});
+
+test("in-flight and uncertain publish fences all local mutation and authorization boundaries on the dormant ask (#4997)", async () => {
+	const [b] = await cluster(1);
+	const askerId = randomUUID();
+	const replierId = randomUUID();
+	const askId = randomUUID();
+	const question = { senderSessionId: askerId, targetSessionId: replierId, messageId: askId };
+	const askerRet = "asker-ret-fence";
+	b!.pendingQuestions.keepDormant([question], askerRet, () => true);
+
+	const routes = b!.opened.state.pendingAsks;
+	const origRecord = routes.record.bind(routes);
+	const writeStarted = Promise.withResolvers<void>();
+	const releaseWrite = Promise.withResolvers<void>();
+	let failOnce = true;
+	Object.assign(routes, {
+		record: async (...args: Parameters<typeof origRecord>) => {
+			if (args[0].messageId === askId && failOnce) {
+				failOnce = false;
+				writeStarted.resolve();
+				await releaseWrite.promise;
+				throw new Error("uncertain publish failure");
+			}
+			return origRecord(...args);
+		},
+	});
+
+	const publishing = b!.router.publishAwayRoutes([question]);
+	await writeStarted.promise;
+
+	// While publish is in flight: every local mutation/read path must refuse to restore, answer, drop, or hold it.
+	assert.equal(b!.pendingQuestions.forgetDormant(question), false, "forgetDormant refused while publishing");
+	assert.equal(b!.pendingQuestions.dormantReply(askId, replierId), undefined, "dormantReply refused while publishing");
+	assert.deepEqual(
+		b!.pendingQuestions.restoreDormant(askerId, askerRet, () => true),
+		[],
+		"restoreDormant skips fenced ask",
+	);
+	b!.pendingQuestions.holdForAwayAsker(
+		{ ...question, senderReturnAddress: askerRet },
+		{
+			id: replierId,
+			name: "replier",
+			cwd: "/work",
+			model: "test/model",
+			pid: 1,
+			startedAt: 1,
+			lastActivity: 1,
+			status: "idle",
+			group: "default",
+			groups: ["default"],
+		},
+		message({ replyTo: askId, content: { text: "blocked-hold" } }),
+	);
+	assert.deepEqual(
+		b!.pendingQuestions.heldForAsker(askerRet),
+		[],
+		"holdForAwayAsker has zero side effects while fenced",
+	);
+	b!.pendingQuestions.dropAway(askerRet);
+	assert.equal(b!.pendingQuestions.isDormant(question), true, "dropAway does not delete fenced ask");
+
+	// Fail with an unknown write outcome: local fence MUST persist while reconciliation is pending.
+	releaseWrite.resolve();
+	await publishing;
+	assert.equal(b!.pendingQuestions.isDormant(question), true, "row remains kept while reconciliation is pending");
+	assert.equal(b!.pendingQuestions.forgetDormant(question), false, "still fenced after uncertain write error");
+	assert.deepEqual(
+		b!.pendingQuestions.restoreDormant(askerId, askerRet, () => true),
+		[],
+		"still cannot restore locally after uncertain write error",
+	);
+
+	// Automatic retry reconciles and completes publication cleanly.
+	await vi.waitFor(
+		async () => {
+			assert.equal(b!.pendingQuestions.isDormant(question), false);
+			const match = await routes.matchesReply({
+				replyTo: askId,
+				replySenderSessionId: replierId,
+				replyTargetSessionId: askerId,
+			});
+			assert.equal(match.status, "match");
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 50 },
+	);
+});
+
+test("answering a shared-route ask for a local target stays on the shared route without installing a local route before settlement (#4997)", async () => {
+	const [a] = await cluster(1);
+	const asker = await a!.connect("asker");
+	const replier = await a!.connect("replier");
+	const askId = randomUUID();
+	const route = {
+		replyTo: askId,
+		replySenderSessionId: replier.info.id,
+		replyTargetSessionId: asker.info.id,
+	};
+	await a!.opened.state.pendingAsks.record({
+		senderSessionId: asker.info.id,
+		targetSessionId: replier.info.id,
+		messageId: askId,
+	});
+
+	let releaseCalls = 0;
+	const origRelease = a!.opened.state.pendingAsks.releaseRoute.bind(a!.opened.state.pendingAsks);
+	Object.assign(a!.opened.state.pendingAsks, {
+		releaseRoute: async (...args: Parameters<typeof origRelease>) => {
+			if (args[0].replyTo === askId) releaseCalls++;
+			return origRelease(...args);
+		},
+	});
+
+	// Inject a transient outbox enqueue error while the first reply runs: no local route may be installed and the
+	// shared route must remain intact for retry.
+	const origEnqueue = a!.opened.state.outbox.enqueue.bind(a!.opened.state.outbox);
+	let failEnqueueOnce = true;
+	Object.assign(a!.opened.state.outbox, {
+		enqueue: async (...args: Parameters<typeof origEnqueue>) => {
+			if (failEnqueueOnce) {
+				failEnqueueOnce = false;
+				throw new Error("transient outbox error");
+			}
+			return origEnqueue(...args);
+		},
+	});
+
+	const firstReply = message({ replyTo: askId, content: { text: "first-attempt" } });
+	a!.send(replier, asker.info.id, firstReply, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const firstOutcome = await waitFor(() => outcomeOf(replier, firstReply.id));
+	assert.equal(firstOutcome.type, "delivery_failed");
+	assert.equal(
+		a!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, askId),
+		false,
+		"no local route installed",
+	);
+	assert.equal(releaseCalls, 0, "releaseRoute never called to transfer shared route locally");
+	assert.equal((await a!.opened.state.pendingAsks.matchesReply(route)).status, "match", "shared route remains intact");
+
+	// Retry delivers on the existing shared route and settles it in settled_asks before reporting delivered.
+	const retryReply = message({ replyTo: askId, content: { text: "retry-attempt" } });
+	a!.send(replier, asker.info.id, retryReply, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	await waitFor(() => messageFrames(asker, retryReply.id)[0]);
+	a!.router.received(asker, retryReply.id);
+	const delivered = await waitFor(() => outcomeOf(replier, retryReply.id));
+	assert.equal(delivered.type, "delivered", reasonOf(delivered));
+	assert.equal(releaseCalls, 0);
+	assert.equal(await a!.opened.state.pendingAsks.isSettled(route), true);
+
+	// A second reply to the now-answered ask is permanently refused.
+	const secondReply = message({ replyTo: askId, content: { text: "second-reply" } });
+	a!.send(replier, asker.info.id, secondReply, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const refused = await waitFor(() => outcomeOf(replier, secondReply.id));
+	assert.equal(refused.type, "delivery_failed");
+	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
+	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, secondReply.id), []);
+});
