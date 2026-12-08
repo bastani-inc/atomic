@@ -46,14 +46,16 @@ describe("RPC compaction commands", () => {
 		assert.ok(result.compactedText.includes("Compaction instructions from the user:\nkeep the API decisions"));
 	});
 
-	test("removed background compaction commands still succeed and change nothing", async () => {
+	test("removed background compaction commands are unknown commands and change nothing", async () => {
 		const { handle } = await handlerFor();
 		for (const command of [
 			{ id: "a", type: "set_background_compaction", enabled: false },
 			{ id: "b", type: "set_background_compaction_threshold", percent: 60 },
 		]) {
 			const response = await handle(command);
-			assert.deepEqual(response, { id: command.id, type: "response", command: command.type, success: true });
+			assert.equal(response.success, false);
+			assert.equal(response.command, command.type);
+			assert.equal((response as { error: string }).error, `Unknown command: ${command.type}`);
 		}
 		const state = await handle({ id: "c", type: "get_state" });
 		assert.equal(state.success, true);

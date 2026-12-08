@@ -1,5 +1,4 @@
 import { dirname } from "node:path";
-import { builtinProviders } from "@bastani/atomic-ai/providers/all";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import { sqliteSessionResumeArgs } from "../../core/session-resume-args.js";
 import { pathExists } from "../../core/tools/path-utils.ts";
@@ -168,13 +167,3 @@ export function hasDefaultModelProvider(providerId: string): boolean {
 }
 
 export const BEDROCK_PROVIDER_ID = "amazon-bedrock";
-
-/** @deprecated Login options are now built directly from provider auth metadata. */
-export function isApiKeyLoginProvider(
-	providerId: string,
-	oauthProviderIds: ReadonlySet<string>,
-	_builtInProviderIds?: ReadonlySet<string>,
-): boolean {
-	const builtin = builtinProviders().find((provider) => provider.id === providerId);
-	return builtin ? builtin.auth.apiKey?.login !== undefined : !oauthProviderIds.has(providerId);
-}

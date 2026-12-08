@@ -1,6 +1,6 @@
 ### Breaking Changes
 
-- The six path-mapping helpers deprecated in 0.11.0 are no longer exported from `@bastani/atomic`: `withWorktreeRootMappings`, `mapPathForCwd`, `mapPathForCwdAsync`, `mapRestoredPath`, `currentWorktreeRestoreNotices` and `withWorktreeRestoreNotices`. A host that moves checkouts maps its own paths, for example with `relative` and `resolve` from `node:path` ([#8019](https://github.com/bastani-inc/atomic/pull/8019)):
+- The path-mapping names are no longer exported from `@bastani/atomic`: the six helpers deprecated in 0.11.0 (`withWorktreeRootMappings`, `mapPathForCwd`, `mapPathForCwdAsync`, `mapRestoredPath`, `currentWorktreeRestoreNotices` and `withWorktreeRestoreNotices`), and `currentWorktreeRootMappings`, `mapRestoredPathAsync` and `WorktreeRootMapping`. With the helpers gone nothing can set the restores `currentWorktreeRootMappings()` reported, so it always returned `[]` and needs no replacement. A host that moves checkouts maps its own paths, for example with `relative` and `resolve` from `node:path` ([#8019](https://github.com/bastani-inc/atomic/pull/8019), #PR):
   ```typescript
   import { isAbsolute, relative, resolve, sep } from "node:path";
   function moveUnder(path: string, from: string, to: string): string {
@@ -14,7 +14,3 @@
   const { generations } = await listSnapshots({ cwd, chain: "main" }); // was listSnapshotGenerations({ cwd, chain: "main" })
   const reply = await client.listSnapshots({ chain: "main" }); // was client.listSnapshotGenerations({ chain: "main" })
   ```
-
-### Changed
-
-- Deprecated `currentWorktreeRootMappings`, `mapRestoredPathAsync` and `WorktreeRootMapping` on the `@bastani/atomic` root. They still work and leave the root in 0.13.0. With `withWorktreeRootMappings` and the other path-mapping helpers removed, nothing can set the restores `currentWorktreeRootMappings()` reports, so it always returns `[]` and needs no replacement; instead of `mapRestoredPathAsync`, map your own paths as shown under Breaking Changes ([#8019](https://github.com/bastani-inc/atomic/pull/8019))

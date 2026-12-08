@@ -27,9 +27,6 @@ export const ATOMIC_ATTRIBUTION: ClientAttribution = {
 	categories: ["cli-agent"],
 };
 
-/** @deprecated Use `ATOMIC_ATTRIBUTION`. Kept for code written against the earlier name; it attributes to Atomic. */
-export const PI_ATTRIBUTION: ClientAttribution = ATOMIC_ATTRIBUTION;
-
 /**
  * How `@bastani/atomic-ai` identifies the calling app to providers. Every field is optional; absent fields use the
  * library's defaults: a detailed `User-Agent` with its version and no attribution headers. Plain JSON, so it can be persisted.

@@ -52,16 +52,6 @@ import {
 	selectSharedStorage,
 } from "./storage-status.js";
 
-// Removed with libSQL support; see libsql-removed.ts for why they are still exported.
-export {
-	assertTeamAdapterInstalled,
-	joinTeam,
-	joinTeamWith,
-	leaveTeam,
-	leaveTeamWith,
-	storageFingerprint,
-} from "./libsql-removed.js";
-
 export interface TeamProfileOptions {
 	readonly agentDir?: string;
 	readonly cwd?: string;

@@ -770,16 +770,6 @@ async function generateModels() {
 					output += `\tflattenClassifierModelCatalog(${JSON.stringify(providerId)}, values);\n`;
 					writeFileSync(join(stagedProvidersDir, `${providerId}.models.ts`), output);
 				}
-				if (sortedProviderIds.includes("azure")) {
-					writeFileSync(join(stagedProvidersDir, "azure-openai-responses.models.ts"), `${generatedHeader}/** @deprecated Use the Azure catalogs from providers/azure.models. */
-export {
-	AZURE_MODELS as AZURE_OPENAI_RESPONSES_MODELS,
-	AZURE_IMAGE_MODELS as AZURE_OPENAI_RESPONSES_IMAGE_MODELS,
-	AZURE_CLASSIFIER_MODELS as AZURE_OPENAI_RESPONSES_CLASSIFIER_MODELS,
-} from "./azure.models.ts";
-`);
-				}
-
 				let output = generatedHeader;
 				for (const providerId of sortedProviderIds) {
 					output += `import { ${classifierCatalogConstName(providerId)}, ${imageCatalogConstName(providerId)}, ${catalogConstName(providerId)} } from "./providers/${providerId}.models.ts";\n`;

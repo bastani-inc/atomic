@@ -2,20 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { InMemoryCredentialStore } from "../src/auth/credential-store.ts";
-import { getModels, normalizeContext } from "../src/compat.ts";
+import { normalizeContext } from "../src/compat.ts";
 import { findEnvKeys, getEnvApiKey } from "../src/env-api-keys.ts";
 import { createModels } from "../src/models.ts";
-import { builtinModels } from "../src/providers/all.ts";
+import { builtinModels, getBuiltinModels } from "../src/providers/all.ts";
+import { AZURE_MODELS } from "../src/providers/azure.models.ts";
 import { azureProvider } from "../src/providers/azure.ts";
-import { AZURE_OPENAI_RESPONSES_MODELS } from "../src/providers/azure-openai-responses.models.ts";
-import { azureOpenAIResponsesProvider } from "../src/providers/azure-openai-responses.ts";
 import type { Model, StreamOptions } from "../src/types.ts";
 
 test("legacy Azure provider references resolve to the canonical catalog and credentials", async () => {
-	assert.equal(azureOpenAIResponsesProvider().id, "azure");
-	const catalog = getModels("azure-openai-responses");
+	const catalog = getBuiltinModels("azure-openai-responses");
 	assert.ok(catalog.length > 0);
-	assert.deepEqual(Object.values(AZURE_OPENAI_RESPONSES_MODELS), catalog);
+	assert.deepEqual(Object.values(AZURE_MODELS), catalog);
 	assert.ok(catalog.every((entry) => entry.provider === "azure"));
 	const env = { AZURE_OPENAI_API_KEY: "legacy-key" };
 	assert.equal(getEnvApiKey("azure-openai-responses", env), "legacy-key");

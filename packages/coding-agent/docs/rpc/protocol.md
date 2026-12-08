@@ -1221,10 +1221,6 @@ Response:
 {"type": "response", "command": "abort_branch_summary", "success": true}
 ```
 
-<Note>
-Background compaction was removed. Legacy `set_background_compaction` and `set_background_compaction_threshold` commands remain accepted as no-ops returning `success: true` for backward compatibility.
-</Note>
-
 ### Extension UI
 
 #### set_extension_ui_capabilities

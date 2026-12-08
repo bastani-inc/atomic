@@ -489,7 +489,7 @@ await models.completeSimple(model, context, {
   - NVIDIA NIM: `X-BILLING-INVOKE-ORIGIN` (first letter capitalized).
   - OpenCode: `x-opencode-client`.
 
-`ATOMIC_ATTRIBUTION` is Atomic's own attribution (`{ name: "Atomic", url: "https://github.com/bastani-inc/atomic", categories: ["cli-agent"] }`); `PI_ATTRIBUTION` is a deprecated alias for `ATOMIC_ATTRIBUTION`. Pass your own app's attribution instead.
+`ATOMIC_ATTRIBUTION` is Atomic's own attribution (`{ name: "Atomic", url: "https://github.com/bastani-inc/atomic", categories: ["cli-agent"] }`). Pass your own app's attribution instead.
 
 Identity headers take lower precedence than provider, model, and explicit request headers, so configured headers win and a `null` request header removes an identity header. Providers that mandate a fixed identity (such as GitHub Copilot and Anthropic OAuth) keep their own identity. Use `withClientIdentity(models, identity)` to wrap an existing `Models` or `MutableModels` instance with layered identity defaults.
 
@@ -2052,7 +2052,7 @@ Older releases exposed global functions (`stream()`, `complete()`, `getModel()`,
 // Legacy root import
 import { complete, getModel } from "@bastani/atomic-ai";
 
-// Drop-in compat import (deprecated; migrate to createModels() + providers)
+// Drop-in compat import (pi-ai's names; new code uses createModels() + providers)
 import { complete, getModel } from "@bastani/atomic-ai/compat";
 ```
 

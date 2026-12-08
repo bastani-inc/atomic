@@ -141,12 +141,6 @@ function persistedModelDefaults(session: AgentSession, persist?: boolean): RpcPe
 	return { provider, modelId, thinkingLevel, defaultThinkingLevel };
 }
 
-/** Commands of removed features that still succeed without effect, so older clients keep working. */
-const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
-	"set_background_compaction",
-	"set_background_compaction_threshold",
-]);
-
 /** How long `set_snapshots` waits for its storage check before it reports the storage as not answering. */
 const SET_SNAPSHOTS_CHECK_MS = 15_000;
 
@@ -220,7 +214,7 @@ function canRunBeforeOptionalResources(command: EngineRpcCommand): boolean {
 		case "get_available_models":
 			return command.allowPartialResources === true;
 		default:
-			return REMOVED_NO_OP_COMMANDS.has((command as { type: string }).type);
+			return false;
 	}
 }
 
@@ -1866,10 +1860,6 @@ export function createRpcCommandHandler({
 			}
 			default: {
 				const unknownCommand = command as { type: string };
-				// Background compaction was removed; its commands still succeed so older clients keep working.
-				if (REMOVED_NO_OP_COMMANDS.has(unknownCommand.type)) {
-					return { id, type: "response", command: unknownCommand.type, success: true } as EngineRpcResponse;
-				}
 				return createRpcErrorResponse(id, unknownCommand.type, `Unknown command: ${unknownCommand.type}`);
 			}
 		}

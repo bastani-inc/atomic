@@ -60,10 +60,6 @@
 			"linter": { "rules": { "preset": "none", "style": { "useConst": "off" } } },
 			"formatter": { "enabled": false },
 			"assist": { "enabled": false }
-		},
-		{
-			"includes": ["packages/coding-agent/test/types/**"],
-			"linter": { "rules": { "suspicious": { "noDeprecatedImports": "error" } } }
 		}
 	],
 	"plugins": ["./scripts/biome/model-type-comparison.grit", "./scripts/biome/text-file-read.grit"]

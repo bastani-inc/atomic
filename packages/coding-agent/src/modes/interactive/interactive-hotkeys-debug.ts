@@ -144,7 +144,7 @@ InteractiveModeBase.prototype.handleHotkeysCommand = function (this: Interactive
 `;
 		for (const [key, shortcut] of shortcuts) {
 			const description = shortcut.description ?? shortcut.extensionPath;
-			const keyDisplay = formatKeyText(key, { capitalize: true });
+			const keyDisplay = formatKeyText(key);
 			hotkeys += `| \`${keyDisplay}\` | ${description} |\n`;
 		}
 	}

@@ -6,11 +6,6 @@ import { clickableKeysHint, getKeybindings, type HintKeyPart, type Keybinding, t
 import { theme } from "../theme/theme.js";
 import { hintKeyParts } from "./nav-keys.ts";
 
-export interface KeyTextFormatOptions {
-	/** @deprecated Key labels are always normalized for display. */
-	capitalize?: boolean;
-}
-
 const MODIFIER_LABELS: Record<string, string> = {
 	ctrl: "ctrl",
 	control: "ctrl",
@@ -42,7 +37,7 @@ const SPECIAL_KEY_LABELS: Record<string, string> = {
 	pagedown: "pagedown",
 };
 
-function formatKeyPart(part: string, _options: KeyTextFormatOptions): string {
+function formatKeyPart(part: string): string {
 	const lower = part.toLowerCase();
 	const modifier = MODIFIER_LABELS[lower];
 	if (modifier) return modifier;
@@ -53,21 +48,21 @@ function formatKeyPart(part: string, _options: KeyTextFormatOptions): string {
 	return part.toLowerCase();
 }
 
-export function formatKeyText(key: string, options: KeyTextFormatOptions = {}): string {
+export function formatKeyText(key: string): string {
 	return key
 		.split("/")
 		.map((k) =>
 			k
 				.split("+")
-				.map((part) => formatKeyPart(part, options))
+				.map((part) => formatKeyPart(part))
 				.join("+"),
 		)
 		.join("/");
 }
 
-function formatKeys(keys: KeyId[], options: KeyTextFormatOptions = {}): string {
+function formatKeys(keys: KeyId[]): string {
 	if (keys.length === 0) return "";
-	return formatKeyText(keys.join("/"), options);
+	return formatKeyText(keys.join("/"));
 }
 
 export function keyText(keybinding: Keybinding): string {
@@ -75,7 +70,7 @@ export function keyText(keybinding: Keybinding): string {
 }
 
 export function keyDisplayText(keybinding: Keybinding): string {
-	return formatKeys(getKeybindings().getKeys(keybinding), { capitalize: true });
+	return formatKeys(getKeybindings().getKeys(keybinding));
 }
 
 function formatHintLabel(description: string): string {
