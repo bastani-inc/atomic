@@ -722,7 +722,7 @@ interface BrokerStateModule {
 		readonly prefix?: string;
 		readonly openDatabase: () => Promise<SqliteDatabase>;
 	}): Promise<{ readonly state: { close(): Promise<void> }; readonly bus: { close(): Promise<void> } }>;
-	/** Creates the tables a broker creates only on first use (#6560). */
+	/** Ensures lazily-initialized local Intercom schemas (the ended-child queue) also exist on a shared database (#6560). */
 	ensureLazyIntercomSchemas(source: {
 		readonly prefix?: string;
 		readonly openDatabase: () => Promise<SqliteDatabase>;
@@ -839,7 +839,8 @@ async function migrate(
 	const broker = await intercom.openIntercomBrokerState(intercomSource);
 	await broker.bus.close();
 	await broker.state.close();
-	// The ended-child queue's tables, which a broker creates only when it first keeps a message (#6560).
+	// Idempotent check for ended-child queue tables (still created lazily on local stores, now pre-created on shared
+	// databases by `openIntercomBrokerState`, #6560).
 	await intercom.ensureLazyIntercomSchemas(intercomSource);
 	// Tables created in public after the move hold state the moved ones do not (#5218).
 	const checked = await open("sessions");

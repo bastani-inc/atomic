@@ -759,8 +759,9 @@ export async function openSqlEndedChildQueueStore(
 	const bodies = `${valid}intercom_ended_child_bodies`;
 	const wakes = `${valid}intercom_ended_child_wakes`;
 	const meta = `${valid}intercom_ended_child_meta`;
-	// Set up when a home first opens the queue, long after the broker's other stores: checked against a read of the
-	// schema catalog of its own, so a database where another home set the queue up costs no transaction or lock (#6560).
+	// Local stores still create these tables on first open; shared databases pre-create them in `openIntercomBrokerState`
+	// (so `readMeta()` sees `{ kind: "empty" }` and skips DDL here unless opening an older database without them). Checked
+	// against a schema-catalog read of its own so a database where another home set the queue up costs no lock (#6560).
 	const createSchema = () =>
 		withBrokerSchemaCatalog(database, prefix, () => ensureEndedChildQueueSchema({ database, prefix }));
 	// The identity of a store already set up is read without a write, so a broker's start never waits for another
