@@ -619,7 +619,9 @@ The following sections describe platform behaviors for Atomic's built-in mount c
   2. They clone it with `clonefile` (`.atomic-checkpoint-PID-TAG-ID.sparseimage`).
   3. They diff with `metadata-only` (`F_LOG2PHYS_EXT`). Before this, they probe block sharing, and read empty regions as zero.
   4. They delete the clone, and do not write to the mounted image.
-- **Fallbacks, restores, and volume placement:** Cross-volume or non-sharing bases fall back to `content` diff (`fallbackReason` explains why). If clone or diff fails, turn-end/manual saves fail without publishing, while session-end saves detach and save. Restores clone the cached base with `fclonefileat`. Built-in macOS has no `freeze`/`thaw` (custom `mountController` can still supply `checkpoint`). Keep worktrees, `snapshots.imageDir`, and `snapshots.baseCacheDir` on the startup disk. macOS blocks mounts on exFAT and some case-sensitive volumes. Git ignores `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems`.
+- **Fallbacks, restores, and volume placement:** Cross-volume or non-sharing bases use a `content` diff instead (`fallbackReason` explains why). If clone or diff fails, turn-end/manual saves fail without publishing, while session-end saves detach and save. Restores clone the cached base with `fclonefileat`. Built-in macOS has no `freeze`/`thaw` (custom `mountController` can still supply `checkpoint`).
+
+  Keep worktrees, `snapshots.imageDir`, and `snapshots.baseCacheDir` on the startup disk. macOS blocks mounts on exFAT and some case-sensitive volumes. Git ignores `.fseventsd`, `.Spotlight-V100`, `.Trashes`, and `.TemporaryItems`.
 
 ### State-folder ownership, local disks, and overlayfs
 

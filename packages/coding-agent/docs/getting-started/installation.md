@@ -329,7 +329,7 @@ In 0.10.4 and earlier, the Intercom broker locked files in the npm installation 
 1. Close all Atomic sessions, and wait 5 seconds. You can also run `atomic intercom restart`.
 2. Run `npm install -g @bastani/atomic` again.
 
-From 0.10.5, the broker runs outside the installation directory. Thus npm upgrades and uninstalls succeed while sessions run.
+From 0.10.5, the broker runs outside the installation directory. As a result, npm upgrades and uninstalls succeed while sessions run.
 
 </Accordion>
 

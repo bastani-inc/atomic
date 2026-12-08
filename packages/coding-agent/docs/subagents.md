@@ -309,7 +309,9 @@ An expand hint can appear after you resume a subagent. To see what occurred, the
 
 #### Messages that resume a finished subagent
 
-Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`. The launching session then resumes the subagent to process the message. Calling `subagent({ action: "resume", id: "INTERCOM_NAME", message })` for a subagent launched by another session sends `message` through that same wake queue. Intercom cannot always confirm that the message got to the subagent. Then the result says that the message can still arrive and resume it. Before you resume again, ask the subagent, so that you do not send the message two times.
+Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`. The launching session then resumes the subagent to process the message. Calling `subagent({ action: "resume", id: "INTERCOM_NAME", message })` for a subagent launched by another session sends `message` through that same wake queue.
+
+Intercom cannot always confirm that the message got to the subagent. Then the result says that the message can still arrive and resume it. Before you resume again, ask the subagent, so that you do not send the message two times.
 
 Messages to a paused or quit subagent wait in a durable queue without resuming it until the launching session continues it. Resumes that messages cause have a rate limit of 2 each minute and 6 each 10 minutes. Additional messages queue in order, and join the next combined wake. Atomic does not refuse them. Wake chains still stop at depth 4. See [Messages that resume a finished subagent](/intercom/reference#messages-that-resume-a-finished-subagent).
 

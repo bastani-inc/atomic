@@ -39,15 +39,15 @@ Atomic bundles six core libraries inside `@bastani/atomic` and provides them to 
 
 ## Add the PostgreSQL storage adapter
 
-Atomic doesn't bundle remote SQL storage inside `@bastani/atomic`. Install the optional PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`) when you share sessions and Intercom multi-node routing in a PostgreSQL 16+ database; see [Storage](/storage). Worktree snapshot data lives in external object storage (`snapshots.storage`), not PostgreSQL; see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+Atomic does not bundle remote SQL storage in `@bastani/atomic`. Install the optional PostgreSQL storage adapter (`@bastani/atomic-storage-postgres`) when you share sessions and Intercom multi-node routing in a PostgreSQL 16+ database. See [Storage](/storage). Worktree snapshot data is in external object storage (`snapshots.storage`), not in PostgreSQL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 <Columns cols={2}>
   <Card title="@bastani/atomic-storage-postgres" href="/libraries/storage-postgres">
-    Connect Atomic CLI or SDK apps to PostgreSQL 16+ for shared sessions and Intercom with connection pooling, cloud Identity and Access Management (IAM) auth, HTTP proxy tunneling, and transaction-pooler auto-detection.
+    Connect Atomic CLI or SDK apps to PostgreSQL 16+ for shared sessions and Intercom. It has connection pooling, cloud Identity and Access Management (IAM) auth, HTTP proxy tunneling, and transaction-pooler auto-detection.
   </Card>
 </Columns>
 
-Atomic installs `@bastani/atomic-natives` automatically as an internal Node-API (N-API) runtime dependency of `@bastani/atomic`, with per-platform binaries in its `optionalDependencies`. Don't install or import it directly as a standalone library.
+Atomic installs `@bastani/atomic-natives` automatically as an internal Node-API (N-API) runtime dependency of `@bastani/atomic`, with per-platform binaries in its `optionalDependencies`. Do not install or import it directly as a standalone library.
 
 ## Install a library
 

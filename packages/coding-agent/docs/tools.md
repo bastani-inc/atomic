@@ -386,7 +386,9 @@ Know these execution, observation, and output rules:
 - **Shell command slots:** Atomic runs a limited number of shell commands at the same time across its sessions and their subagents. By default, the limit is four for each CPU, with a minimum of 32. See [`tasks.maxShellCommands`](/settings#tasks).
   - A command that starts while all slots are in use returns its task ID immediately with `Command is queued (task ...)`. It waits in a queue, and starts automatically when a running command ends.
   - `wait` and `kill` work on it as on all tasks. Its `timeout` counts from its start. See [Shell command slots](/background-tasks#shell-command-slots).
-- **Standard input:** A command that runs without `pty: true` gets no input. Its standard input is empty, as with `/dev/null`. As a result, a command that reads it, such as `cat`, `grep pattern` with no file, or `read`, gets the end of input and continues immediately. It does not wait. To type into a command from [`/tasks`](/background-tasks), run it with `pty: true`. Select or open it in `/tasks`, and press `i` ([`app.tasks.input`](/keybindings#navigation)) to send it a line. This also applies to `powershell`.
+- **Standard input:** A command that runs without `pty: true` gets no input. Its standard input is empty, as with `/dev/null`. As a result, a command that reads it, such as `cat`, `grep pattern` with no file, or `read`, gets the end of input and continues immediately. It does not wait.
+
+  To type into a command from [`/tasks`](/background-tasks), run it with `pty: true`. Select or open it in `/tasks`, and press `i` ([`app.tasks.input`](/keybindings#navigation)) to send it a line. This also applies to `powershell`.
 - **`pty: true`:** Runs the command in the bundled native PTY.
   - In interactive and standard sessions, native PTY errors fail the call. Atomic does not silently use pipes as a fallback.
   - Unbound standalone SDK sessions use pipes if the native PTY is not available.

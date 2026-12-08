@@ -223,7 +223,9 @@ atomic --no-builtin-extensions -e builtin:codemode -e builtin:subagents
 
 See [Reload behavior and startup errors](#reload-behavior-and-startup-errors).
 
-When a built-in resource loads, it registers its tool. `codemode` is enabled in the default tool list. As a result, a custom `--tools` list must name it. `tool_search` is opt-in. You can replace `codemode` and `tool-search`. A custom extension that registers the same tool, command, or flag replaces it, and Atomic reports the replacement. Disable that extension in `atomic config` to restore the built-in version.
+When a built-in resource loads, it registers its tool. `codemode` is enabled in the default tool list. As a result, a custom `--tools` list must name it. `tool_search` is opt-in.
+
+You can replace `codemode` and `tool-search`. A custom extension that registers the same tool, command, or flag replaces it, and Atomic reports the replacement. Disable that extension in `atomic config` to restore the built-in version.
 
 `atomic config` and the `extensions` setting list only the built-in extension resources. Configure the bundled packages through package settings and [MCP servers](/mcp-servers), and load one for a single run with `-e builtin:subagents`, `-e builtin:mcp`, `-e builtin:web-access`, or `-e builtin:intercom`.
 

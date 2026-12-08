@@ -6,7 +6,7 @@ description: "Choose how to customize an Atomic session, extend it with TypeScri
 
 This guide is for developers customizing Atomic for a repository, connecting external tools, or embedding the agent runtime in their own software. Use it to pick the lightest customization or integration mechanism for your task.
 
-If you're new to Atomic, start with the [Quickstart](/quickstart) or [How Atomic works](/how-atomic-works). To look up an exact CLI flag, setting, or API signature, see the [Reference index](/reference).
+If you are new to Atomic, start with the [Quickstart](/quickstart) or [How Atomic works](/how-atomic-works). To find an exact CLI flag, setting, or API signature, see the [Reference index](/reference).
 
 ## Choose the lightest mechanism
 
@@ -42,7 +42,7 @@ Use the following guides to switch models, configure compatible endpoints, or im
     Tune built-in Morph compaction parameters or connect your own remote compaction endpoint.
   </Card>
   <Card title="Custom providers" href="/custom-provider">
-    Implement a provider API, classifier, remote compactor, or OAuth flow that Atomic doesn't ship.
+    Implement a provider API, classifier, remote compactor, or OAuth flow that Atomic does not ship.
   </Card>
 </Columns>
 
@@ -61,7 +61,7 @@ Use the following guides to adjust terminal colors and interactive keyboard shor
 
 ## Embed Atomic in your own software
 
-Compare print mode, JSON event streams, Remote Procedure Call (RPC) mode, and the TypeScript SDK in [Programmatic modes](/programmatic), then open the integration guide that fits your stack:
+[Programmatic modes](/programmatic) compares print mode, JSON event streams, Remote Procedure Call (RPC) mode, and the TypeScript SDK. Then open the integration guide that fits your stack:
 
 <Columns cols={2}>
   <Card title="TypeScript SDK" href="/sdk">

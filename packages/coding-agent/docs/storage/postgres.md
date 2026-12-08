@@ -267,7 +267,9 @@ To connect again, open `/resume` or use `/new`. Atomic removes the footer line o
 
 If a save takes about 10 seconds, Atomic shows **Waiting for PostgreSQL to save this session**. If it knows the connection was lost, the notice says it is waiting to reconnect. You will see another notice about once a minute until the save finishes. In print and `--mode json`, these notices go to stderr. When the save completes, Atomic tells you it saved the changes and continues the session.
 
-Leave the session running during a stall, restart, or temporary disconnection. Atomic keeps pending messages and subagent records in order, checks what the database already saved, and continues without dropping or duplicating those records. There is no overall recovery timeout for a live session. The wait ends early if you stop Atomic, or if a different process actually writes to the same session and gets control of it. If you stop Atomic before the recovery notice, changes that have not been saved may not be available when you resume. If you see **Another process wrote to session**, continue with that process, or open the session again after it stops. Do not start a second copy only to clear a waiting notice.
+Leave the session running during a stall, restart, or temporary disconnection. Atomic keeps pending messages and subagent records in order, checks what the database already saved, and continues without dropping or duplicating those records. There is no overall recovery timeout for a live session. The wait ends early if you stop Atomic, or if a different process actually writes to the same session and gets control of it.
+
+If you stop Atomic before the recovery notice, changes that have not been saved can be unavailable when you resume. If you see **Another process wrote to session**, continue with that process, or open the session again after it stops. Do not start a second copy only to clear a waiting notice.
 
 ### Set the wait times and PgBouncer endpoints
 
