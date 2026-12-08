@@ -848,8 +848,11 @@ Deletes a chain's head and manifests from snapshot storage without deleting data
 - **Fenced deletion and interrupted runs:** Deletes the head only if it still matches the head read (`chain-conflict` if a save raced; removes nothing), then deletes every manifest naming that chain. If stopped partway, re-run with `--no-active-writers` to clear leftover headless manifests (required because a first save also writes its manifest before its head). On storage that cannot refuse a stale delete, requires `--no-active-writers` (`request-rejected` otherwise). A chain with no head and no manifests fails with `no-chain`.
 - **Confirmation and `--dry-run`:** `--dry-run` reports the head, generations, manifests, estimated reclaimable bytes, and layers kept for other chains (`keptLayers` in `--json`). Removal cannot be undone: prompts on a terminal and requires `--yes` otherwise (exits `2` without it).
 - **Active-worktree safety and signals:**
-  - Without `--force`, it refuses with `busy` in these cases. The current or `--worktree DIR` worktree saves to this chain in this storage. Or its marker names the chain, and Atomic cannot verify the storage.
-  - With `--force`, Atomic does not change the marker. If the next save gets `head-missing`, run `save --new-chain`. With `--force` on a confirmed active worktree, its next save starts generation 1.
+  - Without `--force`, it refuses with `busy` in these cases:
+    - The current or `--worktree DIR` worktree saves to this chain in this storage.
+    - The marker of the worktree names the chain, and Atomic cannot verify the storage.
+  - In the second case, `--force` does not change the marker. If the next save of that worktree gets `head-missing`, run `save --new-chain` in it.
+  - With `--force` on a confirmed active worktree, Atomic resets the marker of the worktree. As a result, its next save starts the chain again at generation 1.
   - `SIGTERM` or `SIGINT` before head deletion starts, also `Ctrl+C` at the prompt, removes nothing. It exits `143` or `130`. After head deletion starts, the removal finishes and reports normally.
 
 ### `atomic snapshots cleanup`
