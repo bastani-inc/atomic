@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	assertNoReadOnlyCheckMounted,
+	confirmLinuxLoopDetachedOrRefusal,
 	createDefaultMountController,
 	imageMayBeAttached,
 	linuxLoopDeviceLetGo,
@@ -40,14 +41,21 @@ type OpenOutcome =
 			readonly isDirectory?: boolean;
 			readonly dev: bigint;
 			readonly ino: bigint;
+			readonly content?: string;
 	  }
 	| NodeJS.ErrnoException;
-type CmdOutcome = { readonly exitCode: number; readonly stdout: string; readonly stderr?: string };
+type CmdOutcome = {
+	readonly exitCode: number;
+	readonly stdout: string;
+	readonly stderr?: string;
+	readonly durationMs?: number;
+};
 
 const state = vi.hoisted(() => ({
 	nowMs: 1_000,
 	sleepCalls: [] as number[],
 	timeoutDeadlines: [] as number[],
+	activeTimeout: undefined as { readonly ms: number; readonly controller: AbortController } | undefined,
 	readQueue: new Map<string, ReadOutcome[]>(),
 	readDefault: new Map<string, ReadOutcome>(),
 	statMap: new Map<string, StatOutcome>(),
@@ -126,7 +134,20 @@ vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 		...actual,
 		createTimeoutSignal: (ms: number) => {
 			state.timeoutDeadlines.push(ms);
-			return actual.createTimeoutSignal(ms);
+			const controller = new AbortController();
+			const entry = { ms, controller };
+			state.activeTimeout = entry;
+			const real = actual.createTimeoutSignal(ms);
+			const onRealAbort = () => controller.abort(real.signal.reason);
+			real.signal.addEventListener("abort", onRealAbort, { once: true });
+			return {
+				signal: controller.signal,
+				clear: () => {
+					real.signal.removeEventListener("abort", onRealAbort);
+					real.clear();
+					if (state.activeTimeout === entry) state.activeTimeout = undefined;
+				},
+			};
 		},
 		sleepFor: async (delayMs: number) => {
 			state.sleepCalls.push(delayMs);
@@ -165,6 +186,18 @@ vi.mock("node:child_process", async (importOriginal) => {
 			kill: () => true,
 		});
 		queueMicrotask(() => {
+			const timeout = state.activeTimeout;
+			if (reply.durationMs !== undefined && timeout !== undefined && reply.durationMs >= timeout.ms) {
+				state.nowMs += timeout.ms;
+				timeout.controller.abort(new Error("timeout"));
+				child.stdout.end();
+				child.stderr.end();
+				child.emit("close", null, "SIGTERM");
+				return;
+			}
+			if (reply.durationMs !== undefined) {
+				state.nowMs += reply.durationMs;
+			}
 			if (reply.stdout) child.stdout.write(reply.stdout);
 			child.stdout.end();
 			if (reply.stderr) child.stderr.write(reply.stderr);
@@ -257,6 +290,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 					dev: configured.dev,
 					ino: configured.ino,
 				}),
+				read: async (buffer: Buffer, offset: number = 0, length: number = buffer.length) => {
+					const bytes = Buffer.from(configured.content ?? "", "latin1");
+					const written = bytes.copy(buffer, offset, 0, Math.min(bytes.length, length));
+					return { bytesRead: written, buffer };
+				},
 				close: async () => {
 					state.ioEvents.push(`close:${key}`);
 				},
@@ -327,6 +365,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		state.nowMs = 1_000;
 		state.sleepCalls = [];
 		state.timeoutDeadlines = [];
+		state.activeTimeout = undefined;
 		state.readQueue.clear();
 		state.readDefault.clear();
 		state.statMap.clear();
@@ -745,6 +784,361 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.timeoutDeadlines.every((ms) => ms > 0 && ms <= 10_000),
 			`timeouts stay within remaining 10 s budget (${JSON.stringify(state.timeoutDeadlines)})`,
 		);
+	});
+
+	test("preserves held classification when the final bounded losetup probe is aborted at deadline or skipped on expired budget", async () => {
+		// 1. Empty-device path (/dev/loop3 unbound, /dev/loop9 holds image A) with 26 ms losetup latency:
+		//    19 intervals of (500 + 26) ms place probe 20 at ~9,994 ms (only 6 ms left), so timeout.signal aborts it.
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001\n", durationMs: 26 };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"deadline-aborted final probe on empty-device path must preserve held (false)",
+		);
+		assert.ok(
+			state.timeoutDeadlines.some((ms) => ms < 26),
+			`exercised deadline-aborted final probe (deadlines: ${JSON.stringify(state.timeoutDeadlines)})`,
+		);
+
+		// 2. Rebound-device path (/dev/loop3 holds other.img, /dev/loop9 holds image A) with the same 26 ms latency.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n", durationMs: 26 };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"deadline-aborted final probe on rebound-device path must preserve held (false)",
+		);
+		assert.ok(
+			state.timeoutDeadlines.some((ms) => ms < 26),
+			`exercised deadline-aborted rebound probe (deadlines: ${JSON.stringify(state.timeoutDeadlines)})`,
+		);
+
+		// 3. Budget expires between `now < deadline` and `runBounded` (`left <= 0`): must preserve held (false).
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" };
+		let tickedAtEdge = false;
+		vi.spyOn(performance, "now").mockImplementation(() => {
+			if (!tickedAtEdge && state.nowMs === 10_950 && state.losetupCalls.length >= 1) {
+				// Return 10_999 for `now < deadline`, then advance to 11_000 for `left = deadline - performance.now()`.
+				tickedAtEdge = true;
+				state.nowMs = 11_000;
+				return 10_999;
+			}
+			return state.nowMs;
+		});
+		// Ensure nextLosetupAt is reached at 10_950 by making the previous probe end at 10_450.
+		state.losetupQueue = Array.from({ length: 19 }, (_, idx) => ({
+			exitCode: 0,
+			stdout: "/dev/loop9 9:0 1001\n",
+			durationMs: idx === 18 ? 450 : 0,
+		}));
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"expired budget (left <= 0) inside runBounded must preserve held (false)",
+		);
+		assert.equal(tickedAtEdge, true, "exercised left <= 0 boundary inside runBounded");
+	});
+
+	test("keeps held across brief transient losetup errors near deadline, but clears stale held on persistent failure or unconfirmed valid listing", async () => {
+		// 1. Single transient losetup exit-1 failure on the final probe before deadline must keep held (false).
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupQueue = [
+			...Array.from({ length: 19 }, () => ({ exitCode: 0, stdout: "/dev/loop9 9:0 1001\n", durationMs: 25 })),
+			{
+				exitCode: 1,
+				stdout: "",
+				stderr: "losetup: /dev/loop5: failed to use device: No such device\n",
+				durationMs: 5,
+			},
+		];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"single transient losetup failure right before deadline must keep held (false)",
+		);
+
+		// 2. Persistent non-aborted losetup failures (>= 3 consecutive) after an earlier held observation must clear stale held -> undefined.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.losetupQueue = [{ exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" }];
+		state.losetupDefault = { exitCode: 1, stdout: "", stderr: "losetup: permission denied\n" };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			undefined,
+			"persistent non-aborted losetup outage must clear stale held classification to undefined",
+		);
+
+		// 3. Valid completed losetup listing (exit 0) that no longer sees image A while an undescribed loop blocks
+		//    confirmation must immediately clear stale held -> undefined (never stale false, never true).
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.lstatMap.set("/dev/loop9", { isBlockDevice: true, rdev: makeDev(7n, 9n) });
+		state.readDefault.set("/sys/block/loop9/loop/backing_file", "/host/hidden.img\n");
+		state.losetupQueue = [{ exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" }];
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			undefined,
+			"completed valid listing without image A plus blocking undescribed loop must clear stale held to undefined",
+		);
+
+		// 4. Rebound-device path: transient exit-1 near deadline keeps held, while an unverified /dev/loop3
+		//    or blank exit-0 listing clears stale held to undefined.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.losetupQueue = [
+			...Array.from({ length: 19 }, () => ({
+				exitCode: 0,
+				stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n",
+				durationMs: 25,
+			})),
+			{
+				exitCode: 1,
+				stdout: "",
+				stderr: "losetup: /dev/loop5: failed to use device: No such device\n",
+				durationMs: 5,
+			},
+		];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" };
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"single transient losetup failure near deadline on rebound path must keep held (false)",
+		);
+
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.losetupQueue = [{ exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" }];
+		state.losetupDefault = { exitCode: 0, stdout: " \n" };
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			undefined,
+			"valid blank exit-0 listing on rebound path must clear stale held to undefined",
+		);
+
+		// 5. Concurrent churn flipping /dev/loop3 from empty to another image right before deadline (bypassing
+		//    the 500 ms losetup interval) with a deadline-aborted final probe must preserve held (false).
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		// After 199 empty reads (at now = 10_950, nextLosetupAt = 11_000), another process grabs /dev/loop3 for
+		// OTHER_FILE, bypassing nextLosetupAt with only 50 ms left so the 80 ms rebound probe aborts at deadline.
+		state.readQueue.set(BACKING_PATH, [
+			...Array.from({ length: 199 }, () => errnoError("ENOENT", BACKING_PATH)),
+			`${OTHER_FILE}\n`,
+		]);
+		state.losetupQueue = [
+			...Array.from({ length: 20 }, () => ({ exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" })),
+			{ exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n", durationMs: 80 },
+		];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" };
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"churn-triggered final rebound probe aborted at deadline must preserve held (false)",
+		);
+		assert.ok(
+			state.timeoutDeadlines.some((ms) => ms === 50),
+			`exercised churn-triggered rebound probe at 50 ms remaining (deadlines: ${JSON.stringify(state.timeoutDeadlines)})`,
+		);
+	});
+
+	test("confirmLinuxLoopDetachedOrRefusal renders the exact three verified refusal cases (verified mount holders, re-verified loop without mount holders or on scan failure, and carried-over/reused last-observed)", async () => {
+		const mnt = "/worktrees/a/wt";
+		const ownMountInfo = "21 1 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n";
+		const lastSeenPattern = /\(last seen attached at \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\)/u;
+		const configureHolderProcess = (pid: string, comm: string) => {
+			const otherMountInfo = `900 1 8:1 / / rw - ext4 /dev/sda1 rw\n901 900 7:3 / /container/wt rw - xfs /dev/loop3 rw\n`;
+			state.readDefault.set("/proc/self/mountinfo", ownMountInfo);
+			state.readdirMap.set("/proc", [pid]);
+			state.openMap.set(`/proc/${pid}/mountinfo`, {
+				fd: 91,
+				isFile: true,
+				dev: 0n,
+				ino: 0n,
+				content: otherMountInfo,
+			});
+			state.readDefault.set(`/proc/${pid}/mountinfo`, otherMountInfo);
+			state.readDefault.set(`/proc/${pid}/comm`, `${comm}\n`);
+		};
+
+		// Case 1: Fresh confirmed hold + mount verified in another namespace, corroborated BOTH before and after scan ->
+		// names the corroborated holder process and uses mounted wording.
+		configureHolderProcess("88888", "sandbox-shell");
+		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
+		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		state.losetupDefault = { exitCode: 0, stdout: "9:0 1001\n" };
+		const case1Mounted = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		assert.ok(case1Mounted instanceof SnapshotError);
+		assert.equal(case1Mounted.code, "busy");
+		assert.equal(case1Mounted.retryable, true);
+		assert.match(
+			case1Mounted.message,
+			/still mounted in another mount namespace or folder, held by sandbox-shell \(pid 88888\)/u,
+		);
+		assert.equal(
+			state.losetupCalls.length,
+			2,
+			"re-verified loop backing both before and after scanning /proc holders",
+		);
+
+		// Case 2a: Fresh loop attachment of THIS image re-verified, but namespace scan finds NO mount holders ->
+		// says "the image is still attached to /dev/loop3" and never says "mounted".
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set("/proc/self/mountinfo", ownMountInfo);
+		state.readdirMap.set("/proc", []);
+		state.losetupDefault = { exitCode: 0, stdout: "9:0 1001\n" };
+		const case2NoHolders = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		assert.ok(case2NoHolders instanceof SnapshotError);
+		assert.equal(case2NoHolders.code, "busy");
+		assert.equal(case2NoHolders.retryable, true);
+		assert.match(case2NoHolders.message, /the image is still attached to \/dev\/loop3/u);
+		assert.doesNotMatch(case2NoHolders.message, /\bmounted\b|sandbox-shell|88888/iu);
+		assert.equal(state.losetupCalls.length, 2, "re-verified loop backing both before and after empty namespace scan");
+
+		// Case 2b: Fresh loop attachment of THIS image re-verified, and namespace scan FAILS (EACCES reading mountinfo) ->
+		// says "the image is still attached to /dev/loop3" and never says "mounted".
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set("/proc/self/mountinfo", errnoError("EACCES", "/proc/self/mountinfo"));
+		state.losetupDefault = { exitCode: 0, stdout: "9:0 1001\n" };
+		const case2ScanFailed = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(case2ScanFailed instanceof SnapshotError);
+		assert.equal(case2ScanFailed.code, "busy");
+		assert.equal(case2ScanFailed.retryable, true);
+		assert.match(case2ScanFailed.message, /the image is still attached to \/dev\/loop3/u);
+		assert.doesNotMatch(case2ScanFailed.message, /\bmounted\b/iu);
+		assert.equal(
+			state.losetupCalls.length,
+			2,
+			"re-verified loop backing both before and after failed namespace scan",
+		);
+
+		// Case 3a: Carried-over held result (final probe aborted at deadline) with /dev/loop3 reused by OTHER_FILE
+		// and held by a foreign process -> says "couldn't confirm the image was released (last seen attached at T)",
+		// never names foreign process or /dev/loop3, never says "mounted".
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		configureHolderProcess("99999", "foreign-container");
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n", durationMs: 26 };
+		const case3CarriedOver = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(case3CarriedOver instanceof SnapshotError);
+		assert.equal(case3CarriedOver.code, "busy");
+		assert.equal(case3CarriedOver.retryable, true);
+		assert.match(case3CarriedOver.message, /couldn't confirm the image was released/u);
+		assert.match(case3CarriedOver.message, lastSeenPattern);
+		assert.doesNotMatch(case3CarriedOver.message, /foreign-container|99999|\/dev\/loop3|\bmounted\b/iu);
+
+		// Case 3b: Non-original loop (/dev/loop9) holds our image while /dev/loop3 is reused by OTHER_FILE (no abort) ->
+		// must NOT scan /dev/loop3 for foreign process names or name /dev/loop3.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" };
+		const case3OtherMinor = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(case3OtherMinor instanceof SnapshotError);
+		assert.equal(case3OtherMinor.code, "busy");
+		assert.equal(case3OtherMinor.retryable, true);
+		assert.match(case3OtherMinor.message, /couldn't confirm the image was released/u);
+		assert.match(case3OtherMinor.message, lastSeenPattern);
+		assert.doesNotMatch(case3OtherMinor.message, /foreign-container|99999|\/dev\/loop3|\bmounted\b/iu);
+
+		// Case 3c: Fresh hold on /dev/loop3, then /dev/loop3 is reused BEFORE message-time re-verification ->
+		// must NOT scan or name foreign holders or /dev/loop3.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
+		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		state.losetupQueue = [{ exitCode: 0, stdout: "9:0 2002\n" }];
+		state.losetupDefault = { exitCode: 0, stdout: "9:0 2002\n" };
+		const case3ReusedBefore = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(case3ReusedBefore instanceof SnapshotError);
+		assert.equal(case3ReusedBefore.code, "busy");
+		assert.equal(case3ReusedBefore.retryable, true);
+		assert.match(case3ReusedBefore.message, /couldn't confirm the image was released/u);
+		assert.match(case3ReusedBefore.message, lastSeenPattern);
+		assert.doesNotMatch(case3ReusedBefore.message, /foreign-container|99999|\/dev\/loop3|\bmounted\b/iu);
+
+		// Case 3d: Fresh hold on /dev/loop3, pre-scan passes (9:0 1001), then /dev/loop3 is reused DURING the /proc scan
+		// (post-scan sees 9:0 2002) -> discards foreign holders and falls back to last-observed wording (neither holders nor /dev/loop3).
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.losetupQueue = [
+			{ exitCode: 0, stdout: "9:0 1001\n" },
+			{ exitCode: 0, stdout: "9:0 2002\n" },
+		];
+		const case3ReusedDuring = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(case3ReusedDuring instanceof SnapshotError);
+		assert.equal(case3ReusedDuring.code, "busy");
+		assert.equal(case3ReusedDuring.retryable, true);
+		assert.match(case3ReusedDuring.message, /couldn't confirm the image was released/u);
+		assert.match(case3ReusedDuring.message, lastSeenPattern);
+		assert.doesNotMatch(case3ReusedDuring.message, /foreign-container|99999|\/dev\/loop3|\bmounted\b/iu);
 	});
 
 	test("assertNoReadOnlyCheckMounted still checks kernel RO loops for a pinned identity even when dirname(imagePath) is ENOENT", async () => {

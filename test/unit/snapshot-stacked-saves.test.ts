@@ -23,7 +23,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import {
@@ -483,6 +483,10 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			);
 			kept = true;
 			const device = statSync(wt).dev;
+			const deviceBigInt = statSync(wt, { bigint: true }).dev;
+			const loopMajor = ((deviceBigInt >> 8n) & 0xfffn) | ((deviceBigInt >> 32n) & ~0xfffn);
+			const loopMinor = (deviceBigInt & 0xffn) | ((deviceBigInt >> 12n) & ~0xffn);
+			const loopDevPath = `/dev/${basename(realpathSync(`/sys/dev/block/${loopMajor}:${loopMinor}`))}`;
 			const data = randomBytes(256 * 1024);
 			writeFileSync(join(wt, "late.bin"), data);
 			const refused = await saveSnapshot({ cwd: wt, chain: "release-hidden", reason: "release", ...t.a.common });
@@ -491,9 +495,9 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal(refused.error.code, "busy");
 			assert.equal(
 				refused.error.message,
-				`Detaching the worktree at "${wt}" didn't end its file system: it is still mounted in another mount ` +
-					"namespace or folder, so its image can still change. Nothing was saved. Stop the programs that hold it (such as a " +
-					"container or sandbox started while the worktree was mounted), then run the command again.",
+				`Detaching the worktree at "${wt}" didn't release its image: the image is still attached to ${loopDevPath}, ` +
+					"so it can still change. Nothing was saved. Stop any programs or close any open references using it, " +
+					"then run the command again.",
 			);
 			assert.equal(statSync(wt).dev, device, "mounted again on the loop device that still held the image");
 			assert.ok(readFileSync(join(wt, "late.bin")).equals(data), "the worktree is mounted again, its data intact");
@@ -592,7 +596,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			// 1. Bind imgA, detach it, and rebind the exact same loop device to imgB (retrying if a parallel test grabs
 			//    the freed slot in between): linuxLoopDeviceLetGo must confirm let-go immediately without waiting 10 s.
 			let reusedDev = "";
-			for (let attempt = 0; attempt < 5; attempt += 1) {
+			for (let attempt = 0; attempt < 20; attempt += 1) {
 				const dev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
 				owned.push({ dev, identity: imgAIdentity });
 				detachOwnedAt(owned.length - 1);

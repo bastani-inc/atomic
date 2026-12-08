@@ -1,0 +1,3 @@
+### Fixed
+
+- Preserved the held-worktree classification when a Linux release save's final bounded `losetup` check is aborted at the 10-second wait deadline or encounters a brief transient error, and made the post-unmount refusal message strictly match what was verified at message time (naming holding processes only when corroborated as mounted in another namespace with the loop backing re-verified before and after the scan, naming `/dev/loopN` as attached without claiming a mount when no holder is found or the scan fails, and reporting when the image was last seen attached when only a carried-over or uncorroborated observation exists).
