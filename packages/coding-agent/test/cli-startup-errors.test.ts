@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { exitOnDecisionConfigError, exitOnStartupFailure, type StartupFailureIo } from "../src/cli/settings-startup.ts";
 import { SessionAlreadyOpenError } from "../src/core/session-manager-errors.ts";
 import { StorageConfigError, StorageUnavailableError } from "../src/core/storage/errors.ts";
@@ -126,4 +126,52 @@ it("prints a thrown value that is not an error, and exits 1 (#8016)", async () =
 
 	expect(code).toBe(1);
 	expect(printed).toEqual([expect.stringContaining("Error: the engine closed its pipe")]);
+});
+
+/** A failure whose message, wrapped error and stack each hold a password or a token, none of them in a URL. */
+function failureWithCredentials(): Error {
+	const failure = new Error("THE FAILURE password=MESSAGE-PASSWORD", {
+		cause: new Error("the pool closed: token: ghp_0123456789abcdefghijCAUSETOKEN"),
+	});
+	failure.stack = "Error: THE FAILURE password=MESSAGE-PASSWORD\n    at connect (dbPassword=STACK-PASSWORD)";
+	return failure;
+}
+
+it("prints an unknown startup failure with every credential redacted, in its message, the errors it wraps and its stack (#8016)", async () => {
+	const { printed, code } = await startupFailure(failureWithCredentials());
+
+	expect(code).toBe(1);
+	const [text = ""] = printed;
+	expect(text).toContain("Error: THE FAILURE password=");
+	expect(text).toContain("Caused by: Error: the pool closed: token: ");
+	expect(text).not.toMatch(/MESSAGE-PASSWORD|CAUSETOKEN|STACK-PASSWORD/);
+});
+
+it("prints only the error's name and message, redacted, when the full redaction cannot load, and says what it withheld (#8016)", async () => {
+	vi.resetModules();
+	vi.doMock("../src/utils/credential-redaction.ts", () => {
+		throw new Error("the redaction module could not load");
+	});
+	try {
+		const { exitOnUnhandledStartupFailure } = await import("../src/cli/settings-startup.ts");
+		const printed: string[] = [];
+		const exited = await exitOnUnhandledStartupFailure(failureWithCredentials(), {
+			error: (text) => printed.push(text),
+			exit: (code) => {
+				throw new Exited(code);
+			},
+		}).catch((caught: unknown) => caught);
+
+		expect(exited).toBeInstanceOf(Exited);
+		expect((exited as Exited).code).toBe(1);
+		expect(printed).toEqual([
+			expect.stringContaining(
+				"Error: THE FAILURE password=[redacted]\nIts stack and the errors it wraps are not shown: they could not be checked for credentials.",
+			),
+		]);
+		expect(printed[0]).not.toMatch(/MESSAGE-PASSWORD|CAUSETOKEN|STACK-PASSWORD|pool closed|connect/);
+	} finally {
+		vi.doUnmock("../src/utils/credential-redaction.ts");
+		vi.resetModules();
+	}
 });

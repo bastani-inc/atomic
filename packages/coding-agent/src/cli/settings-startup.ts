@@ -34,6 +34,8 @@ function knownStartupFailure(error: unknown): StartupFailureReport | undefined {
 	if (error instanceof SessionConflictError) return { text: sessionConflictMessage(error), code: 1 };
 	if (isDecisionConfigError(error) || isRpcTransportFailure(error))
 		return { text: `Error: ${error.message}`, code: 1 };
+	// An update that replaced the installation while Atomic started: its message says to start again.
+	if (error instanceof Error && error.name === "UpdatedInstallError") return { text: error.message, code: 1 };
 	const config = storageConfigErrorIn(error);
 	if (config !== undefined) return { text: `Error: ${config.message}`, code: 1 };
 	return undefined;
@@ -62,23 +64,64 @@ function unexpectedStartupFailure(error: unknown): StartupFailureReport {
 	return { text: lines.join("\n"), code: 1 };
 }
 
-/** The user info of every URL in a text, such as `postgres://atomic:password@`: what it is replaced with. */
-const URL_USER_INFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/giu;
+/** How long a failed startup waits for {@link loadStartupFailureRedaction} before it prints the safe diagnostic. */
+const REDACTION_WAIT_MS = 2_000;
 
 /**
- * What every startup report passes through before it is printed (#8016). It covers the whole report, so each error of
- * the chain, its message, hint and stack. Until {@link loadStartupFailureRedaction} has loaded every credential shape
- * Atomic redacts elsewhere, it removes the user info of URLs, which is where a startup error holds a password.
+ * The credential shapes the safe diagnostic removes without the full redaction: the user info of URLs, values of
+ * password, secret, token and key fields, bearer and basic credentials, and well-known token prefixes.
  */
-let redactReport: (text: string) => string = (text) => text.replace(URL_USER_INFO, "$1");
+const FALLBACK_REDACTIONS: readonly (readonly [RegExp, string])[] = [
+	[/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*@/giu, "$1"],
+	[
+		/\b((?:[a-z0-9]*[-_]?)?(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credentials?|authorization)["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/giu,
+		"$1[redacted]",
+	],
+	[/\b(bearer|basic)\s+[a-z0-9._~+/=-]{8,}/giu, "$1 [redacted]"],
+	[
+		/\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|sk-[a-z0-9_-]{20,}|xox[abprs]-[a-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9a-z_-]{35}|glpat-[a-z0-9_-]{20,})\b/giu,
+		"[redacted]",
+	],
+];
+
+function fallbackRedaction(text: string): string {
+	return FALLBACK_REDACTIONS.reduce(
+		(redacted, [pattern, replacement]) => redacted.replace(pattern, replacement),
+		text,
+	);
+}
+
+/** Every credential shape Atomic redacts elsewhere, once {@link loadStartupFailureRedaction} has loaded it. */
+let redactReport: ((text: string) => string) | undefined;
+let redactionLoading: Promise<void> | undefined;
 
 /**
- * Loads the full redaction of startup reports. Not part of this module: it would put its graph on the path of the
- * early editor's first frame, so startup loads it once that frame is drawn, and a failed startup before it prints.
+ * Loads the full redaction of startup reports, once. Not part of this module: it would put its graph on the path of
+ * the early editor's first frame, so startup starts loading it once that frame is drawn, and a failed startup waits
+ * for it before it prints (#8016).
  */
-export async function loadStartupFailureRedaction(): Promise<void> {
-	const { redactCredentialShapes } = await import("../utils/credential-redaction.ts");
-	redactReport = redactCredentialShapes;
+export function loadStartupFailureRedaction(): Promise<void> {
+	redactionLoading ??= import("../utils/credential-redaction.ts").then(({ redactCredentialShapes }) => {
+		redactReport = redactCredentialShapes;
+	});
+	return redactionLoading;
+}
+
+/** The full redaction, waiting at most {@link REDACTION_WAIT_MS} for it to load; undefined when it doesn't. */
+async function fullRedaction(): Promise<((text: string) => string) | undefined> {
+	if (redactReport !== undefined) return redactReport;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			loadStartupFailureRedaction().catch(() => undefined),
+			new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, REDACTION_WAIT_MS);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+	return redactReport;
 }
 
 export interface StartupFailureIo {
@@ -99,40 +142,62 @@ const PROCESS_IO: StartupFailureIo = {
  * unhandled rejections, which prints past the early editor's screen (#8016).
  */
 export async function exitOnStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
-	const [refused] = await Promise.all([
-		stateFolderRefusal(error).catch(() => undefined),
-		loadStartupFailureRedaction().catch(() => undefined),
-	]);
-	return exitWithReport(error, refused, io);
+	process.exitCode = 1;
+	const [refused, redact] = await Promise.all([stateFolderRefusal(error).catch(() => undefined), fullRedaction()]);
+	return printAndExit(error, refused, redact, io);
 }
 
 /**
- * Ends Atomic with a failure nothing handled while it started, such as a rejected promise nobody waited for, at once:
- * as {@link exitOnStartupFailure} does, without the check of the state folder, which reads files first (#8016).
+ * Ends Atomic with a failure nothing handled while it started, such as a rejected promise nobody waited for, as
+ * {@link exitOnStartupFailure} does, without the check of the state folder, which reads files first (#8016). It sets
+ * exit status 1 at once, and the caller's handler of the failure keeps the process running until it has printed.
  */
-export function exitOnUnhandledStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): never {
-	return exitWithReport(error, undefined, io);
+export function exitOnUnhandledStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
+	process.exitCode = 1;
+	// Already loaded, as it is once the early editor's first frame is drawn: exits now, before any other handler of the
+	// failure runs.
+	if (redactReport !== undefined) {
+		const redact = redactReport;
+		return new Promise<never>(() => printAndExit(error, undefined, redact, io));
+	}
+	return fullRedaction().then((redact) => printAndExit(error, undefined, redact, io));
 }
 
-function exitWithReport(error: unknown, refused: StartupFailureReport | undefined, io: StartupFailureIo): never {
-	let report: StartupFailureReport;
+/**
+ * Prints the report of `error` and exits with its status: every startup report ends here. With the full redaction,
+ * the whole report is printed redacted: each error of the chain, its message, hint and stack. Without it, the safe
+ * diagnostic: a report Atomic wrote itself, or the error's name and message, with the fallback's credential shapes
+ * removed, and a line saying what was withheld (#8016).
+ */
+function printAndExit(
+	error: unknown,
+	refused: StartupFailureReport | undefined,
+	redact: ((text: string) => string) | undefined,
+	io: StartupFailureIo,
+): never {
+	let text: string;
+	let code = 1;
 	try {
-		report = refused ?? knownStartupFailure(error) ?? unexpectedStartupFailure(error);
+		const known = refused ?? knownStartupFailure(error);
+		code = known?.code ?? 1;
+		if (redact !== undefined) text = redact((known ?? unexpectedStartupFailure(error)).text);
+		else if (known !== undefined) text = fallbackRedaction(known.text);
+		else {
+			const heading =
+				error instanceof Error
+					? `${error.name}: ${error.message}`
+					: `Error: ${typeof error === "string" ? error : typeof error}`;
+			text = `${fallbackRedaction(heading)}\nIts stack and the errors it wraps are not shown: they could not be checked for credentials.`;
+		}
 	} catch {
-		report = { text: "Error: Atomic failed to start, and the failure could not be read.", code: 1 };
+		text = "Error: Atomic failed to start, and the failure could not be read.";
 	}
-	return printAndExit(report, io);
-}
-
-/** Prints `report`, redacted, and exits with its status: every startup report ends here. */
-function printAndExit(report: StartupFailureReport, io: StartupFailureIo): never {
 	try {
-		io.error(chalk.red(redactReport(report.text)));
+		io.error(chalk.red(text));
 	} catch {
-		// Exits with the failure's status all the same: what failed is the terminal, or the redaction, which then prints
-		// nothing rather than the report unredacted.
+		// Exits with the failure's status all the same: what failed is the terminal.
 	}
-	return io.exit(report.code);
+	return io.exit(code);
 }
 
 /** The report of a state folder the account may not write, or undefined for any other failure. */
@@ -156,7 +221,6 @@ export function sessionConflictMessage(error: SessionConflictError): string {
  * rethrown.
  */
 export function exitOnDecisionConfigError(error: unknown, io: StartupFailureIo = PROCESS_IO): never {
-	const report = knownStartupFailure(error);
-	if (report === undefined) throw error;
-	return printAndExit(report, io);
+	if (knownStartupFailure(error) === undefined) throw error;
+	return printAndExit(error, undefined, redactReport, io);
 }

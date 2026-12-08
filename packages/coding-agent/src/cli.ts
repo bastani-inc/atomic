@@ -185,11 +185,16 @@ if (heapArgs.length > 0) {
 			main(runArgs).catch(exitOnStartupFailure);
 		})
 		// An update that replaced the installation while this process started leaves modules that no longer load: say
-		// to start again instead of failing with the runtime's error. Any other failure is printed as it is, with what
-		// caused it, and ends Atomic with status 1: left to the runtime, it would be a rejection nothing handles (#8016).
+		// to start again instead of failing with the runtime's error. Any other failure is reported as a failed startup:
+		// left to the runtime, it would be a rejection nothing handles (#8016). Without the module that reports it, only
+		// a fixed message is printed, since nothing could check the error for credentials.
 		.catch(async (error: unknown) => {
 			const updated = await updatedInstallError(error, APP_NAME).catch(() => undefined);
-			console.error(updated ? updated.message : error);
+			const startupFailures = await import("./cli/settings-startup.ts").catch(() => undefined);
+			if (startupFailures !== undefined) return startupFailures.exitOnStartupFailure(updated ?? error);
+			console.error(
+				`Error: ${APP_NAME} failed to start: ${updated ? "it was updated while it started; start it again" : "its files could not be loaded; install it again"}.`,
+			);
 			process.exit(1);
 		});
 }

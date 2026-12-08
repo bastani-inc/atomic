@@ -369,41 +369,69 @@ const RUNTIMES = [
 ] as const;
 const FAILURES = ["a promise nothing handles is rejected", "an exception nothing catches is thrown"] as const;
 
+interface FailingCliOptions {
+	/** A JavaScript expression for the error. */
+	readonly error?: string;
+	/** Fail as soon as Atomic writes `shown`, in the same turn, instead of in the next one. */
+	readonly immediately?: boolean;
+	/** One of Atomic's built files, by its path under the package, that fails to load with this message: Node.js only. */
+	readonly failingFile?: { readonly path: string; readonly message: string };
+}
+
 /**
  * Starts Atomic on `runtime` with a module that fails as `failure` says, outside anything that handles its failure, once
  * Atomic writes `shown` to the terminal. Only in the process that shows the interface: an engine child fails nothing.
  */
 function startFailingCli(
 	runtime: (typeof RUNTIMES)[number],
-	failure: (typeof FAILURES)[number],
+	failure: (typeof FAILURES)[number] | undefined,
 	shown: string,
-	/** A JavaScript expression for the error. */
-	error = 'new Error("THE FAILURE")',
+	options: FailingCliOptions = {},
 ): PtyProgram {
 	const dir = makeTempDirectory("atomic-early-editor-failure-");
 	roots.push(dir);
 	const preload = join(dir, "startup-failure.cjs");
-	writeFileSync(
-		preload,
-		`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
-	const write = process.stdout.write;
+	const [name, executable] = runtime;
+	const failingFile = options.failingFile;
+	const failingPath = failingFile === undefined ? "" : join(PACKAGE, failingFile.path);
+	const failingSource = failingFile === undefined ? "" : `throw new Error(${JSON.stringify(failingFile.message)});`;
+	const loadFailure =
+		failingFile === undefined
+			? ""
+			: `require("node:module").registerHooks({
+		load(url, context, next) {
+			if (url.startsWith("file:") && require("node:url").fileURLToPath(url) === ${JSON.stringify(failingPath)})
+				return { format: "module", source: ${JSON.stringify(failingSource)}, shortCircuit: true };
+			return next(url, context);
+		},
+	});`;
+	const fail =
+		failure === undefined
+			? ""
+			: `const write = process.stdout.write;
 	let failed = false;
 	process.stdout.write = function (chunk, ...rest) {
 		const result = write.call(this, chunk, ...rest);
 		if (!failed && String(chunk).includes(${JSON.stringify(shown)})) {
 			failed = true;
-			setImmediate(() => {
-				const error = ${error};
+			const fail = () => {
+				const error = ${options.error ?? 'new Error("THE FAILURE")'};
 				if (${JSON.stringify(failure === FAILURES[0])}) Promise.reject(error);
 				else throw error;
-			});
+			};
+			if (${JSON.stringify(options.immediately === true)}) fail();
+			else setImmediate(fail);
 		}
 		return result;
-	};
+	};`;
+	writeFileSync(
+		preload,
+		`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	${loadFailure}
+	${fail}
 }
 `,
 	);
-	const [name, executable] = runtime;
 	return startCli(["--approve"], {}, undefined, {
 		executable: executable(),
 		args: [name === "Bun" ? "--preload" : "--require", preload],
@@ -480,22 +508,22 @@ const CREDENTIAL_ERRORS = [
 		"Could not reach postgres://db.example.com/atomic",
 	],
 	[
-		"in an error it wraps and in a line of its stack",
+		"or a token in its message, in an error it wraps and in a line of its stack",
 		`(() => {
-					const error = new Error("THE FAILURE", { cause: new Error("the pool for ${urlWith("CAUSE-PASSWORD")} closed") });
-					error.stack = "Error: THE FAILURE\\n    at connect (${urlWith("STACK-PASSWORD")})";
+					const error = new Error("THE FAILURE password=MESSAGE-PASSWORD", { cause: new Error("the pool closed: token: ghp_0123456789abcdefghijCAUSEPASSWORD") });
+					error.stack = "Error: THE FAILURE password=MESSAGE-PASSWORD\\n    at connect (dbPassword=STACK-PASSWORD)";
 					return error;
 				})()`,
-		"Caused by: Error: the pool for postgres://db.example.com/atomic closed",
+		"Caused by: Error: the pool closed: token:",
 	],
 ] as const;
 
 for (const runtime of RUNTIMES)
 	for (const [where, error, shown] of CREDENTIAL_ERRORS)
 		test(
-			`on ${runtime[0]}, a password ${where} that fails Atomic's startup is not printed`,
+			`on ${runtime[0]}, a password ${where} that fails Atomic's startup at once is not printed`,
 			async () => {
-				const program = startFailingCli(runtime, FAILURES[0], "❯", error);
+				const program = startFailingCli(runtime, FAILURES[0], "❯", { error, immediately: true });
 				const exit = (await program.exited) as PtyExit;
 				assert.equal(exit.timedOut, false);
 				assert.equal(exit.exitCode, 1);
@@ -507,6 +535,58 @@ for (const runtime of RUNTIMES)
 			},
 			REAL_CLI_TEST_TIMEOUT_MS,
 		);
+
+// These fail one of Atomic's built files through Node.js's module hooks. A Bun runtime plugin in a preload did not apply
+// to those files, so Bun has no equivalent here; what they cover does not depend on the runtime.
+{
+	const runtime = RUNTIMES[0];
+	test(
+		`on ${runtime[0]}, a module of Atomic that fails to load at startup is reported with its password redacted`,
+		async () => {
+			const program = startFailingCli(runtime, undefined, "", {
+				failingFile: { path: "dist/main.js", message: "main failed: password=MAIN-PASSWORD" },
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			const lines = await normalScreenLines(output, 100, 30);
+			assert.ok(
+				lines.some((line) => line.includes("Error: main failed: password=")),
+				`the error is shown:\n${lines.join("\n")}`,
+			);
+			assert.doesNotMatch(output, /MAIN-PASSWORD/, "no password is written to the terminal");
+			assert.deepEqual(runtimeReport(lines), [], `the runtime did not report it:\n${lines.join("\n")}`);
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
+
+	test(
+		`on ${runtime[0]}, when the redaction cannot load, a startup failure shows only its name and message, redacted`,
+		async () => {
+			const program = startFailingCli(runtime, FAILURES[0], "❯", {
+				error: CREDENTIAL_ERRORS[1][1],
+				immediately: true,
+				failingFile: { path: "dist/utils/credential-redaction.js", message: "the redaction did not load" },
+			});
+			const exit = (await program.exited) as PtyExit;
+			assert.equal(exit.timedOut, false);
+			assert.equal(exit.exitCode, 1);
+			const output = program.output();
+			const lines = await normalScreenLines(output, 100, 30);
+			const text = lines.join("");
+			assert.ok(text.includes("Error: THE FAILURE password=[redacted]"), `the error is shown:\n${lines.join("\n")}`);
+			assert.ok(
+				text.includes(
+					"Its stack and the errors it wraps are not shown: they could not be checked for credentials.",
+				),
+				`it says what it withheld:\n${lines.join("\n")}`,
+			);
+			assert.doesNotMatch(output, /PASSWORD|pool closed/, "nothing it withheld is written to the terminal");
+		},
+		REAL_CLI_TEST_TIMEOUT_MS,
+	);
+}
 
 test(
 	"a startup warning that waits for a key after the prompt showed is shown alone, and nothing of the prompt stays",
