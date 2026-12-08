@@ -19,4 +19,4 @@
 
 ### Changed
 
-- These names in `@bastani/atomic-ai/compat` are no longer deprecated: `getModel`, `getModels`, `getProviders`, `getImageModel`, `getImageModels`, `getImageProviders` and the stream functions for each API, such as `streamAnthropic`. They are the names of pi-ai. A pi extension that imports `@mariozechner/pi-ai` or `@earendil-works/pi-ai` gets these names from this module ([#8036](https://github.com/bastani-inc/atomic/pull/8036)).
+- These names in `@bastani/atomic-ai/compat` are no longer deprecated: `getModel`, `getModels`, `getProviders`, `getImageModel`, `getImageModels` and `getImageProviders`. The stream functions for each API, such as `streamAnthropic`, are also no longer deprecated. They are the names of pi-ai. A pi extension that imports `@mariozechner/pi-ai` or `@earendil-works/pi-ai` gets these names from this module ([#8036](https://github.com/bastani-inc/atomic/pull/8036)).
