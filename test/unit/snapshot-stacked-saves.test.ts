@@ -51,7 +51,10 @@ import {
 	manifestLayers,
 	saveSnapshotInternal,
 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
-import { linuxLoopDeviceLetGo } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	linuxLoopDeviceLetGo,
+	mountVerifiedLinuxLoop,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
 	readChainMarker,
@@ -864,6 +867,171 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal((await t.store.getHead("release-late-replace"))?.head.snapshotId, first.snapshotId);
 		} finally {
 			unregister();
+		}
+	}, 180_000);
+
+	test("late recovery after an upload failure honors the read-only loop guard on the verified inode and never mounts RO", async () => {
+		const t = await setUp("atomic-stack-release-late-ro-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-late-ro");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-late-ro");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const imgStat = statSync(imagePath, { bigint: true });
+		const imgMajor = ((imgStat.dev >> 8n) & 0xfffn) | ((imgStat.dev >> 32n) & ~0xfffn);
+		const imgMinor = (imgStat.dev & 0xffn) | ((imgStat.dev >> 12n) & ~0xffn);
+		const imgIdentity = `${imgMajor}:${imgMinor} ${imgStat.ino}`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		let roLoopDev = "";
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return Object.assign(store, {
+				putIfAbsent: async () => {
+					if (roLoopDev === "") {
+						const attached = spawnSync(
+							systemProgram("sudo"),
+							["-n", systemProgram("losetup"), "--read-only", "--find", "--show", "--", imagePath],
+							{ stdio: ["ignore", "pipe", "pipe"] },
+						);
+						assert.equal(attached.status, 0, `attach RO loop: ${attached.stderr?.toString()}`);
+						roLoopDev = attached.stdout.toString().trim();
+					}
+					throw new Error("simulated upload failure while RO loop holds image");
+				},
+			});
+		});
+		try {
+			const refused = await saveSnapshot({
+				cwd: wt,
+				chain: "release-late-ro",
+				reason: "release",
+				...t.a.common,
+			});
+			assert.equal(refused.saved, false, "save fails on upload error");
+			assert.ok(roLoopDev !== "", "attached RO loop device before recovery remount");
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"read-only loop guard refuses recovery remount rather than mounting the worktree read-only",
+			);
+			if (!refused.saved) {
+				assert.match(refused.error.message, /read-only/u);
+			}
+			assert.equal((await t.store.getHead("release-late-ro"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			unregister();
+			if (roLoopDev !== "") {
+				const check = spawnSync(
+					systemProgram("sudo"),
+					[
+						"-n",
+						systemProgram("losetup"),
+						"--list",
+						"--noheadings",
+						"--raw",
+						"--output",
+						"BACK-MAJ:MIN,BACK-INO",
+						roLoopDev,
+					],
+					{ stdio: ["ignore", "pipe", "pipe"] },
+				);
+				if (
+					check.status === 0 &&
+					check.stdout
+						.toString()
+						.trim()
+						.replace(/[ \t]+/gu, " ") === imgIdentity
+				) {
+					const detached = spawnSync(
+						systemProgram("sudo"),
+						["-n", systemProgram("losetup"), "--detach", roLoopDev],
+						{ stdio: ["ignore", "pipe", "pipe"] },
+					);
+					assert.equal(detached.status, 0, `detach RO loop ${roLoopDev}: ${detached.stderr?.toString()}`);
+				}
+			}
+		}
+	}, 180_000);
+
+	test("happy-path late recovery after an upload failure remounts the verified image read-write with unsaved edits intact", async () => {
+		const t = await setUp("atomic-stack-release-late-happy-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-late-happy");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-late-happy");
+		writeFileSync(join(wt, "keep.txt"), "keep-on-remount\n");
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return Object.assign(store, {
+				putIfAbsent: async () => {
+					throw new Error("simulated transient upload failure");
+				},
+			});
+		});
+		try {
+			const refused = await saveSnapshot({
+				cwd: wt,
+				chain: "release-late-happy",
+				reason: "release",
+				...t.a.common,
+			});
+			assert.equal(refused.saved, false, "save fails on upload error");
+			const mountLine = readFileSync("/proc/self/mountinfo", "utf8")
+				.split("\n")
+				.find((line) => line.split(" ")[4] === wt);
+			assert.ok(mountLine !== undefined, "worktree was remounted after upload failure");
+			assert.ok(mountLine.split(" ")[5]?.split(",").includes("rw"), `worktree mounted rw (${mountLine})`);
+			assert.equal(readFileSync(join(wt, "keep.txt"), "utf8"), "keep-on-remount\n");
+			writeFileSync(join(wt, "after-remount.txt"), "writable\n");
+			assert.equal((await t.store.getHead("release-late-happy"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			unregister();
+		}
+	}, 180_000);
+
+	test("mountVerifiedLinuxLoop refuses a mismatched file at loop-verification time without mounting or leaking a loop device", async () => {
+		const loopDir = realpathSync(mkdtempSync(join(xfsRoot!, "atomic-stack-verified-remount-")));
+		const imgA = join(loopDir, "a.img");
+		const imgB = join(loopDir, "b.img");
+		const mnt = join(loopDir, "mnt");
+		mkdirSync(mnt);
+		try {
+			writeFileSync(imgA, Buffer.alloc(1024 * 1024));
+			writeFileSync(imgB, Buffer.alloc(1024 * 1024));
+			const stA = statSync(imgA, { bigint: true });
+			const stB = statSync(imgB, { bigint: true });
+			const imgBIdentity = `${((stB.dev >> 8n) & 0xfffn) | ((stB.dev >> 32n) & ~0xfffn)}:${(stB.dev & 0xffn) | ((stB.dev >> 12n) & ~0xffn)} ${stB.ino}`;
+			// Modeling a replacement that lands right before `losetup` allocates a loop device: `mountVerifiedLinuxLoop`
+			// must detect the kernel `(BACK-MAJ:MIN, BACK-INO)` mismatch while holding the loop fd, release the
+			// autoclear loop device cleanly, never call `mount`, and throw an io identity error.
+			await assert.rejects(
+				() => mountVerifiedLinuxLoop(imgB, mnt, { dev: stA.dev, ino: stA.ino }),
+				(error: unknown) =>
+					isSnapshotError(error) && error.code === "io" && /changed while detaching/u.test(error.message),
+			);
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === mnt),
+				false,
+				"mismatched file was never mounted",
+			);
+			const listed = spawnSync(
+				systemProgram("sudo"),
+				["-n", systemProgram("losetup"), "--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO"],
+				{ stdio: ["ignore", "pipe", "pipe"] },
+			);
+			assert.equal(listed.status, 0, listed.stderr?.toString());
+			const stillAttached = listed.stdout
+				.toString()
+				.split("\n")
+				.some((line) => line.trim().replace(/[ \t]+/gu, " ") === imgBIdentity);
+			assert.equal(stillAttached, false, "autoclear freed the rejected loop device without leaking");
+		} finally {
+			rmSync(loopDir, { recursive: true, force: true });
 		}
 	}, 180_000);
 

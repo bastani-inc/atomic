@@ -3083,10 +3083,11 @@ async function linuxWorktreeMountedForDetach(mountPoint: string): Promise<boolea
 	return mountInfo.split("\n").some((line) => mountInfoPath(line.split(" ")[4] ?? "") === target);
 }
 
-/** The worktree file system a release flushed: its device and the verified image file it backed. */
+/** The worktree file system a release flushed: its device, verified image `(dev, ino)`, and pre-unmount open handle pinning that inode. */
 interface FlushedLinuxWorktree {
 	readonly device: bigint;
-	readonly image: { readonly dev: bigint; readonly ino: bigint };
+	readonly image: FileIdentity;
+	readonly imageHandle: FileHandle;
 }
 
 /**
@@ -3094,24 +3095,32 @@ interface FlushedLinuxWorktree {
  * and thaw (the freeze writes everything first, and fails when it can't), through the system's own programs. The thaw
  * always runs, and no stop skips it. Any failure refuses the save, which hasn't changed anything yet; so does another
  * mount namespace that holds the file system (see `linuxNamespacesHoldingDevice`), naming its programs.
+ *
+ * Pins an `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` handle to the image file BEFORE unmounting so the inode cannot be freed
+ * and recycled across detach, diff, upload, and any recovery remount.
  */
 async function flushLinuxWorktreeBeforeDetach(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 ): Promise<FlushedLinuxWorktree> {
-	const image = await lstat(context.imagePath, { bigint: true }).catch(() => undefined);
+	const imageHandle = await open(
+		context.imagePath,
+		fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+	).catch(() => undefined);
+	const image =
+		imageHandle === undefined ? undefined : await imageHandle.stat({ bigint: true }).catch(() => undefined);
 	// Only the worktree's own regular image file: open its root and verify in the kernel via `losetup` that its loop
-	// device backs this exact `(dev, ino)` while the root descriptor pins the mount, so any post-unmount check rests on
-	// a verified original binding rather than a path-only lookup.
+	// device backs this exact `(dev, ino)` while both `imageHandle` and `root` pin the inode and mount.
 	const root =
-		image === undefined || !image.isFile()
+		imageHandle === undefined || image === undefined || !image.isFile()
 			? undefined
 			: await openWorktreeImageRoot(context.mountPoint, context.imagePath, {
 					expectBacking: { dev: image.dev, ino: image.ino },
 				}).catch(() => undefined);
 	const shown = root === undefined ? undefined : await root.stat({ bigint: true }).catch(() => undefined);
-	if (root === undefined || image === undefined || shown === undefined) {
+	if (root === undefined || imageHandle === undefined || image === undefined || shown === undefined) {
 		await root?.close().catch(() => {});
+		await imageHandle?.close().catch(() => {});
 		throw new SnapshotError({
 			code: "io",
 			message:
@@ -3123,11 +3132,13 @@ async function flushLinuxWorktreeBeforeDetach(
 	const flushed: FlushedLinuxWorktree = {
 		device: shown.dev,
 		image: { dev: image.dev, ino: image.ino },
+		imageHandle,
 	};
 	// Only advice, so a scan that fails finds nothing: the check after the unmount still decides.
 	const holders = await linuxNamespacesHoldingDevice(shown.dev).catch(() => []);
 	if (holders.length > 0) {
 		await root.close().catch(() => {});
+		await imageHandle.close().catch(() => {});
 		throw mountedElsewhereError(context.mountPoint, holders, "before");
 	}
 	try {
@@ -3145,6 +3156,7 @@ async function flushLinuxWorktreeBeforeDetach(
 			}
 		}
 	} catch (error) {
+		await imageHandle.close().catch(() => {});
 		// A write error the file system reported keeps its own message: it says what failed and how to recover.
 		if (error instanceof SnapshotError && error.code === "corrupt") throw error;
 		const detail = error instanceof Error ? error.message : String(error);
@@ -3813,8 +3825,8 @@ async function linuxLoopDevicesOf(imagePath: string): Promise<readonly string[]>
 	return devices;
 }
 
-/** Verified `/proc/<pid>/fd/<fd>` mount source bound to a built-in Linux remount context so `mount` never reopens by pathname. */
-const verifiedLinuxMountSource = new WeakMap<SnapshotMountContext, string>();
+/** Expected `(dev, ino)` identity bound to a built-in Linux remount context so recovery mounts only a kernel-verified loop device. */
+const verifiedLinuxMountIdentity = new WeakMap<SnapshotMountContext, FileIdentity>();
 
 /** The mount controllers Atomic itself made for Linux, whose worktrees a detach flushes first (see `detachForDiff`). */
 const builtInLinuxControllers = new WeakSet<SnapshotMountController>();
@@ -3871,19 +3883,25 @@ function createLinuxMountController(): SnapshotMountController {
 
 		async mount(mountContext) {
 			const { imagePath, mountPoint, signal } = mountContext;
-			const mountSource = verifiedLinuxMountSource.get(mountContext) ?? imagePath;
+			const expectedIdentity = verifiedLinuxMountIdentity.get(mountContext);
 			await assertLinuxCanMount();
 			// Linux would mount the same file system twice while a read-only check of the image is still mounted.
-			await assertNoReadOnlyCheckMounted(mountSource, signal);
+			// Always pass the real `imagePath` so stale check folders in `dirname(imagePath)` are scanned; when
+			// `expectedIdentity` is pinned, match kernel RO loop devices directly against `(dev, ino)`.
+			await assertNoReadOnlyCheckMounted(imagePath, signal, expectedIdentity);
 			await mkdir(mountPoint, { recursive: true });
-			// Read-write or not at all: `mount -o loop` would otherwise mount the worktree read-only on a read-only loop
-			// device of the image that is still there.
-			await runLinuxPrivileged(
-				"mount",
-				["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", mountSource, mountPoint],
-				`mount "${imagePath}" at "${mountPoint}"`,
-				signal,
-			);
+			if (expectedIdentity !== undefined) {
+				await mountVerifiedLinuxLoop(imagePath, mountPoint, expectedIdentity, signal);
+			} else {
+				// Read-write or not at all: `mount -o loop` would otherwise mount the worktree read-only on a read-only loop
+				// device of the image that is still there.
+				await runLinuxPrivileged(
+					"mount",
+					["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint],
+					`mount "${imagePath}" at "${mountPoint}"`,
+					signal,
+				);
+			}
 			await stopXfsOnFullDisk(mountPoint, signal);
 			await clearWorktreeWriteErrors(imagePath);
 			if (typeof process.getuid === "function" && typeof process.getgid === "function" && process.getuid() !== 0) {
@@ -4843,16 +4861,17 @@ export async function reclaimReadOnlyCheck(
 	imagePath: string,
 	format: WorktreeImageFormat,
 	folder: string,
+	expectedIdentity?: FileIdentity,
 ): Promise<boolean> {
 	let target = folder;
-	let state = await reclaimReadOnlyCheckAt(imagePath, format, folder);
+	let state = await reclaimReadOnlyCheckAt(imagePath, format, folder, expectedIdentity);
 	const mnt = readOnlyCheckMountFolder(folder);
 	if (state === "bare") {
 		const inner = await mountFolderKind(mnt);
 		if (inner === "unknown") return false;
 		if (inner === "folder") {
 			target = mnt;
-			state = await reclaimReadOnlyCheckAt(imagePath, format, mnt);
+			state = await reclaimReadOnlyCheckAt(imagePath, format, mnt, expectedIdentity);
 		}
 	}
 	if (state !== "bare") return false;
@@ -4873,6 +4892,7 @@ async function reclaimReadOnlyCheckAt(
 	imagePath: string,
 	format: WorktreeImageFormat,
 	target: string,
+	expectedIdentity?: FileIdentity,
 ): Promise<"bare" | "mounted" | "unknown" | "other"> {
 	if (format === "vhdx-ntfs") {
 		const res = await runCommandAsync("powershell.exe", [
@@ -4890,7 +4910,7 @@ async function reclaimReadOnlyCheckAt(
 	if (
 		state !== "mounted" ||
 		(format === "apfs-sparseimage" && !(await macImageMountedAt(imagePath, target))) ||
-		(format === "xfs-raw" && !(await linuxCheckMountReads(target, imagePath)))
+		(format === "xfs-raw" && !(await linuxCheckMountReads(target, imagePath, expectedIdentity)))
 	) {
 		return state;
 	}
@@ -4971,10 +4991,16 @@ async function macImageMountedAt(imagePath: string, mountPoint: string): Promise
  * read-only XFS mount of a loop device that reads the file at `imagePath` (same device and inode), read-only. `false`
  * whenever that can't be shown.
  */
-async function linuxCheckMountReads(folder: string, imagePath: string): Promise<boolean> {
+async function linuxCheckMountReads(
+	folder: string,
+	imagePath: string,
+	expectedIdentity?: FileIdentity,
+): Promise<boolean> {
 	const [mounts, file] = await Promise.all([
 		linuxMountsAt(folder),
-		readBackingFileStamp(imagePath).catch(() => undefined),
+		expectedIdentity !== undefined
+			? Promise.resolve({ dev: expectedIdentity.dev.toString(), ino: expectedIdentity.ino.toString() })
+			: readBackingFileStamp(imagePath).catch(() => undefined),
 	]);
 	if (mounts?.length !== 1 || file === undefined) return false;
 	const mount = mounts[0]!;
@@ -4999,11 +5025,15 @@ export const READ_ONLY_CHECK_FOLDER_PREFIX = ".atomic-image-check-";
  * Detaches and removes the check folders of `imagePath` that a process killed during its check left beside it. Each
  * is removed only once it is confirmed to show no volume (see `reclaimReadOnlyCheck`); anything else stays as it is.
  */
-export async function reclaimStaleReadOnlyChecks(imagePath: string, format: WorktreeImageFormat): Promise<void> {
+export async function reclaimStaleReadOnlyChecks(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	expectedIdentity?: FileIdentity,
+): Promise<void> {
 	await sweepStalePidTempEntries(dirname(imagePath), READ_ONLY_CHECK_FOLDER_PREFIX, {
 		// The sweep itself never removes a check folder: the reclaim removes it, or it stays.
 		keep: async (folder) => {
-			await reclaimReadOnlyCheck(imagePath, format, folder).catch(() => false);
+			await reclaimReadOnlyCheck(imagePath, format, folder, expectedIdentity).catch(() => false);
 			return true;
 		},
 	});
@@ -5022,13 +5052,21 @@ const LINUX_LOOP_LISTING_PAUSE_MS = 100;
  * The read-only loop devices that read the file at `imagePath` (same device and inode, whatever name they were set up
  * with, such as another hard link), as `/dev/loopN`, from the system's `losetup`. None when there is no file there.
  */
-async function linuxReadOnlyLoopDevicesOf(imagePath: string, signal?: AbortSignal): Promise<readonly string[]> {
-	let file: BackingFileStatStamp;
-	try {
-		file = await readBackingFileStamp(imagePath);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
-		throw error;
+async function linuxReadOnlyLoopDevicesOf(
+	imagePath: string,
+	signal?: AbortSignal,
+	expectedIdentity?: FileIdentity,
+): Promise<readonly string[]> {
+	let file: Pick<BackingFileStatStamp, "dev" | "ino">;
+	if (expectedIdentity !== undefined) {
+		file = { dev: expectedIdentity.dev.toString(), ino: expectedIdentity.ino.toString() };
+	} else {
+		try {
+			file = await readBackingFileStamp(imagePath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+			throw error;
+		}
 	}
 	const listed = await runLinuxSystemTool(
 		"losetup",
@@ -5050,8 +5088,12 @@ async function linuxReadOnlyLoopDevicesOf(imagePath: string, signal?: AbortSigna
  * and until then `mount -o loop` takes that device and mounts the worktree read-only. One that stays is refused with
  * `busy`. A stop of `signal` ends the wait.
  */
-export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: AbortSignal): Promise<void> {
-	await reclaimStaleReadOnlyChecks(imagePath, "xfs-raw");
+export async function assertNoReadOnlyCheckMounted(
+	imagePath: string,
+	signal?: AbortSignal,
+	expectedIdentity?: FileIdentity,
+): Promise<void> {
+	await reclaimStaleReadOnlyChecks(imagePath, "xfs-raw", expectedIdentity);
 	const dir = dirname(imagePath);
 	// Only a folder that is confirmed gone, or confirmed to show nothing, lets the mount go on.
 	const cantTell = (folder: string, error: unknown) =>
@@ -5085,7 +5127,7 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 		// The folder the volume is at: the check folder's `mnt`, or the folder itself in an earlier version's layout.
 		const { state, at } = await readOnlyCheckState(folder);
 		if (state === "bare") continue;
-		if (state === "mounted" && !(await linuxCheckMountReads(at, imagePath))) {
+		if (state === "mounted" && !(await linuxCheckMountReads(at, imagePath, expectedIdentity))) {
 			throw new ReadOnlyCheckLeftAttached(
 				imagePath,
 				"xfs-raw",
@@ -5120,6 +5162,7 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 			readOnly = await linuxReadOnlyLoopDevicesOf(
 				imagePath,
 				signal ? AbortSignal.any([signal, listingDeadline.signal]) : listingDeadline.signal,
+				expectedIdentity,
 			);
 		} catch (error) {
 			signal?.throwIfAborted();
@@ -5857,6 +5900,78 @@ async function runLinuxSystemTool(
 	);
 }
 
+/** Exit status from `LINUX_VERIFIED_REMOUNT` when the attached loop device's kernel backing `(dev, ino)` did not match. */
+const LINUX_VERIFIED_REMOUNT_MISMATCH = 3;
+
+/**
+ * Privileged shell that mounts a Linux worktree image onto `$2` ONLY after holding the loop block device open (fd 4)
+ * and confirming in the kernel via `losetup` that its backing file matches `(BACK-MAJ:MIN, BACK-INO, RO=0)` (`$3`, `$4`):
+ * - If an existing RW loop device already backs `($3, $4)` (e.g. held in another mount namespace), opens fd 4 on it,
+ *   re-verifies its kernel backing identity while fd 4 pins it, and mounts that block device directly (never `-o loop`).
+ * - Otherwise allocates a loop device with `losetup --find --show -- "$1"`, opens fd 4 BEFORE checking or arming
+ *   autoclear (`losetup --detach` while fd 4 is open sets `LO_FLAGS_AUTOCLEAR` without disrupting any other opener),
+ *   verifies `BACK-MAJ:MIN,BACK-INO,RO == "$3 $4 0"` in the kernel, and mounts `/dev/loopN` directly while fd 4 pins it.
+ *   On mismatch, closing fd 4 releases our autoclear attachment without calling `mount` and exits `3`.
+ */
+const LINUX_VERIFIED_REMOUNT = [
+	"trap '' HUP INT TERM",
+	`PATH=${LINUX_SYSTEM_PATH}`,
+	"export PATH",
+	'existing=$(losetup --list --noheadings --raw --output NAME,BACK-MAJ:MIN,BACK-INO,RO | while read -r n mm ino ro; do if [ "$mm" = "$3" ] && [ "$ino" = "$4" ] && [ "$ro" = "0" ]; then echo "$n"; break; fi; done)',
+	'if [ -n "$existing" ]; then',
+	'  if command exec 4<"$existing"; then',
+	'    id=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO,RO "$existing")',
+	'    if [ "$(echo $id)" = "$3 $4 0" ]; then',
+	'      mount -t xfs -w -o nouuid,nosuid,nodev,noatime "$existing" "$2"',
+	"      rc=$?; exec 4<&-; exit $rc",
+	"    fi",
+	"    exec 4<&-",
+	"  fi",
+	"fi",
+	'dev=$(losetup --find --show -- "$1") || exit 1',
+	'if ! command exec 4<"$dev"; then',
+	"  exit 1",
+	"fi",
+	'if ! losetup --detach "$dev"; then',
+	"  exec 4<&-; exit 1",
+	"fi",
+	'id=$(losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO,RO "$dev")',
+	'if [ "$(echo $id)" != "$3 $4 0" ]; then',
+	`  exec 4<&-; exit ${LINUX_VERIFIED_REMOUNT_MISMATCH}`,
+	"fi",
+	'mount -t xfs -w -o nouuid,nosuid,nodev,noatime "$dev" "$2"',
+	"rc=$?; exec 4<&-; exit $rc",
+].join("\n");
+
+/**
+ * Mounts `imagePath` at `mountPoint` via a kernel-verified RW loop block device matching `expectedIdentity`, holding
+ * the block-device fd open from before identity verification through `mount` so the loop minor cannot be recycled.
+ */
+export async function mountVerifiedLinuxLoop(
+	imagePath: string,
+	mountPoint: string,
+	expectedIdentity: FileIdentity,
+	signal?: AbortSignal,
+): Promise<void> {
+	const { major, minor } = deviceNumbers(expectedIdentity.dev);
+	const res = await runLinuxPrivilegedCommand(
+		LINUX_SYSTEM_SHELL,
+		["-c", LINUX_VERIFIED_REMOUNT, "sh", imagePath, mountPoint, `${major}:${minor}`, expectedIdentity.ino.toString()],
+		`mount "${imagePath}" at "${mountPoint}"`,
+		signal,
+		"/",
+	);
+	if (res.exitCode === LINUX_VERIFIED_REMOUNT_MISMATCH) {
+		throw imageIdentityChangedError(imagePath, mountPoint);
+	}
+	if (res.exitCode !== 0) {
+		throw await linuxCommandFailure(
+			`mount "${imagePath}" at "${mountPoint}"`,
+			res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`,
+		);
+	}
+}
+
 /** The exit status of the check's root shell when it set up a loop device and couldn't free it; it prints the device. */
 const LINUX_CHECK_LOOP_LEFT = 5;
 
@@ -6564,9 +6679,9 @@ async function mountKeepingDetachedWrites(
 				context.imagePath,
 				expectedIdentity,
 				context.mountPoint,
-				fsConstants.O_RDWR,
+				fsConstants.O_RDONLY,
 			);
-			verifiedLinuxMountSource.set(mountCtx, `/proc/${process.pid}/fd/${verifiedMountHandle.fd}`);
+			verifiedLinuxMountIdentity.set(mountCtx, expectedIdentity);
 		}
 		if (afterMount !== undefined) deferWindowsMountCwdRestore(mountCtx);
 		await controller.mount(mountCtx);
@@ -9149,6 +9264,8 @@ export interface QuiescedImageOutcome<T> {
 	readonly detachedDigest?: string;
 	/** Verified `(dev, ino)` identity of the Linux image detached by `detachForDiff` (carried into late recovery remounts). */
 	readonly verifiedIdentity?: FileIdentity;
+	/** Open read-only handle pinning the pre-unmount Linux image inode until release/recovery finishes (caller closes when `keepVerifiedHandle` was set). */
+	readonly verifiedHandle?: FileHandle;
 	/**
 	 * Whether the diff read a frozen reflink copy on a filesystem verified to support `metadata-only` extent-map
 	 * measurement (`blockdiffProbe().recommendedEngine === "metadata-only"`, Linux XFS `reflink=1` or btrfs).
@@ -9215,6 +9332,8 @@ export async function withQuiescedImage<T>(
 		 * so it describes the bytes the save stores (see SnapshotMountController.imageDigest).
 		 */
 		readonly hostDigestOnDetach?: () => Promise<string | undefined>;
+		/** Keep the pre-unmount verified Linux image handle open across upload/marker/recovery; caller closes it in `finally`. */
+		readonly keepVerifiedHandle?: boolean;
 	},
 	fn: (target: QuiescedImageTarget) => Promise<T>,
 ): Promise<QuiescedImageOutcome<T>> {
@@ -9235,6 +9354,7 @@ export async function withQuiescedImage<T>(
 		await trimLinuxWorktree(context);
 		const { cleanImageStamp, forcedWhileInUse, detached, bareFolder, verifiedHandle, verifiedIdentity } =
 			await detachForDiff(controller, context, options.onDetached, options.afterMount);
+		let transferredHandle = false;
 		try {
 			const detachedDigest =
 				detached && options.hostDigestOnDetach !== undefined ? await options.hostDigestOnDetach() : undefined;
@@ -9243,12 +9363,15 @@ export async function withQuiescedImage<T>(
 				context,
 				verifiedHandle !== undefined ? { fd: verifiedHandle.fd } : { path: context.imagePath },
 			);
+			const value = await fn({
+				path: context.imagePath,
+				...(verifiedHandle !== undefined ? { verifiedFd: verifiedHandle.fd } : {}),
+				...(verifiedIdentity ? { expectedIdentity: verifiedIdentity } : {}),
+			});
+			const keepHandle = options.keepVerifiedHandle === true && verifiedHandle !== undefined;
+			transferredHandle = keepHandle;
 			return {
-				value: await fn({
-					path: context.imagePath,
-					...(verifiedHandle !== undefined ? { verifiedFd: verifiedHandle.fd } : {}),
-					...(verifiedIdentity ? { expectedIdentity: verifiedIdentity } : {}),
-				}),
+				value,
 				liveStillMounted: false,
 				cleanImageStamp,
 				...(forcedWhileInUse ? { forcedWhileInUse } : {}),
@@ -9256,6 +9379,7 @@ export async function withQuiescedImage<T>(
 				bareFolder,
 				...(detachedDigest !== undefined ? { detachedDigest } : {}),
 				...(verifiedIdentity ? { verifiedIdentity } : {}),
+				...(keepHandle ? { verifiedHandle } : {}),
 			};
 		} catch (error) {
 			if (error instanceof SnapshotError && imageIdentityChangedErrors.has(error)) throw error;
@@ -9267,7 +9391,7 @@ export async function withQuiescedImage<T>(
 				remountOptions(bareFolder, verifiedIdentity),
 			);
 		} finally {
-			await verifiedHandle?.close().catch(() => {});
+			if (!transferredHandle) await verifiedHandle?.close().catch(() => {});
 		}
 	}
 
@@ -10044,97 +10168,104 @@ async function detachForDiff(
 		}
 	}
 	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
+	let keepFlushedHandle = false;
 	try {
-		detached = await controller.unmount(context);
-	} catch (error) {
-		// A detach that refused before running any detach command (the folder showed another volume, or Atomic couldn't
-		// tell what it shows) left everything as it was: nothing is mounted over the folder.
-		if (error instanceof SnapshotError && detachIdentityRefusals.has(error)) throw error;
-		throw await failedDetachError(
-			controller,
-			context,
-			toQuiesceError(error),
-			mountedFolder,
-			onDetached,
-			afterMount,
-			flushed?.image,
-		);
-	}
-	onDetached?.();
-	let bareFolder = false;
-	if (typeof controller.isMounted === "function") {
-		if (await controller.isMounted(context.mountPoint)) {
-			throw new SnapshotError({
-				code: "busy",
-				message: `Could not detach the worktree image from "${context.mountPoint}": it is still mounted. Close programs that use the worktree, then save again.`,
-				retryable: true,
-			});
-		}
-		const shown = await stat(context.mountPoint, { bigint: true }).catch(() => undefined);
-		bareFolder =
-			mountedFolder !== undefined &&
-			shown !== undefined &&
-			(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
-		// The folder under the mount shows now: from here on it refuses new files, so nothing lands under the mount.
-		if (bareFolder) await keepBareFolderUnwritable(controller, context.mountPoint);
-	}
-	// Only proof that the file system ended lets the save read the image: one that another mount namespace still holds
-	// can still change it. Mounting the worktree again then takes the loop device that still holds the image (`mount -o
-	// loop` uses it, not a second one), so the file system is never mounted twice.
-	if (flushed !== undefined) {
-		const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image);
-		if (letGo !== true) {
-			const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
-			const refusal = mountedElsewhereError(context.mountPoint, holders, letGo === false ? "held" : "unconfirmed");
-			throw await remountAfterFailedRelease(controller, context, refusal, {
-				bareFolder,
-				...(afterMount ? { afterMount } : {}),
-				expectedIdentity: flushed.image,
-			});
-		}
-	}
-	// From here on the worktree is detached: a failure mounts it again only from an `O_NOFOLLOW | O_NONBLOCK` handle
-	// verified against the pre-detach `(dev, ino)`, never mounting an unverified replacement.
-	let cleanImageStamp: BackingFileStatStamp;
-	let verifiedHandle: FileHandle | undefined;
-	if (flushed !== undefined) {
-		verifiedHandle = await openVerifiedLinuxImage(context.imagePath, flushed.image, context.mountPoint);
 		try {
-			await verifiedHandle.datasync();
-			const st = await verifiedHandle.stat();
-			await verifiedHandle.utimes(st.atime, new Date(st.mtimeMs - CLEAN_MTIME_OFFSET_MS));
-			cleanImageStamp = await readFdStatStamp(verifiedHandle.fd);
+			detached = await controller.unmount(context);
 		} catch (error) {
-			await verifiedHandle.close().catch(() => {});
-			if (!wasMounted) throw toQuiesceError(error);
-			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
-				bareFolder,
-				...(afterMount ? { afterMount } : {}),
-				expectedIdentity: flushed.image,
-			});
+			// A detach that refused before running any detach command (the folder showed another volume, or Atomic couldn't
+			// tell what it shows) left everything as it was: nothing is mounted over the folder.
+			if (error instanceof SnapshotError && detachIdentityRefusals.has(error)) throw error;
+			throw await failedDetachError(
+				controller,
+				context,
+				toQuiesceError(error),
+				mountedFolder,
+				onDetached,
+				afterMount,
+				flushed?.image,
+			);
 		}
-	} else {
-		try {
-			await fdatasyncFile(context.imagePath);
-			cleanImageStamp = await markImageClean(context.imagePath);
-		} catch (error) {
-			if (!wasMounted) throw toQuiesceError(error);
-			throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
-				bareFolder,
-				...(afterMount ? { afterMount } : {}),
-			});
+		onDetached?.();
+		let bareFolder = false;
+		if (typeof controller.isMounted === "function") {
+			if (await controller.isMounted(context.mountPoint)) {
+				throw new SnapshotError({
+					code: "busy",
+					message: `Could not detach the worktree image from "${context.mountPoint}": it is still mounted. Close programs that use the worktree, then save again.`,
+					retryable: true,
+				});
+			}
+			const shown = await stat(context.mountPoint, { bigint: true }).catch(() => undefined);
+			bareFolder =
+				mountedFolder !== undefined &&
+				shown !== undefined &&
+				(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
+			// The folder under the mount shows now: from here on it refuses new files, so nothing lands under the mount.
+			if (bareFolder) await keepBareFolderUnwritable(controller, context.mountPoint);
 		}
+		// Only proof that the file system ended lets the save read the image: one that another mount namespace still holds
+		// can still change it. Mounting the worktree again then takes the loop device that still holds the image (`mount -o
+		// loop` uses it, not a second one), so the file system is never mounted twice.
+		if (flushed !== undefined) {
+			const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image);
+			if (letGo !== true) {
+				const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
+				const refusal = mountedElsewhereError(
+					context.mountPoint,
+					holders,
+					letGo === false ? "held" : "unconfirmed",
+				);
+				throw await remountAfterFailedRelease(controller, context, refusal, {
+					bareFolder,
+					...(afterMount ? { afterMount } : {}),
+					expectedIdentity: flushed.image,
+				});
+			}
+		}
+		// From here on the worktree is detached: verify `imagePath` was not replaced right after unmount (including with
+		// a FIFO or symlink), then act strictly through the pre-unmount pinned `flushed.imageHandle`.
+		let cleanImageStamp: BackingFileStatStamp;
+		if (flushed !== undefined) {
+			const postDetachCheck = await openVerifiedLinuxImage(context.imagePath, flushed.image, context.mountPoint);
+			await postDetachCheck.close().catch(() => {});
+			try {
+				await flushed.imageHandle.datasync();
+				const st = await flushed.imageHandle.stat();
+				await flushed.imageHandle.utimes(st.atime, new Date(st.mtimeMs - CLEAN_MTIME_OFFSET_MS));
+				cleanImageStamp = await readFdStatStamp(flushed.imageHandle.fd);
+			} catch (error) {
+				if (!wasMounted) throw toQuiesceError(error);
+				throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
+					bareFolder,
+					...(afterMount ? { afterMount } : {}),
+					expectedIdentity: flushed.image,
+				});
+			}
+		} else {
+			try {
+				await fdatasyncFile(context.imagePath);
+				cleanImageStamp = await markImageClean(context.imagePath);
+			} catch (error) {
+				if (!wasMounted) throw toQuiesceError(error);
+				throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {
+					bareFolder,
+					...(afterMount ? { afterMount } : {}),
+				});
+			}
+		}
+		const forcedWhileInUse = detached?.forcedWhileInUse;
+		keepFlushedHandle = flushed !== undefined;
+		return {
+			cleanImageStamp,
+			...(flushed !== undefined ? { verifiedHandle: flushed.imageHandle, verifiedIdentity: flushed.image } : {}),
+			...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
+			detached: wasMounted,
+			bareFolder,
+		};
+	} finally {
+		if (!keepFlushedHandle) await flushed?.imageHandle.close().catch(() => {});
 	}
-	const forcedWhileInUse = detached?.forcedWhileInUse;
-	return {
-		cleanImageStamp,
-		...(verifiedHandle !== undefined && flushed !== undefined
-			? { verifiedHandle, verifiedIdentity: { dev: flushed.image.dev, ino: flushed.image.ino } }
-			: {}),
-		...(forcedWhileInUse?.length ? { forcedWhileInUse } : {}),
-		detached: wasMounted,
-		bareFolder,
-	};
 }
 
 /**

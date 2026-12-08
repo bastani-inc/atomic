@@ -3039,6 +3039,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let advanceKeptCopyAfterPublish = false;
 	let releaseDismount: SnapshotCheckpointContext | undefined;
 	let releaseExpectedIdentity: FileIdentity | undefined;
+	let releaseVerifiedHandle: { close(): Promise<void> } | undefined;
 	// The PowerShell session of an idle release's read-only check on Windows, started before the detach.
 	let windowsCheck: WindowsReadOnlyCheckSession | undefined;
 	let releaseBareFolder = false;
@@ -3960,6 +3961,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							? { listingOf: savedContentListing(format, options.signal) }
 							: {}),
 						...(verifyWindowsRemountAccessPaths ? { afterMount: verifyWindowsRemountAccessPaths } : {}),
+						...(releaseMount ? { keepVerifiedHandle: true } : {}),
 					},
 					async (target) => {
 						// The release detached the worktree: confirm on the image it leaves behind that nothing changed.
@@ -4126,6 +4128,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					},
 				));
 
+		if ("verifiedHandle" in quiescedOutcome && quiescedOutcome.verifiedHandle !== undefined) {
+			releaseVerifiedHandle = quiescedOutcome.verifiedHandle;
+		}
 		const quiescedValue = quiescedOutcome.value;
 		if (quiescedValue.kind === "check-stopped") {
 			// The image may still be attached: the worktree stays detached, and the error says how to mount it again.
@@ -4957,6 +4962,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			ms: Math.round(performance.now() - started),
 		};
 	} finally {
+		await releaseVerifiedHandle?.close().catch(() => {});
 		for (const file of memoryFiles ?? []) closeMountHelperDescriptor(file.fd);
 		if (stagedCheckpoint !== undefined) await discardCheckpointClone(stagedCheckpoint.path);
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
