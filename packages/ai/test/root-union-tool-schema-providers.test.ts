@@ -528,4 +528,31 @@ describe("Anthropic tool schemas without a root union (#8041)", () => {
 			),
 		);
 	});
+
+	it.each(["Anthropic Messages", "Bedrock (Claude)"])(
+		"%s drops a reference written on the root when its target is in a removed root union (#8041)",
+		async (name) => {
+			const parameters = {
+				type: "object",
+				$dynamicRef: "#branch",
+				properties: { mode: { type: "string" } },
+				required: ["mode"],
+				anyOf: [{ $anchor: "branch", enum: [{ mode: "fast" }] }],
+			};
+
+			const { schema, strict } = await sentToolSchema(converterNamed(name), {
+				parameters,
+				strict: true,
+				instances: [],
+			});
+
+			expect(strict).toBe(true);
+			expect(schema).toEqual({
+				type: "object",
+				properties: { mode: { type: "string" } },
+				required: ["mode"],
+				additionalProperties: false,
+			});
+		},
+	);
 });

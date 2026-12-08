@@ -100,7 +100,8 @@ function withoutBrokenReferences(
 	const hasReference = (value: unknown) => someSchemaReference(value, () => true);
 	const rootEntries = Object.entries(inputSchema).flatMap(([key, value]): Array<[string, unknown]> => {
 		if (OPEN_SCHEMA_KEYS.includes(key)) return [];
-		if (!hasReference(value)) return [[key, value]];
+		// Search the entry, not only its value: a reference on the root, such as `$dynamicRef`, has a string value.
+		if (!hasReference({ [key]: value })) return [[key, value]];
 		return key === "additionalProperties" ? [[key, {}]] : [];
 	});
 	// fromEntries defines each key, also __proto__, as an own data property.
