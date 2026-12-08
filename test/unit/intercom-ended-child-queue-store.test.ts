@@ -253,6 +253,78 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+test("a stale opener whose hold is lost after file creation refuses without deleting a replacement broker's live queue", async () => {
+	const agentDir = join(directory(), "agent");
+	const intercom = join(agentDir, "intercom");
+	mkdirSync(intercom, { recursive: true, mode: 0o700 });
+	const path = join(intercom, "ended-child-queue.sqlite");
+	let lost = false;
+	let initializedInode: string | undefined;
+	const held = () => {
+		if (lost) return false;
+		if (existsSync(path)) {
+			// Simulate a replacement broker initializing the newly created inode before the stale opener's post-check.
+			const stats = statSync(path, { bigint: true });
+			initializedInode = `${stats.dev}:${stats.ino}`;
+			const live = new DatabaseSync(path);
+			try {
+				live.exec(
+					"CREATE TABLE replacement_state (id TEXT PRIMARY KEY) STRICT; INSERT INTO replacement_state VALUES ('live-row')",
+				);
+			} finally {
+				live.close();
+			}
+			lost = true;
+			return false;
+		}
+		return true;
+	};
+
+	await assert.rejects(openLocalEndedChildQueueStore(path, "stale-broker", false, {}, held), /was removed/);
+	assert.equal(lost, true, "the post-creation hold check ran after the replacement broker initialized the inode");
+	assert.equal(existsSync(path), true, "the replacement broker's database file must not be deleted");
+	const afterStats = statSync(path, { bigint: true });
+	assert.equal(`${afterStats.dev}:${afterStats.ino}`, initializedInode, "the initialized inode stays in place");
+	const verify = new DatabaseSync(path, { readOnly: true });
+	try {
+		const row = verify.prepare("SELECT id FROM replacement_state").get() as { id: string } | undefined;
+		assert.equal(row?.id, "live-row");
+	} finally {
+		verify.close();
+	}
+});
+
+test.runIf(process.platform === "win32")(
+	"refuses a held-directory open over the Windows plain-path limit instead of opening create-capable",
+	async () => {
+		const base = directory();
+		const targetLen = 248;
+		const fixedLen = join(base, "intercom", "ended-child-queue.sqlite").length;
+		const segments: string[] = [];
+		let remaining = Math.max(1, targetLen - fixedLen);
+		while (remaining > 0) {
+			const chunk = Math.min(remaining, 40);
+			segments.push("d".repeat(chunk));
+			remaining -= chunk + 1;
+		}
+		const intercom = join(base, ...segments, "intercom");
+		mkdirSync(intercom, { recursive: true, mode: 0o700 });
+		const path = join(intercom, "ended-child-queue.sqlite");
+		assert.ok(path.length > 240, `expected Windows path > 240 chars, got ${path.length}`);
+		const hold = holdDirectory(intercom);
+		assert.ok(hold);
+		try {
+			await assert.rejects(
+				openLocalEndedChildQueueStore(path, "broker-win-long", false, {}, () => hold.held()),
+				/existing-only mode/,
+			);
+			assert.equal(existsSync(path), false, "must not create a database file when refusing a long Windows path");
+		} finally {
+			hold.release();
+		}
+	},
+);
+
 test("a message kept once is kept once: the same id again is a duplicate", async () => {
 	const store = await open(join(directory(), "ended-child-queue.sqlite"), "broker-1");
 	assert.equal(await store.add(entry("m1")), "added");

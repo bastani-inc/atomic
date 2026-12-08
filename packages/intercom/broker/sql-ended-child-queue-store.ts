@@ -1521,18 +1521,20 @@ export async function openLocalEndedChildQueueStore(
 		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed", { cause: error });
 		throw error;
 	}
+	let store: EndedChildQueueStore | undefined;
 	try {
 		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed");
 		if (process.platform !== "win32")
 			for (const file of [path, `${path}-wal`, `${path}-shm`]) if (existsSync(file)) chmodSync(file, 0o600);
-		const store = await openSqlEndedChildQueueStore(
+		store = await openSqlEndedChildQueueStore(
 			{ database, prefix: "" },
 			{ home: "local", holder, ownsDatabase: true, retire, compact: true, ...continuity },
 		);
 		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed");
 		return store;
 	} catch (error) {
-		await database.close().catch(() => {});
+		if (store !== undefined) await store.close().catch(() => {});
+		else await database.close().catch(() => {});
 		if (directoryHeld?.() === false) throw new Error("its Intercom directory was removed", { cause: error });
 		throw error;
 	}
