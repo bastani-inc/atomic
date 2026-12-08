@@ -119,9 +119,9 @@ Running `atomic storage migrate` on an already up-to-date database is a no-op.
 
 ### Before you run migrate {#before-you-run-migrate}
 
-Only the owner role changes Atomic's tables. When a machine runs a newer Atomic than the tables were last migrated for, its runtime role sends no DDL (such as `CREATE`, `ALTER`, or `DROP`) and runs no `LOCK TABLE`. The row and table locks that its ordinary reads and writes take are unaffected. The same holds after a `migrate` that stopped part way: each step commits together with its record in the migration ledger, and running `migrate` again finishes the remaining steps.
+Only the owner role changes Atomic's tables. When a machine runs a newer Atomic than the tables were last migrated for, its runtime role sends no DDL (such as `CREATE`, `ALTER`, or `DROP`) and runs no `LOCK TABLE` for a schema change. The locks that its ordinary reads and writes take, including `LOCK TABLE … IN ROW EXCLUSIVE MODE`, are unaffected. The same holds after a `migrate` that stopped part way: each step commits together with its record in the migration ledger, and running `migrate` again finishes the remaining steps.
 
-- Atomic starts and opens sessions as before.
+- Atomic starts and opens sessions as before. The one exception is tables that still hold a trigger from a development build of Atomic: opening sessions fails with `StorageConfigError` (`reason: "migrate-required"`) until you migrate.
 - A feature that needs the newer tables, or a fence that keeps out older Atomic versions sharing the database, waits for `atomic storage migrate` and names the command to run. Other features keep working.
 
 In 0.11.x, these features wait for `migrate` when the tables come from 0.10.x:
