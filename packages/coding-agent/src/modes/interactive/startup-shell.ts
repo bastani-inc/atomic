@@ -27,6 +27,7 @@ import {
 import {
 	beforeStartupFailureReport,
 	releaseStartupFailures,
+	startupFailureClaimed,
 	startupFailuresHandled,
 } from "../../cli/startup-failures.ts";
 import { ENV_HARDWARE_CURSOR, getEnvValue } from "../../config.js";
@@ -369,7 +370,8 @@ export function takeStartupOutputGuard(): PendingTerminalOutputGuard | undefined
 
 /** Shows the early editor for the session this process starts. */
 export function startStartupShell(plan: StartupShellPlan): void {
-	if (shell !== undefined) return;
+	// Not once a failure is being reported: its report is printed on the screen the early editor would take (#8016).
+	if (shell !== undefined || startupFailureClaimed()) return;
 	try {
 		shell = new StartupShell(plan);
 	} catch {

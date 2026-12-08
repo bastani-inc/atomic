@@ -1,5 +1,6 @@
 import { ProcessTerminal, replaceControlCharacters, ScrollView, TuiAltScreen, VStack } from "@bastani/atomic-tui";
 import { loadStartupFailureRedaction } from "../../cli/settings-startup.ts";
+import { startupFailureClaimed, untilNoStartupFailure } from "../../cli/startup-failures.ts";
 import { reportDebugAsync } from "../../core/debug.ts";
 import { markEventLoopStartupComplete } from "../../core/event-loop-monitor.ts";
 import { rememberKeptOutput } from "../../core/kept-terminal-output.ts";
@@ -315,6 +316,8 @@ InteractiveModeBase.prototype.init = function (this: InteractiveModeBase): Promi
 };
 
 async function initialize(this: InteractiveModeBase): Promise<void> {
+	// A failure reported meanwhile ends Atomic: the session must not take the screen its report is printed on (#8016).
+	if (startupFailureClaimed()) await untilNoStartupFailure();
 	if (this.options.holdTuiForStartupTrust) await holdTuiForStartupTrust(this);
 	releaseStartupShellSignals();
 	this.registerSignalHandlers();

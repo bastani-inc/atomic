@@ -9,6 +9,8 @@ const UNREPORTED =
 	"Error: Atomic failed to start, and its report could not load. Start Atomic again; if it fails the same way, install it again.";
 
 let release: (() => void) | undefined;
+/** A failure is being reported: Atomic exits once it is printed, and nothing else of startup goes on meanwhile. */
+let claimed = false;
 /** Run before the report is printed: the early editor gives the terminal back while it shows. */
 let beforeReport: (() => void) | undefined;
 
@@ -20,10 +22,9 @@ let beforeReport: (() => void) | undefined;
  */
 export function handleStartupFailures(): void {
 	if (release !== undefined) return;
-	let failing = false;
 	const fail = (error: unknown) => {
-		if (failing) return;
-		failing = true;
+		if (claimed) return;
+		claimed = true;
 		process.exitCode = 1;
 		try {
 			beforeReport?.();
@@ -50,6 +51,19 @@ export function handleStartupFailures(): void {
 	};
 }
 
+/**
+ * Resolves at once, unless a failure is being reported: then never, so what would show the early editor or start the
+ * session waits for Atomic to exit, and takes no screen the report would be printed on and then erased from (#8016).
+ */
+export function untilNoStartupFailure(): Promise<void> {
+	return claimed ? new Promise<void>(() => {}) : Promise.resolve();
+}
+
+/** Whether a failure is being reported (see {@link untilNoStartupFailure}). */
+export function startupFailureClaimed(): boolean {
+	return claimed;
+}
+
 /** Whether startup's handlers of failures are installed: a failure nothing catches then ends Atomic. */
 export function startupFailuresHandled(): boolean {
 	return release !== undefined;
@@ -60,8 +74,9 @@ export function beforeStartupFailureReport(run: (() => void) | undefined): void 
 	beforeReport = run;
 }
 
-/** The session's interface handles failures from here on. */
+/** The session's interface handles failures from here on, unless one is being reported: its handlers stay till then. */
 export function releaseStartupFailures(): void {
+	if (claimed) return;
 	release?.();
 	release = undefined;
 	beforeReport = undefined;

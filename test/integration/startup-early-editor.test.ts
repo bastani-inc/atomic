@@ -651,7 +651,7 @@ for (const runtime of RUNTIMES)
 				assert.equal(exit.timedOut, false);
 				assert.equal(exit.exitCode, 1);
 				const output = program.output();
-				assert.ok(!output.includes("❯"), "the early editor did not show");
+				// Bun can learn of the rejection only once the early editor shows; it is reported all the same.
 				const lines = await normalScreenLines(output, 100, 30);
 				assert.ok(
 					lines.some((line) => line.startsWith("Error: THE FAILURE password=")),
@@ -662,6 +662,62 @@ for (const runtime of RUNTIMES)
 			},
 			REAL_CLI_TEST_TIMEOUT_MS,
 		);
+
+// Bun has no module hooks that run when Atomic's own files load, which this needs: it runs on Node.js only.
+test(
+	"on Node.js, a failure as Atomic starts whose report waits for the redaction is printed on the normal screen: neither the early editor nor the session starts meanwhile",
+	async () => {
+		const dir = makeTempDirectory("atomic-early-editor-entry-wait-");
+		roots.push(dir);
+		// The redaction module finishes loading only after the report stops waiting for it, so the report waits its whole
+		// bound, while the rest of Atomic could go on starting.
+		const preload = join(dir, "fail-at-start.cjs");
+		writeFileSync(
+			preload,
+			`if (!process.argv.some((arg) => arg.startsWith("--internal-engine"))) {
+	const { fileURLToPath } = require("node:url");
+	const redaction = ${JSON.stringify(join(PACKAGE, "dist", "utils", "credential-redaction.js"))};
+	require("node:module").registerHooks({
+		load(url, context, next) {
+			if (url.startsWith("file:") && !url.includes("?") && fileURLToPath(url) === redaction)
+				return {
+					format: "module",
+					source: "await new Promise((resolve) => setTimeout(resolve, 3000)); export * from " + JSON.stringify(url + "?late") + ";",
+					shortCircuit: true,
+				};
+			return next(url, context);
+		},
+	});
+	let emitWarning = process.emitWarning;
+	Object.defineProperty(process, "emitWarning", {
+		configurable: true,
+		get: () => emitWarning,
+		set(value) {
+			emitWarning = value;
+			queueMicrotask(() => {
+				Promise.reject(new Error("THE FAILURE password=" + ["WAIT", "PASSWORD"].join("-")));
+			});
+		},
+	});
+}
+`,
+		);
+		const program = startCli(["--approve"], {}, undefined, {
+			executable: process.execPath,
+			args: ["--require", preload],
+		});
+		const exit = (await program.exited) as PtyExit;
+		assert.equal(exit.timedOut, false);
+		assert.equal(exit.exitCode, 1);
+		const output = program.output();
+		assert.ok(!output.includes("❯"), "neither the early editor nor the session showed");
+		const lines = await normalScreenLines(output, 100, 30);
+		const text = lines.join("");
+		assert.ok(text.endsWith(WITHHELD_REPORT.join("")), `the fixed report is shown:\n${lines.join("\n")}`);
+		assert.doesNotMatch(output, /WAIT-PASSWORD|THE FAILURE/, "nothing of the error is written to the terminal");
+	},
+	REAL_CLI_TEST_TIMEOUT_MS,
+);
 
 // Bun has no module hooks that run when Atomic's own files load, which this needs: it runs on Node.js only.
 for (const [capture, ordinaryOutputFirst] of [
