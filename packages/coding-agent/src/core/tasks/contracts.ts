@@ -285,7 +285,13 @@ export type SettlementReceipt = {
 	elapsedMs?: number;
 };
 /** What the host itself knows of a settled task, beside its native receipt. */
-export type SettlementTiming = { readonly elapsedMs?: number };
+export type SettlementTiming = {
+	readonly elapsedMs?: number;
+	/** Task kind at settlement, retained independently of task-record eviction. */
+	readonly kind?: TaskRecord["kind"];
+	/** Whether the task ever yielded to the background before settling, independent of record eviction. */
+	readonly wasBackground?: boolean;
+};
 export type CancelReceipt = {
 	taskId: TaskId;
 	decision: "already-settled" | "already-finishing" | "cancellation-requested";
