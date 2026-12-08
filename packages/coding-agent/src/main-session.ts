@@ -397,10 +397,11 @@ export async function refreshSessionStorage(
 		const planned = await plannedSessionStorage(manager, parsed, settingsManager, sessionStore);
 		if (planned === undefined) return undefined;
 		const { options, key } = planned;
-		const previous = manager.getSessionStore();
 		const next = await resolveSessionStore(manager.getCwd(), options);
+		let previous: SessionStore | undefined;
 		try {
-			await manager.rebindStore(next, true);
+			// The store the session leaves is the one the move itself replaced, after any startup move that ran first.
+			previous = await manager.rebindStore(next, true);
 		} catch (error) {
 			await next.close();
 			throw error;
@@ -408,7 +409,7 @@ export async function refreshSessionStorage(
 		await binding?.retire();
 		initialStorageKeys.set(manager, key);
 		ownedSessionManagerStores.set(manager, next);
-		await previous.close();
+		await previous?.close();
 		return next;
 	} finally {
 		releaseMoves?.();

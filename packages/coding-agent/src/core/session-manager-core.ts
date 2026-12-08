@@ -1718,10 +1718,20 @@ export class SessionManager {
 		return entries;
 	}
 
-	/** @internal Finalize provisional startup storage after project trust resolves. */
-	rebindStore(store: SessionStore, removeProvisionalRecord: boolean): Promise<void> {
+	/**
+	 * @internal Finalize provisional startup storage after project trust resolves. `hooks.beforeWrite` runs first in
+	 * the session's mutation queue and may throw to write nothing. Resolves with the store the session left, or
+	 * undefined when it already lived in `store`.
+	 */
+	rebindStore(
+		store: SessionStore,
+		removeProvisionalRecord: boolean,
+		hooks?: { readonly beforeWrite?: () => void },
+	): Promise<SessionStore | undefined> {
 		return this.runMutation(async () => {
-			if (store === this.store) return;
+			hooks?.beforeWrite?.();
+			if (store === this.store) return undefined;
+			const replaced = this.store;
 			const header = this.recordHeader();
 			const prepared = repairSessionParentWrites(header.id, await this.compatibilityCopyEntries());
 			const entries = prepared.entries;
@@ -1738,6 +1748,7 @@ export class SessionManager {
 			this.sessionDir = store instanceof JsonlSessionStore ? store.descriptor.location : "";
 			this.restoreOpened(opened);
 			if (prepared.repaired.length > 0) this.importRepairs = [...this.importRepairs, ...prepared.repaired];
+			return replaced;
 		});
 	}
 

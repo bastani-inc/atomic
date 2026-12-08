@@ -22,6 +22,7 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { StorageUnavailableError } from "../src/core/storage/errors.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
 import type { StorageSelection } from "../src/core/storage/provider.ts";
+import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.ts";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.ts";
 import type { SessionStore } from "../src/core/storage/session/types.ts";
 import { openCliSession, refreshSessionStorage } from "../src/main-session.ts";
@@ -178,7 +179,8 @@ describe("a new session on a storage adapter starts before the adapter's store o
 			await assert.rejects(
 				sessionStoreReady(manager),
 				(error: unknown) =>
-					error instanceof StorageUnavailableError &&
+					error instanceof Error &&
+					error.name === "StorageUnavailableError" &&
 					sessionStoreFailureText(error).includes("ECONNREFUSED 10.0.0.5:5432"),
 			);
 			assert.equal(manager.isPersisted(), false);
@@ -438,60 +440,104 @@ describe("a project's own storage setting that takes the session from a store th
 	});
 });
 
-/** A store stand-in that holds one session record, as a move that failed after it wrote the record leaves it. */
-function storeWithRecord(record: { createdAt: string; cwd: string; entryIds: string[] } | undefined) {
-	const store = {
-		deleted: [] as string[],
-		closes: 0,
-		close: async () => void store.closes++,
-		readHeader: async (id: string) =>
-			record === undefined ? undefined : { id, version: 3, createdAt: record.createdAt, cwd: record.cwd },
-		load: async (id: string) => ({
-			header: { id, version: 3, createdAt: record!.createdAt, cwd: record!.cwd },
-			entries: record!.entryIds.map((entryId) => ({ id: entryId })),
-			lastSeq: record!.entryIds.length,
-		}),
-		delete: async (id: string) => {
-			store.deleted.push(id);
-			record = undefined;
-		},
-	};
-	return store as typeof store & SessionStore;
-}
-
-describe("a move that failed after it wrote the session's record", () => {
-	const sessionId = "01a2a0c4-0000-7000-8000-000000000003";
-	const header = { createdAt: "2026-12-08T19:00:00.000Z", cwd: "/work" };
-	const manager = (entryIds: string[]) => ({
-		moves: 0,
-		async rebindStore() {
-			this.moves++;
-		},
-		getEntries: () => entryIds.map((id) => ({ id })),
-		getSessionId: () => sessionId,
-		getHeader: () => header,
-	});
-
-	test("the next move removes the record it left, when that record is its own earlier copy", async () => {
-		const store = storeWithRecord({ ...header, entryIds: ["a"] });
-		const session = manager(["a", "b"]);
-		const binding = bindSessionStoreLater(session, { open: async () => store });
-		await binding.ready();
-		assert.deepEqual(store.deleted, [sessionId]);
-		assert.equal(session.moves, 1);
-	});
-
-	test("a record that another process changed stays, and the move fails on it", async () => {
-		const store = storeWithRecord({ ...header, entryIds: ["a", "written-elsewhere"] });
-		const session = {
-			...manager(["a", "b"]),
-			async rebindStore() {
-				throw new Error("Session already exists");
+describe("a record that a failed move wrote", () => {
+	test("stays: the next move fails on it, and nothing is deleted", async () => {
+		const deleted: string[] = [];
+		const store = Object.assign(countedStore(), { delete: async (id: string) => void deleted.push(id) });
+		let attempts = 0;
+		const binding = bindSessionStoreLater(
+			{
+				async rebindStore() {
+					attempts++;
+					throw new Error(
+						attempts === 1 ? "readback failed after the record was written" : "Session already exists",
+					);
+				},
+				getEntries: () => [{ id: "a" }],
+				getSessionId: () => "01a2a0c4-0000-7000-8000-000000000003",
 			},
-		};
-		const binding = bindSessionStoreLater(session, { open: async () => store });
+			{ open: async () => store },
+		);
+		await assert.rejects(binding.ready(), /readback failed/);
 		await assert.rejects(binding.ready(), /already exists/);
-		assert.deepEqual(store.deleted, []);
+		assert.deepEqual(deleted, []);
+	});
+});
+
+describe("errors the session shows for a store that failed", () => {
+	test("never show a URL's user info, from a frozen error or a thrown string, and leave the error itself alone", async () => {
+		const frozen = Object.freeze(
+			new Error("connect to postgres://atomic_runtime:hunter2@db.example.com:5432/atomic failed"),
+		);
+		const fromError = bindSessionStoreLater(controlledManager([{ id: "a" }]), {
+			open: async () => {
+				throw frozen;
+			},
+		});
+		await assert.rejects(fromError.ready(), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.doesNotMatch(error.message, /hunter2/);
+			assert.match(error.message, /db\.example\.com:5432\/atomic failed/);
+			return true;
+		});
+		assert.match(frozen.message, /hunter2/, "the adapter's own error is not changed");
+
+		const fromString = bindSessionStoreLater(controlledManager([{ id: "a" }]), {
+			open: async () => {
+				throw "postgres://atomic_runtime:hunter2@db.example.com/atomic refused";
+			},
+		});
+		await assert.rejects(fromString.ready(), (error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.doesNotMatch(error.message, /hunter2/);
+			return true;
+		});
+	});
+});
+
+describe("a project move while the startup move is still making its open mark", () => {
+	test("keeps the session in the project's store: the startup move writes nothing and ends", async () => {
+		const provisional = new MemorySessionStore();
+		const selected = new MemorySessionStore();
+		const writtenToSelected: string[] = [];
+		const create = selected.create.bind(selected);
+		selected.create = async (header, entries) => {
+			writtenToSelected.push(header.id);
+			return create(header, entries);
+		};
+		const project = new MemorySessionStore();
+		const manager = await SessionManager.create(provisional, cwd);
+		await manager.appendSessionInfo("before the moves");
+		let markMade!: () => void;
+		const marking = new Promise<void>((resolve) => {
+			markMade = resolve;
+		});
+		let marked = false;
+		const binding = bindSessionStoreLater(manager, {
+			open: async () => selected,
+			holdOpen: async () => {
+				marked = true;
+				await marking;
+				return async () => {
+					marked = false;
+				};
+			},
+		});
+		binding.allowMove();
+		while (!marked) await new Promise((resolve) => setTimeout(resolve, 5));
+
+		const release = binding.holdMoves();
+		const left = await manager.rebindStore(project, true);
+		await binding.retire();
+		release();
+		markMade();
+		await binding.settled();
+
+		assert.equal(left, provisional, "the project move replaced the provisional store");
+		assert.equal(manager.getSessionStore(), project, "the startup move never takes the session back");
+		assert.deepEqual(writtenToSelected, [], "nothing was written to the startup store");
+		assert.equal(marked, false, "the startup move's open mark is removed");
+		assert.equal(binding.state.status, "retired");
 	});
 });
 
