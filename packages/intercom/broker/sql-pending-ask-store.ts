@@ -35,6 +35,7 @@ import {
 	BROKER_LEASE_STALE_AFTER_MS,
 	LOST_SWEEP_MAINTENANCE,
 	LOST_SWEEP_STALE_AFTER_MS,
+	OUTBOX_CLAIM_STALE_AFTER_MS,
 	replyClaimValue,
 	SETTLED_ASK_RETENTION_MS,
 } from "./multinode-state-store.js";
@@ -217,17 +218,18 @@ async function openPendingAskStoreInCatalog({
 							replied: number | bigint | null;
 							reply_id: string | null;
 							ended_at: number | bigint | null;
+							held_at: number | bigint | null;
 						}
 					>(
-						`SELECT park_owner, park_key, replied, reply_id, ended_at FROM ${table} WHERE ${reverseRoute}`,
+						`SELECT park_owner, park_key, replied, reply_id, ended_at, held_at FROM ${table} WHERE ${reverseRoute}`,
 						...params,
 					);
 					if (existing !== undefined) {
 						await tx.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...params);
 						await tx.run(
 							`INSERT INTO ${table}(sender_session_id, target_session_id, message_id, park_owner, park_key, replied,
-								reply_id, ended_at)
-							 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+								reply_id, ended_at, held_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 							...params,
 							existing.park_owner,
 							existing.park_key,
@@ -235,6 +237,7 @@ async function openPendingAskStoreInCatalog({
 							existing.replied === null ? null : Number(existing.replied),
 							existing.reply_id,
 							existing.ended_at === null ? null : Number(existing.ended_at),
+							existing.held_at === null ? null : Number(existing.held_at),
 						);
 						const bumped = await tx.get<SqliteRow & { order: number | bigint }>(
 							`SELECT "order" FROM ${table} WHERE ${reverseRoute}`,
@@ -386,49 +389,79 @@ async function openPendingAskStoreInCatalog({
 			);
 			return Number(changes) === 0 ? { status: "no-match" } : { status: "marked" };
 		},
-		async settleTerminalClaims(): Promise<PendingAskSweepClaimsResult> {
-			const outboxProbe = dialect.tableExists(outbox);
-			if ((await database.get(outboxProbe.sql, ...outboxProbe.params)) === undefined) {
-				return { status: "settled", settled: 0, reopened: 0 };
-			}
-			const candidates = await database.all<
-				AskRow & { replied: number | bigint; reply_id: string; outbox_state: string }
-			>(
-				`SELECT r.sender_session_id, r.target_session_id, r.message_id, r.replied, r.reply_id, o.state AS outbox_state
-				 FROM ${table} r
-				 JOIN ${outbox} o ON o.sequence = ABS(r.replied) - 1 AND o.message_id = r.reply_id
-				 WHERE r.replied IS NOT NULL AND o.state IN ('delivered', 'failed')
-				 ORDER BY r."order"
-				 LIMIT 500`,
-			);
-			if (candidates.length === 0) return { status: "settled", settled: 0, reopened: 0 };
+		async settleTerminalClaims(options): Promise<PendingAskSweepClaimsResult> {
+			const legacyHoldMs = options?.legacyHoldMs ?? OUTBOX_CLAIM_STALE_AFTER_MS;
 			let settledCount = 0;
 			let reopenedCount = 0;
-			for (const row of candidates) {
-				const claimed = Number(row.replied);
+			const outboxProbe = dialect.tableExists(outbox);
+			if ((await database.get(outboxProbe.sql, ...outboxProbe.params)) !== undefined) {
+				const candidates = await database.all<
+					AskRow & { replied: number | bigint; reply_id: string; outbox_state: string }
+				>(
+					`SELECT r.sender_session_id, r.target_session_id, r.message_id, r.replied, r.reply_id, o.state AS outbox_state
+					 FROM ${table} r
+					 JOIN ${outbox} o ON o.sequence = ABS(r.replied) - 1 AND o.message_id = r.reply_id
+					 WHERE r.replied IS NOT NULL AND o.state IN ('delivered', 'failed')
+					 ORDER BY r."order"
+					 LIMIT 500`,
+				);
+				for (const row of candidates) {
+					const claimed = Number(row.replied);
+					const route: ReplyRoute = {
+						replySenderSessionId: row.target_session_id,
+						replyTargetSessionId: row.sender_session_id,
+						replyTo: row.message_id,
+					};
+					if (row.outbox_state === "failed" && claimed > 0) {
+						// Pre-handoff (+C) failure: never written to the recipient -> reopen by exact claim CAS.
+						const { changes } = await database.run(
+							`UPDATE ${table} SET replied = NULL, reply_id = NULL WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
+							...reverseParams(route),
+							row.reply_id,
+							claimed,
+						);
+						if (Number(changes) === 1) reopenedCount++;
+						continue;
+					}
+					// Delivered (any claim) OR failed after possible handoff (-C): delete by exact claim CAS and tombstone ONLY then.
+					const cleared = await database.transaction(async (tx) => {
+						const { changes } = await tx.run(
+							`DELETE FROM ${table} WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
+							...reverseParams(route),
+							row.reply_id,
+							claimed,
+						);
+						if (Number(changes) === 0) return false;
+						await remember(tx, route);
+						return true;
+					}, serial);
+					if (cleared) settledCount++;
+				}
+			}
+			// Routes moved as held by an earlier release (`replied = 1`, no `reply_id`): once the outbox claim staleness
+			// bound has passed since cutover, no earlier-release consumer can still hold a renewable claim, so close each
+			// with a tombstone (turning endless retryable refusals into a final answer without admitting another reply).
+			const legacyHeld = await database.all<AskRow>(
+				`SELECT sender_session_id, target_session_id, message_id
+				 FROM ${table}
+				 WHERE replied = 1 AND reply_id IS NULL AND (held_at IS NULL OR held_at <= ${now} - ?)
+				 ORDER BY "order"
+				 LIMIT 500`,
+				legacyHoldMs,
+			);
+			for (const row of legacyHeld) {
 				const route: ReplyRoute = {
 					replySenderSessionId: row.target_session_id,
 					replyTargetSessionId: row.sender_session_id,
 					replyTo: row.message_id,
 				};
-				if (row.outbox_state === "failed" && claimed > 0) {
-					// Pre-handoff (+C) failure: never written to the recipient -> reopen by exact claim CAS.
-					const { changes } = await database.run(
-						`UPDATE ${table} SET replied = NULL, reply_id = NULL WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
-						...reverseParams(route),
-						row.reply_id,
-						claimed,
-					);
-					if (Number(changes) === 1) reopenedCount++;
-					continue;
-				}
-				// Delivered (any claim) OR failed after possible handoff (-C): delete by exact claim CAS and tombstone ONLY then.
 				const cleared = await database.transaction(async (tx) => {
 					const { changes } = await tx.run(
-						`DELETE FROM ${table} WHERE ${reverseRoute} AND reply_id = ? AND replied = ?`,
+						`DELETE FROM ${table}
+						 WHERE ${reverseRoute} AND replied = 1 AND reply_id IS NULL
+							AND (held_at IS NULL OR held_at <= ${now} - ?)`,
 						...reverseParams(route),
-						row.reply_id,
-						claimed,
+						legacyHoldMs,
 					);
 					if (Number(changes) === 0) return false;
 					await remember(tx, route);
@@ -731,6 +764,7 @@ function replyRoutesSchema(dialect: StorageDialect, routes: string, settled: str
 			replied ${types.int},
 			reply_id TEXT,
 			ended_at ${types.int},
+			held_at ${types.int},
 			UNIQUE(sender_session_id, target_session_id, message_id)
 		);
 		CREATE INDEX IF NOT EXISTS ${routes}_target ON ${routes}(target_session_id, "order");
@@ -793,69 +827,128 @@ function retireLegacyRoutes(
 			}),
 		),
 	);
-	/** The legacy route `p`'s outcome as it moves: the claim it moves with (`replied`, `reply_id`), or none. */
-	let replied = "NULL";
-	let replyId = "NULL";
-	/** `p` moves (held or claimed by that release's work), whatever its own mark says. */
-	let moved = "FALSE";
-	/** That release delivered a reply of the asker's: the ask is answered, whatever its route says. */
-	let answered = "FALSE";
-	if (outbox !== undefined) {
-		const rows = `FROM ${outbox} o WHERE ${dialect.jsonText("o.frame_json", "message", "replyTo")} = p.message_id
-			AND ${dialect.jsonText("o.frame_json", "from", "id")} = p.target_session_id`;
-		const pendingRows = `${rows} AND o.state IN ('queued', 'claimed')`;
-		/** The asker's address is known, so its rows can be told from another recipient's. */
-		const told =
-			known === undefined
-				? "FALSE"
-				: `EXISTS (SELECT 1 FROM ${known} k WHERE k.intercom_session_id = p.sender_session_id)`;
-		const asker =
-			known === undefined
-				? "FALSE"
-				: `o.target_identity IN (SELECT k.target_identity FROM ${known} k WHERE k.intercom_session_id = p.sender_session_id)`;
-		/** Taken for delivery at least once: a broker of that release may have written it. */
-		const taken = "(o.state = 'claimed' OR o.claim_attempts > 0)";
-		const deliveredMine = `EXISTS (SELECT 1 ${rows} AND o.state = 'delivered' AND ${asker})`;
-		const failedTakenMine = `EXISTS (SELECT 1 ${rows} AND o.state = 'failed' AND o.claim_attempts > 0 AND ${asker})`;
-		const takenCount = `(SELECT COUNT(*) ${pendingRows} AND ${taken} AND ${asker})`;
-		const takenMine = (column: string) =>
-			`(SELECT ${column} ${pendingRows} AND ${taken} AND ${asker} ORDER BY o.sequence LIMIT 1)`;
-		const fresh = (column: string) =>
-			`(SELECT ${column} ${pendingRows} AND NOT ${taken} AND ${asker} ORDER BY o.sequence LIMIT 1)`;
-		answered = `(${told} AND ${deliveredMine})`;
-		const open = `(${told} AND NOT ${deliveredMine} AND NOT ${failedTakenMine})`;
-		const held = `((NOT ${told} AND EXISTS (SELECT 1 ${rows})) OR (${open} AND ${takenCount} > 1)
-			OR (${told} AND NOT ${deliveredMine} AND ${failedTakenMine}))`;
-		const claimedTaken = `(${open} AND ${takenCount} = 1)`;
-		const claimedFresh = `(${open} AND ${takenCount} = 0 AND ${fresh("o.sequence")} IS NOT NULL)`;
-		replied = `CASE
-			WHEN ${held} THEN 1
-			WHEN ${claimedTaken} THEN -(${takenMine("o.sequence")} + 1)
-			WHEN ${claimedFresh} THEN ${fresh("o.sequence")} + 1
-			END`;
-		replyId = `CASE
-			WHEN ${held} THEN NULL
-			WHEN ${claimedTaken} THEN ${takenMine("o.message_id")}
-			WHEN ${claimedFresh} THEN ${fresh("o.message_id")}
-			END`;
-		moved = `(${held} OR ${claimedTaken} OR ${claimedFresh})`;
-	}
+	// Move legacy routes in a single pass over `outbox` (filtered to legacy message ids and joined once) instead of
+	// correlated subqueries per route, then settle the exact complement (`NOT EXISTS` in `routes`).
+	const insertRoutes =
+		outbox === undefined
+			? `INSERT INTO ${routes}(sender_session_id, target_session_id, message_id, park_owner, park_key, ended_at,
+					replied, reply_id, held_at)
+				SELECT p.sender_session_id, p.target_session_id, p.message_id, p.park_owner, p.park_key, p.ended_at,
+					NULL, NULL, NULL
+				FROM ${legacy} p WHERE p.replied IS NULL ORDER BY p."order"
+				ON CONFLICT DO NOTHING;`
+			: (() => {
+					const replyToExpr = dialect.jsonText("o.frame_json", "message", "replyTo");
+					const fromIdExpr = dialect.jsonText("o.frame_json", "from", "id");
+					const hasReplyTo = dialect.contains("o.frame_json", "'\"replyTo\"'");
+					// MATERIALIZED on both PostgreSQL and SQLite (3.35+) forces one pass over `outbox` into a hash/B-tree
+					// join instead of re-scanning `outbox` per legacy route.
+					const mat = "MATERIALIZED ";
+					const knownAskersSql =
+						known === undefined
+							? "SELECT CAST(NULL AS TEXT) AS intercom_session_id WHERE 1 = 0"
+							: `SELECT DISTINCT intercom_session_id FROM ${known}`;
+					const knownTargetsSql =
+						known === undefined
+							? "SELECT CAST(NULL AS TEXT) AS intercom_session_id, CAST(NULL AS TEXT) AS target_identity WHERE 1 = 0"
+							: `SELECT DISTINCT intercom_session_id, target_identity FROM ${known}`;
+					return `WITH legacy_ids AS ${mat}(
+							SELECT DISTINCT message_id FROM ${legacy}
+						),
+						outbox_replies AS ${mat}(
+							SELECT o.sequence, o.message_id, o.target_identity, o.state, o.claim_attempts,
+								${replyToExpr} AS reply_to,
+								${fromIdExpr} AS from_id
+							FROM ${outbox} o
+							WHERE EXISTS (SELECT 1 FROM legacy_ids)
+								AND ${hasReplyTo}
+								AND ${replyToExpr} IN (SELECT message_id FROM legacy_ids)
+						),
+						known_askers AS ${mat}(${knownAskersSql}),
+						known_targets AS ${mat}(${knownTargetsSql}),
+						summary AS (
+							SELECT
+								p."order" AS route_order,
+								CASE WHEN ka.intercom_session_id IS NOT NULL THEN 1 ELSE 0 END AS told,
+								COUNT(o.sequence) AS any_row,
+								MAX(CASE WHEN o.state = 'delivered' AND kt.target_identity IS NOT NULL THEN 1 ELSE 0 END) AS delivered_mine,
+								MAX(CASE WHEN o.state = 'failed' AND o.claim_attempts > 0 AND kt.target_identity IS NOT NULL THEN 1 ELSE 0 END) AS failed_taken_mine,
+								SUM(CASE WHEN o.state IN ('queued', 'claimed') AND (o.state = 'claimed' OR o.claim_attempts > 0) AND kt.target_identity IS NOT NULL THEN 1 ELSE 0 END) AS taken_count,
+								MIN(CASE WHEN o.state IN ('queued', 'claimed') AND (o.state = 'claimed' OR o.claim_attempts > 0) AND kt.target_identity IS NOT NULL THEN o.sequence END) AS min_taken_seq,
+								MIN(CASE WHEN o.state IN ('queued', 'claimed') AND NOT (o.state = 'claimed' OR o.claim_attempts > 0) AND kt.target_identity IS NOT NULL THEN o.sequence END) AS min_fresh_seq
+							FROM ${legacy} p
+							LEFT JOIN known_askers ka ON ka.intercom_session_id = p.sender_session_id
+							LEFT JOIN outbox_replies o ON o.reply_to = p.message_id AND o.from_id = p.target_session_id
+							LEFT JOIN known_targets kt ON kt.intercom_session_id = p.sender_session_id AND kt.target_identity = o.target_identity
+							GROUP BY p."order", ka.intercom_session_id
+						),
+						decided AS (
+							SELECT
+								p."order" AS route_order,
+								p.sender_session_id,
+								p.target_session_id,
+								p.message_id,
+								p.park_owner,
+								p.park_key,
+								p.ended_at,
+								p.replied AS legacy_replied,
+								CASE WHEN s.told = 1 AND s.delivered_mine = 1 THEN 1 ELSE 0 END AS answered,
+								CASE WHEN (s.told = 0 AND s.any_row > 0)
+									OR (s.told = 1 AND s.delivered_mine = 0 AND s.failed_taken_mine = 1)
+									OR (s.told = 1 AND s.delivered_mine = 0 AND s.failed_taken_mine = 0 AND s.taken_count > 1)
+									THEN 1 ELSE 0 END AS held,
+								CASE WHEN s.told = 1 AND s.delivered_mine = 0 AND s.failed_taken_mine = 0 AND s.taken_count = 1
+									THEN 1 ELSE 0 END AS claimed_taken,
+								CASE WHEN s.told = 1 AND s.delivered_mine = 0 AND s.failed_taken_mine = 0 AND s.taken_count = 0 AND s.min_fresh_seq IS NOT NULL
+									THEN 1 ELSE 0 END AS claimed_fresh,
+								s.min_taken_seq,
+								s.min_fresh_seq
+							FROM ${legacy} p
+							JOIN summary s ON s.route_order = p."order"
+						)
+						INSERT INTO ${routes}(sender_session_id, target_session_id, message_id, park_owner, park_key, ended_at,
+							replied, reply_id, held_at)
+						SELECT
+							d.sender_session_id,
+							d.target_session_id,
+							d.message_id,
+							d.park_owner,
+							d.park_key,
+							d.ended_at,
+							CASE
+								WHEN d.held = 1 THEN 1
+								WHEN d.claimed_taken = 1 THEN -(d.min_taken_seq + 1)
+								WHEN d.claimed_fresh = 1 THEN d.min_fresh_seq + 1
+							END,
+							CASE
+								WHEN d.held = 1 THEN NULL
+								WHEN d.claimed_taken = 1 THEN ot.message_id
+								WHEN d.claimed_fresh = 1 THEN ofr.message_id
+							END,
+							CASE WHEN d.held = 1 THEN ${dialect.nowMs} END
+						FROM decided d
+						LEFT JOIN ${outbox} ot ON ot.sequence = d.min_taken_seq
+						LEFT JOIN ${outbox} ofr ON ofr.sequence = d.min_fresh_seq
+						WHERE d.answered = 0 AND (d.legacy_replied IS NULL OR d.held = 1 OR d.claimed_taken = 1 OR d.claimed_fresh = 1)
+						ORDER BY d.route_order
+						ON CONFLICT DO NOTHING;`;
+				})();
 	return [
 		// A legacy write that started first commits before the rows are read; any later one waits, then meets the triggers.
 		...(postgres ? [`LOCK TABLE ${legacy}, ${legacySettled} IN EXCLUSIVE MODE;`] : []),
 		...triggers,
-		`INSERT INTO ${routes}(sender_session_id, target_session_id, message_id, park_owner, park_key, ended_at,
-				replied, reply_id)
-			SELECT p.sender_session_id, p.target_session_id, p.message_id, p.park_owner, p.park_key, p.ended_at,
-				${replied}, ${replyId}
-			FROM ${legacy} p WHERE NOT ${answered} AND (p.replied IS NULL OR ${moved}) ORDER BY p."order"
-			ON CONFLICT DO NOTHING;`,
+		insertRoutes,
 		`INSERT INTO ${settled}(sender_session_id, target_session_id, message_id, settled_at)
 			SELECT sender_session_id, target_session_id, message_id, settled_at FROM ${legacySettled} WHERE 1 = 1
 			ON CONFLICT DO NOTHING;`,
 		`INSERT INTO ${settled}(sender_session_id, target_session_id, message_id, settled_at)
 			SELECT p.sender_session_id, p.target_session_id, p.message_id, ${dialect.nowMs} FROM ${legacy} p
-			WHERE ${answered} OR (p.replied IS NOT NULL AND NOT ${moved})
+			WHERE NOT EXISTS (
+				SELECT 1 FROM ${routes} r
+				WHERE r.sender_session_id = p.sender_session_id
+					AND r.target_session_id = p.target_session_id
+					AND r.message_id = p.message_id
+			)
 			ON CONFLICT DO NOTHING;`,
 		`DELETE FROM ${legacy};`,
 		`DELETE FROM ${legacySettled};`,

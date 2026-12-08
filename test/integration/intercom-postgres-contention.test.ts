@@ -12,6 +12,7 @@ import {
 	type ReplyRoute,
 	replyClaimValue,
 } from "../../packages/intercom/broker/multinode-state-store.js";
+import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
 import { openSqlBrokerLeaseStore } from "../../packages/intercom/broker/sql-lease-store.js";
 import { openSqlOutboxStore } from "../../packages/intercom/broker/sql-outbox-store.js";
 import {
@@ -662,6 +663,93 @@ test.skipIf(postgresSkipReason !== undefined)(
 				);
 			} finally {
 				await raw.end();
+			}
+		});
+	},
+);
+
+test.skipIf(postgresSkipReason !== undefined)(
+	"moveOpenAsksToOwner acquires the released-asks serial domain lock after the routes lock on PostgreSQL",
+	async () => {
+		await withTransactionPool(async (scope) => {
+			const openedA = await openIntercomBrokerState({
+				openDatabase: () => scope.open({ maxConnections: 2 }),
+			});
+			const openedB = await openIntercomBrokerState({
+				openDatabase: () => scope.open({ maxConnections: 2 }),
+			});
+			const raw = probeClient(scope);
+			await raw.connect();
+			try {
+				const ask: PendingAsk = {
+					senderSessionId: "sub-lock-asker",
+					targetSessionId: "replier-lock",
+					messageId: "q-move-lock",
+				};
+				assert.deepEqual(await openedA.state.pendingAsks.record(ask), { status: "recorded" });
+
+				// Hold the exact schema-scoped advisory lock that SqlReleasedAskStore takes for intercom_released_asks.
+				await raw.query("BEGIN");
+				await raw.query(
+					`SELECT pg_advisory_xact_lock(hashtextextended('atomic:intercom_released_asks', 0)) AS locked`,
+				);
+
+				let moveFinished = false;
+				const moving = openedA.state.moveOpenAsksToOwner!(
+					"sub-lock-asker",
+					{ ownerSessionId: "owner-lock", childName: "worker" },
+					60_000,
+				).then((result) => {
+					moveFinished = true;
+					return result;
+				});
+				let keepFinished = false;
+				const keeping = openedB.state.releasedAsks
+					.keep(
+						[
+							{
+								questionId: "q-other-lock",
+								askerSessionId: "other-sub",
+								replierSessionId: "replier-lock",
+								childName: "other",
+								ownerSessionId: "owner-lock",
+							},
+						],
+						60_000,
+					)
+					.then((result) => {
+						keepFinished = true;
+						return result;
+					});
+
+				await sleep(250);
+				assert.equal(moveFinished, false, "moveOpenAsksToOwner must wait for the released-asks serial domain lock");
+				assert.equal(keepFinished, false, "releasedAsks.keep waits on the same serial domain lock");
+
+				await raw.query("COMMIT");
+				const [moveResult, keepResult] = await Promise.all([moving, keeping]);
+				assert.deepEqual(moveResult, { status: "taken", asks: [ask] });
+				assert.deepEqual(keepResult, { status: "kept", kept: 1 });
+				const moved = await openedB.state.releasedAsks.lookup({
+					questionId: "q-move-lock",
+					replierSessionId: "replier-lock",
+				});
+				assert.equal(moved.status, "found");
+				assert.deepEqual(
+					await openedB.state.pendingAsks.matchesReply({
+						replySenderSessionId: "replier-lock",
+						replyTargetSessionId: "sub-lock-asker",
+						replyTo: "q-move-lock",
+					}),
+					{ status: "no-match" },
+				);
+			} finally {
+				await raw.query("ROLLBACK").catch(() => {});
+				await raw.end();
+				await openedA.bus.close();
+				await openedA.state.close();
+				await openedB.bus.close();
+				await openedB.state.close();
 			}
 		});
 	},

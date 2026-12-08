@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 import { afterEach, test, vi } from "vitest";
-import type { IntercomDeliveryFrame } from "../../packages/intercom/broker/multinode-state-store.js";
+import { UNAUTHORIZED_REPLY_REASON } from "../../packages/intercom/broker/delivery-failure-reason.js";
+import {
+	type IntercomDeliveryFrame,
+	OUTBOX_CLAIM_STALE_AFTER_MS,
+} from "../../packages/intercom/broker/multinode-state-store.js";
 import { openSqlOutboxStore } from "../../packages/intercom/broker/sql-outbox-store.js";
 import {
 	openSqlPendingAskStore,
@@ -15,6 +19,7 @@ import {
 	message,
 	messageFrames,
 	outcomeOf,
+	reasonOf,
 	runCleanups,
 	waitFor,
 } from "./intercom-multinode-broker-routing-helpers.js";
@@ -511,4 +516,61 @@ test("peer publication during restore resolution never leaves dual local and sha
 	} finally {
 		allowFinish.resolve();
 	}
+});
+
+test("legacy held route (replied = 1) turns from retryable refusal into permanent refusal once staleness bound passes", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker", { group: "askers" });
+	const replier = await b!.connect("replier", { group: "repliers" });
+	const askId = message().id;
+	const route = {
+		replySenderSessionId: replier.info.id,
+		replyTargetSessionId: asker.info.id,
+		replyTo: askId,
+	};
+	// Simulate a legacy-held route written by cutover (`replied = 1`, `reply_id IS NULL`, `held_at = now`).
+	await a!.database.run(
+		"INSERT INTO mn_intercom_reply_routes(sender_session_id, target_session_id, message_id, replied, reply_id, held_at) VALUES (?, ?, ?, 1, NULL, ?)",
+		asker.info.id,
+		replier.info.id,
+		askId,
+		Date.now(),
+	);
+	assert.deepEqual(await a!.opened.state.pendingAsks.matchesReply(route), { status: "claimed" });
+	assert.deepEqual(await a!.opened.state.pendingAsks.settleTerminalClaims!(), {
+		status: "settled",
+		settled: 0,
+		reopened: 0,
+	});
+
+	// While held within the staleness bound, a new reply gets a retryable refusal (never delivered).
+	const early = message({ replyTo: askId, content: { text: "too-soon" } });
+	b!.send(replier, asker.info.id, early, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const earlyOutcome = await waitFor(() => outcomeOf(replier, early.id));
+	assert.equal(earlyOutcome.type, "delivery_failed");
+	assert.equal(earlyOutcome.type === "delivery_failed" && earlyOutcome.routeUnavailable, true);
+	assert.deepEqual(messageFrames(asker, early.id), []);
+
+	// Once OUTBOX_CLAIM_STALE_AFTER_MS elapses since cutover, sweep tombstones the held route.
+	await a!.database.run(
+		"UPDATE mn_intercom_reply_routes SET held_at = held_at - ? WHERE message_id = ?",
+		OUTBOX_CLAIM_STALE_AFTER_MS + 1_000,
+		askId,
+	);
+	assert.deepEqual(await a!.opened.state.pendingAsks.settleTerminalClaims!(), {
+		status: "settled",
+		settled: 1,
+		reopened: 0,
+	});
+	assert.deepEqual(await a!.opened.state.pendingAsks.matchesReply(route), { status: "no-match" });
+	assert.equal(await a!.opened.state.pendingAsks.isSettled(route), true);
+
+	// Subsequent replies immediately get a final permanent refusal rather than retrying forever.
+	const late = message({ replyTo: askId, content: { text: "after-expiry" } });
+	b!.send(replier, asker.info.id, late, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const lateOutcome = await waitFor(() => outcomeOf(replier, late.id));
+	assert.equal(lateOutcome.type, "delivery_failed");
+	assert.equal(lateOutcome.type === "delivery_failed" && lateOutcome.routeUnavailable, undefined);
+	assert.equal(reasonOf(lateOutcome), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, late.id), []);
 });

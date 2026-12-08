@@ -839,11 +839,14 @@ export interface PendingAskStore {
 	reopenClaim(claim: ReplyClaimRef): Promise<PendingAskMarkResult>;
 	/**
 	 * Reconcile claimed routes whose outbox row already reached a terminal state (`delivered` or `failed`) — for
-	 * example after a crash between `outbox.markDelivered` and `settleClaim`, or when a queued claim expired/failed:
+	 * example after a crash between `outbox.markDelivered` and `settleClaim`, or when a queued claim expired/failed —
+	 * and settle routes held by an earlier release (`replied = 1`, no `reply_id`) once `legacyHoldMs` (default
+	 * `OUTBOX_CLAIM_STALE_AFTER_MS`) has passed since the cutover so no earlier-release handoff can still be in flight:
 	 * - `delivered` or `failed` with `-C` (handoff may have started): delete the route by exact claim and record settled.
 	 * - `failed` with `+C` (no handoff ever started): reopen the route (`replied = NULL, reply_id = NULL`) by exact claim.
+	 * - `replied = 1` past `legacyHoldMs`: delete by exact CAS and record settled (turning endless retries into a final refusal).
 	 */
-	settleTerminalClaims?(): Promise<PendingAskSweepClaimsResult>;
+	settleTerminalClaims?(options?: { readonly legacyHoldMs?: number }): Promise<PendingAskSweepClaimsResult>;
 	/** The sender ended: its routes go, except one a reply holds, which that reply's claim settles. */
 	pruneSender(senderSessionId: string): Promise<PendingAskPruneResult>;
 	/**

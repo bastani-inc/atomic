@@ -211,6 +211,20 @@ export async function openIntercomBrokerState(
 							 RETURNING "order", sender_session_id, target_session_id, message_id`,
 							senderSessionId,
 						);
+						if (taken.length === 0) return taken;
+						// On PostgreSQL, also acquire the released-asks serial domain lock strictly AFTER the routes domain
+						// lock (`routes` -> `released`, matching `postgres.js`'s `inSchema` advisory key) so concurrent
+						// `SqlReleasedAskStore` transactions remain mutually serialized with this move. On SQLite,
+						// `BEGIN IMMEDIATE` already serializes both tables.
+						if (dialect.name === "postgres") {
+							await tx.get(
+								`SELECT pg_advisory_xact_lock(
+									hashtextextended(CASE WHEN current_schema() = 'public' THEN ? ELSE current_schema() || ':' || ? END, 0)
+								) AS locked`,
+								released,
+								released,
+							);
+						}
 						for (const row of taken) {
 							const keep = releasedAskKeepStatement(
 								released,

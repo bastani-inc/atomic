@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import { afterEach, test } from "vitest";
-import type {
-	BrokerLeaseStore,
-	BrokerMembershipSubject,
-	IntercomBrokerStateOptions,
-	OutboxStore,
-	PendingAsk,
-	ReplyRoute,
+import {
+	type BrokerLeaseStore,
+	type BrokerMembershipSubject,
+	type IntercomBrokerStateOptions,
+	OUTBOX_CLAIM_STALE_AFTER_MS,
+	type OutboxStore,
+	type PendingAsk,
+	type ReplyRoute,
 } from "../../packages/intercom/broker/multinode-state-store.js";
 import { openSqlKnownSessionStore } from "../../packages/intercom/broker/sql-known-session-store.js";
 import { openSqlBrokerLeaseStore } from "../../packages/intercom/broker/sql-lease-store.js";
@@ -420,14 +421,34 @@ for (const backend of storageBackends) {
 			await queueReply("reply-unknown", "unknown", "stranger-identity");
 
 			const upgraded = await openSqlPendingAskStore(await options());
-			for (const route of [
+			const heldRoutes = [
 				routeOf("twice"),
 				{ replySenderSessionId: "replier", replyTargetSessionId: "stranger", replyTo: "unknown" },
-			]) {
+			];
+			for (const route of heldRoutes) {
 				assert.deepEqual(await upgraded.matchesReply(route), { status: "claimed" }, "no upgraded reply answers it");
 				assert.equal(await upgraded.heldClaim(route), undefined, "and none of those replies is handed over again");
 				assert.equal(await upgraded.isSettled(route), false);
 			}
+			// Before the outbox claim staleness bound elapses since cutover, held routes stay held.
+			assert.deepEqual(await upgraded.settleTerminalClaims!(), { status: "settled", settled: 0, reopened: 0 });
+			for (const route of heldRoutes) {
+				assert.deepEqual(await upgraded.matchesReply(route), { status: "claimed" });
+				assert.equal(await upgraded.isSettled(route), false);
+			}
+			// Once the staleness bound has passed since cutover, no earlier-release consumer can renew a claim;
+			// the terminal sweep closes each held route with a tombstone so new replies get a final refusal.
+			const admin = await options();
+			await admin.database.run(
+				`UPDATE ${admin.prefix}intercom_reply_routes SET held_at = held_at - ? WHERE replied = 1`,
+				OUTBOX_CLAIM_STALE_AFTER_MS + 1_000,
+			);
+			assert.deepEqual(await upgraded.settleTerminalClaims!(), { status: "settled", settled: 2, reopened: 0 });
+			for (const route of heldRoutes) {
+				assert.deepEqual(await upgraded.matchesReply(route), { status: "no-match" });
+				assert.equal(await upgraded.isSettled(route), true);
+			}
+			assert.deepEqual(await upgraded.record(ask("twice")), { status: "settled" });
 		},
 	);
 
