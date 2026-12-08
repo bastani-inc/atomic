@@ -607,14 +607,14 @@ test("a child that turns terminal fails the asks delivered to it from another no
 	assert.equal(terminal.type === "message" && terminal.message.replyError, TERMINAL_CHILD_REFUSAL);
 	assert.ok(terminal.type === "message");
 	assert.equal(terminal.message.id, `terminal:${ask.id}`);
-	// The route stays open for the error until the asker has it.
+	// The route stays claimed by the terminal error until the asker confirms it (no second reply can claim it).
 	assert.deepEqual(
 		await a!.opened.state.pendingAsks.matchesReply({
 			replySenderSessionId: child.info.id,
 			replyTargetSessionId: asker.info.id,
 			replyTo: ask.id,
 		}),
-		{ status: "match" },
+		{ status: "claimed" },
 	);
 	a!.router.received(asker, terminal.message.id);
 	await vi.waitFor(
@@ -757,14 +757,27 @@ test("a recipient that ends fails an ask from another node with the reason a loc
 	assert.equal(failure.message.id, `ended:${ask.id}`);
 	assert.equal(failure.message.replyError, 'Session "recipient" ended before replying');
 	assert.equal(failure.from.id, recipient.info.id);
-	// The asker shares its group: the failure needs no route, and a late reply from the ended session is refused.
+	// The failure holds the ended route claim until confirmed (refusing any late reply), then clears it on receipt.
 	assert.deepEqual(
 		await a!.opened.state.pendingAsks.matchesReply({
 			replySenderSessionId: recipient.info.id,
 			replyTargetSessionId: asker.info.id,
 			replyTo: ask.id,
 		}),
-		{ status: "no-match" },
+		{ status: "ended" },
+	);
+	a!.router.received(asker, failure.message.id);
+	await vi.waitFor(
+		async () =>
+			assert.deepEqual(
+				await a!.opened.state.pendingAsks.matchesReply({
+					replySenderSessionId: recipient.info.id,
+					replyTargetSessionId: asker.info.id,
+					replyTo: ask.id,
+				}),
+				{ status: "no-match" },
+			),
+		{ timeout: CROSS_NODE_WAIT_MS },
 	);
 });
 
@@ -784,14 +797,27 @@ test("an asker that shares only one of its groups with an ended recipient gets i
 	);
 	assert.ok(failure.type === "message");
 	assert.equal(failure.message.replyError, 'Session "recipient" ended before replying');
-	// One shared group is enough: a late reply from the ended session is refused.
+	// One shared group is enough: the failure holds the ended claim (never reopening the route) and clears it on receipt.
 	assert.deepEqual(
 		await a!.opened.state.pendingAsks.matchesReply({
 			replySenderSessionId: recipient.info.id,
 			replyTargetSessionId: asker.info.id,
 			replyTo: ask.id,
 		}),
-		{ status: "no-match" },
+		{ status: "ended" },
+	);
+	a!.router.received(asker, failure.message.id);
+	await vi.waitFor(
+		async () =>
+			assert.deepEqual(
+				await a!.opened.state.pendingAsks.matchesReply({
+					replySenderSessionId: recipient.info.id,
+					replyTargetSessionId: asker.info.id,
+					replyTo: ask.id,
+				}),
+				{ status: "no-match" },
+			),
+		{ timeout: CROSS_NODE_WAIT_MS },
 	);
 });
 
@@ -884,7 +910,7 @@ test("a late received after a broker reclaims a stale claim settles the current 
 	// Age the claim past staleness and nudge broker b to reclaim under a new token (T2) while the recipient is still
 	// saving frame 1, producing a duplicate frame on the wire.
 	await b!.database.run(
-		"UPDATE mn_intercom_outbox SET claim_renewed_at = claim_renewed_at - ? WHERE message_id = ?",
+		"UPDATE mn_intercom_outbox SET claim_renewed_at = claim_renewed_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?",
 		OUTBOX_CLAIM_STALE_AFTER_MS + 5_000,
 		sent.id,
 	);
@@ -954,12 +980,22 @@ test("an away session's asks move to the shared state only once it has them, and
 	assert.equal(await shared(failed), "no-match");
 	assert.equal(a!.pendingQuestions.isDormant(takenUp), false);
 
-	// Both of its peers are back on this broker, which takes the moved asks up again: their shared routes are settled.
+	// Both peers are back on this broker: restored routes stay fenced and promote to shared storage as the sole authority.
+	a!.pendingQuestions.record(moved.senderSessionId, moved.targetSessionId, moved.messageId);
+	a!.pendingQuestions.record(takenUp.senderSessionId, takenUp.targetSessionId, takenUp.messageId);
 	a!.router.settleRestoredRoutes([moved, takenUp]);
 	await vi.waitFor(
 		async () => {
-			assert.equal(await shared(moved), "no-match");
-			assert.equal(await shared(takenUp), "no-match");
+			assert.equal(
+				a!.pendingQuestions.matchesReply(moved.targetSessionId, moved.senderSessionId, moved.messageId),
+				false,
+			);
+			assert.equal(
+				a!.pendingQuestions.matchesReply(takenUp.targetSessionId, takenUp.senderSessionId, takenUp.messageId),
+				false,
+			);
+			assert.equal(await shared(moved), "match");
+			assert.equal(await shared(takenUp), "match");
 		},
 		{ timeout: CROSS_NODE_WAIT_MS },
 	);
@@ -1098,15 +1134,15 @@ test("settleDelivered wakes the origin inside markDelivered for non-replies and 
 		"settling an ask writes its outcome hint inside markDelivered without an extra bus.publish",
 	);
 
-	// For a reply, delay broker a's pendingAsks.clearReply and confirm broker b does NOT receive an outcome hint
-	// before clearReply commits, so a second reply sent right after `delivered` is always refused.
+	// For a reply, delay broker a's pendingAsks.settleClaim and confirm broker b does NOT receive an outcome hint
+	// before settleClaim commits, so a second reply sent right after `delivered` is always refused.
 	const clearStarted = Promise.withResolvers<void>();
 	const releaseClear = Promise.withResolvers<void>();
-	const origClear = a!.opened.state.pendingAsks.clearReply.bind(a!.opened.state.pendingAsks);
-	a!.opened.state.pendingAsks.clearReply = async (route) => {
+	const origSettle = a!.opened.state.pendingAsks.settleClaim.bind(a!.opened.state.pendingAsks);
+	a!.opened.state.pendingAsks.settleClaim = async (claim) => {
 		clearStarted.resolve();
 		await releaseClear.promise;
-		return origClear(route);
+		return origSettle(claim);
 	};
 
 	const reply = message({ replyTo: ask.id, content: { text: "green" } });
@@ -1114,9 +1150,9 @@ test("settleDelivered wakes the origin inside markDelivered for non-replies and 
 	await waitFor(() => messageFrames(asker, reply.id)[0]);
 	a!.router.received(asker, reply.id);
 	await clearStarted.promise;
-	// While clearReply is still in flight, replier must not have been woken by an inline outcome hint.
+	// While settleClaim is still in flight, replier must not have been woken by an inline outcome hint.
 	await new Promise((resolve) => setTimeout(resolve, BUS_POLL_INTERVAL_MS * 4));
-	assert.equal(outcomeOf(replier, reply.id), undefined, "reply outcome waits until clearReply commits");
+	assert.equal(outcomeOf(replier, reply.id), undefined, "reply outcome waits until settleClaim commits");
 
 	releaseClear.resolve();
 	assert.equal((await waitFor(() => outcomeOf(replier, reply.id))).type, "delivered");

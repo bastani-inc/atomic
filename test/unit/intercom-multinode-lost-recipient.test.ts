@@ -20,9 +20,8 @@ import {
 	openMemoryHeldSendFixture,
 	openMemoryKnownSessionFixture,
 	openMemoryLeaseStoreFixture,
-	openMemoryOutboxFixture,
-	openMemoryPendingAskFixture,
 	openMemoryReleasedAskFixture,
+	openMemoryReplyRouteFixtures,
 	openMemoryRestoringReservationFixture,
 	openMemorySentMessageFixture,
 	openMemoryWakeUpBusFixture,
@@ -77,11 +76,12 @@ async function lostCluster({
 	lostName = "recipient",
 }: ClusterOptions = {}) {
 	const leaseFixture = await openMemoryLeaseStoreFixture();
+	const replyRoutes = await openMemoryReplyRouteFixtures();
 	const fixtures = {
-		outbox: await openMemoryOutboxFixture(),
+		outbox: replyRoutes.outbox,
 		heldSends: await openMemoryHeldSendFixture(),
 		reservations: await openMemoryRestoringReservationFixture(),
-		pendingAsks: await openMemoryPendingAskFixture(),
+		pendingAsks: replyRoutes.pendingAsks,
 		releasedAsks: await openMemoryReleasedAskFixture(),
 		sentMessages: await openMemorySentMessageFixture(),
 		knownSessions: await openMemoryKnownSessionFixture(),
@@ -192,14 +192,14 @@ async function lostCluster({
 		);
 	const route = (replySenderSessionId: string, replyTo: string) =>
 		seed.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: ASKER, replyTo });
-	return { seed, connectState, start, failures, route, frames };
+	return { seed, connectState, start, failures, route, frames, asker };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
 
 test("an ask to a recipient its restarted broker lost fails once, as unavailable and retryable, past the bound (#5154)", async () => {
-	const { start, failures, route, frames } = await lostCluster();
-	await start({ lostRecipientBounds: { afterRestartMs: 0, afterStaleLeaseMs: HOUR_MS } });
+	const { start, failures, route, frames, asker } = await lostCluster();
+	const router = await start({ lostRecipientBounds: { afterRestartMs: 0, afterStaleLeaseMs: HOUR_MS } });
 	await vi.waitFor(() => assert.equal(failures().length, 1));
 	const [failure] = failures();
 	assert.equal(failure!.id, "ended:q1");
@@ -210,7 +210,15 @@ test("an ask to a recipient its restarted broker lost fails once, as unavailable
 		[from.id, from.name, from.group, from.groups, from.cwd, from.model],
 		[LOST, "recipient", GROUP, [GROUP], "", ""],
 	);
-	assert.deepEqual(await route(LOST, "q1"), { status: "no-match" }, "its route is gone, so a late reply is refused");
+	assert.deepEqual(await route(LOST, "q1"), { status: "ended" }, "ended route refuses any late reply until receipt");
+	router.received(asker, failure!.id);
+	await vi.waitFor(async () =>
+		assert.deepEqual(
+			await route(LOST, "q1"),
+			{ status: "no-match" },
+			"its route is cleared once the asker confirms it",
+		),
+	);
 	assert.deepEqual(await route("live-session", "q-live"), { status: "match" }, "a live broker's session is not lost");
 
 	await start({ lostRecipientBounds: { afterRestartMs: 0, afterStaleLeaseMs: HOUR_MS } });
@@ -333,7 +341,11 @@ test("an asker on another broker is told through the outbox, under the lost sess
 	assert.equal(read.row.frame.message.replyError, lostRecipientReason(LOST, 0));
 	assert.equal(read.row.frame.message.retryLater, true);
 	await vi.waitFor(async () =>
-		assert.deepEqual(await route(LOST, "q1"), { status: "no-match" }, "an asker in its groups needs no route for it"),
+		assert.deepEqual(
+			await route(LOST, "q1"),
+			{ status: "ended" },
+			"the failure claims the ended route until the asker's broker delivers and settles it",
+		),
 	);
 });
 

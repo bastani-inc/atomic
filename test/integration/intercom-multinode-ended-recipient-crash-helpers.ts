@@ -39,7 +39,7 @@ const DATABASE_CALL_DELAY_MS = 250;
 export const WAIT = { timeout: 45_000, interval: 25 };
 /** How long a failure that must not arrive twice is given to show up. */
 export const SETTLE_MS = 1_500;
-export const PENDING_ASKS_TABLE = `${TWO_BROKER_STORAGE_PREFIX}intercom_pending_asks`;
+export const PENDING_ASKS_TABLE = `${TWO_BROKER_STORAGE_PREFIX}intercom_reply_routes`;
 
 export let harness: TwoBrokerHarness;
 

@@ -198,7 +198,10 @@ test("Intercom ages written in the future read as zero, never negative (#4793)",
 	const subject = { kind: "broker", brokerId: "b", nodeId: "node", startedAt: 0 } as const;
 	assert.equal((await leases.acquire(subject, "holder", 1_000)).status, "acquired");
 	await known.record({ targetIdentity: "t", intercomSessionId: "s", group: "g", groups: ["g"] });
-	await db.run("UPDATE intercom_leases SET renewed_at = ?", Number.MAX_SAFE_INTEGER);
+	await db.run(
+		"UPDATE intercom_leases SET renewed_at = ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END",
+		Number.MAX_SAFE_INTEGER,
+	);
 	await db.run("UPDATE intercom_known_sessions SET recorded_at = ?", Number.MAX_SAFE_INTEGER);
 	const lease = await leases.read({ kind: "broker", brokerId: "b" });
 	assert.equal(lease.status === "found" && lease.lease.ageMs, 0);
@@ -224,9 +227,15 @@ test("an outbox claim's age is null while unclaimed and clamped to zero once cla
 	const claimed = await outbox.claim({ claimantId: "c", targetIdentity: "t", staleAfterMs: 1_000 });
 	assert.equal(claimed.status === "claimed" && claimed.rows.length, 1);
 	if (claimed.status !== "claimed") return;
-	await db.run("UPDATE intercom_outbox SET claim_renewed_at = ?", Number.MAX_SAFE_INTEGER);
+	await db.run(
+		"UPDATE intercom_outbox SET claim_renewed_at = ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END",
+		Number.MAX_SAFE_INTEGER,
+	);
 	assert.equal((await outbox.reportSaving!(claimed.rows[0]!.claim)).status, "renewed");
-	await db.run("UPDATE intercom_outbox SET saving_at = ?", Number.MAX_SAFE_INTEGER);
+	await db.run(
+		"UPDATE intercom_outbox SET saving_at = ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END",
+		Number.MAX_SAFE_INTEGER,
+	);
 	const read = await outbox.read("m");
 	assert.equal(read.status === "found" && read.row.savingAgeMs, 0);
 	// A claim renewed "in the future" is live for any staleness bound, so another claimant is held off.

@@ -687,7 +687,7 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom send round trips on 
 				assert.equal((await state.reserveAndEnqueue!(...send("m-big"))).status, "inserted");
 				// The recipient's queue holds as many bytes as it may.
 				await database.run(
-					"UPDATE intercom_outbox SET frame_bytes = ? WHERE message_id = 'm-big'",
+					"UPDATE intercom_outbox SET frame_bytes = ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = 'm-big'",
 					OUTBOX_TARGET_MAX_BYTES,
 				);
 				const full = { status: "full", limit: OUTBOX_TARGET_MAX_ROWS, byteLimit: OUTBOX_TARGET_MAX_BYTES };
@@ -725,7 +725,9 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom send round trips on 
 				});
 				assert.equal((await reservation("m-shared")).status, "miss");
 				// Room again: the next send is queued behind the first.
-				await database.run("UPDATE intercom_outbox SET frame_bytes = 1 WHERE message_id = 'm-big'");
+				await database.run(
+					"UPDATE intercom_outbox SET frame_bytes = 1, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = 'm-big'",
+				);
 				const queued = await state.reserveAndEnqueue!(...send("m-after"));
 				assert.equal(queued.status, "inserted");
 				const listed = await state.outbox.listUndelivered("target-a");

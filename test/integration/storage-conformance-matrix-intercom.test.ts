@@ -30,6 +30,7 @@ import {
 	registerOutboxStoreConformance,
 	registerPendingAskStoreConformance,
 	registerReleasedAskStoreConformance,
+	registerReplyRouteClaimConformance,
 	registerRestoringReservationStoreConformance,
 	registerReturningSessionConformance,
 	registerSentMessageAuthorityConformance,
@@ -115,6 +116,15 @@ for (const backend of storageBackends) {
 	);
 	registerOutboxStoreConformance(run, intercom, scopeFixture(backend, openSqlOutboxStore));
 	registerPendingAskStoreConformance(run, intercom, scopeFixture(backend, openSqlPendingAskStore));
+	// The outbox and the ask routes its replies claim, in the order a broker opens them.
+	registerReplyRouteClaimConformance(
+		run,
+		intercom,
+		scopeFixture(backend, async (options) => ({
+			outbox: await openSqlOutboxStore(options),
+			pendingAsks: await openSqlPendingAskStore(options),
+		})),
+	);
 	registerReleasedAskStoreConformance(run, intercom, scopeFixture(backend, openSqlReleasedAskStore));
 	registerSentMessageAuthorityConformance(run, intercom, scopeFixture(backend, openSqlSentMessageAuthority));
 	registerHeldSendStoreConformance(run, intercom, scopeFixture(backend, openSqlHeldSendStore));
@@ -581,8 +591,9 @@ for (const backend of storageBackends) {
 					session: { ...sender, id: "half-id", name: half, status: half },
 				};
 				await database.run(
+					// Marked as this release's writes are, so the table's write fence lets the row in.
 					`INSERT INTO ${table}(kind, key, holder_id, fencing_token, last_token, subject_json, renewed_at,
-						first_acquired_order) VALUES ('presence', ?, 'broker-old', 1, 1, ?, ?, 1)`,
+						first_acquired_order, write_mark) VALUES ('presence', ?, 'broker-old', 1, 1, ?, ?, 1, 1)`,
 					targetIdentity,
 					JSON.stringify(subject),
 					Date.now(),
@@ -766,7 +777,7 @@ for (const backend of storageBackends) {
 							if (before === "released") assert.equal((await leases.release(earlier.lease)).status, "released");
 							else
 								await (await scope.connect()).run(
-									`UPDATE ${scope.prefix}intercom_leases SET renewed_at = renewed_at - ? WHERE kind = 'presence'`,
+									`UPDATE ${scope.prefix}intercom_leases SET renewed_at = renewed_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE kind = 'presence'`,
 									10 * BROKER_LEASE_STALE_AFTER_MS,
 								);
 						}

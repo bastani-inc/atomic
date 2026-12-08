@@ -34,9 +34,11 @@ import {
 } from "./multinode-state-store.js";
 import { wakeUpNotices } from "./database-wake-up-bus.js";
 import { addMissingColumns } from "./sql-add-column.js";
+import { replyClaimStatement, replyRoutesTable } from "./sql-pending-ask-store.js";
 import { deleteInBatches, SETTLED, storeNow, UNDELIVERED } from "./sql-retention.js";
 import type { OutboxReservation } from "./sql-sent-message-authority.js";
 import { ensureBrokerSchema, RETRY_UNAPPLIED, withBrokerSchemaCatalog } from "./sql-schema.js";
+import { ensureWriteFence, flipWriteMark, WRITE_MARK } from "./sql-write-fence.js";
 
 /**
  * The settings a PostgreSQL send that runs in one round trip (`enqueueAtOnce`) records its decisions in, for the
@@ -211,6 +213,25 @@ export async function withoutFailedWake<T>(
  * sends could both see room for the last message the recipient's queue accepts and exceed its size budget. The time it
  * would save, a few milliseconds per send, is not worth either.
  */
+/**
+ * Thrown inside the transaction that queues a reply whose route claim changed nothing, so that transaction
+ * commits nothing; answered `unclaimable` (`unclaimableAsResult`).
+ */
+export class RouteUnclaimableError extends Error {
+	constructor() {
+		super("The reply's route can no longer be claimed");
+		this.name = "RouteUnclaimableError";
+	}
+}
+
+/** `enqueueing`, with a route claim that changed nothing answered `unclaimable` once its transaction rolled back. */
+export function unclaimableAsResult(enqueueing: Promise<OutboxEnqueueResult>): Promise<OutboxEnqueueResult> {
+	return enqueueing.catch((error: unknown) => {
+		if (error instanceof RouteUnclaimableError) return { status: "unclaimable" } as const;
+		throw error;
+	});
+}
+
 export function recipientTransaction(
 	database: SqliteDatabase,
 	prefix: string | undefined,
@@ -249,6 +270,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 	const { database } = options;
 	const table = `${validateStoragePrefix(options.prefix, dialectOf(database).name)}intercom_outbox`;
 	const { types, nowMs, greatest, lockClause, jsonValues, name: dialect } = dialectOf(database);
+	const routes = replyRoutesTable(options.prefix, dialect);
 	/** Claim writes and expiry: each decides on the rows it locks (#6560). */
 	const fenced = rowTransaction();
 	const ageSince = (column: string) => greatest("0", `${nowMs} - ${column}`);
@@ -275,6 +297,10 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 	await addMissingColumns(database, table, { saving_at: types.int });
 	// #4896: when the row was queued and the size of its frame; rows an older broker wrote have neither.
 	await addMissingColumns(database, table, { queued_at: types.int, frame_bytes: types.int });
+	// A broker of an earlier release can no longer enqueue, claim or settle rows here: see `ensureWriteFence`.
+	await ensureWriteFence(database, options.prefix, table, "outbox-fence");
+	/** Every update of an outbox row flips its write mark, which the table's triggers require. */
+	const flip = flipWriteMark();
 	// Its partial indexes, and its fillfactor on PostgreSQL, are set at the end of a broker's open
 	// (`ensureRetentionIndexes`), where the other stores' tables are there too.
 
@@ -326,7 +352,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		if (claim.messageId.length === 0) return Promise.resolve(invalid("empty-message-id"));
 		if (claim.claimantId.length === 0) return Promise.resolve(invalid("empty-claimant-id"));
 		const write: SqliteStatement = {
-			sql: `UPDATE ${table} SET ${assignments}
+			sql: `UPDATE ${table} SET ${assignments}, ${flip}
 				WHERE message_id = ? AND claim_token = ? AND claimant_id = ? AND state = 'claimed'
 				RETURNING ${columns}`,
 			params: [...params, claim.messageId, claim.token, claim.claimantId],
@@ -387,7 +413,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 				const claims = entries.map(({ claim }) => claim);
 				const write: SqliteStatement = {
 					sql: `${claimsCte}
-						UPDATE ${table} SET state = 'delivered', ${settled}
+						UPDATE ${table} SET state = 'delivered', ${settled}, ${flip}
 						WHERE ${lockedClaimsWhere}
 						RETURNING ${columns}`,
 					params: [claimTriples(claims), null],
@@ -482,7 +508,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 							(c ->> 3)::int AS wake
 						FROM jsonb_array_elements(?::jsonb) AS c
 					), updated AS (
-						UPDATE ${table} SET state = 'delivered', ${settled}
+						UPDATE ${table} SET state = 'delivered', ${settled}, ${flip}
 						WHERE ${lockedClaimsWhere}
 						RETURNING ${columns}
 					), recorded AS MATERIALIZED (
@@ -637,7 +663,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		if (dialect === "postgres") {
 			const write: SqliteStatement = {
 				sql: `${claimsCte}, renewed AS (
-						UPDATE ${table} SET claim_renewed_at = ${nowMs}
+						UPDATE ${table} SET claim_renewed_at = ${nowMs}, ${flip}
 						WHERE ${lockedClaimsWhere}
 						RETURNING message_id, claim_token, claimant_id
 					), gate AS MATERIALIZED (
@@ -674,7 +700,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		}
 		const write: SqliteStatement = {
 			sql: `${claimsCte}
-				UPDATE ${table} SET claim_renewed_at = ${nowMs}
+				UPDATE ${table} SET claim_renewed_at = ${nowMs}, ${flip}
 				WHERE ${lockedClaimsWhere}
 				RETURNING message_id, claim_token, claimant_id`,
 			params: [claimTriples(valid)],
@@ -748,7 +774,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		if (dialect === "postgres") {
 			const write: SqliteStatement = {
 				sql: `${claimsCte}, released AS (
-						UPDATE ${table} AS outbox SET ${assignments}
+						UPDATE ${table} AS outbox SET ${assignments}, ${flipWriteMark("outbox")}
 						FROM (SELECT DISTINCT message_id, claim_token, claimant_id FROM claims) AS matched
 						WHERE outbox.message_id = ANY(ARRAY(
 							SELECT message_id FROM ${table}
@@ -813,7 +839,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		}
 		const writeWave = (wave: readonly { readonly claim: OutboxClaim; readonly index: number }[]): SqliteStatement => ({
 			sql: `${claimsCte}
-				UPDATE ${table} SET ${assignments}
+				UPDATE ${table} SET ${assignments}, ${flip}
 				WHERE ${lockedClaimsWhere}
 				RETURNING message_id`,
 			params: [claimTriples(wave.map(({ claim }) => claim))],
@@ -936,9 +962,25 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		const frameJson = JSON.stringify(request.frame);
 		const existing = await select(executor, messageId);
 		if (existing !== undefined) {
-			return existing.digest === request.digest
-				? ({ status: "duplicate", row: toRow(existing) } as const)
-				: ({ status: "conflict", messageId } as const);
+			// A failure claim whose prior row failed before handoff was reopened by the terminal sweep; replace that
+			// unreferenced failed row with a fresh monotonic sequence inside this transaction. If the ended route is
+			// already claimed or settled (for example after a post-handoff failure), `claimRoute` throws
+			// `RouteUnclaimableError` and rolls this delete back too.
+			if (existing.state === "failed" && request.routeClaim?.kind === "failure") {
+				await executor.run(
+					`DELETE FROM ${table} WHERE message_id = ? AND state = 'failed'
+					 AND NOT EXISTS (
+						SELECT 1 FROM ${routes} r
+						WHERE r.replied IN (${table}.sequence + 1, -(${table}.sequence + 1))
+							AND r.reply_id = ${table}.message_id
+					 )`,
+					messageId,
+				);
+			} else {
+				return existing.digest === request.digest
+					? ({ status: "duplicate", row: toRow(existing) } as const)
+					: ({ status: "conflict", messageId } as const);
+			}
 		}
 		const frameBytes = Buffer.byteLength(frameJson);
 		const queued = request.owed === true ? undefined : await queuedTotals(executor, request.targetIdentity);
@@ -953,8 +995,8 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		// (#6560). The guard's first write and the insert go out together.
 		const condition = guard?.condition;
 		const insert = `INSERT INTO ${table}(message_id, target_identity, origin_broker_id, digest, frame_json, state, queued_at,
-				frame_bytes)
-			SELECT ?, ?, ?, ?, ?, 'queued', ${nowMs}, CAST(? AS ${types.int})
+				frame_bytes, ${WRITE_MARK})
+			SELECT ?, ?, ?, ?, ?, 'queued', ${nowMs}, CAST(? AS ${types.int}), 1
 			WHERE ${condition === undefined ? "1 = 1" : condition.sql}
 			ON CONFLICT(message_id) DO NOTHING`;
 		const values = [
@@ -988,7 +1030,9 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		if (request.wakeHostWithinMs === undefined) {
 			// The row comes back from its insert, in the same round trip (#6560).
 			const row = await after(executor.get<OutboxRecord>(`${insert} RETURNING ${columns}`, ...values));
-			return row === undefined ? notInserted() : ({ status: "inserted", row: toRow(row) } as const);
+			if (row === undefined) return notInserted();
+			await claimRoute(executor, request, row);
+			return { status: "inserted", row: toRow(row) } as const;
 		}
 		// #5607: the row comes back from its insert, with the broker holding the recipient's live presence, read in this
 		// transaction: a presence lease committed before it is seen here; one committed after it was written after this row,
@@ -1009,6 +1053,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 			),
 		);
 		if (inserted === undefined) return notInserted();
+		await claimRoute(executor, request, inserted);
 		const host = inserted.presence_holder;
 		if (host !== null) {
 			const hint = async () => {
@@ -1037,6 +1082,17 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 			});
 		}
 		return { status: "inserted", row: toRow(inserted), ...(host === null ? {} : { woke: host }) } as const;
+	};
+
+	/**
+	 * The reply's claim on its route, in the transaction that inserted its row `record`: a claim that changes no
+	 * route throws `RouteUnclaimableError`, so the transaction, and the row, never commit.
+	 */
+	const claimRoute = async (executor: SqliteExecutor, request: OutboxEnqueueRequest, record: OutboxRecord) => {
+		if (request.routeClaim === undefined) return;
+		const claim = replyClaimStatement(routes, request.routeClaim, Number(record.sequence), request.frame.message.id);
+		const { changes } = await executor.run(claim.sql, ...claim.params);
+		if (Number(changes) !== 1) throw new RouteUnclaimableError();
 	};
 
 	const enqueueLeading = (request: OutboxEnqueueRequest): readonly SqliteStatement[] => [
@@ -1072,6 +1128,8 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 		const messageId = request.frame.message.id;
 		if (request.targetIdentity.length === 0 || request.originBrokerId.length === 0 || messageId.length === 0)
 			return undefined;
+		// A reply that claims its route takes `enqueueIn`'s transaction, where the claim joins the insert.
+		if (request.routeClaim !== undefined) return undefined;
 		const frameJson = JSON.stringify(request.frame);
 		const frameBytes = Buffer.byteLength(frameJson);
 		const queuedTotals =
@@ -1130,8 +1188,8 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 			: { sql: "", params: [] as SqliteValue[] };
 		const insert: SqliteStatement = {
 			sql: `INSERT INTO ${table}(message_id, target_identity, origin_broker_id, digest, frame_json, state, queued_at,
-					frame_bytes)
-				SELECT ?, ?, ?, ?, ?, 'queued', ${nowMs}, CAST(? AS ${types.int})
+					frame_bytes, ${WRITE_MARK})
+				SELECT ?, ?, ?, ?, ?, 'queued', ${nowMs}, CAST(? AS ${types.int}), 1
 				WHERE ${hasRoom} AND ${held.sql}
 				ON CONFLICT(message_id) DO NOTHING
 				RETURNING ${columns}${presence.sql}`,
@@ -1245,10 +1303,13 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 			if (request.originBrokerId.length === 0) return invalid("empty-broker-id");
 			if (request.frame.message.id.length === 0) return invalid("empty-message-id");
 			return withoutFailedWake(request, (attempt) =>
-				enqueueAtOnceIfPostgres(attempt) ?? database.transaction((executor) => enqueueIn(executor, attempt), {
-					...recipientTransaction(database, options.prefix, attempt.targetIdentity),
-					leading: enqueueLeading(attempt),
-				}),
+				enqueueAtOnceIfPostgres(attempt) ??
+				unclaimableAsResult(
+					database.transaction((executor) => enqueueIn(executor, attempt), {
+						...recipientTransaction(database, options.prefix, attempt.targetIdentity),
+						leading: enqueueLeading(attempt),
+					}),
+				),
 			);
 		},
 
@@ -1308,7 +1369,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 					), holder AS MATERIALIZED (
 						SELECT claimant_id FROM live WHERE claimant_id <> ? ORDER BY sequence LIMIT 1
 					), claimed AS (
-						UPDATE ${table} SET ${claiming}
+						UPDATE ${table} SET ${claiming}, ${flip}
 						WHERE message_id IN (SELECT message_id FROM locked)
 							AND message_id NOT IN (SELECT message_id FROM live)
 							AND NOT EXISTS (SELECT 1 FROM holder)
@@ -1364,7 +1425,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 			if (found !== undefined && found.holder !== null) return { status: "held", claimantId: found.holder } as const;
 			if (Number(found?.claimable ?? 0) === 0) return { status: "claimed", rows: [] } as const;
 			const records = await database.all<OutboxRecord>(
-				`UPDATE ${table} SET ${claiming}
+				`UPDATE ${table} SET ${claiming}, ${flip}
 				WHERE target_identity = ? AND ${UNDELIVERED} AND NOT (${live(table)}) AND NOT EXISTS (${heldBy})
 				RETURNING ${columns}`,
 				claimantId,
@@ -1411,7 +1472,7 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 			// Its rows locked in sequence order, as a claim locks them, so the two never wait for each other (#6560).
 			const { changes } = await database.run(
 				`UPDATE ${table} SET state = 'queued', claimant_id = NULL, claim_token = NULL, claim_renewed_at = NULL,
-					saving_at = NULL
+					saving_at = NULL, ${flip}
 				WHERE message_id IN (
 					SELECT message_id FROM ${table} WHERE state = 'claimed' AND claimant_id = ?
 					ORDER BY sequence${lockClause("update")}
@@ -1494,10 +1555,10 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 				await database.transaction(async (executor) => {
 					// A row an older broker queued has no time: its retention starts now.
 					await executor.run(
-						`UPDATE ${table} SET queued_at = ${nowMs} WHERE ${lockedWhere(`queued_at IS NULL AND ${UNDELIVERED}`)}`,
+						`UPDATE ${table} SET queued_at = ${nowMs}, ${flip} WHERE ${lockedWhere(`queued_at IS NULL AND ${UNDELIVERED}`)}`,
 					);
 					await executor.run(
-						`UPDATE ${table} SET state = 'failed', ${settled}
+						`UPDATE ${table} SET state = 'failed', ${settled}, ${flip}
 						WHERE ${lockedWhere(
 							`${UNDELIVERED} AND queued_at < ${now} - ?
 							AND (claim_renewed_at IS NULL OR claim_renewed_at < ${now} - ?)`,
@@ -1509,10 +1570,21 @@ async function openOutboxStoreInCatalog(options: IntercomBrokerStateOptions): Pr
 				}, fenced);
 			}
 			// Oldest first, from `<outbox>_settled`, in batches.
+			// Never prune a terminal row whose sequence is still referenced by an unsettled reply route claim, so
+			// `settleTerminalClaims` always retains the durable outcome needed to settle or reopen the route.
+			const routesProbe = dialectOf(database).tableExists(routes);
+			const routesExist = (await database.get(routesProbe.sql, ...routesProbe.params)) !== undefined;
+			const unreferenced = routesExist
+				? ` AND NOT EXISTS (
+					SELECT 1 FROM ${routes} r
+					WHERE r.replied IN (${table}.sequence + 1, -(${table}.sequence + 1))
+						AND r.reply_id = ${table}.message_id
+				)`
+				: "";
 			return deleteInBatches(database, {
 				table,
 				key: "sequence",
-				where: `${SETTLED} AND settled_at < ${now} - ?`,
+				where: `${SETTLED} AND settled_at < ${now} - ?${unreferenced}`,
 				params: [settledOlderThanMs],
 				orderBy: "settled_at",
 			});

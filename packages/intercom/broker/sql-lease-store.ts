@@ -24,6 +24,7 @@ import type {
 } from "./multinode-state-store.js";
 import { isMissingPrivilege } from "./sql-add-column.js";
 import { recipientTransaction } from "./sql-outbox-store.js";
+import { ensureWriteFence, flipWriteMark, WRITE_MARK } from "./sql-write-fence.js";
 import {
 	brokerSchemaCurrent,
 	ensureBrokerSchema,
@@ -425,6 +426,10 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 	await ensureBrokerSchema(database, options.prefix, "leases", (tx) => tx.exec(schema));
 	if (dialect.name === "postgres") await ensureOrderSequence(database, options.prefix, table);
 	const addressed = await ensureAddressColumns(database, options.prefix, table);
+	// A broker of an earlier release can no longer take, renew or release leases here: see `ensureWriteFence`.
+	await ensureWriteFence(database, options.prefix, table, "lease-fence");
+	/** Every update of a lease row flips its write mark, which the table's triggers require. */
+	const flip = flipWriteMark();
 	await fillfactorApi.ensureTableFillfactor?.(database, {
 		ledger: storageMigrationTable(options.prefix),
 		domain: "intercom-lease-fillfactor",
@@ -482,8 +487,11 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 		const guarded = [kind, id, holderId, fencingToken];
 		const write =
 			subject === null
-				? { sql: `UPDATE ${table} SET renewed_at = ${nowMs} WHERE ${owned}`, params: guarded }
-				: { sql: `UPDATE ${table} SET renewed_at = ${nowMs}, subject_json = ? WHERE ${owned}`, params: [subject, ...guarded] };
+				? { sql: `UPDATE ${table} SET renewed_at = ${nowMs}, ${flip} WHERE ${owned}`, params: guarded }
+				: {
+						sql: `UPDATE ${table} SET renewed_at = ${nowMs}, subject_json = ?, ${flip} WHERE ${owned}`,
+						params: [subject, ...guarded],
+					};
 		// The UPDATE and COMMIT leave together. A paused client can delay reporting the result, not releasing its row.
 		const { changes } = await database.transaction((tx) => tx.run(write.sql, ...write.params), {
 			...renewal,
@@ -509,10 +517,11 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 		dialect.name === "postgres"
 			? {
 					with: `WITH next_order AS (
-						INSERT INTO ${table}(kind, key, last_token, first_acquired_order)
-						SELECT '${ACQUISITION_ORDER_KIND}', '', ${largestOrder} + 1, 0 WHERE ${sequence} IS NULL
+						INSERT INTO ${table}(kind, key, last_token, first_acquired_order, ${WRITE_MARK})
+						SELECT '${ACQUISITION_ORDER_KIND}', '', ${largestOrder} + 1, 0, 1 WHERE ${sequence} IS NULL
 						ON CONFLICT(kind, key) DO UPDATE SET
-							last_token = GREATEST(${table}.last_token, excluded.last_token - 1) + 1
+							last_token = GREATEST(${table}.last_token, excluded.last_token - 1) + 1,
+							${flipWriteMark(table)}
 						RETURNING last_token
 					) `,
 					value: `COALESCE(nextval(${sequence}), (SELECT last_token FROM next_order), ${largestOrder} + 1)`,
@@ -572,12 +581,13 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 			// never made on an earlier read (#6560).
 			const take: SqliteStatement = {
 				sql: `${nextOrder.with}INSERT INTO ${table}(kind, key, holder_id, fencing_token, last_token, subject_json,
-						renewed_at, first_acquired_order)
-					VALUES (?, ?, ?, 1, 1, ?, ${nowMs}, ${nextOrder.value})
+						renewed_at, first_acquired_order, ${WRITE_MARK})
+					VALUES (?, ?, ?, 1, 1, ?, ${nowMs}, ${nextOrder.value}, 1)
 					ON CONFLICT(kind, key) DO UPDATE SET
 						fencing_token = CASE WHEN ${mine} THEN ${table}.fencing_token ELSE ${table}.last_token + 1 END,
 						last_token = CASE WHEN ${mine} THEN ${table}.last_token ELSE ${table}.last_token + 1 END,
-						holder_id = excluded.holder_id, subject_json = excluded.subject_json, renewed_at = excluded.renewed_at
+						holder_id = excluded.holder_id, subject_json = excluded.subject_json, renewed_at = excluded.renewed_at,
+						${flipWriteMark(table)}
 					WHERE ${table}.holder_id IS NULL OR ${mine} OR ${rowAge} > ?
 					RETURNING fencing_token`,
 				params: [key.kind, keyId(key), holderId, stored, staleAfterMs],
@@ -629,9 +639,9 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 			return database.transaction(async (tx) => {
 				const { changes } =
 					subject === undefined
-						? await tx.run(`UPDATE ${table} SET renewed_at = ${nowMs} WHERE ${owned}`, ...ownedParams(lease))
+						? await tx.run(`UPDATE ${table} SET renewed_at = ${nowMs}, ${flip} WHERE ${owned}`, ...ownedParams(lease))
 						: await tx.run(
-								`UPDATE ${table} SET renewed_at = ${nowMs}, subject_json = ? WHERE ${owned}`,
+								`UPDATE ${table} SET renewed_at = ${nowMs}, subject_json = ?, ${flip} WHERE ${owned}`,
 								subjectJson(subject),
 								...ownedParams(lease),
 							);
@@ -751,7 +761,8 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 							FOR NO KEY UPDATE OF t SKIP LOCKED
 						)
 						UPDATE ${table} AS t
-						SET renewed_at = ${nowMs}, subject_json = COALESCE(locked.subject_json, t.subject_json)
+						SET renewed_at = ${nowMs}, subject_json = COALESCE(locked.subject_json, t.subject_json),
+							${flipWriteMark("t")}
 						FROM locked
 						WHERE t.kind = locked.kind AND t.key = locked.key
 							AND t.holder_id = locked.holder_id AND t.fencing_token = locked.fencing_token
@@ -822,7 +833,8 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 									FROM json_each(?)
 								)
 								UPDATE ${table}
-								SET renewed_at = ${nowMs}, subject_json = COALESCE(requested.req_subject_json, ${table}.subject_json)
+								SET renewed_at = ${nowMs}, subject_json = COALESCE(requested.req_subject_json, ${table}.subject_json),
+									${flipWriteMark(table)}
 								FROM requested
 								WHERE ${table}.kind = requested.req_kind
 									AND ${table}.key = requested.req_key
@@ -893,7 +905,7 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 			if (bad !== undefined) return bad;
 			const releasing = database.transaction(async (tx) => {
 				const { changes } = await tx.run(
-					`UPDATE ${table} SET holder_id = NULL, fencing_token = NULL, subject_json = NULL, renewed_at = NULL
+					`UPDATE ${table} SET holder_id = NULL, fencing_token = NULL, subject_json = NULL, renewed_at = NULL, ${flip}
 					WHERE ${owned}`,
 					...ownedParams(lease),
 				);
@@ -947,7 +959,7 @@ async function openBrokerLeaseStoreInCatalog(options: IntercomBrokerStateOptions
 		},
 		async retireHolder(holderId) {
 			const retiring = database.run(
-				`UPDATE ${table} SET holder_id = NULL, fencing_token = NULL, subject_json = NULL, renewed_at = NULL
+				`UPDATE ${table} SET holder_id = NULL, fencing_token = NULL, subject_json = NULL, renewed_at = NULL, ${flip}
 				WHERE holder_id = ?`,
 				holderId,
 			);

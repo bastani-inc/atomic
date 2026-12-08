@@ -32,11 +32,11 @@ export async function runMovingCrashScenario(
 	await harness.stopBroker("b", "SIGKILL");
 	const shared = await harness.openSharedStorage("a");
 	const sharedRows = async () =>
-		(await shared.all("SELECT 1 FROM mn_intercom_pending_asks WHERE message_id = ?", askId)).length;
+		(await shared.all("SELECT 1 FROM mn_intercom_reply_routes WHERE message_id = ?", askId)).length;
 	if (copies === "local-and-shared" && (await sharedRows()) === 0) {
 		// The crash came after the shared write committed but before the copy here was dropped.
 		await shared.run(
-			"INSERT INTO mn_intercom_pending_asks(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)",
+			"INSERT INTO mn_intercom_reply_routes(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)",
 			ids.asker,
 			ids.recipient,
 			askId,

@@ -121,7 +121,7 @@ test("a queued send reports position one when the row ahead expires after its co
 		await vi.waitFor(() => assert.ok(existsSync(`${gate}.committed`)), WAIT);
 		// The second row is committed. Move the older row past retention, then run the brokers' normal prune.
 		const updated = await db.run(
-			`UPDATE ${TWO_BROKER_STORAGE_PREFIX}intercom_outbox SET queued_at = queued_at - ? WHERE message_id = ?`,
+			`UPDATE ${TWO_BROKER_STORAGE_PREFIX}intercom_outbox SET queued_at = queued_at - ?, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?`,
 			KNOWN_SESSION_RETENTION_MS + 1_000,
 			firstId,
 		);

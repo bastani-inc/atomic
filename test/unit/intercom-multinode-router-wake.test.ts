@@ -70,9 +70,8 @@ import {
 	openMemoryHeldSendFixture,
 	openMemoryKnownSessionFixture,
 	openMemoryLeaseStoreFixture,
-	openMemoryOutboxFixture,
-	openMemoryPendingAskFixture,
 	openMemoryReleasedAskFixture,
+	openMemoryReplyRouteFixtures,
 	openMemoryRestoringReservationFixture,
 	openMemorySentMessageFixture,
 	openMemoryWakeUpBusFixture,
@@ -167,12 +166,13 @@ async function cluster(): Promise<Cluster> {
 	cleanups.push(() => bus.close());
 	// #5607: the hint an enqueue for an offline recipient sends, as the SQL outbox writes it with the row.
 	const wakes = await bus.connect();
-	const outbox = await openMemoryOutboxFixture(leases.presenceHolder, (brokerId, version, targetIdentity) =>
+	const replyRoutes = await openMemoryReplyRouteFixtures(leases.presenceHolder, (brokerId, version, targetIdentity) =>
 		wakes.publish({ brokerId, reason: "outbox", version, targetIdentity }),
 	);
+	const outbox = replyRoutes.outbox;
 	const heldSends = await openMemoryHeldSendFixture();
 	const reservations = await openMemoryRestoringReservationFixture();
-	const pendingAsks = await openMemoryPendingAskFixture();
+	const pendingAsks = replyRoutes.pendingAsks;
 	const releasedAsks = await openMemoryReleasedAskFixture();
 	const sentMessages = await openMemorySentMessageFixture();
 	const knownSessions = await openMemoryKnownSessionFixture(leases.returnAddressHolders);

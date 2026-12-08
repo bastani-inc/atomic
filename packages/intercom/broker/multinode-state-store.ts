@@ -57,6 +57,12 @@ export const OUTBOX_EXPIRED_REASON = `The recipient did not return within the kn
 /** The exact frame a broker writes to a recipient's socket; a cross-node delivery writes the same frame. */
 export type IntercomDeliveryFrame = Extract<BrokerMessage, { type: "message" }> & {
 	readonly senderReach?: ReachPolicyFrame;
+	/**
+	 * The reply claimed its ask's shared route, from its sender to this asker, as it was queued (see
+	 * `ReplyRouteClaimRequest`): the recipient's broker hands it over only while that claim holds. Set only between
+	 * brokers, on outbox rows; never sent to a client.
+	 */
+	readonly replyClaim?: { readonly askerSessionId: string };
 };
 
 /**
@@ -263,6 +269,44 @@ export interface OutboxEnqueueRequest {
 	 * ignores it wakes nobody; the backup poll still finds the row.
 	 */
 	readonly wakeHostWithinMs?: number;
+	/**
+	 * A reply authorized by its ask's shared route claims that route in the same write that queues its row, or nothing
+	 * is written (`unclaimable`). See {@link ReplyRouteClaimRequest}.
+	 */
+	readonly routeClaim?: ReplyRouteClaimRequest;
+}
+
+/**
+ * A reply's claim on its ask's shared route. The claim is the reply's outbox row: its sequence, which is never reused,
+ * is stored on the route as `sequence + 1` while the reply has not been handed to its recipient, and as
+ * `-(sequence + 1)` once a handoff may have started (`beginHandoff`). A claimed route authorizes no other reply.
+ */
+export interface ReplyRouteClaimRequest {
+	readonly route: ReplyRoute;
+	/** `reply`: the route must be open and not ended. `failure`: the route must be ended; the row is its failure. */
+	readonly kind: "reply" | "failure";
+}
+
+/** The claimed reply about to be written to its recipient under the outbox delivery claim `delivery`. */
+export interface ReplyHandoff {
+	readonly route: ReplyRoute;
+	/** The reply's outbox row. */
+	readonly sequence: number;
+	readonly delivery: OutboxClaim;
+}
+
+/** The claim a reply's outbox row holds on its route: the row's sequence and message id. */
+export interface ReplyClaimRef {
+	readonly route: ReplyRoute;
+	readonly sequence: number;
+	readonly replyId: string;
+}
+
+/** The value a claim stores on its route: `sequence + 1`, negated once a handoff may have started. */
+export function replyClaimValue(sequence: number, handedOff: boolean): number {
+	if (!Number.isSafeInteger(sequence) || sequence < 1 || sequence + 1 > Number.MAX_SAFE_INTEGER)
+		throw new RangeError(`Outbox sequence ${sequence} cannot claim a reply route`);
+	return handedOff ? -(sequence + 1) : sequence + 1;
 }
 
 export interface OutboxRow {
@@ -318,6 +362,8 @@ export type OutboxEnqueueResult =
 	| { readonly status: "conflict"; readonly messageId: string }
 	/** #4896: the recipient already has its maximum of undelivered rows or bytes; nothing was written. */
 	| { readonly status: "full"; readonly limit: number; readonly byteLimit: number }
+	/** `routeClaim`: the route is absent, already claimed, or not in the state its kind needs; nothing was written. */
+	| { readonly status: "unclaimable" }
 	| InvalidStateInput;
 
 export type OutboxClaimResult =
@@ -690,12 +736,34 @@ export type PendingAskRecordResult =
  * again. Longer than such a copy is kept (`AWAY_ASK_RETENTION_MS`, 7 days).
  */
 export const SETTLED_ASK_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
-export type PendingAskMatchResult = { readonly status: "match" } | { readonly status: "no-match" } | InvalidStateInput;
+/**
+ * `match`: the route is recorded, open and not ended, so a reply may claim it. `claimed`: it is recorded and not ended,
+ * but an active reply or terminal-failure claim holds it (retryable until settled or reopened). `ended`: its target
+ * already ended, so no new reply can ever claim it (permanent refusal), while the row still blocks claim-less bypasses
+ * until its failure settles.
+ */
+export type PendingAskMatchResult =
+	| { readonly status: "match" }
+	| { readonly status: "claimed" }
+	| { readonly status: "ended" }
+	| { readonly status: "no-match" }
+	| InvalidStateInput;
+/** The reply that holds a route: its outbox row's sequence and message id. */
+export interface HeldReplyClaim {
+	readonly sequence: number;
+	readonly replyId: string;
+}
+
+/** `beginHandoff`: `handed` when the claim and the outbox delivery claim both still hold; nothing may be written otherwise. */
+export type ReplyHandoffResult = { readonly status: "handed" } | { readonly status: "refused" } | InvalidStateInput;
 export type PendingAskClearResult =
 	| { readonly status: "cleared" }
 	| { readonly status: "no-match" }
 	| InvalidStateInput;
 export type PendingAskMarkResult = { readonly status: "marked" } | { readonly status: "no-match" } | InvalidStateInput;
+export type PendingAskSweepClaimsResult =
+	| { readonly status: "settled"; readonly settled: number; readonly reopened: number }
+	| InvalidStateInput;
 export type PendingAskPruneResult = { readonly status: "pruned"; readonly removed: number } | InvalidStateInput;
 export type PendingAskListResult = { readonly status: "listed"; readonly asks: PendingAsk[] } | InvalidStateInput;
 export type PendingAskTakeResult = { readonly status: "taken"; readonly asks: PendingAsk[] } | InvalidStateInput;
@@ -731,26 +799,58 @@ export interface PendingAskRecordOptions {
 
 export interface PendingAskStore {
 	record(ask: PendingAsk, options?: PendingAskRecordOptions): Promise<PendingAskRecordResult>;
-	/** Only the exact reverse route of a recorded ask matches. */
+	/** Only the exact reverse route of a recorded ask matches; see {@link PendingAskMatchResult}. */
 	matchesReply(route: ReplyRoute): Promise<PendingAskMatchResult>;
 	/**
-	 * The ask is answered or failed: its route is removed, and the ask is remembered as settled (#4997), whether or not
-	 * a route was still recorded, so `record` does not record it again.
+	 * The ask is answered or failed without a reply claim (its target's end, or an answer on a route this broker owns):
+	 * an unclaimed route is removed, and the ask is remembered as settled (#4997), whether or not a route was still
+	 * recorded, so `record` does not record it again. A route a reply holds is left exactly as it is, unsettled.
 	 */
 	clearReply(route: ReplyRoute): Promise<PendingAskClearResult>;
 	/** #4997: whether the ask was answered or failed (`clearReply`) within `SETTLED_ASK_RETENTION_MS`. */
 	isSettled(route: ReplyRoute): Promise<boolean>;
 	/**
-	 * #4997: the ask's route moves to one broker's own routes: it is removed without settling the ask. When
-	 * `expectedOrder` is provided, deletes only the row matching that exact `"order"` generation.
+	 * #4997: the ask's route moves to one broker's own routes: it is removed without settling the ask, only while no
+	 * reply holds it. When `expectedOrder` is provided, deletes only the row matching that exact `"order"` generation.
 	 */
 	releaseRoute(route: ReplyRoute, expectedOrder?: number): Promise<PendingAskClearResult>;
 	/**
-	 * #4992: a reply to the ask is queued: its route stays, so the reply is still authorized when it is delivered, but
-	 * the ask is answered: `listForTarget` and `listParked` no longer return it, so it does not also fail.
+	 * The claimed reply's delivery may start: in one write, while the route still holds the claim of its row and that row
+	 * is still claimed for delivery by `handoff.delivery`, the claim is marked handed off (`-(sequence + 1)`). From then
+	 * on it is never reopened. `refused`: nothing may be written to the recipient.
 	 */
-	markReplied(route: ReplyRoute): Promise<PendingAskMarkResult>;
+	beginHandoff(handoff: ReplyHandoff): Promise<ReplyHandoffResult>;
+	/**
+	 * The reply that holds the route, as its claim names it; undefined when the route is open, absent, or held by an
+	 * earlier release's mark. For a queued reply that carries no claim of its own (one an earlier release queued, whose
+	 * route the upgrade gave to it), so that reply, and only it, is handed over under that claim.
+	 */
+	heldClaim(route: ReplyRoute): Promise<HeldReplyClaim | undefined>;
+	/**
+	 * The claimed reply was delivered, or its row ended where it can never be handed over again after a handoff that may
+	 * have started: the route is removed and the ask remembered as settled, only while the route holds exactly that
+	 * handed-off claim. Otherwise nothing changes (`no-match`), and nothing is remembered.
+	 */
+	settleClaim(claim: ReplyClaimRef): Promise<PendingAskClearResult>;
+	/**
+	 * The claimed reply was never handed to its recipient and never will be (its row failed before any handoff): the
+	 * route opens again, only while it holds exactly that claim, not handed off. Otherwise nothing changes.
+	 */
+	reopenClaim(claim: ReplyClaimRef): Promise<PendingAskMarkResult>;
+	/**
+	 * Reconcile claimed routes whose outbox row already reached a terminal state (`delivered` or `failed`) — for
+	 * example after a crash between `outbox.markDelivered` and `settleClaim`, or when a queued claim expired/failed:
+	 * - `delivered` or `failed` with `-C` (handoff may have started): delete the route by exact claim and record settled.
+	 * - `failed` with `+C` (no handoff ever started): reopen the route (`replied = NULL, reply_id = NULL`) by exact claim.
+	 */
+	settleTerminalClaims?(): Promise<PendingAskSweepClaimsResult>;
+	/** The sender ended: its routes go, except one a reply holds, which that reply's claim settles. */
 	pruneSender(senderSessionId: string): Promise<PendingAskPruneResult>;
+	/**
+	 * #4386: the sender, a supervised subagent, was released: remove and return its routes still open, in insertion order,
+	 * in one write that re-checks each, for its owner to keep. A route a reply holds stays for that reply.
+	 */
+	takeOpenForSender(senderSessionId: string): Promise<PendingAskTakeResult>;
 	/** The sender's asks, in insertion order, without removing them. */
 	listForSender(senderSessionId: string): Promise<PendingAskListResult>;
 	/** Remove and return the asks addressed to this target, in insertion order. */
@@ -1142,6 +1242,17 @@ export interface IntercomBrokerStateStore {
 	 * reserves, enqueues, and forgets the reservation of a send the full queue refused.
 	 */
 	reserveAndEnqueue?(reservation: SentMessageReservation, request: OutboxEnqueueRequest): Promise<OutboxEnqueueResult>;
+	/**
+	 * #4386: the asker `senderSessionId`, a supervised subagent, was released: its routes still open move to its owner's
+	 * released asks (kept for `ttlMs`) in one write, so each has one owner at every moment, before and after. A route a
+	 * reply holds stays for that reply. Optional: without it, the open routes are taken, then kept, and a broker that
+	 * stops between the two loses them, as a lost local route is lost.
+	 */
+	moveOpenAsksToOwner?(
+		senderSessionId: string,
+		owner: { readonly childName: string; readonly ownerSessionId: string },
+		ttlMs: number,
+	): Promise<PendingAskTakeResult>;
 	/**
 	 * #5999 durable wake queue: the messages queued for subagents that ended, in this database, for one broker home;
 	 * `holder` is the broker instance taking them. Optional: without it they stay in broker memory.

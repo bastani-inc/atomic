@@ -1,0 +1,5 @@
+### Fixed
+
+- Multi-node Intercom: an ask now gets one answer when brokers share storage. A second reply sent while the first is still on its way is refused as retryable, a reply sent from the asker's own broker can no longer race a reply from another broker, and an ask whose recipient ends gets either its reply or its failure, never both. A broker that stops in the middle of delivering a reply no longer leaves its ask stuck.
+- Multi-node Intercom: a reply to an ask that was already answered is refused across brokers for 8 days, instead of arriving as a second answer.
+- Upgrading shared Intercom storage: the first upgraded broker moves open asks to a new table, and brokers of earlier releases can no longer use that storage for multi-node messages, leases or asks; they report that every broker sharing the storage must be upgraded. Upgrade every broker that shares the storage to the same version. With a PostgreSQL runtime role that cannot change the schema, run `atomic storage migrate` as the owner role first.

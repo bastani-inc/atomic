@@ -60,6 +60,7 @@ import {
 	type OutboxEnqueueResult,
 	type OutboxRow,
 	type PendingAsk,
+	type PendingAskMatchResult,
 	type BrokerMembershipSubject,
 	type RecipientPresenceSubject,
 	type ReleasedAskerReplyFrame,
@@ -68,6 +69,8 @@ import {
 	type RestoringReservationLease,
 	type RestoringReservationReadResult,
 	type RestoringReservationRenewResult,
+	type ReplyRoute,
+	type ReplyRouteClaimRequest,
 	reservationKeyFor,
 	returnAddressOf,
 	type SentMessageReservation,
@@ -81,7 +84,11 @@ import {
 	SESSION_ID_CLAIM_PROGRESS_CAP_MS,
 } from "./registration-bounds.js";
 import type { PendingQuestion, PendingQuestionIndex } from "./pending-question-index.js";
-import { ROUTE_UNAVAILABLE_REASON, UNAUTHORIZED_REPLY_REASON } from "./delivery-failure-reason.js";
+import {
+	REPLY_ROUTE_CLAIM_LOST_REASON,
+	ROUTE_UNAVAILABLE_REASON,
+	UNAUTHORIZED_REPLY_REASON,
+} from "./delivery-failure-reason.js";
 import { UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import {
 	decideReleasedAskerReply,
@@ -130,7 +137,6 @@ import {
 	type ReturnPathParty,
 	returnPathClosedReason,
 } from "./return-paths.js";
-import { deliverHeldToAsker } from "./ask-failures.js";
 import { brokerHostIdentity, isProcessAlive, processStartedAt } from "./broker-instance.js";
 import { type LostRecipientBounds, lostRecipientBounds, lostRecipientReason } from "./lost-recipients.js";
 import type { BrokerOutboundFrame } from "./socket-writes.js";
@@ -563,6 +569,8 @@ interface Inflight {
 	readonly handedOverMark?: number;
 	/** Ends the pending return-path opening hold when this delivery settles or is abandoned. */
 	readonly finishOpening?: () => void;
+	/** The route the reply's claim holds, which its delivery settles. */
+	readonly claimedRoute?: ReplyRoute;
 }
 
 interface ReleasedReplyHandoff {
@@ -891,6 +899,30 @@ export function isPlainSend(request: {
  */
 const UNCERTAIN_ALIAS = "uncertain-alias";
 const UNCERTAIN_ROUTE = "uncertain-route";
+const ENDED_ROUTE = "ended-route";
+
+/**
+ * A reply to a session on this broker that only its ask's shared route authorizes. It claims that route and goes
+ * through the outbox like any reply the shared state authorizes, and this broker hands it over from there.
+ */
+interface SharedRouteReply {
+	readonly shared: RemoteSendRequest;
+}
+
+/** The shared route a queued reply claimed, from its frame; undefined for any other row. */
+function claimedRouteOf(frame: OutboxRow["frame"]): ReplyRoute | undefined {
+	if (frame.type !== "message" || frame.replyClaim === undefined || frame.message.replyTo === undefined) return undefined;
+	return {
+		replySenderSessionId: frame.from.id,
+		replyTargetSessionId: frame.replyClaim.askerSessionId,
+		replyTo: frame.message.replyTo,
+	};
+}
+
+/** Whether a lookup found the ask's route recorded (open, held by a reply, or ended awaiting failure delivery). */
+function recorded(match: PendingAskMatchResult): boolean {
+	return match.status === "match" || match.status === "claimed" || match.status === "ended";
+}
 
 /** #5607: an id a session holds as an alias, by the token it owns it with, and whether it is confirmed its own now. */
 interface HeldAlias {
@@ -1125,14 +1157,14 @@ export class MultiNodeRouter {
 		if (await this.routeHolderDown()) return true;
 		// #4997: a peer may have finished publishing this route and cleared its lease flag between the initial miss
 		// and the lease check above. Recheck every eligible reply identity (current ID and held alias) before any
-		// permanent refusal; a match keeps the refusal retryable (`route_unavailable`) without authorizing here.
-		if ((await this.state.pendingAsks.matchesReply(route)).status === "match") return true;
+		// permanent refusal; a live or in-flight match keeps the refusal retryable (`route_unavailable`) without authorizing.
+		const recheck = await this.state.pendingAsks.matchesReply(route);
+		if (recheck.status === "match" || recheck.status === "claimed") return true;
 		const alias = this.replyAlias(request);
-		if (
-			alias !== undefined &&
-			(await this.state.pendingAsks.matchesReply({ ...route, replySenderSessionId: alias.id })).status === "match"
-		)
-			return true;
+		if (alias !== undefined) {
+			const aliased = await this.state.pendingAsks.matchesReply({ ...route, replySenderSessionId: alias.id });
+			if (aliased.status === "match" || aliased.status === "claimed") return true;
+		}
 		return false;
 	}
 
@@ -1172,7 +1204,7 @@ export class MultiNodeRouter {
 			replyTargetSessionId: askerSessionId,
 			replyTo,
 		});
-		return asked.status === "match";
+		return recorded(asked);
 	}
 
 	private async refuseUnauthorizedReply(
@@ -2893,17 +2925,16 @@ export class MultiNodeRouter {
 		const listed = await this.state.pendingAsks.listForTarget(target.info.id);
 		if (listed.status !== "listed") return;
 		const reason = terminalChildAskRefusal(target.info.name, target.terminalAt);
-		await this.failAsksTo(target.info, listed.asks, reason, "terminal", "always");
+		await this.failAsksTo(target.info, listed.asks, reason, "terminal", "reply");
 	}
 
 	/**
 	 * #4842: the session ended without replying: the asks other nodes delivered to it fail as a local asker's do
-	 * (`Session "<name>" ended before replying`), each asker told once through the outbox, held for an away asker. Its
-	 * routes end with it: one is reopened only for an asker outside its groups, whose failure needs one to be delivered.
+	 * (`Session "<name>" ended before replying`), each asker told once through the outbox, held for an away asker.
 	 */
 	private async failEndedAsks(target: BrokerConnectedSession, asks: readonly PendingAsk[]): Promise<void> {
 		const reason = `Session "${target.info.name ?? target.info.id}" ended before replying`;
-		await this.failAsksTo(target.info, asks, reason, "ended", "outside-groups");
+		await this.failAsksTo(target.info, asks, reason, "ended", "failure");
 	}
 
 	/**
@@ -2941,12 +2972,16 @@ export class MultiNodeRouter {
 				lastActivity: Date.now(),
 			};
 			const reason = `Session "${from.name ?? targetSessionId}" ended before replying`;
-			await this.failAsksTo(from, asks, reason, "ended", "outside-groups");
+			await this.failAsksTo(from, asks, reason, "ended", "failure");
 		}
 	}
 
-	/** #4992: fail the asks that ended more than a stale claim's age ago, which the broker that marked them left. */
+	/**
+	 * #4992: fail the asks that ended more than a stale claim's age ago, which the broker that marked them left,
+	 * after reconciling any claimed routes whose outbox row already reached a terminal state.
+	 */
 	private async sweepEndedAsks(): Promise<void> {
+		await this.state.pendingAsks.settleTerminalClaims?.();
 		const ended = await this.state.pendingAsks.listEnded(OUTBOX_CLAIM_STALE_AFTER_MS);
 		if (ended.status === "listed") await this.failAsksOfEnded(ended.asks);
 	}
@@ -3033,7 +3068,7 @@ export class MultiNodeRouter {
 			);
 			if (ended.status !== "listed") continue;
 			const reason = lostRecipientReason(from.name ?? sessionId, boundMs);
-			await this.failAsksTo(from, ended.asks, reason, "ended", "outside-groups", true);
+			await this.failAsksTo(from, ended.asks, reason, "ended", "failure", true);
 		}
 	}
 
@@ -3102,35 +3137,33 @@ export class MultiNodeRouter {
 	}
 
 	/**
-	 * Send each asker a failure correlated to its ask. `reopenRoute`: when the ask's route stays recorded, so the
-	 * failure is authorized as its reply and the route closes once it is delivered. #4992: each ask is still recorded
-	 * when it gets here, and its route is removed only once its failure is written or queued, so a broker that stops
-	 * in between leaves the ask open rather than its asker untold; a failure queued again has the same message id and
-	 * is not queued twice.
+	 * Send each asker a failure correlated to its ask through the claimed outbox path. Both local and remote
+	 * askers enqueue their failure frame with `routeClaim` (`kind`: `"reply"` for un-ended terminal asks, `"failure"`
+	 * for ended/parked/lost asks) in one transaction so a competing user reply and a failure claim exclude each other
+	 * atomically; the route stays claimed until delivery settles it (`settleClaim` / `settleTerminalClaims`).
 	 */
 	private async failAsksTo(
 		from: SessionInfo,
 		asks: readonly PendingAsk[],
 		reason: string,
 		idPrefix: string,
-		reopenRoute: "always" | "outside-groups",
+		claimKind: "reply" | "failure",
 		retryLater = false,
 	): Promise<void> {
 		if (asks.length === 0) return;
 		const live = (await this.state.leases.listLive("presence", BROKER_LEASE_STALE_AFTER_MS)).filter(
 			(lease) => lease.subject.kind === "presence",
 		);
-		const targetGroups = sessionGroups(from);
 		for (const ask of asks) {
-			const settled = () =>
-				this.state.pendingAsks.clearReply({
-					replySenderSessionId: ask.targetSessionId,
-					replyTargetSessionId: ask.senderSessionId,
-					replyTo: ask.messageId,
-				});
+			const route = {
+				replySenderSessionId: ask.targetSessionId,
+				replyTargetSessionId: ask.senderSessionId,
+				replyTo: ask.messageId,
+			};
 			const frame: IntercomDeliveryFrame = {
 				type: "message",
 				from,
+				replyClaim: { askerSessionId: ask.senderSessionId },
 				message: {
 					id: `${idPrefix}:${ask.messageId}`,
 					timestamp: Date.now(),
@@ -3142,78 +3175,77 @@ export class MultiNodeRouter {
 				},
 			};
 			const local = this.host.sessions.get(ask.senderSessionId);
+			let targetIdentity: string | undefined;
+			let isLocal = false;
+			let hosted: LeaseState | undefined;
 			if (local !== undefined && (await this.holdsSessionId(ask.senderSessionId, local.registrationReturnAddress))) {
-				// #5145: a broker that stopped after queueing this failure, before it cleared the ask, left the failure to its
-				// row: this broker's outbox scans deliver it (at the asker's registration and every backup poll, which runs
-				// before this sweep), or already did, so only the ask is settled here. A row that expired was never delivered.
+				targetIdentity = deliveryTargetIdentity(local);
+				isLocal = true;
+				// #5145: a broker that stopped after queueing this failure left the outcome to its claimed outbox row;
+				// Trigger a local scan instead of clearing by route or double-delivering.
 				const queued = await this.state.outbox.read(frame.message.id);
 				if (queued.status === "found" && queued.row.state !== "failed") {
-					await settled();
+					void this.scanIdentity(targetIdentity);
 					continue;
 				}
-				// #5004: held until the asker saved it, like a reply.
-				deliverHeldToAsker(
-					{
-						asker: local,
-						question: ask,
-						from,
-						pending: this.host.pendingQuestions,
-						write: (socket, written) => this.host.write(socket, written),
-						legacy: frame,
-					},
-					frame.message,
-				);
-				await settled();
-				continue;
-			}
-			const hosted = live.find((lease) => (lease.subject as RecipientPresenceSubject).session.id === ask.senderSessionId);
-			let asker: Pick<KnownSession, "targetIdentity" | "groups"> | undefined;
-			if (
-				hosted !== undefined &&
-				(await this.holdsSessionId(
-					ask.senderSessionId,
-					returnAddressOf((hosted.subject as RecipientPresenceSubject).targetIdentity),
-				))
-			) {
-				const subject = hosted.subject as RecipientPresenceSubject;
-				asker = { targetIdentity: subject.targetIdentity, groups: [...sessionGroups(subject.session)] };
 			} else {
-				// The first record under the id is the bound session's: its binding was taken from that record or before it.
-				const known = await this.state.knownSessions.lookup(ask.senderSessionId, KNOWN_SESSION_RETENTION_MS);
-				asker =
-					known.status === "found"
-						? known.sessions.find((session) => session.intercomSessionId === ask.senderSessionId)
-						: undefined;
+				hosted = live.find((lease) => (lease.subject as RecipientPresenceSubject).session.id === ask.senderSessionId);
+				if (
+					hosted !== undefined &&
+					(await this.holdsSessionId(
+						ask.senderSessionId,
+						returnAddressOf((hosted.subject as RecipientPresenceSubject).targetIdentity),
+					))
+				) {
+					targetIdentity = (hosted.subject as RecipientPresenceSubject).targetIdentity;
+				} else {
+					// The first record under the id is the bound session's: its binding was taken from that record or before it.
+					const known = await this.state.knownSessions.lookup(ask.senderSessionId, KNOWN_SESSION_RETENTION_MS);
+					const asker =
+						known.status === "found"
+							? known.sessions.find((session) => session.intercomSessionId === ask.senderSessionId)
+							: undefined;
+					targetIdentity = asker?.targetIdentity;
+				}
 			}
-			if (asker === undefined) {
-				await settled();
+			if (targetIdentity === undefined) {
+				// No known asker anywhere: clear only if unclaimed (`clearReply` leaves any live claim untouched).
+				await this.state.pendingAsks.clearReply(route);
 				continue;
 			}
 			const enqueued = await this.state.outbox.enqueue({
-				targetIdentity: asker.targetIdentity,
+				targetIdentity,
 				originBrokerId: this.brokerId,
-				digest: crossNodeDigest(JSON.stringify(frame)),
+				digest: crossNodeDigest(
+					JSON.stringify({
+						id: frame.message.id,
+						fromId: from.id,
+						replyTo: ask.messageId,
+						replyError: reason,
+						retryLater,
+						targetIdentity,
+					}),
+				),
 				frame,
 				owed: true,
-				...offlineHost(hosted?.holderId),
+				routeClaim: { route, kind: claimKind },
+				...(isLocal ? {} : offlineHost(hosted?.holderId)),
 			});
-			// Not queued: the ask stays marked ended, so a later sweep tries again.
-			if (enqueued.status === "full" || enqueued.status === "invalid") continue;
-			crashPoint(ASK_FAILURE_QUEUED);
-			if (reopenRoute === "outside-groups" && asker.groups.some((group) => targetGroups.has(group))) await settled();
-			else {
-				await this.state.pendingAsks.unmarkEnded({
-					replySenderSessionId: ask.targetSessionId,
-					replyTargetSessionId: ask.senderSessionId,
-					replyTo: ask.messageId,
-				});
+			// `unclaimable`: already claimed by a reply/failure or already settled; `full`/`invalid`: retry on sweep.
+			if (enqueued.status === "conflict") {
+				if (isLocal) void this.scanIdentity(targetIdentity);
+				continue;
 			}
-			if (enqueued.status === "inserted" && hosted !== undefined) {
+			if (enqueued.status === "unclaimable" || enqueued.status === "full" || enqueued.status === "invalid") continue;
+			crashPoint(ASK_FAILURE_QUEUED);
+			if (isLocal) {
+				void this.scanIdentity(targetIdentity);
+			} else if (enqueued.status === "inserted" && hosted !== undefined) {
 				await this.bus.publish({
 					brokerId: hosted.holderId,
 					reason: "outbox",
 					version: enqueued.row.sequence,
-					targetIdentity: asker.targetIdentity,
+					targetIdentity,
 				});
 			}
 		}
@@ -4838,6 +4870,14 @@ export class MultiNodeRouter {
 		return true;
 	}
 
+	private isRestoredFencedFor(request: RemoteSendRequest, target: BrokerConnectedSession): boolean {
+		const replyTo = request.message.replyTo;
+		if (replyTo === undefined) return false;
+		if (this.host.pendingQuestions.isRestoredFenced(request.from.info.id, target.info.id, replyTo)) return true;
+		const alias = this.replyAlias(request);
+		return alias !== undefined && this.host.pendingQuestions.isRestoredFenced(alias.id, target.info.id, replyTo);
+	}
+
 	/**
 	 * The send to deliver locally: `request`, or (#5607) `request` answering as its sender's alias; `UNCERTAIN_ALIAS`
 	 * when only an ask to an alias whose ownership is not confirmed now would authorize it.
@@ -4845,12 +4885,17 @@ export class MultiNodeRouter {
 	private async adoptSharedRouteWithin(
 		request: RemoteSendRequest,
 		target: BrokerConnectedSession,
-	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE> {
+	): Promise<
+		RemoteSendRequest | SharedRouteReply | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE | typeof ENDED_ROUTE
+	> {
 		const late = { abandoned: false };
 		const adopted = this.adoptSharedRoute(request, target, late);
 		// A reply that must answer an open ask can only be authorized by the shared state when this broker's routes do not
 		// authorize it, so it waits for that state longer than a send the local path delivers anyway.
-		const boundMs = request.requirePendingReply ? PRESENCE_REGISTRATION_BOUND_MS : LOCAL_RETRY_LOOKUP_BOUND_MS;
+		const boundMs =
+			request.requirePendingReply || this.isRestoredFencedFor(request, target)
+				? PRESENCE_REGISTRATION_BOUND_MS
+				: LOCAL_RETRY_LOOKUP_BOUND_MS;
 		let bound: ReturnType<typeof setTimeout> | undefined;
 		const expired = new Promise<"expired">((resolve) => {
 			bound = setTimeout(() => resolve("expired"), boundMs);
@@ -4862,8 +4907,11 @@ export class MultiNodeRouter {
 			// The send takes the local path now: a route found later is left where it is, for a retry to find.
 			late.abandoned = true;
 			adopted.catch((error: Error) => this.report(error));
+			// A fenced restored route must never fall through to local authorization before shared withdrawal resolves.
+			if (this.isRestoredFencedFor(request, target)) return UNCERTAIN_ROUTE;
 		} catch (error) {
 			this.report(error);
+			if (this.isRestoredFencedFor(request, target)) return UNCERTAIN_ROUTE;
 			// #4997, #5607: a reply that must answer an open ask, whose route only the shared database that failed
 			// could show, is refused as retryable (`route_unavailable`), never for good. A retry of a reply already
 			// delivered locally still falls through to the local delivery cache.
@@ -4887,7 +4935,9 @@ export class MultiNodeRouter {
 		request: RemoteSendRequest,
 		target: BrokerConnectedSession,
 		late: { readonly abandoned: boolean },
-	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS> {
+	): Promise<
+		RemoteSendRequest | SharedRouteReply | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE | typeof ENDED_ROUTE
+	> {
 		const replyTo = request.message.replyTo;
 		if (replyTo === undefined || !this.sameLocalTarget(target)) return request;
 		// #5607: an ask to the id its sender holds as an alias, received under that id, is answered as that id.
@@ -4912,13 +4962,20 @@ export class MultiNodeRouter {
 		const moved = routedHere();
 		if (moved !== undefined && alias !== undefined && moved === alias.id) await this.confirmAlias(request, alias);
 		if (moved !== undefined) return answering(moved);
+		let ended = false;
 		for (const replySenderSessionId of repliers) {
 			const route = { replySenderSessionId, replyTargetSessionId: target.info.id, replyTo };
 			const matched = await this.state.pendingAsks.matchesReply(route);
 			this.markRoutingProgress(request);
-			if (matched.status !== "match") continue;
+			if (matched.status === "ended") {
+				ended = true;
+				continue;
+			}
+			if (matched.status !== "match" && matched.status !== "claimed") continue;
 			if (alias !== undefined && replySenderSessionId === alias.id) await this.confirmAlias(request, alias);
 			if (late.abandoned || !this.sameLocalTarget(target)) return request;
+			// Another reply holds the route: refused as retryable until that settles.
+			if (matched.status === "claimed") return UNCERTAIN_ROUTE;
 			if (!(await this.holdsSessionId(target.info.id, target.registrationReturnAddress))) {
 				const entry = this.presence.get(target);
 				if (entry !== undefined) this.lostSessionId(target, entry);
@@ -4928,15 +4985,13 @@ export class MultiNodeRouter {
 			// Its alias lost meanwhile authorizes nothing; one held unconfirmed leaves the shared route where it is.
 			if (sending === UNCERTAIN_ALIAS || (sending === request && replySenderSessionId !== request.from.info.id))
 				return sending;
-			this.host.pendingQuestions.record(target.info.id, replySenderSessionId, replyTo);
-			await this.settleSharedRoute({
-				senderSessionId: target.info.id,
-				targetSessionId: replySenderSessionId,
-				messageId: replyTo,
-			});
-			this.markRoutingProgress(request);
-			return sending;
+			// The route stays shared. The reply claims it in the write that queues it, and is handed over from the
+			// outbox, as a reply from another broker would be: one owner decides the ask's outcome either way.
+			return { shared: sending };
 		}
+		if (ended) return ENDED_ROUTE;
+		if (repliers.some((replier) => this.host.pendingQuestions.isRestoredFenced(replier, target.info.id, replyTo)))
+			return UNCERTAIN_ROUTE;
 		return request;
 	}
 
@@ -5080,19 +5135,6 @@ export class MultiNodeRouter {
 	}
 
 	/**
-	 * #4997: release a shared route adopted by this broker in `adoptSharedRoute`, remembering it in `adopted` so its
-	 * answer here settles it in the shared state (`answeredHere`), so no copy of the route is recorded there again.
-	 */
-	private async settleSharedRoute(question: PendingQuestion): Promise<void> {
-		this.adopted.add(askKey(question));
-		await this.state.pendingAsks.releaseRoute({
-			replySenderSessionId: question.targetSessionId,
-			replyTargetSessionId: question.senderSessionId,
-			replyTo: question.messageId,
-		});
-	}
-
-	/**
 	 * #4997: withdraw (`release`, generation-fenced by exact `expectedOrder` captured at publish time and local `epoch`)
 	 * or permanently settle (`clear`, persisted in `away-asks.sqlite` across restarts) a shared route. Never downgrades
 	 * `"clear"` to `"release"`, and never falls back to an unfenced `"release"` when `expectedOrder` is unknown.
@@ -5100,7 +5142,6 @@ export class MultiNodeRouter {
 	private async settleOrQueueSharedRoute(
 		question: PendingQuestion,
 		mode: "release" | "clear",
-		expectedOrder?: number,
 		epoch?: number,
 	): Promise<void> {
 		const key = askKey(question);
@@ -5118,24 +5159,26 @@ export class MultiNodeRouter {
 				this.pruneRouteEpoch(key);
 				return;
 			}
-			const order = expectedOrder ?? existing?.expectedOrder;
-			if (order === undefined) {
-				if (existing?.mode === "release") this.pendingRouteSettlements.delete(key);
-				this.pruneRouteEpoch(key, effectiveEpoch);
-				return;
-			}
 			this.pendingRouteSettlements.set(key, {
 				question,
 				mode: "release",
-				expectedOrder: order,
 				...(effectiveEpoch === undefined ? {} : { epoch: effectiveEpoch }),
 			});
 			try {
-				this.adopted.add(key);
-				await this.state.pendingAsks.releaseRoute(route, order);
+				// Promote the restored route to shared storage without withdrawing any shared copy or unfencing locally:
+				// once recorded (or confirmed duplicate/settled), shared state is the sole authority and replies resolve
+				// through the shared claim path (`adoptSharedRoute` -> `replyThroughOutbox`).
+				await this.state.pendingAsks.record({
+					senderSessionId: question.senderSessionId,
+					targetSessionId: question.targetSessionId,
+					messageId: question.messageId,
+				});
 				this.storeAnswered();
+				this.adopted.delete(key);
+				this.host.pendingQuestions.dropRoute(question);
 				const current = this.pendingRouteSettlements.get(key);
-				if (current?.mode === "release" && current.expectedOrder === order) this.pendingRouteSettlements.delete(key);
+				if (current?.mode === "release" && (effectiveEpoch === undefined || current.epoch === effectiveEpoch))
+					this.pendingRouteSettlements.delete(key);
 				this.pruneRouteEpoch(key, effectiveEpoch);
 			} catch (error) {
 				if (this.membership !== undefined) this.scheduleAwayRouteRetry();
@@ -5184,7 +5227,7 @@ export class MultiNodeRouter {
 			let progressed = false;
 			for (const entry of [...this.pendingRouteSettlements.values()]) {
 				if (this.closed) return;
-				await this.settleOrQueueSharedRoute(entry.question, entry.mode, entry.expectedOrder, entry.epoch);
+				await this.settleOrQueueSharedRoute(entry.question, entry.mode, entry.epoch);
 				progressed = true;
 			}
 			const pending = this.host.pendingQuestions
@@ -5408,7 +5451,7 @@ export class MultiNodeRouter {
 				for (const entry of [...this.pendingRouteSettlements.values()]) {
 					if (this.closed) return;
 					try {
-						await this.settleOrQueueSharedRoute(entry.question, entry.mode, entry.expectedOrder, entry.epoch);
+						await this.settleOrQueueSharedRoute(entry.question, entry.mode, entry.epoch);
 					} catch (error) {
 						this.report(error);
 					}
@@ -5435,42 +5478,46 @@ export class MultiNodeRouter {
 	}
 
 	/**
-	 * #4997: asks this broker took up again, as both of their peers are here: withdraw ONLY the exact `"order"`
-	 * generation this broker itself previously published (captured synchronously at decision time without lazily
-	 * reading shared state), so a delayed withdrawal can never read or delete a peer's newer publication.
+	 * #4997: asks this broker restored from dormant local storage when both peers reconnected here: keep them fenced
+	 * from local authorization, record each in shared storage (without withdrawing any existing shared row), and drop
+	 * the local copy so every reply resolves through the single shared claim path.
 	 */
 	settleRestoredRoutes(questions: readonly PendingQuestion[]): void {
 		if (questions.length === 0) return;
+		this.host.pendingQuestions.fenceRestored(questions);
 		const scheduled: Array<{
 			readonly question: PendingQuestion;
 			readonly key: string;
-			readonly order: number;
 			readonly epoch: number;
 		}> = [];
 		for (const question of questions) {
 			const key = askKey(question);
-			// Always retain confirmed-answer settlement tracking so answering a restored route locally still clears
-			// any shared copy held or published by a peer, even when no publish-time generation is known to withdraw.
-			this.adopted.add(key);
-			const order = this.publishedOrders.get(key);
-			if (order === undefined) continue;
 			this.publishedOrders.delete(key);
 			const epoch = this.bumpRouteEpoch(key);
-			scheduled.push({ question, key, order, epoch });
+			scheduled.push({ question, key, epoch });
 		}
-		if (scheduled.length === 0) return;
+		let finished!: () => void;
+		const promoting = new Promise<void>((resolve) => {
+			finished = resolve;
+		});
+		this.settling.add(promoting);
+		void promoting.finally(() => this.settling.delete(promoting));
 		this.serial("away-routes", async () => {
-			for (const { question, key, order, epoch } of scheduled) {
-				if (this.closed || this.routeEpochs.get(key) !== epoch) {
-					this.pruneRouteEpoch(key);
-					continue;
+			try {
+				for (const { question, key, epoch } of scheduled) {
+					if (this.closed || this.routeEpochs.get(key) !== epoch) {
+						this.pruneRouteEpoch(key);
+						continue;
+					}
+					try {
+						await this.settleOrQueueSharedRoute(question, "release", epoch);
+					} catch (error) {
+						this.report(error);
+						this.scheduleAwayRouteRetry();
+					}
 				}
-				try {
-					await this.settleOrQueueSharedRoute(question, "release", order, epoch);
-				} catch (error) {
-					this.report(error);
-					this.scheduleAwayRouteRetry();
-				}
+			} finally {
+				finished();
 			}
 		});
 	}
@@ -5568,7 +5615,7 @@ export class MultiNodeRouter {
 			this.failConflict(request);
 			return;
 		}
-		if (enqueued.status === "invalid") {
+		if (enqueued.status === "invalid" || enqueued.status === "unclaimable") {
 			await this.reopenQuestion(decision);
 			this.fail(request, "Session not found");
 			return;
@@ -5686,10 +5733,19 @@ export class MultiNodeRouter {
 					const adopted = await this.adoptSharedRouteWithin(request, target);
 					if (adopted === UNCERTAIN_ALIAS || adopted === UNCERTAIN_ROUTE)
 						return this.refuseRouteUnavailable(request);
-					// #4997: a reply whose ask's route may be on a broker that is down is refused as retryable here too, not by
-					// the local path's final refusal just because the outbox lookup was slow.
-					if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
-					sending = adopted;
+					// Its target ended, and the failure its asker gets answers the ask: no reply does, on any path.
+					if (adopted === ENDED_ROUTE) {
+						if (!request.supervisorSend) return this.fail(request, UNAUTHORIZED_REPLY_REASON);
+						sending = request;
+					} else if ("shared" in adopted) {
+						await this.waitForEarlierLocal(ticket, target, expired, boundExpired);
+						return this.replyThroughOutbox(adopted.shared, target, ticket, openingDeadlineAt);
+					} else {
+						// #4997: a reply whose ask's route may be on a broker that is down is refused as retryable here too, not by
+						// the local path's final refusal just because the outbox lookup was slow.
+						if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
+						sending = adopted;
+					}
 				}
 				await this.waitForEarlierLocal(ticket, target, expired, boundExpired);
 				if (!(await this.waitForEarlierOutboxSends(sending, ticket.senderKey, target))) return;
@@ -5730,8 +5786,17 @@ export class MultiNodeRouter {
 				const decisionStartedAt = performance.now();
 				const adopted = await this.adoptSharedRouteWithin(request, target);
 				if (adopted === UNCERTAIN_ALIAS || adopted === UNCERTAIN_ROUTE) return this.refuseRouteUnavailable(request);
-				if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
-				sending = adopted;
+				// Its target ended, and the failure its asker gets answers the ask: no reply does, on any path.
+				if (adopted === ENDED_ROUTE) {
+					if (!request.supervisorSend) return this.fail(request, UNAUTHORIZED_REPLY_REASON);
+					sending = request;
+				} else if ("shared" in adopted) {
+					await this.waitForEarlierLocal(ticket, target, expired, boundExpired);
+					return this.replyThroughOutbox(adopted.shared, target, ticket, openingDeadlineAt);
+				} else {
+					if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
+					sending = adopted;
+				}
 			}
 			await this.waitForEarlierLocal(ticket, target, expired, boundExpired);
 			if (!(await this.waitForEarlierOutboxSends(sending, ticket.senderKey, target))) return;
@@ -5740,6 +5805,36 @@ export class MultiNodeRouter {
 		} finally {
 			clearTimeout(bound);
 		}
+	}
+
+	/**
+	 * `request`, a reply to `target` on this broker that only its ask's shared route authorizes, claims that route
+	 * as it is queued, and this broker hands it over from the outbox (woken at once), as it would a reply from elsewhere.
+	 */
+	private async replyThroughOutbox(
+		request: RemoteSendRequest,
+		target: BrokerConnectedSession,
+		ticket: SendOrderTicket,
+		openingDeadlineAt: number,
+	): Promise<void> {
+		if (this.closed) return;
+		this.sendOrder.markUnbounded(ticket);
+		await this.deliverThroughOutbox(
+			request,
+			{
+				identity: deliveryTargetIdentity(target),
+				sessionId: target.info.id,
+				groups: sessionGroups(target.info),
+				gates: target.info,
+				hostBrokerId: this.brokerId,
+			},
+			ticket,
+			openingDeadlineAt,
+			{
+				sessionId: target.info.id,
+				...(target.info.name === undefined ? {} : { names: [target.info.name] }),
+			},
+		);
 	}
 
 	/** Whether this send may resolve `target` because its sender holds a return path to it, open or closed. */
@@ -5762,9 +5857,11 @@ export class MultiNodeRouter {
 		const replySenderSessionId = request.from.info.id;
 		// #5607: or an open ask to the id its sender holds as an alias, which its reply answers as that id.
 		const alias = this.replyAlias(request);
+		// A route another reply holds resolves the target too; that reply's claim refuses this one, retryably.
 		const answers = async (replier: string, sessionId: string) => {
 			const route = { replySenderSessionId: replier, replyTargetSessionId: sessionId, replyTo };
-			return (await this.state.pendingAsks.matchesReply(route)).status === "match";
+			const match = await this.state.pendingAsks.matchesReply(route);
+			return match.status === "match" || match.status === "claimed";
 		};
 		for (const sessionId of new Set(sessionIds)) {
 			if (this.host.supervisorCache.matchReply(replyTo, replySenderSessionId, sessionId)) authorized.add(sessionId);
@@ -5885,10 +5982,13 @@ export class MultiNodeRouter {
 		if (this.answerLocalDelivery(request, target)) return;
 		const answering = await this.correlatedReply(request, target.sessionId);
 		if (message.replyTo !== undefined) this.markRoutingProgress(request);
-		if (answering === UNCERTAIN_ALIAS) return this.refuseRouteUnavailable(request);
+		if (answering === UNCERTAIN_ALIAS || answering === UNCERTAIN_ROUTE) return this.refuseRouteUnavailable(request);
+		// Its target ended, and the failure its asker gets answers the ask: no reply does, as on the local path.
+		if (answering === ENDED_ROUTE && !request.supervisorSend) return this.fail(request, UNAUTHORIZED_REPLY_REASON);
+		const correlated = answering === ENDED_ROUTE ? undefined : answering;
 		// A plain send also waits for its sender's earlier sends on their way to be held for a released child of that name,
 		// and then behind any of them now held (#4326).
-		const behindHolds = answering === undefined && this.mayWaitBehindHolds(request);
+		const behindHolds = correlated === undefined && this.mayWaitBehindHolds(request);
 		const heldFor = behindHolds ? targetMatch?.names?.map(heldForChild) : undefined;
 		await this.waitForEarlierRemote(request, ticket, {
 			targetIdentity: target.identity,
@@ -5899,7 +5999,7 @@ export class MultiNodeRouter {
 		if (behindHolds && (await this.holdBehindHeldSend(request, ticket))) return;
 		if (this.closed) return;
 		// #5607: a reply to an ask its sender's alias received goes out as from that alias.
-		await this.enqueueThroughOutbox(answering ?? request, target, digest, answering !== undefined, openingDeadlineAt);
+		await this.enqueueThroughOutbox(correlated ?? request, target, digest, correlated !== undefined, openingDeadlineAt);
 		if (this.localSessionFor(target.identity) !== undefined && !this.closed) {
 			let bound: ReturnType<typeof setTimeout> | undefined;
 			const expired = new Promise<"expired">((resolve) => {
@@ -5992,6 +6092,14 @@ export class MultiNodeRouter {
 			return;
 		}
 		const senderIdentity = returnPathParty(from).identity;
+		// A reply its ask's shared route authorizes claims that route in the write that queues it.
+		const routeClaim: ReplyRouteClaimRequest | undefined =
+			correlatedReply && message.replyTo !== undefined
+				? {
+						route: { replySenderSessionId: from.info.id, replyTargetSessionId: target.sessionId, replyTo: message.replyTo },
+						kind: "reply",
+					}
+				: undefined;
 		const frame: IntercomDeliveryFrame = {
 			type: "message",
 			from: from.info,
@@ -6002,6 +6110,7 @@ export class MultiNodeRouter {
 				: {}),
 			...(returnPath ? { returnPath: true as const } : {}),
 			...(senderIdentity === undefined ? {} : { senderIdentity }),
+			...(routeClaim === undefined ? {} : { replyClaim: { askerSessionId: target.sessionId } }),
 		};
 		this.mayHaveSaved.add(request.clientMessage);
 		const enqueued = await this.reserveAndEnqueue(
@@ -6013,9 +6122,29 @@ export class MultiNodeRouter {
 					? { questionRoute: { targetSessionId: target.sessionId, senderGroupIdentity: senderGroupIdentity(from) } }
 					: {}),
 			},
-			{ targetIdentity: target.identity, originBrokerId: this.brokerId, digest, frame, ...offlineHost(target.hostBrokerId) },
+			{
+				targetIdentity: target.identity,
+				originBrokerId: this.brokerId,
+				digest,
+				frame,
+				...offlineHost(target.hostBrokerId),
+				...(routeClaim === undefined ? {} : { routeClaim }),
+			},
 		);
 		this.markRoutingProgress(request);
+		if (enqueued.status === "unclaimable") {
+			// Nothing was written. The same reply, queued meanwhile through another broker, is answered from its row;
+			// otherwise another reply or the target's end holds the route, or it is gone: refused as retryable, and the
+			// next attempt decides on the route as it is then.
+			const queued = await this.state.outbox.read(message.id);
+			if (queued.status === "found") {
+				await this.answerExistingRow(request, target, digest, queued.row);
+				return;
+			}
+			this.mayHaveSaved.delete(request.clientMessage);
+			this.refuseRouteUnavailable(request);
+			return;
+		}
 		if (enqueued.status === "conflict") {
 			this.failConflict(request);
 			return;
@@ -6028,15 +6157,8 @@ export class MultiNodeRouter {
 			this.fail(request, outboxFullReason(enqueued));
 			return;
 		}
-		// #4992: the ask is answered once its reply is queued: the replier ending before delivery does not also fail it.
-		if (correlatedReply) {
-			await this.state.pendingAsks.markReplied({
-				replySenderSessionId: from.info.id,
-				replyTargetSessionId: target.sessionId,
-				replyTo: message.replyTo!,
-			});
-			this.markRoutingProgress(request);
-		}
+		// #4992: the ask is answered once its reply is queued (its claim): the replier ending before delivery does not
+		// also fail it.
 		await this.answerExistingRow(request, target, digest, enqueued.row);
 	}
 
@@ -6048,26 +6170,32 @@ export class MultiNodeRouter {
 	private async correlatedReply(
 		request: RemoteSendRequest,
 		asker: string,
-	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | undefined> {
+	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE | typeof ENDED_ROUTE | undefined> {
 		const replyTo = request.message.replyTo;
 		if (replyTo === undefined) return undefined;
-		const answers = async (replySenderSessionId: string) => {
+		const answers = async (replySenderSessionId: string): Promise<PendingAskMatchResult["status"]> => {
 			if (
 				this.pendingRouteSettlements.get(
 					askKey({ senderSessionId: asker, targetSessionId: replySenderSessionId, messageId: replyTo }),
 				)?.mode === "clear"
 			)
-				return false;
-			return (
-				(await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
-					.status === "match"
-			);
+				return "no-match";
+			return (await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
+				.status;
 		};
-		if (await answers(request.from.info.id)) return request;
+		const own = await answers(request.from.info.id);
+		if (own === "match") return request;
 		const alias = this.replyAlias(request);
-		if (alias === undefined || !(await answers(alias.id))) return undefined;
-		await this.confirmAlias(request, alias);
-		return this.answeringAsHeld(request, alias);
+		const aliased = alias === undefined ? "no-match" : await answers(alias.id);
+		if (alias !== undefined && aliased === "match") {
+			await this.confirmAlias(request, alias);
+			return this.answeringAsHeld(request, alias);
+		}
+		// Another reply holds the route: refused as retryable, never sent as a plain message.
+		if (own === "claimed" || aliased === "claimed") return UNCERTAIN_ROUTE;
+		// Target already ended: permanent refusal without extra lookup.
+		if (own === "ended" || aliased === "ended") return ENDED_ROUTE;
+		return undefined;
 	}
 
 	/**
@@ -6082,7 +6210,7 @@ export class MultiNodeRouter {
 		const reserved = await this.state.sentMessages.reserve(reservation);
 		if (reserved.status === "conflict") return { status: "conflict", messageId: reservation.messageId };
 		const enqueued = await this.state.outbox.enqueue(request);
-		if (enqueued.status === "full") {
+		if (enqueued.status === "full" || enqueued.status === "unclaimable") {
 			await this.state.sentMessages.forget({ messageId: reservation.messageId, digest: reservation.digest });
 		}
 		return enqueued;
@@ -6262,6 +6390,9 @@ export class MultiNodeRouter {
 	 * position when that holds, otherwise undefined.
 	 */
 	private async positionIfRecipientLeft(waiter: Waiter): Promise<number | undefined> {
+		// A recipient connected here has not left: a reply on a shared route is queued for it through the outbox, and this
+		// broker hands it over once the recipient's id is confirmed its own, whatever its presence lease says meanwhile.
+		if (this.localSessionFor(waiter.targetIdentity) !== undefined) return undefined;
 		const presence = await this.state.leases.read({ kind: "presence", targetIdentity: waiter.targetIdentity });
 		if (presence.status === "invalid") return undefined;
 		if (presence.status === "found" && presence.lease.ageMs < BROKER_LEASE_STALE_AFTER_MS) return undefined;
@@ -6776,11 +6907,37 @@ export class MultiNodeRouter {
 				continue;
 			}
 			const frame = row.frame;
-			const refusal = await this.transitRefusal(frame, session);
+			const claimedRoute = claimedRouteOf(frame) ?? (await this.routeHeldByRow(frame, session, row));
+			const refusal = await this.transitRefusal(frame, session, claimedRoute !== undefined);
 			if (refusal !== undefined) {
 				const failed = await this.state.outbox.markFailed(claim, refusal);
-				if (failed.status === "failed") await this.wakeOrigin(row);
+				if (failed.status === "failed") {
+					// Refused before any handoff: a claim never handed over opens its route again.
+					if (claimedRoute !== undefined) await this.reopenRouteClaim(claimedRoute, row);
+					await this.wakeOrigin(row);
+				}
 				continue;
+			}
+			// The handoff boundary. Nothing is written to the recipient until the reply's claim on its route, and this
+			// broker's delivery claim on its row, both still hold, and the claim records that a handoff may have started.
+			if (claimedRoute !== undefined) {
+				const handed = await this.state.pendingAsks
+					.beginHandoff({ route: claimedRoute, sequence: row.sequence, delivery: claim })
+					.catch((error: Error) => error);
+				if (handed instanceof Error || handed.status === "invalid") {
+					if (handed instanceof Error) this.report(handed);
+					// Undecided: this row and the rest of the batch go back unwritten, in order; a later scan decides again.
+					await this.releaseClaims(
+						claimed.rows.slice(index).map((pending) => pending.claim),
+						{ unwritten: true },
+					);
+					return;
+				}
+				if (handed.status === "refused") {
+					const failed = await this.state.outbox.markFailed(claim, REPLY_ROUTE_CLAIM_LOST_REASON);
+					if (failed.status === "failed") await this.wakeOrigin(row);
+					continue;
+				}
 			}
 			const handedOverMark = this.host.returnPaths?.mark();
 			const handedOverAt = this.firstHandedOverAt.get(row.messageId) ?? this.host.returnPaths?.handOverTime();
@@ -6804,6 +6961,7 @@ export class MultiNodeRouter {
 				...(handedOverAt === undefined ? {} : { handedOverAt }),
 				...(handedOverMark === undefined ? {} : { handedOverMark }),
 				...(finishOpening === undefined ? {} : { finishOpening }),
+				...(claimedRoute === undefined ? {} : { claimedRoute }),
 			};
 			this.inflight.get(row.messageId)?.finishOpening?.();
 			this.inflight.set(row.messageId, inflight);
@@ -6842,6 +7000,16 @@ export class MultiNodeRouter {
 	}
 
 	/**
+	 * The claimed reply in `row` failed before it was ever handed over: its route opens again, only while it still
+	 * holds exactly that claim. A failure here leaves the claim for the terminal sweep, which finds the row failed.
+	 */
+	private async reopenRouteClaim(route: ReplyRoute, row: OutboxRow): Promise<void> {
+		await this.state.pendingAsks
+			.reopenClaim({ route, sequence: row.sequence, replyId: row.messageId })
+			.catch((error: Error) => this.report(error));
+	}
+
+	/**
 	 * What can change in transit, and what a row written without it never checked: the recipient's purpose (only
 	 * agents receive messages), groups and reply capability (§8, "Split ownership"). A `replyTo` alone authorizes
 	 * nothing: only a reply on an open ask route, or a vertical reply between a child and its supervisor, may cross
@@ -6850,10 +7018,28 @@ export class MultiNodeRouter {
 	private async transitRefusal(
 		frame: IntercomDeliveryFrame,
 		recipient: BrokerConnectedSession,
+		/** A claim on its ask's route authorizes the reply: its handoff checks it. */
+		claimed: boolean,
 	): Promise<string | undefined> {
 		if (!isAgentRecipient(recipient.info)) return NON_AGENT_RECIPIENT_REFUSAL;
 		if (frame.message.expectsReply === true && recipient.info.replyCapability === "terminal") {
 			return terminalChildAskRefusal(recipient.info.name, recipient.terminalAt);
+		}
+		// A claimed reply is bound to the exact asker session id it claimed: if the connected recipient under this
+		// target identity now has another session id, refuse before handoff so the +C claim reopens cleanly.
+		if (frame.replyClaim !== undefined && frame.replyClaim.askerSessionId !== recipient.info.id) {
+			return REPLY_ROUTE_CLAIM_LOST_REASON;
+		}
+		// A reply without a claim to an ask whose shared route is recorded or already settled would answer it beside
+		// the reply that claims that route, or after it: it is refused on every path, as any second answer is.
+		if (!claimed && frame.message.replyTo !== undefined && frame.channel !== "supervisor") {
+			const route = {
+				replySenderSessionId: frame.from.id,
+				replyTargetSessionId: recipient.info.id,
+				replyTo: frame.message.replyTo,
+			};
+			if (recorded(await this.state.pendingAsks.matchesReply(route)) || (await this.state.pendingAsks.isSettled(route)))
+				return REPLY_ROUTE_CLAIM_LOST_REASON;
 		}
 		// The origin broker carried an answer on a return path it holds (its sender's message reached it there first).
 		if (frame.channel === "supervisor" || frame.returnPath === true) return undefined;
@@ -6867,12 +7053,26 @@ export class MultiNodeRouter {
 		if (replyTo === undefined) return TARGET_GROUP_REFUSAL;
 		if (recipient.supervisorId === frame.from.id) return undefined;
 		if (this.host.supervisorCache.matchReply(replyTo, frame.from.id, recipient.info.id)) return undefined;
-		const route = await this.state.pendingAsks.matchesReply({
-			replySenderSessionId: frame.from.id,
-			replyTargetSessionId: recipient.info.id,
-			replyTo,
-		});
-		return route.status === "match" ? undefined : TARGET_GROUP_REFUSAL;
+		// An ask's route authorizes only the reply that claimed it, which its handoff checks; a reply without a
+		// claim, from a broker of an earlier release among others, never crosses groups by a route.
+		return claimed ? undefined : TARGET_GROUP_REFUSAL;
+	}
+
+	/**
+	 * The route a reply queued without a claim holds all the same: an earlier release queued it, and the upgrade gave its
+	 * ask's route to it (`retireLegacyRoutes`), so it is handed over under that claim, as a reply that claimed it is.
+	 */
+	private async routeHeldByRow(
+		frame: OutboxRow["frame"],
+		recipient: BrokerConnectedSession,
+		row: OutboxRow,
+	): Promise<ReplyRoute | undefined> {
+		if (frame.type !== "message" || frame.replyClaim !== undefined || frame.channel === "supervisor") return undefined;
+		const replyTo = frame.message.replyTo;
+		if (replyTo === undefined) return undefined;
+		const route = { replySenderSessionId: frame.from.id, replyTargetSessionId: recipient.info.id, replyTo };
+		const held = await this.state.pendingAsks.heldClaim(route);
+		return held?.sequence === row.sequence && held.replyId === row.messageId ? route : undefined;
 	}
 
 	private settleDelivered(inflight: Inflight, recipient: BrokerConnectedSession, frame: IntercomDeliveryFrame): void {
@@ -6923,15 +7123,13 @@ export class MultiNodeRouter {
 				marked = true;
 				this.firstHandedOverAt.delete(messageId);
 				if (delivered.status !== "delivered") return;
-				if (frame.message.replyTo !== undefined) {
-					await this.settleOrQueueSharedRoute(
-						{
-							senderSessionId: recipient.info.id,
-							targetSessionId: frame.from.id,
-							messageId: frame.message.replyTo,
-						},
-						"clear",
-					);
+				// Only the reply that claimed the route settles it, by that exact claim; another reply settles nothing.
+				const claimedRoute = inflight.claimedRoute;
+				if (claimedRoute !== undefined) {
+					// A settlement that fails leaves the delivered row's claim to the terminal sweep, which settles it.
+					await this.state.pendingAsks
+						.settleClaim({ route: claimedRoute, sequence: inflight.row.sequence, replyId: frame.message.id })
+						.then(() => this.storeAnswered(), (error: Error) => this.report(error));
 				}
 				if (frame.channel === "supervisor") {
 					this.host.supervisorCache.record(frame.message.id, frame.from.id, recipient.info.id);
@@ -7475,6 +7673,7 @@ export class MultiNodeRouter {
 		const acquired = await leases.acquire(RETENTION_MAINTENANCE, this.brokerId, MAINTENANCE_STALE_AFTER_MS);
 		this.maintenance = acquired.status === "acquired" ? acquired.lease : undefined;
 		if (this.maintenance === undefined || this.closed) return;
+		await this.state.pendingAsks.settleTerminalClaims?.();
 		await this.state.outbox.prune(DELIVERED_MESSAGE_TTL_MS, KNOWN_SESSION_RETENTION_MS);
 		await this.state.sentMessages.prune(DELIVERED_MESSAGE_TTL_MS);
 		await this.state.reservations.prune(DELIVERED_MESSAGE_TTL_MS);

@@ -32,9 +32,8 @@ import {
 	openMemoryHeldSendFixture,
 	openMemoryKnownSessionFixture,
 	openMemoryLeaseStoreFixture,
-	openMemoryOutboxFixture,
-	openMemoryPendingAskFixture,
 	openMemoryReleasedAskFixture,
+	openMemoryReplyRouteFixtures,
 	openMemoryRestoringReservationFixture,
 	openMemorySentMessageFixture,
 	openMemoryWakeUpBusFixture,
@@ -74,11 +73,12 @@ const presence = (targetIdentity: string): RecipientPresenceSubject => ({
  */
 async function crashedCluster() {
 	const leaseFixture = await openMemoryLeaseStoreFixture();
-	const outboxFixture = await openMemoryOutboxFixture();
+	const replyRoutes = await openMemoryReplyRouteFixtures();
+	const outboxFixture = replyRoutes.outbox;
 	const fixtures = {
 		heldSends: await openMemoryHeldSendFixture(),
 		reservations: await openMemoryRestoringReservationFixture(),
-		pendingAsks: await openMemoryPendingAskFixture(),
+		pendingAsks: replyRoutes.pendingAsks,
 		releasedAsks: await openMemoryReleasedAskFixture(),
 		sentMessages: await openMemorySentMessageFixture(),
 		knownSessions: await openMemoryKnownSessionFixture(),

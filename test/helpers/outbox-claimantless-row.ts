@@ -24,7 +24,10 @@ export async function checkClaimantlessRow(
 	assert.equal(queued.status, "inserted");
 	const first = await state.outbox.claim({ claimantId: "broker-a", targetIdentity: "target-n", staleAfterMs: 30_000 });
 	assert.equal(first.status, "claimed");
-	await database.run(`UPDATE ${table} SET claimant_id = NULL WHERE message_id = ?`, "m-1");
+	await database.run(
+		`UPDATE ${table} SET claimant_id = NULL, write_mark = CASE WHEN write_mark = 1 THEN 2 ELSE 1 END WHERE message_id = ?`,
+		"m-1",
+	);
 	assert.deepEqual(
 		await state.outbox.claim({ claimantId: "broker-b", targetIdentity: "target-n", staleAfterMs: 30_000 }),
 		{ status: "claimed", rows: [] },

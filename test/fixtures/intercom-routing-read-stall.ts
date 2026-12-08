@@ -26,12 +26,12 @@ export default {
 			}
 			const question = process.env.TEST_STALLED_REPLY_TO;
 			if (question && args.includes(question)) {
-				if (/^SELECT 1 AS found FROM \w*intercom_pending_asks WHERE/u.test(sql)) {
+				if (/^SELECT CASE\b[\s\S]*\bFROM \w*intercom_reply_routes\s+WHERE/u.test(sql)) {
 					appendFileSync(`${options.path}.reads`, "route\n");
 					const response = delay(8_600);
 					stall(2_500);
 					await response;
-				} else if (/^SELECT 1 AS found FROM \w*intercom_settled_asks WHERE/u.test(sql)) {
+				} else if (/^SELECT 1 AS found FROM \w*intercom_reply_settled WHERE/u.test(sql)) {
 					appendFileSync(`${options.path}.reads`, "settled\n");
 					await delay(3_800);
 				}

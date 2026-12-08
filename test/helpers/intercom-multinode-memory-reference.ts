@@ -28,6 +28,7 @@ import type {
 	ReleasedAskState,
 	ReleasedAskStore,
 	ReplyRoute,
+	ReplyRouteClaimRequest,
 	RestoringReservation,
 	RestoringReservationEnd,
 	RestoringReservationLease,
@@ -37,7 +38,7 @@ import type {
 	SentQuestionRoute,
 	StateStoreInvalidReason,
 } from "../../packages/intercom/broker/multinode-state-store.js";
-import { returnAddressOf } from "../../packages/intercom/broker/multinode-state-store.js";
+import { replyClaimValue, returnAddressOf } from "../../packages/intercom/broker/multinode-state-store.js";
 import { isReleasedReservationKey } from "../../packages/intercom/broker/released-children.js";
 import type { WakeUpBus, WakeUpEvent, WakeUpListener } from "../../packages/intercom/broker/wake-up-bus.js";
 import type { SharedStoreFixture, WakeUpBusFixture } from "./intercom-multinode-contract.js";
@@ -265,6 +266,8 @@ function outboxStore(
 	shared: OutboxState,
 	presence: MemoryPresenceHolder | undefined,
 	wake: MemoryOutboxWake | undefined,
+	/** the routes a reply's `routeClaim` claims, in the same step that queues its row. */
+	routes?: PendingAskEntry[],
 ): OutboxStore {
 	const row = (record: OutboxRecord): OutboxRow => ({
 		sequence: record.sequence,
@@ -306,11 +309,26 @@ function outboxStore(
 			const messageId = request.frame.message.id;
 			if (messageId.length === 0) return invalid("empty-message-id");
 			const existing = shared.rows.get(messageId);
-			if (existing !== undefined) {
+			const referenced = (record: OutboxRecord): boolean =>
+				routes?.some(
+					(ask) =>
+						ask.replyId === record.messageId &&
+						(ask.replied === replyClaimValue(record.sequence, false) ||
+							ask.replied === replyClaimValue(record.sequence, true)),
+				) === true;
+			if (
+				existing !== undefined &&
+				!(existing.state === "failed" && request.routeClaim?.kind === "failure" && !referenced(existing))
+			) {
 				return existing.digest === request.digest
 					? { status: "duplicate", row: row(existing) }
 					: { status: "conflict", messageId };
 			}
+			// The claim and the row are one step: a route not in the state the claim needs takes neither (and leaves any
+			// existing failed row untouched).
+			const claimed =
+				request.routeClaim === undefined ? undefined : claimableRoute(routes ?? [], request.routeClaim);
+			if (claimed === null) return { status: "unclaimable" };
 			const record: OutboxRecord = {
 				sequence: shared.nextSequence++,
 				messageId,
@@ -322,6 +340,10 @@ function outboxStore(
 				claimAttempts: 0,
 			};
 			shared.rows.set(messageId, record);
+			if (claimed !== undefined) {
+				claimed.replied = replyClaimValue(record.sequence, false);
+				claimed.replyId = messageId;
+			}
 			const woke =
 				request.wakeHostWithinMs === undefined
 					? undefined
@@ -418,10 +440,17 @@ function outboxStore(
 		async prune(settledOlderThanMs) {
 			let removed = 0;
 			for (const [messageId, record] of shared.rows) {
-				if (record.settledAt !== undefined && ageOf(record.settledAt) > settledOlderThanMs) {
-					shared.rows.delete(messageId);
-					removed++;
-				}
+				if (record.settledAt === undefined || ageOf(record.settledAt) <= settledOlderThanMs) continue;
+				const referenced =
+					routes?.some(
+						(ask) =>
+							ask.replyId === record.messageId &&
+							(ask.replied === replyClaimValue(record.sequence, false) ||
+								ask.replied === replyClaimValue(record.sequence, true)),
+					) === true;
+				if (referenced) continue;
+				shared.rows.delete(messageId);
+				removed++;
 			}
 			return removed;
 		},
@@ -718,7 +747,9 @@ interface PendingAskEntry {
 	targetSessionId: string;
 	readonly messageId: string;
 	park?: PendingAskPark;
-	replied?: true;
+	/** The claim of the reply that holds the route: `sequence + 1`, negated once a handoff may have started. */
+	replied?: number;
+	replyId?: string;
 	endedAt?: number;
 }
 
@@ -728,7 +759,20 @@ const plainAsk = (entry: PendingAskEntry): PendingAsk => ({
 	messageId: entry.messageId,
 });
 
-function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): PendingAskStore {
+/** The route `claim` names, when it is in the state its kind needs; null when it is not. */
+function claimableRoute(asks: PendingAskEntry[], claim: ReplyRouteClaimRequest): PendingAskEntry | null {
+	const { route, kind } = claim;
+	const entry = asks.find(
+		(ask) =>
+			ask.targetSessionId === route.replySenderSessionId &&
+			ask.senderSessionId === route.replyTargetSessionId &&
+			ask.messageId === route.replyTo,
+	);
+	if (entry === undefined || entry.replied !== undefined) return null;
+	return (kind === "reply") === (entry.endedAt === undefined) ? entry : null;
+}
+
+function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>, outbox?: OutboxState): PendingAskStore {
 	const settledKey = (senderSessionId: string, targetSessionId: string, messageId: string) =>
 		JSON.stringify([senderSessionId, targetSessionId, messageId]);
 	const invalidPark = (park: PendingAskPark): InvalidStateInput | undefined => {
@@ -786,16 +830,99 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			return options?.advanceGeneration === true ? { status: "recorded", order } : { status: "recorded" };
 		},
 		async matchesReply(route) {
-			return invalidRoute(route) ?? (reverseOf(route) >= 0 ? { status: "match" } : { status: "no-match" });
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			const index = reverseOf(route);
+			if (index < 0) return { status: "no-match" };
+			const ask = asks[index]!;
+			if (ask.endedAt !== undefined) return { status: "ended" };
+			return ask.replied === undefined ? { status: "match" } : { status: "claimed" };
 		},
 		async clearReply(route) {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
-			settled.add(settledKey(route.replyTargetSessionId, route.replySenderSessionId, route.replyTo));
 			const index = reverseOf(route);
+			// A route a reply holds stays, unsettled.
+			if (index >= 0 && asks[index]!.replied !== undefined) return { status: "no-match" };
+			settled.add(settledKey(route.replyTargetSessionId, route.replySenderSessionId, route.replyTo));
 			if (index < 0) return { status: "no-match" };
 			asks.splice(index, 1);
 			return { status: "cleared" };
+		},
+		async heldClaim(route) {
+			if (invalidRoute(route) !== undefined) return undefined;
+			const index = reverseOf(route);
+			const ask = index < 0 ? undefined : asks[index]!;
+			if (ask?.replied === undefined || ask.replyId === undefined || Math.abs(ask.replied) < 2) return undefined;
+			return { sequence: Math.abs(ask.replied) - 1, replyId: ask.replyId };
+		},
+		async beginHandoff({ route, sequence, delivery }) {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			const index = reverseOf(route);
+			const record =
+				outbox === undefined ? undefined : [...outbox.rows.values()].find((row) => row.sequence === sequence);
+			const live =
+				record !== undefined &&
+				record.messageId === delivery.messageId &&
+				record.state === "claimed" &&
+				record.claim?.claimantId === delivery.claimantId &&
+				record.claim.token === delivery.token;
+			const ask = index < 0 ? undefined : asks[index]!;
+			if (
+				!live ||
+				ask === undefined ||
+				ask.replyId !== delivery.messageId ||
+				(ask.replied !== replyClaimValue(sequence, false) && ask.replied !== replyClaimValue(sequence, true))
+			)
+				return { status: "refused" };
+			ask.replied = replyClaimValue(sequence, true);
+			return { status: "handed" };
+		},
+		async settleClaim({ route, sequence, replyId }) {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			const index = reverseOf(route);
+			const ask = index < 0 ? undefined : asks[index]!;
+			if (ask === undefined || ask.replyId !== replyId || ask.replied !== replyClaimValue(sequence, true))
+				return { status: "no-match" };
+			asks.splice(index, 1);
+			settled.add(settledKey(route.replyTargetSessionId, route.replySenderSessionId, route.replyTo));
+			return { status: "cleared" };
+		},
+		async reopenClaim({ route, sequence, replyId }) {
+			const bad = invalidRoute(route);
+			if (bad !== undefined) return bad;
+			const index = reverseOf(route);
+			const ask = index < 0 ? undefined : asks[index]!;
+			if (ask === undefined || ask.replyId !== replyId || ask.replied !== replyClaimValue(sequence, false))
+				return { status: "no-match" };
+			delete ask.replied;
+			delete ask.replyId;
+			return { status: "marked" };
+		},
+		async settleTerminalClaims() {
+			if (outbox === undefined) return { status: "settled", settled: 0, reopened: 0 };
+			let settledCount = 0;
+			let reopenedCount = 0;
+			for (let i = asks.length - 1; i >= 0; i--) {
+				const ask = asks[i]!;
+				if (ask.replied === undefined || ask.replyId === undefined) continue;
+				const seq = Math.abs(ask.replied) - 1;
+				const record = outbox.rows.get(ask.replyId);
+				if (record === undefined || record.sequence !== seq) continue;
+				if (record.state !== "delivered" && record.state !== "failed") continue;
+				if (record.state === "failed" && ask.replied > 0) {
+					delete ask.replied;
+					delete ask.replyId;
+					reopenedCount++;
+				} else {
+					asks.splice(i, 1);
+					settled.add(settledKey(ask.senderSessionId, ask.targetSessionId, ask.messageId));
+					settledCount++;
+				}
+			}
+			return { status: "settled", settled: settledCount, reopened: reopenedCount };
 		},
 		async isSettled(route) {
 			return settled.has(settledKey(route.replyTargetSessionId, route.replySenderSessionId, route.replyTo));
@@ -804,37 +931,40 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const index = reverseOf(route);
-			if (index < 0) return { status: "no-match" };
+			if (index < 0 || asks[index]!.replied !== undefined) return { status: "no-match" };
 			if (expectedOrder !== undefined && orders.get(asks[index]!) !== expectedOrder) return { status: "no-match" };
 			asks.splice(index, 1);
 			return { status: "cleared" };
 		},
-		async markReplied(route) {
-			const bad = invalidRoute(route);
-			if (bad !== undefined) return bad;
-			const index = reverseOf(route);
-			if (index < 0) return { status: "no-match" };
-			asks[index]!.replied = true;
-			return { status: "marked" };
-		},
 		async pruneSender(senderSessionId) {
 			if (senderSessionId.length === 0) return invalid("empty-session-id");
 			const before = asks.length;
-			const kept = asks.filter((ask) => ask.senderSessionId !== senderSessionId);
+			const kept = asks.filter((ask) => ask.senderSessionId !== senderSessionId || ask.replied !== undefined);
 			asks.splice(0, asks.length, ...kept);
 			return { status: "pruned", removed: before - kept.length };
+		},
+		async takeOpenForSender(senderSessionId) {
+			if (senderSessionId.length === 0) return invalid("empty-session-id");
+			const takes = (ask: PendingAskEntry) =>
+				ask.senderSessionId === senderSessionId && ask.replied === undefined && ask.endedAt === undefined;
+			const taken = asks.filter(takes);
+			asks.splice(0, asks.length, ...asks.filter((ask) => !takes(ask)));
+			return { status: "taken", asks: taken.map(plainAsk) };
 		},
 		async listForSender(senderSessionId) {
 			if (senderSessionId.length === 0) return invalid("empty-session-id");
 			return {
 				status: "listed",
-				asks: asks.filter((ask) => ask.senderSessionId === senderSessionId).map(plainAsk),
+				asks: asks
+					.filter((ask) => ask.senderSessionId === senderSessionId && ask.replied === undefined)
+					.map(plainAsk),
 			};
 		},
 		async takeForTarget(targetSessionId) {
 			if (targetSessionId.length === 0) return invalid("empty-session-id");
-			const taken = asks.filter((ask) => ask.targetSessionId === targetSessionId);
-			asks.splice(0, asks.length, ...asks.filter((ask) => ask.targetSessionId !== targetSessionId));
+			const takes = (ask: PendingAskEntry) => ask.targetSessionId === targetSessionId && ask.replied === undefined;
+			const taken = asks.filter(takes);
+			asks.splice(0, asks.length, ...asks.filter((ask) => !takes(ask)));
 			return { status: "taken", asks: taken.map(plainAsk) };
 		},
 		async listForTarget(targetSessionId) {
@@ -863,7 +993,7 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			const bad = invalidPark(park);
 			if (bad !== undefined) return bad;
 			const parked = parkedBy(park.ownerSessionId, park.reservationKey);
-			const rebound = asks.filter((ask) => parked(ask) && ask.endedAt === undefined);
+			const rebound = asks.filter((ask) => parked(ask) && ask.endedAt === undefined && ask.replied === undefined);
 			const result = rebound.map((ask) => ({
 				...plainAsk(ask),
 				targetSessionId,
@@ -878,7 +1008,8 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 		async takeParked(ownerSessionId, reservationKey) {
 			if (ownerSessionId.length === 0) return invalid("empty-session-id");
 			if (reservationKey !== undefined && reservationKey.length === 0) return invalid("empty-reservation-key");
-			const matches = parkedBy(ownerSessionId, reservationKey);
+			const parked = parkedBy(ownerSessionId, reservationKey);
+			const matches = (ask: PendingAskEntry) => parked(ask) && ask.replied === undefined;
 			const taken = asks.filter(matches);
 			asks.splice(0, asks.length, ...asks.filter((ask) => !matches(ask)));
 			return { status: "taken", asks: taken.map(plainAsk) };
@@ -921,7 +1052,7 @@ function pendingAskStore(asks: PendingAskEntry[], settled: Set<string>): Pending
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
 			const index = reverseOf(route);
-			if (index < 0) return { status: "no-match" };
+			if (index < 0 || asks[index]!.replied !== undefined) return { status: "no-match" };
 			delete asks[index]!.endedAt;
 			return { status: "marked" };
 		},
@@ -1369,6 +1500,42 @@ export function openMemoryPendingAskFixture(): Promise<SharedStoreFixture<Pendin
 	const asks: PendingAskEntry[] = [];
 	const settled = new Set<string>();
 	return sharedFixture(() => pendingAskStore(asks, settled));
+}
+
+/** An outbox and the ask routes its replies claim, sharing one state, as one database holds both. */
+export interface ReplyRouteStores {
+	readonly outbox: OutboxStore;
+	readonly pendingAsks: PendingAskStore;
+}
+
+export function openMemoryReplyRouteFixture(): Promise<SharedStoreFixture<ReplyRouteStores>> {
+	const asks: PendingAskEntry[] = [];
+	const settled = new Set<string>();
+	const rows: OutboxState = { rows: new Map(), nextSequence: 1 };
+	return sharedFixture(() => ({
+		outbox: outboxStore(rows, undefined, undefined, asks),
+		pendingAsks: pendingAskStore(asks, settled, rows),
+	}));
+}
+
+/**
+ * The outbox and pending-ask fixtures of one broker state, sharing what one database holds for both: a reply's claim on
+ * its route is written with its row. `presence` and `wake` as for {@link openMemoryOutboxFixture}.
+ */
+export async function openMemoryReplyRouteFixtures(
+	presence?: MemoryPresenceHolder,
+	wake?: MemoryOutboxWake,
+): Promise<{
+	readonly outbox: SharedStoreFixture<OutboxStore>;
+	readonly pendingAsks: SharedStoreFixture<PendingAskStore>;
+}> {
+	const asks: PendingAskEntry[] = [];
+	const settled = new Set<string>();
+	const rows: OutboxState = { rows: new Map(), nextSequence: 1 };
+	return {
+		outbox: await sharedFixture(() => outboxStore(rows, presence, wake, asks)),
+		pendingAsks: await sharedFixture(() => pendingAskStore(asks, settled, rows)),
+	};
 }
 
 export function openMemoryReleasedAskFixture(): Promise<SharedStoreFixture<ReleasedAskStore>> {

@@ -2251,12 +2251,10 @@ export function registerPendingAskStoreConformance(
 			const [a, b] = [await connect(), await connect()];
 			await a.record(ask("asker", "recipient", "q1"));
 			await a.record(ask("asker-2", "recipient", "q2"));
-			await a.record(ask("asker", "recipient", "q3"));
 			await a.record(ask("asker", "child", "q4"));
 			await a.record(ask("asker", "other-child", "q5"));
 			await a.parkForTarget("child", { ownerSessionId: "owner", reservationKey: "released:child" });
 			await a.parkForTarget("other-child", { ownerSessionId: "owner", reservationKey: "released:other" });
-			await a.markReplied(reply("recipient", "asker", "q3"));
 			assert.deepEqual(await b.listEnded(0), { status: "listed", asks: [] }, "nothing ended yet");
 
 			assert.deepEqual(await a.endForTarget("recipient"), {
@@ -2312,10 +2310,8 @@ export function registerPendingAskStoreConformance(
 			const [a, b] = [await connect(), await connect()];
 			await a.record(ask("asker", "lost", "q1"));
 			await a.record(ask("asker-2", "lost", "q2"));
-			await a.record(ask("asker", "lost", "q3"));
 			await a.record(ask("asker", "lost", "q4"));
 			await a.record(ask("asker", "other", "q5"));
-			await a.markReplied(reply("lost", "asker", "q3"));
 			await a.record(ask("asker", "child", "q6"));
 			await a.parkForTarget("child", { ownerSessionId: "owner", reservationKey: "released:child" });
 			await a.endForTarget("other");
@@ -2340,33 +2336,346 @@ export function registerPendingAskStoreConformance(
 			assert.deepEqual(await a.endLost(""), { status: "invalid", reason: "empty-session-id" });
 		},
 	);
+}
 
-	check("keeps a replied ask's route for its reply but no longer lists it as unanswered (#4992)", async (connect) => {
-		const [a, b] = [await connect(), await connect()];
-		await a.record(ask("asker", "recipient", "q1"));
-		await a.record(ask("asker-2", "recipient", "q2"));
-		await a.record(ask("asker", "child", "q3"));
-		await a.parkForTarget("child", { ownerSessionId: "owner", reservationKey: "released:child" });
-		assert.deepEqual(await b.markReplied(reply("recipient", "asker", "q1")), { status: "marked" });
-		assert.deepEqual(await b.markReplied(reply("child", "asker", "q3")), { status: "marked" });
-		assert.deepEqual(await b.markReplied(reply("recipient", "asker", "q3")), { status: "no-match" });
-		assert.deepEqual(await a.markReplied(reply("", "asker", "q1")), {
-			status: "invalid",
-			reason: "empty-session-id",
-		});
-		assert.deepEqual(await a.listForTarget("recipient"), {
-			status: "listed",
-			asks: [ask("asker-2", "recipient", "q2")],
-		});
-		assert.deepEqual(await a.listParked("owner"), { status: "listed", asks: [] });
-		assert.deepEqual(
-			await a.matchesReply(reply("recipient", "asker", "q1")),
-			{ status: "match" },
-			"the reply is still authorized",
-		);
-		assert.deepEqual(await a.clearReply(reply("recipient", "asker", "q1")), { status: "cleared" });
-		assert.deepEqual(await a.takeParked("owner"), { status: "taken", asks: [ask("asker", "child", "q3")] });
+/** An outbox and the ask routes its replies claim, opened on one database as a broker opens them. */
+export interface ReplyRouteStores {
+	readonly outbox: OutboxStore;
+	readonly pendingAsks: PendingAskStore;
+}
+
+/**
+ * A reply's claim on its ask's shared route, through the public store calls a broker makes: queued with its claim
+ * in one write, handed over only under the live delivery claim, then settled, or reopened only before any handoff.
+ */
+export function registerReplyRouteClaimConformance(
+	runner: MultiNodeConformanceRunner,
+	name: string,
+	open: OpenSharedStoreFixture<ReplyRouteStores>,
+): void {
+	const check = withShared(runner, `${name} reply route claims`, open);
+	const ASKER = "asker";
+	const REPLIER = "replier";
+	const asked = (messageId: string, targetSessionId = REPLIER) => ({
+		senderSessionId: ASKER,
+		targetSessionId,
+		messageId,
 	});
+	const routeOf = (askId: string, replier = REPLIER) => ({
+		replySenderSessionId: replier,
+		replyTargetSessionId: ASKER,
+		replyTo: askId,
+	});
+	const replyFrame = (id: string, askId: string, replier = REPLIER): IntercomDeliveryFrame => ({
+		type: "message",
+		from: sessionInfo(replier, replier),
+		message: { id, timestamp: 1_700_000_003_000, replyTo: askId, content: { text: id } },
+		replyClaim: { askerSessionId: ASKER },
+	});
+	const queue = (
+		stores: ReplyRouteStores,
+		id: string,
+		askId: string,
+		kind: "reply" | "failure" = "reply",
+		replier = REPLIER,
+	) =>
+		stores.outbox.enqueue(
+			request(replyFrame(id, askId, replier), { routeClaim: { route: routeOf(askId, replier), kind } }),
+		);
+	const claimRows = async (stores: ReplyRouteStores, claimantId: string, staleAfterMs = LIVE_MS) =>
+		expectStatus(await stores.outbox.claim({ claimantId, targetIdentity: RECIPIENT, staleAfterMs }), "claimed").rows;
+
+	check("a reply claims its open route in the write that queues it, and no other reply can", async (connect) => {
+		const [a, b] = [await connect(), await connect()];
+		await a.pendingAsks.record(asked("q1"));
+		const first = expectStatus(await queue(a, "r1", "q1"), "inserted").row;
+		assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q1")), { status: "claimed" });
+		assert.deepEqual(
+			await b.pendingAsks.listForTarget(REPLIER),
+			{ status: "listed", asks: [] },
+			"answered, not open",
+		);
+		assert.deepEqual(await b.pendingAsks.endForTarget(REPLIER), { status: "listed", asks: [] }, "never ended");
+		assert.deepEqual(await queue(b, "r2", "q1"), { status: "unclaimable" }, "a second reply takes nothing");
+		assert.equal((await b.outbox.read("r2")).status, "missing", "and queues nothing");
+		assert.equal(expectStatus(await queue(b, "r1", "q1"), "duplicate").row.sequence, first.sequence, "its own retry");
+		assert.deepEqual(
+			await a.outbox.enqueue(
+				request(replyFrame("r3", "q-none"), { routeClaim: { route: routeOf("q-none"), kind: "reply" } }),
+			),
+			{
+				status: "unclaimable",
+			},
+		);
+		assert.equal((await a.outbox.read("r3")).status, "missing");
+	});
+
+	check("an ended route takes only its failure's claim, and a claimed route never ends", async (connect) => {
+		const [a, b] = [await connect(), await connect()];
+		await a.pendingAsks.record(asked("q1"));
+		await a.pendingAsks.record(asked("q2"));
+		expectStatus(await queue(a, "r2", "q2"), "inserted");
+		assert.deepEqual(await b.pendingAsks.endForTarget(REPLIER), { status: "listed", asks: [asked("q1")] });
+		assert.deepEqual(await queue(b, "r1", "q1"), { status: "unclaimable" }, "no reply claims an ended route");
+		expectStatus(await queue(b, "f1", "q1", "failure"), "inserted");
+		assert.deepEqual(await a.pendingAsks.listEnded(0), { status: "listed", asks: [] }, "its failure holds it");
+		assert.deepEqual(await a.pendingAsks.unmarkEnded(routeOf("q1")), { status: "no-match" }, "and it stays ended");
+		assert.deepEqual(
+			await queue(a, "f2", "q2", "failure"),
+			{ status: "unclaimable" },
+			"an open route takes no failure",
+		);
+	});
+
+	check(
+		"the handoff marks a claim only under the live delivery claim, and only a claim never handed off reopens",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			await a.pendingAsks.record(asked("q1"));
+			const row = expectStatus(await queue(a, "r1", "q1"), "inserted").row;
+			const [stale] = await claimRows(b, "broker-b");
+			const ref = { route: routeOf("q1"), sequence: row.sequence, replyId: "r1" };
+			const handoff = (delivery: OutboxClaim) => ({ route: routeOf("q1"), sequence: row.sequence, delivery });
+			assert.deepEqual(await b.pendingAsks.beginHandoff(handoff({ ...stale!.claim, token: "another" })), {
+				status: "refused",
+			});
+			// Another broker takes the row over: the first claim no longer hands anything over.
+			const [live] = await claimRows(a, "broker-a", EXPIRED_MS);
+			assert.deepEqual(await b.pendingAsks.beginHandoff(handoff(stale!.claim)), { status: "refused" });
+			assert.deepEqual(await a.pendingAsks.beginHandoff(handoff(live!.claim)), { status: "handed" });
+			assert.deepEqual(
+				await a.pendingAsks.beginHandoff(handoff(live!.claim)),
+				{ status: "handed" },
+				"a replay may hand over again",
+			);
+			assert.deepEqual(
+				await b.pendingAsks.reopenClaim(ref),
+				{ status: "no-match" },
+				"a handoff may have written it",
+			);
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q1")), { status: "claimed" });
+			assert.deepEqual(await b.pendingAsks.settleClaim({ ...ref, sequence: row.sequence + 1 }), {
+				status: "no-match",
+			});
+			assert.equal(await b.pendingAsks.isSettled(routeOf("q1")), false);
+			expectStatus(await a.outbox.markDelivered(live!.claim), "delivered");
+			assert.deepEqual(await b.pendingAsks.settleClaim(ref), { status: "cleared" });
+			assert.equal(await a.pendingAsks.isSettled(routeOf("q1")), true);
+			assert.deepEqual(await a.pendingAsks.matchesReply(routeOf("q1")), { status: "no-match" });
+			assert.deepEqual(await a.pendingAsks.record(asked("q1")), { status: "settled" });
+		},
+	);
+
+	check(
+		"a stale reopen or settlement of an earlier claim leaves a later claim, and nothing settled",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			await a.pendingAsks.record(asked("q1"));
+			const first = expectStatus(await queue(a, "r1", "q1"), "inserted").row;
+			const [claimed] = await claimRows(a, "broker-a");
+			expectStatus(await a.outbox.markFailed(claimed!.claim, "refused before handoff"), "failed");
+			const firstRef = { route: routeOf("q1"), sequence: first.sequence, replyId: "r1" };
+			assert.deepEqual(await a.pendingAsks.reopenClaim(firstRef), { status: "marked" });
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q1")), { status: "match" }, "open again");
+			expectStatus(await queue(b, "r2", "q1"), "inserted");
+			// The first reopen's answer was lost and it runs again; a late settlement of the first claim arrives too.
+			assert.deepEqual(await a.pendingAsks.reopenClaim(firstRef), { status: "no-match" });
+			assert.deepEqual(await a.pendingAsks.settleClaim(firstRef), { status: "no-match" });
+			assert.deepEqual(
+				await a.pendingAsks.clearReply(routeOf("q1")),
+				{ status: "no-match" },
+				"nor does a claimless clear",
+			);
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q1")), { status: "claimed" });
+			assert.equal(await b.pendingAsks.isSettled(routeOf("q1")), false, "nothing remembered settled");
+		},
+	);
+
+	check(
+		"a released asker's open routes move in the write that takes them; a claimed one stays for its reply",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			await a.pendingAsks.record(asked("q1"));
+			await a.pendingAsks.record(asked("q2"));
+			await a.pendingAsks.record(asked("q3", "other"));
+			const row = expectStatus(await queue(a, "r1", "q1"), "inserted").row;
+			await a.pendingAsks.endForTarget("other");
+			assert.deepEqual(await b.pendingAsks.takeOpenForSender(ASKER), { status: "taken", asks: [asked("q2")] });
+			assert.deepEqual(await b.pendingAsks.takeOpenForSender(ASKER), { status: "taken", asks: [] }, "taken once");
+			assert.deepEqual(
+				await b.pendingAsks.pruneSender(ASKER),
+				{ status: "pruned", removed: 1 },
+				"the ended one goes",
+			);
+			assert.deepEqual(await a.pendingAsks.matchesReply(routeOf("q1")), { status: "claimed" }, "the claim stays");
+			const [delivery] = await claimRows(a, "broker-a");
+			assert.deepEqual(
+				await a.pendingAsks.beginHandoff({
+					route: routeOf("q1"),
+					sequence: row.sequence,
+					delivery: delivery!.claim,
+				}),
+				{ status: "handed" },
+				"and its reply is still handed over",
+			);
+		},
+	);
+
+	check(
+		"owners of a route leave a claimed one alone, and its generation advances without losing the claim",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			await a.pendingAsks.record(asked("q1"));
+			await a.pendingAsks.record(asked("q2"));
+			const row = expectStatus(await queue(a, "r1", "q1"), "inserted").row;
+			const advanced = await b.pendingAsks.record(asked("q1"), { advanceGeneration: true });
+			assert.equal(advanced.status, "duplicate");
+			const order = (advanced as { readonly order?: number }).order;
+			assert.equal(typeof order, "number");
+			assert.deepEqual(await a.pendingAsks.matchesReply(routeOf("q1")), { status: "claimed" }, "the claim stays");
+			assert.deepEqual(await b.pendingAsks.releaseRoute(routeOf("q1"), order), { status: "no-match" });
+			assert.deepEqual(await b.pendingAsks.releaseRoute(routeOf("q1")), { status: "no-match" });
+			assert.deepEqual(await b.pendingAsks.listForSender(ASKER), { status: "listed", asks: [asked("q2")] });
+			assert.deepEqual(await b.pendingAsks.takeForTarget(REPLIER), { status: "taken", asks: [asked("q2")] });
+			await a.pendingAsks.record(asked("q3", "child"));
+			expectStatus(await queue(a, "r3", "q3", "reply", "child"), "inserted");
+			assert.deepEqual(
+				await a.pendingAsks.parkForTarget("child", { ownerSessionId: "owner", reservationKey: "released:child" }),
+				{
+					status: "parked",
+					parked: 1,
+				},
+			);
+			assert.deepEqual(
+				await b.pendingAsks.rebindParked({ ownerSessionId: "owner", reservationKey: "released:child" }, "child-2"),
+				{
+					status: "rebound",
+					asks: [],
+				},
+			);
+			assert.deepEqual(await b.pendingAsks.takeParked("owner"), { status: "taken", asks: [] });
+			assert.deepEqual(await a.pendingAsks.matchesReply(routeOf("q3", "child")), { status: "claimed" });
+			// The claim still hands its reply over after the generation advanced.
+			const [delivery] = await claimRows(a, "broker-a");
+			assert.equal(delivery!.row.sequence, row.sequence);
+			assert.deepEqual(
+				await a.pendingAsks.beginHandoff({
+					route: routeOf("q1"),
+					sequence: row.sequence,
+					delivery: delivery!.claim,
+				}),
+				{ status: "handed" },
+			);
+		},
+	);
+
+	check(
+		"terminal claim sweep settles delivered and post-handoff failures, reopens pre-handoff failures, and outbox.prune keeps referenced rows",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			// 1. Delivered outbox row whose settleClaim did not run: prune keeps it; sweep settles; next prune removes it.
+			await a.pendingAsks.record(asked("q-del"));
+			const delRow = expectStatus(await queue(a, "r-del", "q-del"), "inserted").row;
+			const [delDelivery] = await claimRows(b, "broker-b");
+			assert.deepEqual(
+				await b.pendingAsks.beginHandoff({
+					route: routeOf("q-del"),
+					sequence: delRow.sequence,
+					delivery: delDelivery!.claim,
+				}),
+				{ status: "handed" },
+			);
+			expectStatus(await b.outbox.markDelivered(delDelivery!.claim), "delivered");
+			assert.equal(await a.outbox.prune(-1), 0, "referenced delivered row stays until sweep settles its route");
+			assert.deepEqual(await a.pendingAsks.settleTerminalClaims?.(), { status: "settled", settled: 1, reopened: 0 });
+			assert.equal(await b.pendingAsks.isSettled(routeOf("q-del")), true);
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q-del")), { status: "no-match" });
+			assert.equal(await a.outbox.prune(-1), 1, "unreferenced delivered row is pruned after sweep");
+
+			// 2. Failed before handoff (+C): prune keeps it; sweep reopens without tombstone; next prune removes it.
+			await a.pendingAsks.record(asked("q-pre"));
+			expectStatus(await queue(a, "r-pre", "q-pre"), "inserted");
+			const [preDelivery] = await claimRows(b, "broker-b");
+			expectStatus(await b.outbox.markFailed(preDelivery!.claim, "pre-handoff failure"), "failed");
+			assert.equal(await a.outbox.prune(-1), 0, "referenced pre-handoff failed row stays until sweep");
+			assert.deepEqual(await a.pendingAsks.settleTerminalClaims?.(), { status: "settled", settled: 0, reopened: 1 });
+			assert.equal(await b.pendingAsks.isSettled(routeOf("q-pre")), false);
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q-pre")), { status: "match" });
+			assert.equal(await a.outbox.prune(-1), 1);
+
+			// 3. Failed after possible handoff (-C): prune keeps it; sweep closes with tombstone; next prune removes it.
+			await a.pendingAsks.record(asked("q-post"));
+			const postRow = expectStatus(await queue(a, "r-post", "q-post"), "inserted").row;
+			const [postDelivery] = await claimRows(b, "broker-b");
+			assert.deepEqual(
+				await b.pendingAsks.beginHandoff({
+					route: routeOf("q-post"),
+					sequence: postRow.sequence,
+					delivery: postDelivery!.claim,
+				}),
+				{ status: "handed" },
+			);
+			expectStatus(await b.outbox.markFailed(postDelivery!.claim, "post-handoff failure"), "failed");
+			assert.equal(await a.outbox.prune(-1), 0, "referenced post-handoff failed row stays until sweep");
+			assert.deepEqual(await a.pendingAsks.settleTerminalClaims?.(), { status: "settled", settled: 1, reopened: 0 });
+			assert.equal(await b.pendingAsks.isSettled(routeOf("q-post")), true);
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q-post")), { status: "no-match" });
+			assert.equal(await a.outbox.prune(-1), 1);
+		},
+	);
+
+	check(
+		"a failure claim that failed before handoff can be replaced on retry with a fresh sequence, while old-sequence settle/reopen is a no-op",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			await a.pendingAsks.record(asked("q-fail-retry"));
+			assert.deepEqual(await a.pendingAsks.endForTarget(REPLIER), {
+				status: "listed",
+				asks: [asked("q-fail-retry")],
+			});
+			assert.deepEqual(await a.pendingAsks.matchesReply(routeOf("q-fail-retry")), { status: "ended" });
+
+			// First failure claim fails before handoff (+C), e.g. expired undelivered.
+			const first = expectStatus(await queue(a, "ended:q-fail-retry", "q-fail-retry", "failure"), "inserted").row;
+			const [firstDelivery] = await claimRows(b, "broker-b");
+			expectStatus(await b.outbox.markFailed(firstDelivery!.claim, "expired undelivered"), "failed");
+			assert.deepEqual(await b.pendingAsks.settleTerminalClaims?.(), { status: "settled", settled: 0, reopened: 1 });
+			assert.deepEqual(await b.pendingAsks.matchesReply(routeOf("q-fail-retry")), { status: "ended" });
+			assert.deepEqual(await b.pendingAsks.listEnded(0), { status: "listed", asks: [asked("q-fail-retry")] });
+
+			// Retry with the same message id & digest replaces the failed row with a strictly greater sequence.
+			const retry = expectStatus(await queue(b, "ended:q-fail-retry", "q-fail-retry", "failure"), "inserted").row;
+			assert.ok(retry.sequence > first.sequence, `expected new sequence > ${first.sequence}, got ${retry.sequence}`);
+			assert.deepEqual(await a.pendingAsks.listEnded(0), { status: "listed", asks: [] });
+			// Late settle/reopen for the old sequence is a total no-op and does not disturb the new claim.
+			const staleRef = { route: routeOf("q-fail-retry"), sequence: first.sequence, replyId: first.messageId };
+			assert.deepEqual(await a.pendingAsks.reopenClaim(staleRef), { status: "no-match" });
+			assert.deepEqual(await a.pendingAsks.settleClaim(staleRef), { status: "no-match" });
+			assert.equal(await a.pendingAsks.isSettled(routeOf("q-fail-retry")), false);
+
+			// Once handed off (-C) and failed, sweep closes with a tombstone and a retry cannot replace the failed row.
+			const [retryDelivery] = await claimRows(a, "broker-a");
+			assert.equal(retryDelivery!.row.sequence, retry.sequence);
+			assert.deepEqual(
+				await a.pendingAsks.beginHandoff({
+					route: routeOf("q-fail-retry"),
+					sequence: retry.sequence,
+					delivery: retryDelivery!.claim,
+				}),
+				{ status: "handed" },
+			);
+			expectStatus(await a.outbox.markFailed(retryDelivery!.claim, "post-handoff failure"), "failed");
+			assert.deepEqual(await b.pendingAsks.settleTerminalClaims?.(), { status: "settled", settled: 1, reopened: 0 });
+			assert.equal(await a.pendingAsks.isSettled(routeOf("q-fail-retry")), true);
+			assert.deepEqual(await queue(a, "ended:q-fail-retry", "q-fail-retry", "failure"), { status: "unclaimable" });
+			const preserved = await a.outbox.read("ended:q-fail-retry");
+			assert.ok(
+				preserved.status === "found" &&
+					preserved.row.sequence === retry.sequence &&
+					preserved.row.state === "failed",
+			);
+		},
+	);
 }
 
 export function registerReleasedAskStoreConformance(

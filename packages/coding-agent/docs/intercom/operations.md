@@ -57,7 +57,7 @@ For exported SDK broker errors (`IntercomBrokerProtocolError`, `IntercomBrokerUp
 
 ### Mixed versions and legacy workflows {#mixed-versions-and-workflows}
 
-Because the Intercom protocol range stays backward-compatible, sessions running 0.9.x and 0.10.x+ exchange sends, asks, replies, groups, subagent messages, and multi-node traffic through whichever broker is running.
+On a single machine, the Intercom socket protocol stays backward-compatible so sessions running 0.9.x and 0.10.x+ exchange sends, asks, replies, groups, and subagent messages through the local broker. When sharing storage across machines with multi-node routing, run every broker sharing that database on the same Atomic version (and run `atomic storage migrate` as the database owner role first when brokers use a DML-only PostgreSQL runtime role).
 
 Atomic 0.10.0 removed workflows and `workflow:ROOT_RUN_ID/...` stage targets, which return `Session not found` without queueing. If a 0.9.x workflow run is still active on a 0.10.x+ broker, each started stage registers as an ordinary session in its `workflow:RUN_ID` group; join that group to reach it by session ID or name.
 
@@ -130,7 +130,7 @@ By default, each machine's broker serves only local sessions. With multi-node ro
 
 ### Enable multi-node routing
 
-Before you begin, confirm you have a reachable [PostgreSQL](/storage/postgres) database, the runtime role's URL and password, and your team's `--prefix` if multiple teams share one database. Point every machine at the same PostgreSQL database using the same `prefix`:
+Before you begin, confirm you have a reachable [PostgreSQL](/storage/postgres) database, the runtime role's URL and password, and your team's `--prefix` if multiple teams share one database. Point every machine at the same PostgreSQL database using the same `prefix`, and run every broker sharing that database on the same Atomic version (running `atomic storage migrate` as the owner role first after upgrades when brokers use a DML-only PostgreSQL runtime role):
 
 <Steps>
   <Step title="Set up the PostgreSQL database once">

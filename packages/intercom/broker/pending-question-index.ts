@@ -250,14 +250,34 @@ export class PendingQuestionIndex {
     return this.awayAsks().question(questionId, replierSessionId, replierReturnAddress);
   }
 
+  /**
+   * Restored local routes whose shared counterpart has not yet been positively withdrawn or confirmed absent:
+   * blocked from local `matchesReply` authorization until resolved, so local and shared paths never dual-authorize.
+   */
+  private readonly restoredFenced = new Set<string>();
+
+  /** Fence `questions` from local reply authorization until promoted to shared storage and dropped locally. */
+  fenceRestored(questions: readonly PendingQuestion[]): void {
+    for (const question of questions) this.restoredFenced.add(PendingQuestionIndex.repliedKey(question));
+  }
+
+  /** Whether `(senderSessionId, targetSessionId, replyTo)` is currently fenced awaiting shared-route promotion. */
+  isRestoredFenced(senderSessionId: string, targetSessionId: string, replyTo: string): boolean {
+    return this.restoredFenced.has(PendingQuestionIndex.replyKey(senderSessionId, targetSessionId, replyTo));
+  }
+
   /** A session is back under its id: its kept questions route again once both of their peers are connected. */
   restoreDormant(
     sessionId: string,
     returnAddress: string | undefined,
     isConnected: (sessionId: string, returnAddress: string) => boolean,
+    options?: { readonly fence?: boolean },
   ): PendingQuestion[] {
     const restored = this.awayAsks().restore(sessionId, returnAddress, isConnected);
-    for (const question of restored) this.record(question.senderSessionId, question.targetSessionId, question.messageId);
+    for (const question of restored) {
+      if (options?.fence === true) this.restoredFenced.add(PendingQuestionIndex.repliedKey(question));
+      this.record(question.senderSessionId, question.targetSessionId, question.messageId);
+    }
     return restored;
   }
 
@@ -563,8 +583,9 @@ export class PendingQuestionIndex {
     this.answered = listener;
   }
 
-	/** Authorize only the exact reverse route of a broker-recorded live ask. */
+	/** Authorize only the exact reverse route of a broker-recorded live ask (never a fenced restored route). */
 	matchesReply(senderSessionId: string, targetSessionId: string, replyTo: string): boolean {
+		if (this.restoredFenced.has(PendingQuestionIndex.replyKey(senderSessionId, targetSessionId, replyTo))) return false;
 		return (
 			this.questions
 				.get(replyTo)
@@ -629,6 +650,22 @@ export class PendingQuestionIndex {
     this.replyLost(ended.question, ended.held, ended.askerReturnAddress);
   }
 
+  /** Drop a live route without firing `onAnswered` (for example when a shared claim owns it instead). */
+  dropRoute(question: PendingQuestion): boolean {
+    const key = PendingQuestionIndex.repliedKey(question);
+    this.restoredFenced.delete(key);
+    const routes = this.questions.get(question.messageId);
+    const index =
+      routes?.findIndex(
+        (route) => route.senderSessionId === question.senderSessionId && route.targetSessionId === question.targetSessionId,
+      ) ?? -1;
+    if (!routes || index < 0) return false;
+    this.replied.delete(key);
+    this.forgetLive(routes.splice(index, 1));
+    if (routes.length === 0) this.questions.delete(question.messageId);
+    return true;
+  }
+
   /**
    * The asker saved `senderSessionId`'s reply to `replyTo`: the ask is answered, so it is forgotten wherever it waits
    * (#5095: the live index, the away store while its recipient is away, or the failure held should its recipient end).
@@ -636,6 +673,7 @@ export class PendingQuestionIndex {
   clearReply(senderSessionId: string, targetSessionId: string, replyTo: string): boolean {
     const key = PendingQuestionIndex.replyKey(senderSessionId, targetSessionId, replyTo);
     this.replied.delete(key);
+    this.restoredFenced.delete(key);
     // #4765: a released subagent's ask can be kept for its away recipient while it is live again; answered, it is not.
     this.away?.forget({ messageId: replyTo, senderSessionId: targetSessionId, targetSessionId: senderSessionId });
     // #4997: every path settles the ask's shared copy too.
@@ -671,7 +709,9 @@ export class PendingQuestionIndex {
       const remaining = routes.filter((route) => {
         if (route.senderSessionId !== senderSessionId) return true;
         // #5095: its reply is no longer on its way to a connected asker.
-        this.replied.delete(PendingQuestionIndex.repliedKey(route));
+        const key = PendingQuestionIndex.repliedKey(route);
+        this.replied.delete(key);
+        this.restoredFenced.delete(key);
         pending.push(route);
         return false;
       });
@@ -712,6 +752,7 @@ export class PendingQuestionIndex {
       const remaining = routes.filter((route) => {
         if (route.targetSessionId !== targetSessionId) return true;
         const key = PendingQuestionIndex.repliedKey(route);
+        this.restoredFenced.delete(key);
         if (this.replied.delete(key) && ended !== undefined) {
           this.awaitReplyOutcome(key, route, ended);
           return false;

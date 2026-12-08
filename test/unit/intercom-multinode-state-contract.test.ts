@@ -11,6 +11,7 @@ import {
 	registerOutboxStoreConformance,
 	registerPendingAskStoreConformance,
 	registerReleasedAskStoreConformance,
+	registerReplyRouteClaimConformance,
 	registerRestoringReservationStoreConformance,
 	registerReturningSessionConformance,
 	registerSentMessageAuthorityConformance,
@@ -23,6 +24,7 @@ import {
 	openMemoryOutboxFixture,
 	openMemoryPendingAskFixture,
 	openMemoryReleasedAskFixture,
+	openMemoryReplyRouteFixture,
 	openMemoryRestoringReservationFixture,
 	openMemorySentMessageFixture,
 	openMemoryWakeUpBusFixture,
@@ -36,6 +38,7 @@ registerOutboxStoreConformance(test, "memory reference", openMemoryOutboxFixture
 registerHeldSendStoreConformance(test, "memory reference", openMemoryHeldSendFixture);
 registerRestoringReservationStoreConformance(test, "memory reference", openMemoryRestoringReservationFixture);
 registerPendingAskStoreConformance(test, "memory reference", openMemoryPendingAskFixture);
+registerReplyRouteClaimConformance(test, "memory reference", openMemoryReplyRouteFixture);
 registerReleasedAskStoreConformance(test, "memory reference", openMemoryReleasedAskFixture);
 registerSentMessageAuthorityConformance(test, "memory reference", openMemorySentMessageFixture);
 registerWakeUpBusConformance(test, "memory reference", openMemoryWakeUpBusFixture);

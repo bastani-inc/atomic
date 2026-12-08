@@ -21,12 +21,18 @@ import { ensureEndedChildQueueSchema, openSqlEndedChildQueueStore } from "./sql-
 import { openSqlHeldSendStore } from "./sql-held-send-store.js";
 import { openSqlKnownSessionStore } from "./sql-known-session-store.js";
 import { openSqlBrokerLeaseStore } from "./sql-lease-store.js";
-import { openSqlOutboxStore, recipientTransaction, runLast, withoutFailedWake } from "./sql-outbox-store.js";
-import { openSqlPendingAskStore } from "./sql-pending-ask-store.js";
-import { openSqlReleasedAskStore } from "./sql-released-ask-store.js";
+import {
+	openSqlOutboxStore,
+	recipientTransaction,
+	runLast,
+	unclaimableAsResult,
+	withoutFailedWake,
+} from "./sql-outbox-store.js";
+import { openSqlPendingAskStore, replyRoutesTable } from "./sql-pending-ask-store.js";
+import { openSqlReleasedAskStore, releasedAskKeepStatement } from "./sql-released-ask-store.js";
 import { ensureRetentionIndexes } from "./sql-retention.js";
 import { openSqlRestoringReservationStore } from "./sql-restoring-reservation-store.js";
-import { withBrokerSchemaCatalog } from "./sql-schema.js";
+import { RETRY_UNAPPLIED, withBrokerSchemaCatalog } from "./sql-schema.js";
 import { openSqlSentMessageAuthority } from "./sql-sent-message-authority.js";
 import type { WakeUpBus } from "./wake-up-bus.js";
 
@@ -187,6 +193,54 @@ export async function openIntercomBrokerState(
 			releasedAsks,
 			sentMessages,
 			knownSessions,
+			async moveOpenAsksToOwner(senderSessionId, owner, ttlMs) {
+				if (senderSessionId.length === 0) return { status: "invalid", reason: "empty-session-id" } as const;
+				const dialect = dialectOf(database);
+				const routes = replyRoutesTable(source.prefix, dialect.name);
+				const released = `${validateStoragePrefix(source.prefix, dialect.name)}intercom_released_asks`;
+				// Routes first, then the owner's released asks: no other write takes them the other way round.
+				const rows = await database.transaction(
+					async (tx) => {
+						const taken = await tx.all<{
+							order: number | bigint;
+							sender_session_id: string;
+							target_session_id: string;
+							message_id: string;
+						}>(
+							`DELETE FROM ${routes} WHERE sender_session_id = ? AND replied IS NULL AND ended_at IS NULL
+							 RETURNING "order", sender_session_id, target_session_id, message_id`,
+							senderSessionId,
+						);
+						for (const row of taken) {
+							const keep = releasedAskKeepStatement(
+								released,
+								dialect.nowMs,
+								{
+									questionId: row.message_id,
+									askerSessionId: row.sender_session_id,
+									replierSessionId: row.target_session_id,
+									childName: owner.childName,
+									ownerSessionId: owner.ownerSessionId,
+								},
+								ttlMs,
+							);
+							await tx.run(keep.sql, ...keep.params);
+						}
+						return taken;
+					},
+					{ ...RETRY_UNAPPLIED, concurrency: { kind: "serial", domain: routes } },
+				);
+				return {
+					status: "taken",
+					asks: [...rows]
+						.sort((left, right) => Number(left.order) - Number(right.order))
+						.map((row) => ({
+							senderSessionId: row.sender_session_id,
+							targetSessionId: row.target_session_id,
+							messageId: row.message_id,
+						})),
+				} as const;
+			},
 			reserveAndEnqueue(reservation, request) {
 				// The recipient's domain: sends to it run one at a time, and sends to others beside them (#6560).
 				const send = recipientTransaction(database, source.prefix, request.targetIdentity);
@@ -195,7 +249,8 @@ export async function openIntercomBrokerState(
 				// A send to a recipient its sender found offline too, whose wake-up hint the same round trip writes.
 				const reserved = sentMessages.reservationOf(reservation);
 				const enqueueAtOnce = outbox.enqueueAtOnce;
-				if (reserved !== undefined && enqueueAtOnce !== undefined) {
+				// a reply that claims its route takes the transaction below, where the claim joins the insert.
+				if (reserved !== undefined && enqueueAtOnce !== undefined && request.routeClaim === undefined) {
 					const first = enqueueAtOnce(request, reserved);
 					if (first !== undefined)
 						return withoutFailedWake(request, (attempt) =>
@@ -210,7 +265,7 @@ export async function openIntercomBrokerState(
 				];
 				// #5607: written again, without it, when only an offline recipient's wake-up hint failed.
 				return withoutFailedWake(request, (attempt) =>
-					database.transaction(async (tx) => {
+					unclaimableAsResult(database.transaction(async (tx) => {
 						const key = { messageId: reservation.messageId, digest: reservation.digest };
 						const earlier = await sentMessages.lookupIn(tx, key);
 						if (earlier.status === "conflict")
@@ -236,7 +291,7 @@ export async function openIntercomBrokerState(
 						// A duplicate the leading read found wrote nothing: its reservation is recorded again, as before.
 						else if (enqueued.status === "duplicate" && reserve !== undefined) await runLast(tx, reserve);
 						return enqueued;
-					}, { ...send, leading: leading(attempt) }),
+					}, { ...send, leading: leading(attempt) })),
 				);
 			},
 			openEndedChildQueue(owner) {
