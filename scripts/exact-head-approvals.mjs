@@ -4,13 +4,15 @@
 // show a red approvals check while awaiting review. Maintainers can also run it locally with `--pr <number>` before
 // queueing. See docs/ci.md ("Merge queue").
 //
-// A verdict is a review whose first line starts with a verdict heading: `**Code review: APPROVE**` or
+// A verdict is a review whose first line starts with a prefixed verdict heading: `**Code review: APPROVE**` or
 // `**Code review: Changes requested**` (code review), or `**Security review: Clean**` or
-// `**Security review: Changes requested**` (security review). The earlier headings `**APPROVE**`,
-// `**Changes requested**` and `Security review: **Clean**` still count. It counts only when it was posted on the exact
-// head commit and its first line names that commit's full SHA. The latest verdict of each kind decides. A pull request
-// is in security review scope when it carries the `security` label, has any security verdict, or changes a file under
-// `.github/` or `scripts/exact-head-approvals.mjs` (or GitHub's comparison doesn't list all its changed files).
+// `**Security review: Changes requested**` (security review; `Security review: **Clean**` and
+// `Security review: **Changes requested**` also carry the `Security review:` prefix). Headings without the required
+// prefix (such as bare `**APPROVE**`, `**Changes requested**`, or `**Docs review: APPROVE**`) do not count. A verdict
+// counts only when it was posted on the exact head commit and its first line names that commit's full SHA. The latest
+// verdict of each kind decides. A pull request is in security review scope when it carries the `security` label, has
+// any security verdict, or changes a file under `.github/` or `scripts/exact-head-approvals.mjs` (or GitHub's
+// comparison doesn't list all its changed files).
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,7 +29,7 @@ const MAX_SUMMARY_BYTES = 16 * 1024;
 const MAX_REVIEW_PAGES = 100;
 
 const firstLine = (body) => (body ?? "").split("\n", 1)[0];
-const CODE = /^\s*\*\*(?:code review:\s*)?(approve|changes requested)\*\*/iu;
+const CODE = /^\s*\*\*code review:\s*(approve|changes requested)\*\*/iu;
 const SECURITY = /^\s*(?:\*\*security review:\s*|security review:\s*\*\*)(clean|changes requested)\*\*/iu;
 
 function escapeRunnerCommands(text) {
