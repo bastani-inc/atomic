@@ -13,7 +13,7 @@ Atomic loads agent definitions recursively (`**/*.md`, sorted lexicographically,
 1. **Package:** Declared under `agents` in an installed package's `package.json`, qualified as `<namespace>.<name>` (for example `acme.review-kit.reviewer`). The namespace derives from `package.json` `name` (`@scope/pkg` becomes `scope.pkg`, lowercased and sanitized) or falls back to the package directory name. Package agents have the lowest precedence and never shadow built-ins because built-in names contain no dots (see [Package subagents](/packages/authoring#subagents)).
 2. **Built-in:** Bundled with Atomic under unqualified names without dots.
 3. **User:** Loaded in increasing precedence from `~/.pi/agent/agents/**/*.md` (omitted when `ATOMIC_CODING_AGENT_DIR` or legacy `PI_CODING_AGENT_DIR` is set), then `~/.agents/**/*.md`, then `~/.atomic/agent/agents/**/*.md` (or `<ATOMIC_CODING_AGENT_DIR>/agents/**/*.md`).
-4. **Project:** Loaded only in trusted projects from the nearest ancestor directory containing `.atomic/`, `.pi/`, or `.agents/` (not necessarily the Git root), in increasing precedence: `.agents/**/*.md`, then `.pi/agents/**/*.md`, then `.atomic/agents/**/*.md`.
+4. **Project:** Atomic loads these agents only in trusted projects. It uses the nearest ancestor directory that contains `.atomic/`, `.pi/`, or `.agents/`. This is not always the Git root. The precedence increases in this order: `.agents/**/*.md`, then `.pi/agents/**/*.md`, then `.atomic/agents/**/*.md`.
 
 Discovery follows these precedence and scope rules:
 
@@ -21,7 +21,7 @@ Discovery follows these precedence and scope rules:
 - **Overriding a package agent.** Define a user or project agent with the matching full name (for example `name: reviewer` with `package: acme.review-kit`). With `subagent({ action: "create" })`, pass `{ name: "reviewer", package: "acme.review-kit", ... }` in `config`; dots inside `config.name` are stripped during sanitization.
 - **Untrusted projects.** Project agents and project-installed package agents are skipped. Packages passed with `-e` still load.
 - **Scopes and reload.** `agentScope` defaults to `"both"` (project overrides user, and both override built-in and package). `agentScope: "user"` loads built-ins, user agents, and global or `-e` packages. `agentScope: "project"` loads built-ins, project agents, and project or `-e` packages. Run `/reload` to apply disk changes; running subagents keep the definition they started with.
-- **Inspecting and editing.** `list`, `update`, and `delete` deduplicate within user directories (`~/.atomic/agent/agents` > `~/.agents` > `~/.pi/agent/agents`) and within project directories. `list` hides overridden package agents and labels remaining package agents with their source; unlike `/agents` (which hides every shadowed definition), `list` shows separate rows when a project agent shadows a user or built-in agent. `get` returns scope details and every matching definition across scopes. `update` and `delete` apply only to user and project agents and refuse built-in and package agents.
+- **Inspecting and editing.** `list`, `update`, and `delete` deduplicate within user directories (`~/.atomic/agent/agents` > `~/.agents` > `~/.pi/agent/agents`) and within project directories. `list` hides overridden package agents, and labels the remaining package agents with their source. `/agents` hides all shadowed definitions. But when a project agent shadows a user or built-in agent, `list` shows separate rows. `get` returns scope details and every matching definition across scopes. `update` and `delete` apply only to user and project agents and refuse built-in and package agents.
 
 ## Automatic model selection {#automatic-model-selection}
 
@@ -37,12 +37,18 @@ subagent({
 
 Model selection follows these rules:
 
-- **Resolution.** `auto` resolves to `defaultProvider` and `defaultModel` from [Settings](/settings#models-and-thinking) (the model last chosen with `/model`) when credentials exist and the active model scope allows it. Reasoning effort resolves in order: agent `thinking` (ignoring invalid strings), `modelThinkingLevels`, `defaultThinkingLevel`, then `medium`. If no default model is configured or available, `auto` uses the launching session's model (skipped if outside active `enabledModels`) and thinking level unless the agent sets `thinking`. Unsupported levels clamp automatically.
-- **Deterministic selection.** No router model runs, and task wording doesn't change selection. An explicit per-call `model` overrides `auto`.
-- **Inheritance when `model` is omitted.** If a custom agent omits both `model` and `fallbackModels` (or a built-in override sets `model: false`) and no per-call `model` is passed, it inherits the launching session's current model and thinking level. If it declares `fallbackModels` without `model`, it starts from its first fallback candidate and thinking configuration.
+- **Resolution.** `auto` resolves to `defaultProvider` and `defaultModel` from [Settings](/settings#models-and-thinking) (the model last chosen with `/model`) when credentials exist and the active model scope allows it. Reasoning effort resolves in order: agent `thinking` (ignoring invalid strings), `modelThinkingLevels`, `defaultThinkingLevel`, then `medium`. If no default model is configured or available, `auto` uses the model and thinking level of the launching session. It skips the model if it is outside the active `enabledModels`. It does not use the thinking level if the agent sets `thinking`. Unsupported levels clamp automatically.
+- **Deterministic selection.** No router model runs, and task wording does not change selection. An explicit per-call `model` overrides `auto`.
+- **Inheritance when `model` is omitted.** A custom agent can omit both `model` and `fallbackModels`, or a built-in override can set `model: false`. If the call also gives no `model`, the agent gets the current model and thinking level of the launching session. If it declares `fallbackModels` without `model`, it starts from its first fallback candidate and thinking configuration.
 - **Fallbacks.** An `auto` subagent falls back through the agent's `fallbackModels`, then the launching session's model (see [Fallback models](#fallback-models)).
 
-To override a built-in agent's model, effort, tools, or default context persistently in `settings.json` (or set `subagents.disableBuiltins: true`), add a `subagents.agentOverrides` entry. Set `model: false` to clear `model: "auto"` so it inherits the session model; set `thinking: false` to clear and inherit the session's thinking level, or `thinking: ""` to prevent inheriting the session's thinking level so the model or settings default applies (see [Override or disable built-in agents](/subagents/authoring#overriding-or-disabling-built-in-agents)):
+To override the model, effort, tools, or default context of a built-in agent persistently in `settings.json`, add a `subagents.agentOverrides` entry. You can also set `subagents.disableBuiltins: true`. Use these values in an override:
+
+- `model: false` clears `model: "auto"`, so that the agent uses the session model.
+- `thinking: false` clears the thinking level, so that the agent uses the thinking level of the session.
+- `thinking: ""` prevents the use of the thinking level of the session. Then the model or settings default applies.
+
+See [Override or disable built-in agents](/subagents/authoring#overriding-or-disabling-built-in-agents). This example sets the model of the built-in `worker` agent:
 
 ```json
 {
@@ -66,9 +72,9 @@ When no concrete model is pinned, the fallback chain tries candidates in this or
 2. Configured `fallbackModels`, in order.
 3. Launching session's current model, when available.
 
-A subagent launched with a concrete `model` (per call or in agent frontmatter) uses strict pinning: it tries only that model and the agent's own `fallbackModels`, never step 3 or global settings `fallbackModels`.
+A subagent launched with a concrete `model`, in the call or in agent frontmatter, uses strict pinning. It tries only that model and the own `fallbackModels` of the agent. It never uses step 3, or the global settings `fallbackModels`.
 
-If no candidate is available or all fail at launch, mid-task, or on unrecoverable context overflow, the subagent fails and names the model and provider reason. Restored subagents stay on their active fallback if available, or return to the pinned model. A subagent whose last turn ends in a model error is always reported as failed.
+The subagent fails if no candidate is available, or if all candidates fail. They can fail at launch, during the task, or on a context overflow that Atomic cannot recover. The failure names the model and the provider reason. Restored subagents stay on their active fallback if available, or return to the pinned model. A subagent whose last turn ends in a model error is always reported as failed.
 
 When fallback occurs, the subagent keeps its prompt, role, and tools, and receives a notice of its active model. The result, completion notice, status, and heartbeat report both models (for example `Model: ran on anthropic/claude-opus-4-6, not the requested openai/gpt-5.4:high.`).
 
@@ -79,8 +85,8 @@ The following failures trigger fallback:
 - **Content-filter refusals.** Advances without retrying the refusing model (OpenAI HTTP `422` `cyber_policy`, Anthropic refusal stop, or `content_filter` finish reason). Set `retry.fallbackOnContentFilter: false` in settings to stay on the refusing model.
 - **Missing credentials.** Before launching a concrete-model subagent, Atomic skips known providers without credentials while still trying unknown or custom providers. If every candidate is skipped, launch fails and names each missing provider.
 - **Same-account credential and quota limits.** A rejected key rules out every fallback sharing that account for the rest of the turn. An active account-wide quota or spending limit—or an account-wide rate-limit wait beyond `retry.provider.maxRetryDelayMs`—skips same-account fallbacks while a later fallback uses another account. A model-only access restriction blocks only that model.
-- **Same-account rate-limit waits and backup accounts.** When only fallbacks on that account remain, the subagent tries the next one once if the rate limit came from another model's HTTP `429` that didn't name its model. Other subagents and the parent session keep using the account's other models unless the wait came from a server error's retry advice. For backup capacity when an account is unavailable, place a separate account in `fallbackModels` (see [how Atomic matches accounts](/settings#fallbackmodels)).
-- **Session model scope (`enabledModels`, `--models`, `/scoped-models`).** Subagents enforce the launching session's model scope with the same matcher as the main session (`minimatch` `*`/`?`/`[...]` globs, literal bracketed IDs, fuzzy substring matching, case-insensitive `:thinking` suffixes, and Azure compatibility). `subagent({ action: "models" })`, `model: "auto"`, pre-launch filtering, and mid-run fallbacks all honor that allowlist. Bare model IDs prefer in-scope matches before falling back to the full catalog for error reporting. Out-of-scope candidates are skipped with a reason naming `enabledModels`, and explicit launches targeting a disallowed model fail. If `enabledModels` matches zero available models, all subagent launches are rejected; only an unset or empty `enabledModels` allows all models.
+- **Same-account rate-limit waits and backup accounts.** The rate limit can come from an HTTP `429` of a different model that did not name its model. If only fallbacks on that account remain, the subagent then tries the next fallback one time. Other subagents and the parent session keep using the account's other models unless the wait came from a server error's retry advice. For backup capacity when an account is unavailable, place a separate account in `fallbackModels` (see [how Atomic matches accounts](/settings#fallbackmodels)).
+- **Session model scope (`enabledModels`, `--models`, `/scoped-models`).** Subagents apply the model scope of the launching session with the same matcher as the main session. The matcher supports `minimatch` `*`/`?`/`[...]` globs, literal bracketed IDs, fuzzy substring matching, case-insensitive `:thinking` suffixes, and Azure compatibility. `subagent({ action: "models" })`, `model: "auto"`, pre-launch filtering, and mid-run fallbacks all honor that allowlist. Bare model IDs prefer in-scope matches before falling back to the full catalog for error reporting. Out-of-scope candidates are skipped with a reason naming `enabledModels`, and explicit launches targeting a disallowed model fail. If `enabledModels` matches zero available models, all subagent launches are rejected; only an unset or empty `enabledModels` allows all models.
 
 Refused tool calls, ordinary tool or task errors, validation errors, and cancellations never trigger fallback. There is no per-attempt idle watchdog or wall-clock kill cap.
 
@@ -107,7 +113,9 @@ fallbackModels: openai/gpt-5:medium, anthropic/claude-haiku-4-5:off
 Reasoning level resolution follows these rules:
 
 - **Clamping and defaults.** When a model supports the requested effort, it runs at that exact effort. Unsupported levels (such as `xhigh` or `max` on a model supporting up to `high`) clamp to the model's supported level. When no level is requested, the model's `modelThinkingLevels` entry or `defaultThinkingLevel` applies.
-- **Unknown `:effort` suffixes.** If a candidate ends in an unrecognized `:word` (such as `openai/gpt-5.5:extreme`) that isn't part of a real model ID, Atomic strips the unknown suffix and runs the base model at its default effort if that base model resolves—or fails launch if it doesn't (never falling back to a different model).
+- **Unknown `:effort` suffixes.** A candidate can end in a `:word` that Atomic does not recognize and that is not part of a real model ID, such as `openai/gpt-5.5:extreme`. Then Atomic removes the unknown suffix.
+  - If the base model resolves, Atomic runs it at its default effort.
+  - If it does not resolve, the launch fails. Atomic never uses a different model as a fallback.
 - **Fallback inheritance.** Fallback entries use their own `:effort` suffix if present, or inherit the launch effort without drifting silently. Attempt metadata records the resolved model and effective effort.
 - **Explicit `:off`.** Explicit `model: provider/id:off` keeps `:off`. The `thinking: "off"` field does not add `:off` to a model string.
 
@@ -133,7 +141,7 @@ The following table lists every supported `config.json` key:
 | `parallel.concurrency` | No separate per-launch cap | Optional maximum concurrent tasks per parallel launch. Overridden by per-call `concurrency`. |
 | `parallel.runningCapacity` | Automatic (machine-sized) | Optional override for simultaneously running subagents across this session (also caps concurrent released-subagent wakes). When omitted, Atomic automatically bounds active subagents and startup waves to the machine's CPU, memory, heap, and (on Linux) file-descriptor limits and queues extra subagents in FIFO order within a session (while sharing slots across sessions). |
 | `resumeInFlight` | `"never"` | Controls how startup and `/resume` handle paused or quit subagents awaiting resume: `"never"`, `"ask"` (one confirmation prompt; falls back to `"never"` without a UI), or `"auto"`. |
-| `sessionStartTimeoutMs` | `300000` | Startup budget per attempt in milliseconds (`1` to `2147483647`). Queue wait under `parallel.runningCapacity` doesn't count. |
+| `sessionStartTimeoutMs` | `300000` | Startup budget per attempt in milliseconds (`1` to `2147483647`). Queue wait under `parallel.runningCapacity` does not count. |
 | `worktreeSetupHook` | None | Executable script path (absolute, `~/...`, or repo-relative containing `/` or `\`) run after creating each `worktree: true` temporary worktree (see [Worktree setup hook contract](#worktree-setup-hook-contract)). |
 | `worktreeSetupHookTimeoutMs` | `30000` | Positive integer timeout in milliseconds (`> 0`) for `worktreeSetupHook`. |
 | `intercomBridge.mode` | `"always"` | Controls automatic injection of `intercom`, `contact_supervisor`, and Intercom orchestration prompt instructions into subagents: `"always"` (all subagents), `"fork-only"` (forked subagents only), or `"off"` (frontmatter tool lists only). |
@@ -152,7 +160,7 @@ The following table lists every supported `config.json` key:
 
 When `worktreeSetupHook` is configured, Atomic runs the hook once for each temporary worktree created by `worktree: true` before starting its subagent:
 
-- **Execution.** Runs directly with `cwd: worktreePath`, `shell: false` (must be an executable binary or script with a shebang, not a shell command string), and a 64 MiB output buffer limit.
+- **Execution.** The hook runs directly with `cwd: worktreePath`, `shell: false`, and a 64 MiB output buffer limit. Because of `shell: false`, the hook must be an executable binary or a script with a shebang, not a shell command string.
 - **Stdin JSON payload.** Atomic passes the following JSON object on stdin:
 
 ```json
@@ -170,7 +178,7 @@ When `worktreeSetupHook` is configured, Atomic runs the hook once for each tempo
 ```
 
 - **Required stdout.** Must print a non-empty valid JSON object (for example `{}` or `{ "syntheticPaths": ["dist", ".cache"] }`). Empty stdout or non-object JSON fails launch.
-- **`syntheticPaths` validation.** Every entry must be a relative path strictly inside `worktreePath` (not empty, not `.`, not absolute, and not escaping with `..`) and can't match any Git-tracked path. Synthetic paths are excluded from diff capture and unlinked before worktree removal.
+- **`syntheticPaths` validation.** Each entry must be a relative path strictly in `worktreePath`. It cannot be empty, `.`, or absolute, and it cannot escape with `..`. It cannot match a Git-tracked path. Synthetic paths are excluded from diff capture and unlinked before worktree removal.
 - **Failure rollback.** Any nonzero exit code, timeout (`worktreeSetupHookTimeoutMs`), invalid stdout, or invalid `syntheticPaths` entry removes the created worktree and branch and fails the parallel launch.
 
 ## Tool parameters and actions
@@ -191,7 +199,7 @@ The following table lists every `subagent` tool parameter and its scope:
 | `context` | Launch | Optional. `"fresh"` or `"fork"`. If omitted and any requested agent has `defaultContext: "fork"`, the entire launch runs forked. |
 | `worktree` | Launch | Optional. `true` (parallel mode only: isolated temporary Git worktrees) or `{ branch, base?, path? }` (single or parallel: permanent named worktree). |
 | `concurrency` | Parallel launch | Optional. The maximum concurrent tasks for this batch, overriding `parallel.concurrency`. |
-| `group` | Launch or task | Optional. A named Intercom group string, or `true`, `"true"`, or `"auto"` for one shared auto-generated universally unique identifier (UUID) group per launch call. Defaults to the launching session's current group (after an Intercom `join`, the group joined last). The launching session isn't added to the group; launch and `status` results report it as `intercomGroup`. Under a host-set Intercom [reach policy](/intercom/reference#reach-policies), the group is the session's home group or a subgroup of it. |
+| `group` | Launch or task | Optional. A named Intercom group string, or `true`, `"true"`, or `"auto"` for one shared auto-generated universally unique identifier (UUID) group per launch call. Defaults to the launching session's current group (after an Intercom `join`, the group joined last). The launching session is not added to the group; launch and `status` results report it as `intercomGroup`. Under a host-set Intercom [reach policy](/intercom/reference#reach-policies), the group is the session's home group or a subgroup of it. |
 | `heartbeatMs` | Launch or task | Optional. The heartbeat interval in milliseconds (`0` disables; minimum `60000`). Per-task value wins over top-level. |
 | `model` | Single launch or task | Optional. A concrete model override (`provider/id[:effort]`) or `"auto"`. |
 | `skill` | Single launch or task | Optional. A skill override: comma-separated string, string array, `true` (agent default), or `false` (disable). |
@@ -221,19 +229,23 @@ Each surface reports them as follows:
 - **Direct launch.** The JSON result has `childId`, `intercomTarget`, and `intercomGroup` at the top level, and `taskId` under `observation`.
 - **Script launch.** Each entry of `tasks` has `childId`, `taskId`, `intercomTarget`, and `intercomGroup`, plus `agent` and `state`.
 - **Direct `status` with an `id`.** A **Children** section lists one line per subagent the `id` names: `childId`, `agent`, state (`starting`, `running`, `finishing`, `released`, `awaiting-resume`, `completed`, `failed`, `cancelled`, or `gone`), current `taskId`, `intercomTarget`, `intercomGroup`, and the `resume` call when resumable. `status` without an `id` omits this section.
-- **Startup and resume states in `status`.** Because the **Children** section reads saved records, it answers while a subagent starts and after you reopen the session. A new subagent shows `starting` until its first turn begins (without a background task host—see [Subagent children in the SDK](/sdk#subagent-children)—only while waiting for a concurrency slot); a resumed or woken subagent shows `running` after its saved session is set up.
+- **Startup and resume states in `status`.** Because the **Children** section reads saved records, it answers while a subagent starts and after you reopen the session. A new subagent shows `starting` until its first turn begins. Without a background task host, it shows `starting` only while it waits for a concurrency slot. See [Subagent children in the SDK](/sdk#subagent-children). A resumed or woken subagent shows `running` after Atomic prepares its saved session.
 - **Script `status`.** Each entry of `children` has the four fields, plus `agent`, `state`, and `resumable` (with `resumeCall` when resumable).
 - **Script `pause`, `quit`, and `resume`.** Each entry of `children` has the four fields and the subagent's state after the call. `resume` reports the new `taskId`, which the direct `resume` result also names.
 
 ## SDK integration and errors {#sdk-integration-and-errors}
 
-For programmatic child inheritance, startup timeout errors, and task supervision in embedded hosts, see [Subagent children in the SDK](/sdk#subagent-children), [Session start errors](/sdk/reference#session-start-errors), and [Owner-bound task supervisor](/sdk/reference#owner-bound-task-supervisor).
+For details about programmatic child inheritance, startup timeout errors, and task supervision in embedded hosts, see these pages:
+
+- [Subagent children in the SDK](/sdk#subagent-children).
+- [Session start errors](/sdk/reference#session-start-errors).
+- [Owner-bound task supervisor](/sdk/reference#owner-bound-task-supervisor).
 
 Import `OwnerTaskStore`, `bindOwnerTaskStore`, `SessionStartError`, and `SessionStartTimeoutError` from `@bastani/atomic`.
 
 ### Released subagent error codes
 
-When tracking or waking a [released subagent](/subagents#released-subagents) fails, `status` output and failure notices report serialized `ReleasedChildError` fields (`name: "ReleasedChildError"`, `code`, `subject`, `hint`, `retryable`, and `fields`). `ReleasedChildError` isn't exported as a top-level class from `@bastani/atomic`; inspect those serialized fields or notice codes when troubleshooting.
+When tracking or waking a [released subagent](/subagents#released-subagents) fails, `status` output and failure notices report serialized `ReleasedChildError` fields (`name: "ReleasedChildError"`, `code`, `subject`, `hint`, `retryable`, and `fields`). `ReleasedChildError` is not exported as a top-level class from `@bastani/atomic`; inspect those serialized fields or notice codes when troubleshooting.
 
 The following table lists every `ReleasedChildError` code:
 
@@ -256,10 +268,16 @@ Extensions can subscribe to subagent lifecycle events on `atomic.events`:
 
 ### Owner-bound task projection
 
-Custom SDK frontends bind background task observation to a live session using `OwnerTaskStore` and `bindOwnerTaskStore` from `@bastani/atomic` (see [Owner-bound task supervisor](/sdk/reference#owner-bound-task-supervisor) for creating the supervisor and owner lease):
+Custom SDK frontends bind background task observation to a live session with `OwnerTaskStore` and `bindOwnerTaskStore` from `@bastani/atomic`. To make the supervisor and the owner lease, see [Owner-bound task supervisor](/sdk/reference#owner-bound-task-supervisor):
 
 1. Construct an `OwnerTaskStore` from the supervisor and owner lease.
 2. Connect the store with `store.connect()`.
 3. Call `bindOwnerTaskStore(session, store)`.
 
-Binding projects active and recent background task state into the session's task UI without creating or closing the owner: disposing the view leaves tasks running, reattaching preserves task identities and foreground-versus-background state, and session replacement clears previous rows. Binding handles state projection only and doesn't provide the interactive `/tasks` transcript viewer.
+A binding shows the active and recent background task state in the task UI of the session. It does not make or close the owner:
+
+- When you dispose of the view, the tasks continue to run.
+- When you attach again, the task identities and the foreground or background state stay the same.
+- When the session is replaced, the previous rows are cleared.
+
+A binding only shows state. It does not give the interactive `/tasks` transcript viewer.
