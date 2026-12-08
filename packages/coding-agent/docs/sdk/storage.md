@@ -227,10 +227,10 @@ To move libSQL or Turso sessions to a supported store, see [Move off libSQL](/st
 
 #### Option A: Caller-owned `openPostgresDatabase()` (recommended)
 
-Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Give a username-only URL. Embedded passwords reject with `credential-in-url`. Give `password` in one of these ways:
+Use `openPostgresDatabase()` when your SDK host shares one connection pool across sessions. Give a username-only URL. Embedded passwords reject with `credential-in-url`. Give credentials in one of these ways:
 
-- As a string.
-- As an async callback that Atomic calls for each opened connection, for secret rotation.
+- Give `password` as a string.
+- Give `password` as an async callback that Atomic calls for each opened connection, for secret rotation.
 - Use cloud IAM with `auth: "azure-entra" | "aws-iam" | "gcp-iam"`, and omit `password`. If you give both, the call fails with `conflicting-token`.
 
 ```typescript
@@ -330,7 +330,7 @@ try {
 ```
 
 <Warning>
-`{ kind: "adapter" }` does not search your app's local `node_modules`. Atomic resolves adapter package names from user-scope packages installed with `atomic install` (`~/.atomic/agent/npm`), directories passed in `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`, or paths relative to `agentDir`. Your app can install `@bastani/atomic-storage-postgres` only with `npm install`. Then do one of these steps:
+`{ kind: "adapter" }` does not search your app's local `node_modules`. Atomic resolves adapter package names from user-scope packages installed with `atomic install` (`~/.atomic/agent/npm`), directories passed in `DefaultResourceLoader({ additionalExtensionPaths: [packageRoot] })`, or paths relative to `agentDir`. If your app installed `@bastani/atomic-storage-postgres` only with `npm install`, do one of these steps:
 
 - Use **Option A** (`openPostgresDatabase()`).
 - Install it in user scope (`atomic install npm:@bastani/atomic-storage-postgres`).

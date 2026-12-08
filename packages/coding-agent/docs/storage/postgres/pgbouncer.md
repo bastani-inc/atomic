@@ -42,7 +42,7 @@ Every Atomic process counts against PostgreSQL's `max_connections` (see [Count t
 
 If PostgreSQL cannot spare at least `maxConnections: 2` per process across your fleet, deploy PgBouncer.
 
-**Example:** 150 CI runners each run one agent and one Intercom broker (300 processes, 150 brokers). The server has `max_connections = 300`, three reserved administrator slots, and 10 non-Atomic clients (287 slots available). Also at `maxConnections: 1` and `readerMaxConnections: 0`, the fleet needs `300 + 150 = 450` connections.
+**Example:** 150 CI runners each run one agent and one Intercom broker (300 processes, 150 brokers). The server has `max_connections = 300`, three reserved administrator slots, and 10 non-Atomic clients (287 slots available). With the smallest settings, `maxConnections: 1` and `readerMaxConnections: 0`, the fleet still needs `300 + 150 = 450` connections.
 
 With PgBouncer, these values apply:
 

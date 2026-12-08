@@ -342,7 +342,7 @@ Running `migrate` as the owner role ensures:
   - The single-round-trip session append function.
   - Lazily initialized tables: fork staging, chat records, and the Intercom ended-child queue.
 
-  Each table tuning `ALTER TABLE` uses a 2-second `lock_timeout`. It skips busy tables, and the migration does not fail. If a table was skipped, run it again later.
+  Each table tuning `ALTER TABLE` uses a 2-second `lock_timeout`. It skips busy tables, and the migration does not fail. If a table was skipped, run `atomic storage migrate` again later.
 - **Worktree snapshot storage separation:** Starting in Atomic 0.11.0, worktree snapshot data lives in external object storage (`snapshots.storage`), not in PostgreSQL. Pre-0.11.0 `worktree_snapshot` entries and legacy snapshot tables (such as `session_capture_headings` and `snapshot_blobs`) are cleaned up lazily without blocking startup or normal session writes. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 ## Checklist
