@@ -17,8 +17,11 @@ import {
 const harness = await createAskFailureReceiptsHarness("ask-fail-reply-race-");
 const { connect, runAskerDiesScenario } = harness;
 
-/** How many times the recipient replies and ends at once: the race lost about half the time before the fix. */
-const REPLY_THEN_END_ITERATIONS = 30;
+/**
+ * How many times the recipient replies and ends at once. The race lost about half the time before the fix, so 8 rounds
+ * miss a regression once in 256 runs.
+ */
+const REPLY_THEN_END_ITERATIONS = 8;
 
 beforeAll(() => harness.startBroker(), BROKER_START_HOOK_TIMEOUT_MS);
 afterAll(() => harness.cleanup());

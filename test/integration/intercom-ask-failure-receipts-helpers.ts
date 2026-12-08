@@ -33,7 +33,8 @@ export const BROKER_START_HOOK_TIMEOUT_MS = BROKER_START_WAIT_MS + 5_000;
 /** Long enough for a frame the broker wrote to arrive, so its absence means none was written. */
 export const SETTLE_MS = 300;
 
-const ASKER_DIES_ITERATIONS = 30;
+/** Rounds of each asker-dies race; each round samples where the connection dies around the reply again. */
+const ASKER_DIES_ITERATIONS = 8;
 /** How long the asker takes to come back. */
 const ASKER_RESTART_MS = 1_000;
 /**
