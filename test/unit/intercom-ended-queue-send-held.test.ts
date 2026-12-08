@@ -240,6 +240,30 @@ test("DurableEndedQueue.whenRestored, deferForTarget, and untilCounted respect m
 	});
 	assert.equal(instantDone, true);
 	assert.ok(ENDED_QUEUE_LOAD_WAIT_MS > 0);
+
+	// 3. settledConfirmed propagates store.remove outcome (true on clean delete, false when remove fails).
+	assert.equal(await queue.settledConfirmed(["m-removed-ok"]), true);
+	let removeShouldFail = true;
+	const failingStore: EndedChildQueueStore = {
+		...store,
+		remove: async () => {
+			if (removeShouldFail) throw new Error("delete failed");
+		},
+	};
+	const queue2 = new DurableEndedQueue({
+		openStore: async () => failingStore,
+		routingStarted: () => undefined,
+		retireStore: () => {},
+		budget: new EndedChildWakeBudget(),
+		delivered: () => "unknown",
+		log: () => {},
+		now: () => nowMs,
+	});
+	cleanups.push(() => queue2.close());
+	await queue2.decide(() => {});
+	assert.equal(await queue2.settledConfirmed(["m-remove-fail"]), false, "failed delete reports false (uncertain)");
+	removeShouldFail = false;
+	assert.equal(await queue2.settledConfirmed(["m-remove-ok"]), true, "confirmed delete reports true");
 });
 
 test("sql ended-child queue enforces lockWaitMs cap, rolls back pre-commit deadline expiry cleanly, and preserves FIFO writes", async () => {

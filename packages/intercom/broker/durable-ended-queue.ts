@@ -776,10 +776,24 @@ export class DurableEndedQueue {
 	}
 
 	/** The message reached its subagent, or its sender was told it failed: its row goes. */
-	settled(messageIds: readonly string[]): Promise<void> {
+	settled(messageIds: readonly string[]): void {
+		this.write(this.store?.remove(messageIds));
+	}
+
+	/**
+	 * Remove committed rows and report whether durable deletion succeeded (`true` when removed or memory-only, `false`
+	 * when `store.remove` failed so the row may still survive a restart).
+	 */
+	async settledConfirmed(messageIds: readonly string[]): Promise<boolean> {
 		const removed = this.store?.remove(messageIds);
+		if (removed === undefined) return true;
 		this.write(removed);
-		return removed?.catch(() => {}) ?? Promise.resolve();
+		try {
+			await removed;
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	/** The messages were handed to their subagent: a restart before it confirms them does not wake it for them. */
