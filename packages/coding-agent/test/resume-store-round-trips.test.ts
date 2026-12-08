@@ -18,10 +18,13 @@ import { openCliSession } from "../src/main-session.ts";
 
 const STEPS = Symbol.for("atomic.test.resume-store-round-trips");
 const READER_GATE = Symbol.for("atomic.test.resume-store-round-trips.reader-gate");
+const CLOSE_GATE = Symbol.for("atomic.test.resume-store-round-trips.close-gate");
+const NO_READER = Symbol.for("atomic.test.resume-store-round-trips.no-reader");
 
 /**
- * An adapter over a SQLite file that records each header read of the store and each open of its reader. A reader opens
- * only once the reader gate, when the test sets one, settles.
+ * An adapter over a SQLite file that records each header read of the store, each open of its reader and its close. A
+ * reader opens only once the reader gate, when the test sets one, settles, and the database closes only once the close
+ * gate settles. With the no-reader flag set, the database has no reader.
  */
 const ADAPTER_SOURCE = `import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 const record = (step) => globalThis[Symbol.for("atomic.test.resume-store-round-trips")].push(step);
@@ -39,6 +42,13 @@ export default {
 			record("reader");
 			await globalThis[Symbol.for("atomic.test.resume-store-round-trips.reader-gate")];
 			return openReader();
+		};
+		if (globalThis[Symbol.for("atomic.test.resume-store-round-trips.no-reader")]) delete database.openReader;
+		const close = database.close.bind(database);
+		database.close = async () => {
+			await globalThis[Symbol.for("atomic.test.resume-store-round-trips.close-gate")];
+			await close();
+			record("closed");
 		};
 		return database;
 	},
@@ -68,6 +78,8 @@ beforeEach(() => {
 afterEach(() => {
 	delete (globalThis as Record<symbol, unknown>)[STEPS];
 	delete (globalThis as Record<symbol, unknown>)[READER_GATE];
+	delete (globalThis as Record<symbol, unknown>)[CLOSE_GATE];
+	delete (globalThis as Record<symbol, unknown>)[NO_READER];
 	rmSync(root, { recursive: true, force: true });
 });
 
@@ -81,6 +93,22 @@ async function savedSession(): Promise<string> {
 		return session.getSessionId();
 	} finally {
 		await store.close();
+	}
+}
+
+/** Writes the claim of another live process, the one that started this test, for session `id`. */
+function claimedElsewhere(id: string): void {
+	mkdirSync(join(agentDir, "session-claims"), { recursive: true });
+	writeFileSync(
+		join(agentDir, "session-claims", `${id}.json`),
+		JSON.stringify({ token: "another-process", pid: process.ppid, host: hostname() }),
+	);
+}
+
+async function stepRecorded(step: string): Promise<void> {
+	for (let waited = 0; !steps.includes(step); waited += 10) {
+		if (waited >= 5_000) throw new Error(`no ${step} step: ${steps.join(", ")}`);
+		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 }
 
@@ -127,12 +155,7 @@ describe("a resume by session id on a storage adapter", () => {
 
 	test("refuses at once when another process holds the session, while the read connection still opens", async () => {
 		const id = await savedSession();
-		// Another live process, the one that started this test, holds the session's claim.
-		mkdirSync(join(agentDir, "session-claims"), { recursive: true });
-		writeFileSync(
-			join(agentDir, "session-claims", `${id}.json`),
-			JSON.stringify({ token: "another-process", pid: process.ppid, host: hostname() }),
-		);
+		claimedElsewhere(id);
 		const reader = Promise.withResolvers<void>();
 		(globalThis as Record<symbol, unknown>)[READER_GATE] = reader.promise;
 		try {
@@ -145,8 +168,29 @@ describe("a resume by session id on a storage adapter", () => {
 			]);
 			assert.ok(outcome instanceof SessionAlreadyOpenError, `outcome: ${String(outcome)}`);
 			assert.ok(steps.includes("reader"), "the read connection was still opening");
+			assert.equal(steps.includes("closed"), false);
 		} finally {
 			reader.resolve();
 		}
+		// The store still closes, once its read connection has opened.
+		await stepRecorded("closed");
+	});
+
+	test("closes the store before it refuses, when it opened no read connection early", async () => {
+		const id = await savedSession();
+		claimedElsewhere(id);
+		(globalThis as Record<symbol, unknown>)[NO_READER] = true;
+		const close = Promise.withResolvers<void>();
+		(globalThis as Record<symbol, unknown>)[CLOSE_GATE] = close.promise;
+		let settled = false;
+		const resuming = resume(["--session", id]).finally(() => {
+			settled = true;
+		});
+		await stepRecorded("header");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		assert.equal(settled, false, "the refusal waits for the store to close");
+		close.resolve();
+		await assert.rejects(resuming, SessionAlreadyOpenError);
+		assert.ok(steps.includes("closed"), `steps: ${steps.join(", ")}`);
 	});
 });

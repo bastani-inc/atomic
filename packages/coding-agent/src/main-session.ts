@@ -783,10 +783,7 @@ const readersOpenedEarly = new WeakSet<SessionStore>();
  * database its handshake runs beside the lookup and claim before that read.
  */
 function openReaderEarly(store: SessionStore): void {
-	const early = (store as { openReaderEarly?: () => void }).openReaderEarly;
-	if (early === undefined) return;
-	early.call(store);
-	readersOpenedEarly.add(store);
+	if ((store as { openReaderEarly?: () => boolean }).openReaderEarly?.() === true) readersOpenedEarly.add(store);
 }
 
 /**

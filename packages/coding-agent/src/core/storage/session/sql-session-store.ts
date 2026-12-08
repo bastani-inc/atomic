@@ -2783,15 +2783,19 @@ export class SqlSessionStore implements SessionStore {
 	/**
 	 * @internal Opens the reader ahead of a read that comes soon, and has it run one statement, so its connection opens
 	 * while the steps before that read run: on a network database, its handshake no longer comes before the read. Never
-	 * fails: a reader that cannot open is opened again by the read, as {@link readerDatabase} does.
+	 * fails: a reader that cannot open is opened again by the read, as {@link readerDatabase} does. True when it started
+	 * opening one; false for a database without readers, a reader already opened, or a closed store.
 	 */
-	openReaderEarly(): void {
-		if (this.database.openReader === undefined || this.reader !== undefined) return;
+	openReaderEarly(): boolean {
+		if (this.database.openReader === undefined || this.reader !== undefined) return false;
 		try {
 			void Promise.resolve(this.readerDatabase())
 				.then((reader) => (reader === this.database ? undefined : reader.get("SELECT 1")))
 				.catch(() => undefined);
-		} catch {}
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	/**
