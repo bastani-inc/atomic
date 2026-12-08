@@ -219,7 +219,7 @@ Before connecting from an SDK host, verify these prerequisites:
 - **Table prefix rules:** On PostgreSQL, `prefix` must be lowercase and at most 24 characters (`POSTGRES_MAX_STORAGE_PREFIX_LENGTH`). Uppercase or longer prefixes fail with `StoragePrefixError`.
 - **Owner-role migrations:** Run `atomic storage migrate` once as the database owner role before connecting with a least-privilege runtime role. See [Set up the database](/storage/postgres#set-up-the-database).
 
-To move libSQL or Turso sessions to a supported store, see [Moving off libSQL](/storage#moving-off-libsql). Atomic 0.10.11 removed libSQL support and `@bastani/atomic-storage-libsql`.
+To move libSQL or Turso sessions to a supported store, see [Move off libSQL](/storage#moving-off-libsql). Atomic 0.10.11 removed libSQL support and `@bastani/atomic-storage-libsql`.
 
 #### Option A: Caller-owned `openPostgresDatabase()` (recommended)
 
