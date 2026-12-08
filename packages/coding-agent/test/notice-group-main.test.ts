@@ -1321,4 +1321,290 @@ describe("ChatMessageEntry & LiveChatEntriesController notice grouping", () => {
 			assert.notEqual(customEntries[0].noticeGroupRole.group, customEntries[2].noticeGroupRole.group);
 		}
 	});
+
+	test("embedded ChatSessionHost reveals members when expanding a bottom-row collapsed notice group", () => {
+		const host = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+		});
+		try {
+			// Fill enough history above so the collapsed group sits on the very bottom row of a 10-row viewport.
+			for (let turn = 0; turn < 12; turn += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `prompt ${turn}`, timestamp: turn + 1 },
+				});
+			}
+			for (let i = 1; i <= 4; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: doneMsg(i, `emb-bottom-${i}`),
+				});
+			}
+			const width = 100;
+			const height = 10;
+			const before = host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+			const headerY = before.findIndex((line) => line.includes("▸ 4 finished"));
+			assert.equal(headerY, height - 1, `collapsed group sits on bottom row:\n${before.join("\n")}`);
+
+			const click = host.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 4,
+				y: headerY,
+				screenX: 4,
+				screenY: headerY,
+				width,
+				height,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.ok(click?.handled && click.whenSingleClick, "bottom-row click handled");
+			click.whenSingleClick();
+
+			const after = host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				after.some((line) => line.includes("▾ 4 finished")),
+				after.join("\n"),
+			);
+			assert.ok(
+				after.some((line) => line.includes("emb-bottom-1")),
+				`first member visible:\n${after.join("\n")}`,
+			);
+			assert.ok(
+				after.some((line) => line.includes("emb-bottom-4")),
+				`last member visible:\n${after.join("\n")}`,
+			);
+			assert.ok(!after.some((line) => /jump to bottom/.test(line)), `no jump-to-bottom pill:\n${after.join("\n")}`);
+
+			// Second click on the visible header collapses cleanly.
+			const expandedHeaderY = after.findIndex((line) => line.includes("▾ 4 finished"));
+			const collapseClick = host.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 4,
+				y: expandedHeaderY,
+				screenX: 4,
+				screenY: expandedHeaderY,
+				width,
+				height,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			collapseClick?.whenSingleClick?.();
+			const collapsed = host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				collapsed.some((line) => line.includes("▸ 4 finished")),
+				collapsed.join("\n"),
+			);
+		} finally {
+			host.dispose();
+		}
+	});
+
+	test("embedded ChatSessionHost reveals members when expanding a near-bottom group while scrolled with both pinned prompt and jump-to-bottom overlays", () => {
+		const host = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+		});
+		const width = 100;
+		const height = 9;
+		const render = () => host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+		try {
+			for (let i = 1; i < 13; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `Front prompt ${i}`, timestamp: i },
+				});
+			}
+			for (let i = 1; i <= 4; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: doneMsg(i, `pinned-emb-member-${i}`),
+				});
+			}
+			for (let i = 31; i < 41; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `Later prompt ${i}`, timestamp: i },
+				});
+			}
+			render();
+			let before: string[] | undefined;
+			for (let s = 1; s <= 60; s += 1) {
+				host.scrollBodyTo(s);
+				const rows = render();
+				if (
+					rows[0]?.includes("↑") &&
+					rows[height - 2]?.includes("▸ 4 finished") &&
+					rows[height - 1]?.includes("jump to bottom")
+				) {
+					before = rows;
+					break;
+				}
+			}
+			assert.ok(
+				before,
+				"scrolled host displays pinned prompt on row 0, collapsed group on row H-2, jump pill on row H-1",
+			);
+
+			const y = height - 2;
+			const click = host.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 4,
+				y,
+				screenX: 4,
+				screenY: y,
+				width,
+				height,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.ok(click?.handled && click.whenSingleClick);
+			click.whenSingleClick();
+
+			const after = render();
+			assert.ok(
+				after.some((line) => line.includes("▾ 4 finished")),
+				after.join("\n"),
+			);
+			assert.ok(
+				after.some((line) => line.includes("pinned-emb-member-1")),
+				after.join("\n"),
+			);
+			assert.ok(
+				after.some((line) => line.includes("pinned-emb-member-4")),
+				after.join("\n"),
+			);
+			assert.ok(after[height - 1]?.includes("jump to bottom"), after.join("\n"));
+		} finally {
+			host.dispose();
+		}
+	});
+
+	test("embedded ChatSessionHost keeps header under pointer when holding at first visible row does not paint a pinned prompt", () => {
+		for (const height of [6, 7]) {
+			const host = new ChatSessionHost({
+				style: themedChatHostStyle(),
+				editorTheme: getEditorTheme(),
+				getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+			});
+			const width = 100;
+			const render = () => host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+			try {
+				for (let i = 1; i < 13; i += 1) {
+					host.applyAgentEvent({
+						type: "message_start",
+						message: { role: "user", content: `Historical prompt ${i}`, timestamp: i },
+					});
+				}
+				for (let i = 1; i <= 4; i += 1) {
+					host.applyAgentEvent({ type: "message_start", message: doneMsg(i, `no-pin-member-${i}`) });
+				}
+				host.applyAgentEvent({
+					type: "message_start",
+					message: fauxAssistantMessage([fauxText("Subsequent answer")]),
+				});
+				const before = render();
+				const y = before.findIndex((row) => row.includes("▸ 4 finished"));
+				assert.equal(y, height - 3, `height=${height} header has two rows below:\n${before.join("\n")}`);
+
+				const click = host.handleBodyClick({
+					type: "click",
+					button: "left",
+					clicks: 1,
+					x: 4,
+					y,
+					screenX: 4,
+					screenY: y,
+					width,
+					height,
+					shift: false,
+					alt: false,
+					ctrl: false,
+				});
+				assert.ok(click?.handled && click.whenSingleClick);
+				click.whenSingleClick();
+
+				const after = render();
+				assert.equal(
+					after.findIndex((row) => row.includes("▾ 4 finished")),
+					y,
+					`height=${height} header stays under pointer:\n${after.join("\n")}`,
+				);
+				assert.ok(
+					after[y + 1]?.includes("no-pin-member-1"),
+					`height=${height} first member appears below header above jump pill:\n${after.join("\n")}`,
+				);
+			} finally {
+				host.dispose();
+			}
+		}
+	});
+
+	test("embedded ChatSessionHost pin prediction does not overwrite the painted click hit-map before repaint", () => {
+		const host = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({ toolOutputExpanded: false }),
+		});
+		const width = 100;
+		const height = 9;
+		const render = () => host.renderBody(width, height).map((line) => stripTerminalSequences(line));
+		const clickAt = (y: number) =>
+			host.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 4,
+				y,
+				screenX: 4,
+				screenY: y,
+				width,
+				height,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+		try {
+			for (let i = 1; i <= 12; i += 1) {
+				host.applyAgentEvent({
+					type: "message_start",
+					message: { role: "user", content: `History prompt ${i}`, timestamp: i },
+				});
+			}
+			for (let i = 1; i <= 4; i += 1) {
+				host.applyAgentEvent({ type: "message_start", message: doneMsg(i, `hitmap-member-${i}`) });
+			}
+			host.applyAgentEvent({
+				type: "message_start",
+				message: fauxAssistantMessage([fauxText("Subsequent answer")]),
+			});
+			const before = render();
+			const groupY = before.findIndex((row) => row.includes("▸ 4 finished"));
+			const answerY = before.findIndex((row) => row.includes("Subsequent answer"));
+			assert.equal(groupY, height - 3, before.join("\n"));
+			assert.equal(answerY, height - 1, before.join("\n"));
+			assert.equal(clickAt(answerY), undefined, "assistant row is not clickable before expand");
+
+			const expand = clickAt(groupY);
+			assert.ok(expand?.handled && expand.whenSingleClick);
+			expand.whenSingleClick();
+
+			// Before the next frame paints, the painted hit-map still reflects the frame on screen:
+			// clicking the old assistant row must NOT target an unpainted group member.
+			assert.equal(clickAt(answerY), undefined, "painted hit-map stays intact until repaint");
+		} finally {
+			host.dispose();
+		}
+	});
 });

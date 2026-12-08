@@ -525,4 +525,41 @@ describe("WindowedContainer in a scroll view", () => {
 		ordered.layoutWindow({ width: 80, height: 40, top: 0, followEnd: true, requestRender() {} });
 		assert.deepEqual(order, ["first", "second"]);
 	});
+
+	it("exact scrollTo past pre-layout content end lands on the requested row once expanded content lays out", () => {
+		const content = new WindowedContainer();
+		const entries: Entry[] = [];
+		for (let i = 0; i < 20; i++) {
+			const entry = new Entry(`row-${i}`, 1, false);
+			entries.push(entry);
+			content.addChild(entry);
+		}
+		const terminal = new VirtualTerminal(COLUMNS, 10);
+		const tui = new TuiAltScreen(terminal, false, undefined, { mouse: true });
+		const transcript = new ScrollView(content, { follow: "end", primary: true });
+		tui.setLayoutRoot(transcript);
+		tui.start();
+		try {
+			tui.renderNow();
+			assert.equal(transcript.scrollTop, 10);
+			assert.equal(transcript.isFollowingEnd, true);
+
+			// Grow the bottom entry from 1 row to 25 rows, then jump to row 18 before the next layout measures it.
+			entries[19]!.height = 25;
+			transcript.scrollTo(18, { disableFollow: true, exact: true });
+			tui.renderNow();
+
+			assert.equal(transcript.scrollTop, 18);
+			assert.equal(transcript.isFollowingEnd, false);
+			assert.ok(tui.getScreenLines()[1]?.includes("row-19 row 0"), tui.getScreenLines().join("\n"));
+
+			// Collapsing it back returns to following the end cleanly.
+			entries[19]!.height = 1;
+			tui.renderNow();
+			assert.equal(transcript.scrollTop, 10);
+			assert.equal(transcript.isFollowingEnd, true);
+		} finally {
+			tui.stop();
+		}
+	});
 });

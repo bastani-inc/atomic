@@ -24,12 +24,16 @@ import { afterEach, beforeAll, beforeEach, describe, test, vi } from "vitest";
 import { renderIntercomCustomMessage } from "../../intercom/ui/inline-message.js";
 import type { MessageRenderer } from "../src/core/extensions/types.js";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import type { CustomMessage } from "../src/core/messages.js";
 import type { SessionEntry } from "../src/core/session-manager.js";
 import type { TaskCompletionEnvelope } from "../src/core/tasks/completion.js";
 import { taskCompletionMessage } from "../src/core/tasks/completion-message.js";
 import { BashExecutionComponent } from "../src/modes/interactive/components/bash-execution.js";
 import { CustomEntryComponent } from "../src/modes/interactive/components/custom-entry.js";
+import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.js";
 import { keyHint } from "../src/modes/interactive/components/keybinding-hints.js";
+import { NoticeGroupComponent } from "../src/modes/interactive/components/notice-group-component.js";
+import { NoticeGroupTracker } from "../src/modes/interactive/components/notice-group-tracker.js";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.js";
 import {
 	type ClickExpandableBlock,
@@ -1521,6 +1525,253 @@ describe("clicking other blocks Ctrl+O expands in the main chat", () => {
 			assert.ok(shown(), screen().join("\n"));
 		} finally {
 			tui.stop();
+		}
+	});
+
+	test("clicking a bottom-row collapsed tool group expands it visibly without covering the header with jump-to-bottom", async () => {
+		const chat = await mountChat(100, 14);
+		try {
+			await toolTurn(
+				mode(chat),
+				fauxAssistantMessage(
+					[
+						fauxToolCall("read", { path: "bottom-a.ts" }, { id: "ba" }),
+						fauxToolCall("read", { path: "bottom-b.ts" }, { id: "bb" }),
+						fauxToolCall("read", { path: "bottom-c.ts" }, { id: "bc" }),
+					],
+					{ stopReason: "toolUse" },
+				),
+				() => "bottom read body",
+			);
+			chat.tui.renderNow();
+			const viewportBottom = getLayoutFrame(chat.tui).root.children[0]!.rect.height - 1;
+			const headerBefore = chat.rowOf(/Read 3 files/);
+			assert.equal(headerBefore, viewportBottom, `group starts on bottom row:\n${chat.screen().join("\n")}`);
+			assert.equal(chat.transcript.isFollowingEnd, true);
+
+			chat.click(chat.columnOf(headerBefore, "Read 3 files"), headerBefore);
+			const afterExpand = chat.screen();
+			assert.equal(
+				chat.transcript.isFollowingEnd,
+				true,
+				`fits viewport so stays at bottom:\n${afterExpand.join("\n")}`,
+			);
+			assert.ok(
+				!afterExpand.some((line) => /jump to bottom/.test(line)),
+				`no jump-to-bottom pill covers header:\n${afterExpand.join("\n")}`,
+			);
+			assert.ok(
+				afterExpand.some((line) => /bottom-a\.ts/.test(line)) &&
+					afterExpand.some((line) => /bottom-c\.ts/.test(line)),
+				`revealed tool rows are visible on screen:\n${afterExpand.join("\n")}`,
+			);
+
+			// Second click on the revealed call header folds the group back cleanly.
+			const revealedHeader = chat.rowOf(/bottom-a\.ts/);
+			chat.click(chat.columnOf(revealedHeader, "bottom-a.ts"), revealedHeader);
+			assert.ok(
+				chat.screen().some((line) => /Read 3 files/.test(line)),
+				`second click collapses group again:\n${chat.screen().join("\n")}`,
+			);
+		} finally {
+			chat.tui.stop();
+		}
+	});
+
+	test("clicking a bottom-row collapsed notice group reveals members cleanly (both fitting and taller-than-viewport)", async () => {
+		const appendNoticeGroup = (chat: Awaited<ReturnType<typeof mountChat>>, count: number, prefix: string) => {
+			const tracker = new NoticeGroupTracker();
+			const groupMembers: Array<{
+				component: CustomMessageComponent;
+				summary: NonNullable<ReturnType<typeof tracker.append>> extends { kind: "groupable"; summary: infer S }
+					? S
+					: never;
+			}> = [];
+			let groupObj:
+				| import("../src/modes/interactive/components/notice-group-tracker.js").NoticeGroupState
+				| undefined;
+			for (let i = 1; i <= count; i++) {
+				const msg: CustomMessage = {
+					role: "custom",
+					customType: "task-completion",
+					display: true,
+					content: `${prefix} item ${i}`,
+					timestamp: i,
+					details: {
+						notification: {
+							title: `Subagent worker completed: task ${i}`,
+							preview: `${prefix} item ${i}`,
+							status: "completed",
+							taskId: `${prefix}-${i}`,
+							taskKind: "agent",
+							agentName: "worker",
+							line: { status: "success", label: "Agent", outcome: "finished", elapsedMs: 2000 },
+						},
+					},
+				};
+				const classified = tracker.append(msg, (role) => {
+					if (role.kind !== "standalone") groupObj = role.group;
+				});
+				assert.equal(classified.kind, "groupable");
+				if (classified.kind !== "groupable") throw new Error("expected groupable");
+				groupMembers.push({
+					component: new CustomMessageComponent(msg, undefined, getMarkdownTheme(), () =>
+						chat.tui.requestRender(),
+					),
+					summary: classified.summary,
+				});
+			}
+			const component = new NoticeGroupComponent(groupObj!, groupMembers, 1, () => chat.tui.requestRender());
+			mode(chat).chatContainer.addChild(component);
+			chat.tui.renderNow();
+			return component;
+		};
+
+		// Case A: 5-member collapsed notice group at the bottom of a 14-row terminal (fits viewport).
+		const fitChat = await mountChat(100, 14);
+		try {
+			appendNoticeGroup(fitChat, 5, "fit-member");
+			const viewportBottom = getLayoutFrame(fitChat.tui).root.children[0]!.rect.height - 1;
+			const headerBefore = fitChat.rowOf(/▸ 5 finished/);
+			assert.equal(
+				headerBefore,
+				viewportBottom,
+				`collapsed notice group sits on bottom row:\n${fitChat.screen().join("\n")}`,
+			);
+
+			fitChat.click(fitChat.columnOf(headerBefore, "5 finished"), headerBefore);
+			const afterExpand = fitChat.screen();
+			assert.equal(fitChat.transcript.isFollowingEnd, true, afterExpand.join("\n"));
+			assert.ok(!afterExpand.some((line) => /jump to bottom/.test(line)), afterExpand.join("\n"));
+			assert.ok(
+				afterExpand.some((line) => /fit-member item 1/.test(line)),
+				afterExpand.join("\n"),
+			);
+			assert.ok(
+				afterExpand.some((line) => /fit-member item 5/.test(line)),
+				afterExpand.join("\n"),
+			);
+
+			// Second click on the unobstructed header collapses cleanly.
+			const expandedHeader = fitChat.rowOf(/▾ 5 finished/);
+			fitChat.click(fitChat.columnOf(expandedHeader, "5 finished"), expandedHeader);
+			assert.ok(
+				fitChat.screen().some((line) => /▸ 5 finished/.test(line)),
+				fitChat.screen().join("\n"),
+			);
+		} finally {
+			fitChat.tui.stop();
+		}
+
+		// Case B: 18-member collapsed notice group at the bottom of a 12-row terminal (taller than viewport).
+		const tallChat = await mountChat(100, 12);
+		try {
+			appendNoticeGroup(tallChat, 18, "tall-member");
+			const box = getLayoutFrame(tallChat.tui).root.children[0]!.rect;
+			const viewportBottom = box.y + box.height - 1;
+			const headerBefore = tallChat.rowOf(/▸ 18 finished/);
+			assert.equal(headerBefore, viewportBottom, `tall group sits on bottom row:\n${tallChat.screen().join("\n")}`);
+
+			tallChat.click(tallChat.columnOf(headerBefore, "18 finished"), headerBefore);
+			const afterExpand = tallChat.screen();
+			const expandedHeader = tallChat.rowOf(/▾ 18 finished/);
+			assert.ok(
+				expandedHeader > box.y && expandedHeader < viewportBottom,
+				`header stays unobstructed below pinned prompt and above jump pill (row=${expandedHeader}):\n${afterExpand.join("\n")}`,
+			);
+			assert.ok(
+				afterExpand.some((line) => /tall-member item 1/.test(line)),
+				afterExpand.join("\n"),
+			);
+			assert.match(afterExpand[viewportBottom] ?? "", /jump to bottom/, afterExpand.join("\n"));
+
+			// Clicking the unobstructed header collapses it back and restores live following.
+			tallChat.click(tallChat.columnOf(expandedHeader, "18 finished"), expandedHeader);
+			assert.ok(
+				tallChat.screen().some((line) => /▸ 18 finished/.test(line)),
+				tallChat.screen().join("\n"),
+			);
+			assert.equal(tallChat.transcript.isFollowingEnd, true, "collapsing tall bottom group returns to live end");
+		} finally {
+			tallChat.tui.stop();
+		}
+	});
+
+	test("clicking a scrolled-up near-bottom collapsed notice group scrolls to reveal its members above jump-to-bottom", async () => {
+		const chat = await mountChat(100, 12);
+		try {
+			const tracker = new NoticeGroupTracker();
+			const members: Array<{
+				component: CustomMessageComponent;
+				summary: NonNullable<ReturnType<typeof tracker.append>> extends { kind: "groupable"; summary: infer S }
+					? S
+					: never;
+			}> = [];
+			let groupObj:
+				| import("../src/modes/interactive/components/notice-group-tracker.js").NoticeGroupState
+				| undefined;
+			for (let i = 1; i <= 4; i++) {
+				const msg: CustomMessage = {
+					role: "custom",
+					customType: "task-completion",
+					display: true,
+					content: `mid-member ${i}`,
+					timestamp: i,
+					details: {
+						notification: {
+							title: `Subagent worker completed: task ${i}`,
+							preview: `mid-member ${i}`,
+							status: "completed",
+							taskId: `mid-${i}`,
+							taskKind: "agent",
+							agentName: "worker",
+							line: { status: "success", label: "Agent", outcome: "finished", elapsedMs: 2000 },
+						},
+					},
+				};
+				const classified = tracker.append(msg, (role) => {
+					if (role.kind !== "standalone") groupObj = role.group;
+				});
+				assert.equal(classified.kind, "groupable");
+				if (classified.kind !== "groupable") throw new Error("expected groupable");
+				members.push({
+					component: new CustomMessageComponent(msg, undefined, getMarkdownTheme(), () =>
+						chat.tui.requestRender(),
+					),
+					summary: classified.summary,
+				});
+			}
+			mode(chat).chatContainer.addChild(
+				new NoticeGroupComponent(groupObj!, members, 1, () => chat.tui.requestRender()),
+			);
+			// Add trailing lines below so the group can sit at viewport row H - 2 while scrolled up.
+			mode(chat).chatContainer.addChild(new UserMessageComponent("trailing question\nline2\nline3\nline4"));
+			chat.tui.renderNow();
+
+			const box = getLayoutFrame(chat.tui).root.children[0]!.rect;
+			const groupDocRow = chat.transcriptText().findIndex((line) => /▸ 4 finished/.test(line));
+			assert.notEqual(groupDocRow, -1);
+			// Place the collapsed group on row H - 2 (just above jump-to-bottom on row H - 1).
+			chat.transcript.scrollTo(groupDocRow - (box.height - 2), { disableFollow: true });
+			chat.tui.renderNow();
+			assert.equal(chat.transcript.isFollowingEnd, false);
+			const headerBefore = chat.rowOf(/▸ 4 finished/);
+			assert.equal(headerBefore, box.y + box.height - 2, chat.screen().join("\n"));
+
+			chat.click(chat.columnOf(headerBefore, "4 finished"), headerBefore);
+			const afterExpand = chat.screen();
+			const expandedHeader = chat.rowOf(/▾ 4 finished/);
+			assert.ok(expandedHeader < headerBefore, `scrolled down to reveal members:\n${afterExpand.join("\n")}`);
+			assert.ok(
+				afterExpand.some((line) => /mid-member 1/.test(line)),
+				afterExpand.join("\n"),
+			);
+			assert.ok(
+				afterExpand.some((line) => /mid-member 4/.test(line)),
+				afterExpand.join("\n"),
+			);
+		} finally {
+			chat.tui.stop();
 		}
 	});
 });
