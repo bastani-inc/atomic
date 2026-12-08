@@ -17,4 +17,4 @@
 
 ### Changed
 
-- Deprecated `currentWorktreeRootMappings`, `mapRestoredPathAsync` and `WorktreeRootMapping` on the `@bastani/atomic` root. They still work and leave the root in 0.13.0. With the helpers above gone, nothing can set the restores `currentWorktreeRootMappings()` reports, so it always returns `[]` and needs no replacement; instead of `mapRestoredPathAsync`, map your own paths as shown above ([#8019](https://github.com/bastani-inc/atomic/pull/8019))
+- Deprecated `currentWorktreeRootMappings`, `mapRestoredPathAsync` and `WorktreeRootMapping` on the `@bastani/atomic` root. They still work and leave the root in 0.13.0. With `withWorktreeRootMappings` and the other path-mapping helpers removed, nothing can set the restores `currentWorktreeRootMappings()` reports, so it always returns `[]` and needs no replacement; instead of `mapRestoredPathAsync`, map your own paths as shown under Breaking Changes ([#8019](https://github.com/bastani-inc/atomic/pull/8019))
