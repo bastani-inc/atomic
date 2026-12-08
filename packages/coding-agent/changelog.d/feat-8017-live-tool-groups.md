@@ -1,4 +1,0 @@
-### Changed
-
-- Back-to-back `read`, `search`, and `find` calls (and `bash` calls in subagent and task chats) now join one summary row as soon as each call starts, and the row updates in place, such as `Reading 3 files…` and then `Read 3 files`, instead of drawing each call on its own and folding it when it finishes. A single call gets the same one-row summary, so the transcript no longer jumps during rapid tool calls. A call still appears on its own when it fails, moves to the background, or you expand it ([#8017](https://github.com/bastani-inc/atomic/issues/8017))
-- A collapsed tool summary row no longer draws images from `read` results; it names them instead, such as `Read 1 image` or `Read 2 files and 1 image`, and clicking the row or pressing `Ctrl+O` shows them ([#8017](https://github.com/bastani-inc/atomic/issues/8017))
