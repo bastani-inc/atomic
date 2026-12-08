@@ -127,9 +127,9 @@ export function borrowedDatabase(database: SqliteDatabase): SqliteDatabase {
 }
 
 /**
- * Creates the tables a broker creates only on first use, today the ended-child queue's, for `atomic storage migrate`:
- * with `openIntercomBrokerState`, every table a broker needs, so a runtime role that may not create tables finds them
- * (#6560).
+ * Ensures any Intercom schemas created lazily on local stores (today the ended-child queue's) also exist on a shared
+ * database during `atomic storage migrate`. `openIntercomBrokerState` now creates the shared ended-child queue tables
+ * up front as well; keeping this helper idempotent preserves compatibility for callers migrating older databases (#6560).
  */
 export async function ensureLazyIntercomSchemas(source: SharedDatabaseSource): Promise<void> {
 	const database = await source.openDatabase();
