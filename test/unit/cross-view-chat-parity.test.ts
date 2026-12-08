@@ -1212,7 +1212,7 @@ describe("cross-view parity across main chat and subagent view (#5224)", () => {
 					.filter((line) => {
 						const stripped = stripVTControlCharacters(line);
 						return (
-							stripped.startsWith(" ● Read(") || stripped.startsWith(" ✗ Bash(") || stripped.startsWith("   ⎿  ")
+							stripped.startsWith(" ● Read ") || stripped.startsWith(" ✗ Bash(") || stripped.startsWith("   ⎿  ")
 						);
 					});
 
@@ -1220,10 +1220,13 @@ describe("cross-view parity across main chat and subagent view (#5224)", () => {
 
 			const subRaw = extractToolRows(subInspector.renderViewport(80, 28));
 
-			assert.equal(mainRaw.length, 4, "renders 2 tool headers and 2 connector rows");
+			assert.equal(
+				mainRaw.length,
+				3,
+				"renders the read's group row, the failed call's header and its connector row",
+			);
 			assert.deepEqual(plain(mainRaw), [
-				" ● Read(README.md)",
-				"   ⎿  Read 2 lines",
+				" ● Read 1 file  (ctrl+o to expand)",
 				" ✗ Bash(ls /nonexistent-dir) · exit 2 · 0.1s",
 				"   ⎿  ls: cannot access '/nonexistent-dir': No such file or directory",
 			]);

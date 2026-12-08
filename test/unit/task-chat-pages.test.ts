@@ -279,7 +279,17 @@ test("a subagent page draws each saved line after the row its source entry ends 
 	] as const)
 		await scope.store.append(scope.owner, anchor, line(`Error: ${text}`));
 	const page = await openPage(childOf(manager));
-	const texts = ["PROMPT-ONE", "AT-PROMPT", "Read(x)", "AT-CALL", "AT-RESULT", "AT-FALLBACK", "REPLY-TWO", "AT-REPLY"];
+	// The lone read is drawn as its group's summary row.
+	const texts = [
+		"PROMPT-ONE",
+		"AT-PROMPT",
+		"Read 1 file",
+		"AT-CALL",
+		"AT-RESULT",
+		"AT-FALLBACK",
+		"REPLY-TWO",
+		"AT-REPLY",
+	];
 	assert.deepEqual(order(await page.lines(), texts), texts);
 });
 

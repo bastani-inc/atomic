@@ -130,7 +130,8 @@ test("a released subagent's chat shows its release as a block after its transcri
 		assert.ok(header > 0, `${width} columns: ${rows.join("\n")}`);
 		// Its own block: a blank row between it and the transcript's last message.
 		assert.equal(rows[header - 1], "", `${width} columns: ${rows.join("\n")}`);
-		assert.match(rows[header - 2] ?? "", /Wait\(shell-1\)/, `${width} columns: ${rows.join("\n")}`);
+		// The waiting call, drawn as its group's summary row while it runs.
+		assert.match(rows[header - 2] ?? "", /Running 1 shell command…/, `${width} columns: ${rows.join("\n")}`);
 		// The main chat's notice line of this release, row for row.
 		assert.equal(raw[header], mainNoticeHeader(tasks[0]!, width), `${width} columns`);
 		const detail = rows.slice(header + 1).filter((row) => row.trim() !== "");

@@ -4,7 +4,7 @@ import { copyFileSync, renameSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
-import { getKeybindings, setKeybindings } from "@bastani/atomic-tui";
+import { getKeybindings, setKeybindings, stripTerminalSequences } from "@bastani/atomic-tui";
 import { test } from "vitest";
 import type { AgentSessionEvent } from "../../packages/coding-agent/src/core/agent-session.js";
 import {
@@ -846,10 +846,30 @@ test("a saved task chat draws calls whose results start the next page once each,
 		for (let i = 0; i < 20 && !host.text().includes("P-000"); i++) await flush();
 		const rows = held();
 		assert.match(rows, /P-000/);
-		assert.equal(rows.match(/Read\(alpha\.txt\)/g)?.length, 1, rows);
+		// The lone read is drawn as its group's summary row.
+		assert.equal(rows.match(/Read 1 file/g)?.length, 1, rows);
 		assert.equal(rows.match(/Write\(beta\.txt\)/g)?.length, 1, rows);
 		assert.doesNotMatch(rows, /Read\(\)|Write\(\)/, "a result's card shows its call's arguments");
 		assert.doesNotMatch(rows, /∀/, "a call whose result is saved is not drawn as still running");
+	} finally {
+		await host.dispose();
+		await session.getSessionStore().close();
+	}
+});
+
+test("a saved task chat draws a group of reads whose results start the next page as finished, once (#8017)", async () => {
+	const session = await sessionWithCalls(67, 4, [
+		{ id: "call-a", name: "read", args: { path: "alpha.txt" }, result: lines("alpha") },
+		{ id: "call-b", name: "read", args: { path: "beta.txt" }, result: lines("beta") },
+	]);
+	const { host, held } = await openSavedTranscript(session);
+	try {
+		host.inspector.handleInput(CTRL_HOME);
+		for (let i = 0; i < 20 && !host.text().includes("P-000"); i++) await flush();
+		const rows = held();
+		assert.match(rows, /P-000/);
+		assert.equal(rows.match(/Read 2 files/g)?.length, 1, rows);
+		assert.doesNotMatch(rows, /Reading|∀/, "no read whose result is saved is drawn as still running");
 	} finally {
 		await host.dispose();
 		await session.getSessionStore().close();
@@ -885,8 +905,8 @@ test("a call early in a long saved reply and its result after the reply's last b
 		for (let i = 0; i < 20 && !host.text().includes("P-000"); i++) await flush();
 		const rows = held();
 		assert.match(rows, /part-0\b/);
-		assert.equal(rows.match(/Read\(alpha\.txt\)/g)?.length, 1, rows);
-		assert.doesNotMatch(rows, /Read\(\)/, "the result's card shows its call's arguments");
+		// The lone read is drawn as its group's summary row, finished.
+		assert.equal(rows.match(/Read 1 file/g)?.length, 1, rows);
 		assert.doesNotMatch(rows, /∀/, "a call whose result is saved is not drawn as still running");
 	} finally {
 		await host.dispose();
@@ -905,13 +925,14 @@ test("a saved task chat's first result card shows its call's arguments, reading 
 		for (let i = 0; i < 20 && !/Write\(beta\.txt\)/.test(held()); i++) await flush();
 		const alone = held();
 		assert.doesNotMatch(alone, /P-000/, "the page before is not read");
-		assert.match(alone, /Read\(alpha\.txt\)/, "a result's card shows its call's arguments");
+		// The lone read is drawn as its group's summary row; the write shows its call's arguments.
+		assert.match(alone, /Read 1 file/);
 		assert.match(alone, /Write\(beta\.txt\)/, "a result's card shows its call's arguments");
 		assert.deepEqual([reads.entries, reads.pages], [1, 0], "one saved entry is read for the cards");
 		host.inspector.handleInput(CTRL_HOME);
 		for (let i = 0; i < 20 && !host.text().includes("P-000"); i++) await flush();
 		const joined = held();
-		for (const header of [/Read\(alpha\.txt\)/, /Write\(beta\.txt\)/])
+		for (const header of [/Read 1 file/, /Write\(beta\.txt\)/])
 			assert.deepEqual(cardRows(alone, header), cardRows(joined, header), "the card as its call's page shows it");
 	} finally {
 		await host.dispose();
@@ -934,7 +955,7 @@ test.each([
 		try {
 			host.inspector.handleInput(CTRL_HOME);
 			for (let i = 0; i < 30 && !host.text().includes("P-000"); i++) await flush();
-			assert.doesNotMatch(held(), /Read\(alpha\.txt\)/, "the call's page is released at the start");
+			assert.doesNotMatch(held(), /Read(ing)? 1 file/, "the call's page is released at the start");
 			reads.entries = 0;
 			// The page after the call's page is not read while the card settles.
 			reads.holdAfter = /P-171/;
@@ -942,14 +963,14 @@ test.each([
 				host.inspector.handleInput(PAGE_DOWN);
 				await flush();
 			}
-			for (let i = 0; i < 20 && !/Read\(alpha\.txt\)/.test(held()); i++) await flush();
+			// The lone read is drawn as its group's summary row: finished, or running while no result was saved.
+			const card = body ? /Read 1 file/ : /Reading 1 file…/;
+			for (let i = 0; i < 20 && !card.test(held()); i++) await flush();
 			const alone = held();
 			assert.doesNotMatch(alone, /P-17[2-9]/, "the page after is not shown");
-			assert.equal(alone.match(/Read\(alpha\.txt\)/g)?.length, 1, alone);
-			if (body) {
-				assert.doesNotMatch(alone, /∀/, "a call whose result is saved is not drawn as still running");
-				assert.match(alone, /Read 30 lines/);
-			} else assert.match(alone, /∀ Read\(alpha\.txt\)/, "the call shows as a whole transcript shows it");
+			assert.equal(alone.match(new RegExp(card, "g"))?.length, 1, alone);
+			if (body) assert.doesNotMatch(alone, /∀/, "a call whose result is saved is not drawn as still running");
+			else assert.match(alone, /∀ Reading 1 file…/, "the call shows as a whole transcript shows it");
 			assert.equal(reads.entries, 1, "one saved entry is read for the card");
 			reads.holdAfter = undefined;
 			reads.release();
@@ -958,8 +979,8 @@ test.each([
 				await flush();
 			}
 			const joined = held();
-			assert.equal(joined.match(/Read\(alpha\.txt\)/g)?.length, 1, joined);
-			assert.deepEqual(cardRows(alone, /Read\(alpha\.txt\)/), cardRows(joined, /Read\(alpha\.txt\)/));
+			assert.equal(joined.match(new RegExp(card, "g"))?.length, 1, joined);
+			assert.deepEqual(cardRows(alone, card), cardRows(joined, card));
 		} finally {
 			await host.dispose();
 			await session.getSessionStore().close();
@@ -1009,9 +1030,10 @@ test("a saved task chat shows a call whose result is too large for a page finish
 	});
 	let header: string | undefined;
 	try {
-		for (let i = 0; i < 20 && !/Read\(big\.txt\)/.test(main.text()); i++) await flush();
-		header = main.frame().find((row) => /Read\(big\.txt\)/.test(row));
-		assert.match(header ?? "", /● Read\(big\.txt\)/, "a whole read shows the call finished");
+		// The lone read is drawn as its group's summary row.
+		for (let i = 0; i < 20 && !/Read 1 file/.test(main.text()); i++) await flush();
+		header = main.frame().find((row) => /Read 1 file/.test(row));
+		assert.match(header ?? "", /● Read 1 file/, "a whole read shows the call finished");
 	} finally {
 		await main.dispose();
 	}
@@ -1034,14 +1056,14 @@ test("a saved task chat shows a call whose result is too large for a page finish
 				host.inspector.handleInput(PAGE_DOWN);
 				await flush();
 			}
-			for (let i = 0; i < 40 && !/Read\(big\.txt\)/.test(held()); i++) await flush();
+			for (let i = 0; i < 40 && !/Read 1 file/.test(held()); i++) await flush();
 		});
 		const rows = held();
 		assert.doesNotMatch(rows, /P-172/, "the result's page is not shown");
-		assert.equal(rows.match(/Read\(big\.txt\)/g)?.length, 1, rows);
+		assert.equal(rows.match(/Read 1 file/g)?.length, 1, rows);
 		assert.doesNotMatch(rows, /∀/, "the call is not drawn as still running");
 		assert.equal(
-			rows.split("\n").find((row) => /Read\(big\.txt\)/.test(row)),
+			stripTerminalSequences(rows.split("\n").find((row) => /Read 1 file/.test(row)) ?? ""),
 			header,
 			"the card shows the call finished as a whole read does",
 		);
@@ -1060,11 +1082,8 @@ test("a saved task chat shows a call whose result is too large for a page finish
 			await flush();
 		}
 		const joined = held();
-		assert.equal(joined.match(/Read\(big\.txt\)/g)?.length, 1, joined);
-		assert.equal(
-			joined.split("\n").find((row) => /Read\(big\.txt\)/.test(row)),
-			header,
-		);
+		assert.equal(joined.match(/Read 1 file/g)?.length, 1, joined);
+		assert.equal(stripTerminalSequences(joined.split("\n").find((row) => /Read 1 file/.test(row)) ?? ""), header);
 	} finally {
 		await host.dispose();
 		await session.getSessionStore().close();
@@ -1081,7 +1100,8 @@ test.each([
 		host.inspector.handleInput(CTRL_HOME);
 		for (let i = 0; i < 20 && !host.text().includes("P-000"); i++) await flush();
 		assert.match(held(), /P-000/);
-		assert.equal(held().match(/Read\(gamma\.txt\)/g)?.length, 1, held());
+		// The lone read is drawn as its group's summary row, as running as a whole transcript draws it.
+		assert.equal(held().match(/Reading 1 file…/g)?.length, 1, held());
 	} finally {
 		await host.dispose();
 		await session.getSessionStore().close();
@@ -1111,8 +1131,9 @@ test.each([
 			throw new Error(`${pattern} never scrolled into view:\n${screen().join("\n")}`);
 		};
 		try {
-			await scrollTo(/Read 30 lines/, PAGE_UP);
-			const row = screen().findIndex((line) => /Read 30 lines/.test(line));
+			// The lone read is drawn as its group's summary row; a click on it shows the read on its own, expanded.
+			await scrollTo(/Read 1 file/, PAGE_UP);
+			const row = screen().findIndex((line) => /Read 1 file/.test(line));
 			const result = host.inspector.handleMouse({
 				type: "click",
 				button: "left",
@@ -1839,8 +1860,8 @@ test("Ctrl+T is offered to the host, Ctrl+O toggles the inherited tool output, a
 		const collapsed = host.text();
 		assert.doesNotMatch(collapsed, /SECRET-REASONING-LINE/, "hidden thinking shows the placeholder only");
 		assert.match(collapsed, /Thinking\.\.\./);
-		assert.match(collapsed, /OUTPUT-39/);
-		assert.doesNotMatch(collapsed, /OUTPUT-0\b/, "collapsed tool output shows its tail preview only");
+		assert.match(collapsed, /Ran 1 shell command/);
+		assert.doesNotMatch(collapsed, /OUTPUT-/, "the collapsed call is drawn as its group's summary row");
 		assert.equal(host.inspector.handleInput("\x14"), false, "Ctrl+T belongs to the host's thinking toggle");
 		hideThinkingBlock = false;
 		assert.match(host.text(), /SECRET-REASONING-LINE/, "the transcript follows the host's thinking display");

@@ -499,19 +499,22 @@ test("saved pages of the main chat draw each call once, finished, with its argum
 	};
 
 	await scrollUntil(-20, /P-001/);
-	drawnOnce(/Read\(y\.txt\)/, /Read\(\)/);
+	// A lone read is drawn as its group's summary row, finished; expanded, it shows its arguments.
+	assert.equal(held().match(/Read 1 file/g)?.length, 1, held());
+	assert.doesNotMatch(held(), /Reading 1 file/, "a call whose result is saved is not running");
 	drawnOnce(/Write\(x\.txt\)/, /Write\(\)/);
 
 	const document = mode.documentContainer.render(COLUMNS).map((line) => stripVTControlCharacters(line));
-	transcript.scrollTo(document.findIndex((line) => /Read\(y\.txt\)/.test(line)) - 2);
+	transcript.scrollTo(document.findIndex((line) => /Read 1 file/.test(line)) - 2);
 	tui.renderNow();
-	const row = tui.getScreenLines().findIndex((line) => /Read\(y\.txt\)/.test(stripVTControlCharacters(line)));
+	const row = tui.getScreenLines().findIndex((line) => /Read 1 file/.test(stripVTControlCharacters(line)));
 	assert.notEqual(row, -1);
 	terminal.input(`\x1b[<0;10;${row + 1}M`);
 	terminal.input(`\x1b[<0;10;${row + 1}m`);
 	await new Promise((resolve) => setTimeout(resolve, MULTI_CLICK_INTERVAL_MS + 50));
 	tui.renderNow();
 	assert.match(held(), /y line 30/, "the click expands the card");
+	drawnOnce(/Read\(y\.txt\)/, /Read\(\)/);
 
 	// Read on from the start, the call of y.txt and its result share a page; the call of x.txt ends one.
 	transcript.scrollToStart();
@@ -520,7 +523,7 @@ test("saved pages of the main chat draw each call once, finished, with its argum
 	assert.match(held(), /y line 30/, "the card read again keeps the click's expansion");
 	await scrollUntil(20, /P-140/);
 	drawnOnce(/Write\(x\.txt\)/, /Write\(\)/);
-	assert.equal(held().match(/Read\(z\.txt\)/g)?.length, 1, "a call that never got a result still shows");
+	assert.equal(held().match(/Reading 1 file…/g)?.length, 1, "a call that never got a result still shows");
 });
 
 const CLEARED = {
@@ -818,11 +821,12 @@ test("a saved page whose neighbour is not read draws its edge cards as the whole
 		assert.match(held(), shown);
 	};
 
-	// Read back from the end, the page from entry 77 starts with the result of a call the page before ends with.
+	// Read back from the end, the page from entry 77 starts with the result of a call the page before ends with. A lone
+	// read is drawn as its group's summary row: finished once its result is read, running while it has none.
 	transcript.scrollBy(-1);
-	await settle(/Read\(w\.txt\)/);
+	await settle(/Read 1 file/);
 	assert.doesNotMatch(held(), /P-075/, "the page before is not read");
-	assert.deepEqual(cardRows(held(), /Read\(w\.txt\)/), cardRows(main(), /Read\(w\.txt\)/));
+	assert.deepEqual(cardRows(held(), /Read 1 file/), cardRows(main(), /Read 1 file/));
 	assert.equal(entryReads, 1, "one saved entry is read for the card");
 
 	// Read on from the start, the first page ends with a call whose result starts the next page.
@@ -838,11 +842,11 @@ test("a saved page whose neighbour is not read draws its edge cards as the whole
 		for (let turn = 0; turn < 4; turn++) await nextTurn();
 		tui.renderNow();
 	}
-	await settle(/Read\(z\.txt\)/);
+	await settle(/Reading 1 file…/);
 	assert.doesNotMatch(held(), /P-129/, "the page after is not read");
-	const pending = (text: string) => cardRows(text, /Read\(z\.txt\)/).map((row) => row.replace(/^\s*\S+ /, ""));
+	const pending = (text: string) => cardRows(text, /Reading 1 file…/).map((row) => row.replace(/^\s*\S+ /, ""));
 	assert.deepEqual(pending(held()), pending(main()));
-	assert.match(held(), /∀ Read\(z\.txt\)/);
+	assert.match(held(), /∀ Reading 1 file…/);
 	assert.equal(entryReads, 3, "one saved entry is read for the card");
 	assert.equal(held().match(/Write\(x\.txt\)/g)?.length, 1, "the finished card stands in for the result's card");
 });
@@ -874,6 +878,29 @@ test("a call whose result is saved more than a page of other entries later still
 	assert.match(held(), /● Write\(far\.txt\)/, "the call shows finished");
 	assert.doesNotMatch(held(), /P-136/, "the pages after the call's are not read");
 	assert.equal(entryReads, 71, "one saved entry at a time, to the result");
+});
+
+test("a saved page's group of reads shows as finished once the result of the read it ends with is read from the next page (#8017)", async () => {
+	// Read on from the start, the first page ends at 64|65: the second read's result starts the next page.
+	const steps: Record<number, SavedStep> = {
+		62: { call: { id: "call-a", name: "read", args: { path: "a.txt" } } },
+		63: { result: { id: "call-a", name: "read", text: "a" } },
+		64: { call: { id: "call-b", name: "read", args: { path: "b.txt" } } },
+		65: { result: { id: "call-b", name: "read", text: "b" } },
+	};
+	const { mode, tui, transcript } = await openResumedSession(0);
+	await appendSavedHistory(mode.sessionManager, 140, steps);
+	mode.renderInitialMessages();
+	tui.renderNow();
+	const held = () => stripVTControlCharacters(mode.chatContainer.render(COLUMNS).join("\n"));
+	transcript.scrollToStart();
+	for (let i = 0; i < 40 && !/Read 2 files/.test(held()); i++) {
+		await nextTurn();
+		tui.renderNow();
+	}
+	assert.doesNotMatch(held(), /P-066/, "the page after is not read");
+	assert.equal(held().match(/Read 2 files/g)?.length, 1, held());
+	assert.doesNotMatch(held(), /Reading/, "no call of the group is still running");
 });
 
 /** A 2 MiB tool output: twice what a history page holds, so its saved row is read in chunks, not decoded. */
@@ -909,9 +936,9 @@ test("a saved tool result too large for a page shows its call finished, as the w
 	whole.mode.renderInitialMessages();
 	const main = () => stripVTControlCharacters(whole.mode.chatContainer.render(COLUMNS).join("\n"));
 	for (let i = 0; i < 60 && !/P-001/.test(main()); i++) await nextTurn();
-	const wholeCard = cardRows(main(), /Read\(big\.txt\)/).slice(0, 2);
-	assert.match(wholeCard[0] ?? "", /^ ● Read\(big\.txt\)/, "the whole transcript shows the call finished");
-	assert.match(wholeCard[1] ?? "", /Read 66000 lines/);
+	// A lone read is drawn as its group's summary row, which needs the result's state but not its body.
+	const wholeCard = cardRows(main(), /Read 1 file/).slice(0, 1);
+	assert.match(wholeCard[0] ?? "", /^ ● Read 1 file/, "the whole transcript shows the call finished");
 
 	const { mode, tui, transcript } = await openResumedSession(0);
 	const manager = mode.sessionManager;
@@ -937,35 +964,31 @@ test("a saved tool result too large for a page shows its call finished, as the w
 	};
 	const finished = () => {
 		const rows = held();
-		assert.equal(rows.match(/Read\(big\.txt\)/g)?.length, 1, rows);
-		assert.deepEqual(
-			cardRows(rows, /Read\(big\.txt\)/).slice(0, 2),
-			wholeCard,
-			"both the header and the collapsed read count match the whole result",
-		);
+		assert.equal(rows.match(/Read 1 file/g)?.length, 1, rows);
+		assert.deepEqual(cardRows(rows, /Read 1 file/).slice(0, 1), wholeCard, "the row matches the whole transcript's");
 	};
 
 	// Read on from the start: the page ends with the call; the result's page after it is not read as a page.
 	const start = await decoded(async () => {
 		transcript.scrollToStart();
-		await settle(/Read\(big\.txt\)/);
+		await settle(/Read 1 file/);
 	});
 	assert.doesNotMatch(held(), /P-022/, "the pages after the call's are not read");
 	finished();
 	assert.ok(start.largest < 64 * 1024, `the saved result is not decoded whole (largest parse ${start.largest})`);
 	assert.ok(streamed >= twoMiB.length && streamed < 3 * 1024 * 1024, `its bytes are streamed once (${streamed})`);
 
-	// Read back from the end: the result's own page shows the finished card, with its call's arguments.
+	// Read back from the end: the result's own page shows the finished card.
 	transcript.scrollToEnd();
 	for (let i = 0; i < 10; i++) await nextTurn();
 	streamed = 0;
 	const back = await decoded(async () => {
-		for (let i = 0; i < 80 && !/Read\(big\.txt\)/.test(held()); i++) {
+		for (let i = 0; i < 80 && !/Read 1 file/.test(held()); i++) {
 			transcript.scrollBy(-20);
 			for (let turn = 0; turn < 4; turn++) await nextTurn();
 			tui.renderNow();
 		}
-		await settle(/Read\(big\.txt\)/);
+		await settle(/Read 1 file/);
 	});
 	finished();
 	assert.ok(back.largest < 64 * 1024, `the saved result is not decoded whole (largest parse ${back.largest})`);
@@ -1548,7 +1571,8 @@ test.each([false, true])(
 		const whole = await openResumedSession(0);
 		await appendSavedHistory(whole.mode.sessionManager, 40, steps, false);
 		whole.mode.renderInitialMessages();
-		const mainRows = () => stripVTControlCharacters(whole.mode.chatContainer.render(COLUMNS).join("\n")).split("\n");
+		// The group row's key hint carries terminal markers a copy leaves out.
+		const mainRows = () => stripTerminalSequences(whole.mode.chatContainer.render(COLUMNS).join("\n")).split("\n");
 		for (let i = 0; i < 60 && !mainRows().some((row) => row.includes("P-001")); i++) await nextTurn();
 		const rows = mainRows();
 		const from = rows.findIndex((row) => row.includes("P-015"));
@@ -1557,7 +1581,7 @@ test.each([false, true])(
 			rows[from]!.slice(3).trimEnd(),
 			...rows.slice(from + 1, through + 1).map((row) => row.trimEnd()),
 		].join("\n");
-		assert.match(main, /● Read\(big\.txt\)\n\s+⎿\s+Read 66000 lines/, "the whole transcript draws the card");
+		assert.match(main, /● Read 1 file/, "the whole transcript draws the card as its group's summary row");
 
 		const { mode, tui, transcript, terminal } = await openResumedSession(0);
 		const copies = recordCopies(tui);
@@ -1583,7 +1607,7 @@ test.each([false, true])(
 				screen = await settle(tui, () => true);
 				mouse(terminal, "drag", 4, ROWS - 3);
 			}
-			assert.match(screen.join("\n"), /Read\(big\.txt\)|P-030/);
+			assert.match(screen.join("\n"), /Read 1 file|P-030/);
 			const end = rowOf(screen, "P-030");
 			mouse(terminal, "drag", 60, end);
 			mouse(terminal, "release", 60, end);

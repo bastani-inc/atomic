@@ -277,11 +277,12 @@ test("a steer typed into a running subagent's chat is drawn where the subagent r
 		await subagent.deliverAtTurnBoundary("round1", "ack steer");
 		await flush();
 
-		assertDrawnAsDelivered(chat.transcript(), "steer one", { after: "⎿  round1", before: "ack steer" });
+		// The call the steer was delivered after is drawn as its group's summary row.
+		assertDrawnAsDelivered(chat.transcript(), "steer one", { after: "Ran 1 shell command", before: "ack steer" });
 		assert.doesNotMatch(chat.frame().map(plain).join("\n"), /Steering:/, "the delivered steer has left the queue");
 
 		await chat.reopen();
-		assertDrawnAsDelivered(chat.transcript(), "steer one", { after: "⎿  round1", before: "ack steer" });
+		assertDrawnAsDelivered(chat.transcript(), "steer one", { after: "Ran 1 shell command", before: "ack steer" });
 	} finally {
 		await chat.dispose();
 	}

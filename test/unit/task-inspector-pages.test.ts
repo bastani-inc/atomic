@@ -396,8 +396,8 @@ test("mounted inspector inherits render settings and toggles only the host tool 
 		await send("\r");
 		await send("\r");
 		const collapsed = await render();
-		assert.doesNotMatch(collapsed, /BRIDGE THINKING|OUTPUT-0\b/);
-		assert.match(collapsed, /OUTPUT-39/);
+		assert.doesNotMatch(collapsed, /BRIDGE THINKING|OUTPUT-/);
+		assert.match(collapsed, /Ran 1 shell command/, "the collapsed call is drawn as its group's summary row");
 		assert.ok(settingsReads > 0);
 		await send("\x0f");
 		assert.ok(gets > 0);
@@ -405,7 +405,7 @@ test("mounted inspector inherits render settings and toggles only the host tool 
 		assert.match(await render(), /OUTPUT-0\b/);
 		await send("\x0f");
 		assert.deepEqual(sets, [true, false]);
-		assert.doesNotMatch(await render(), /OUTPUT-0\b/);
+		assert.doesNotMatch(await render(), /OUTPUT-/);
 		await send("\x03");
 		await completion;
 	} finally {

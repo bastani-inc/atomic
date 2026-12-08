@@ -203,7 +203,11 @@ test("an attached click opens the group its call joined while the click was wait
 	};
 	try {
 		finish("first-call");
-		const row = host.renderBody(100, 50).findIndex((line) => line.includes("first-call"));
+		// A lone call is drawn as its group's summary row.
+		const row = host
+			.renderBody(100, 50)
+			.findIndex((line) => stripVTControlCharacters(line).includes("Ran 1 shell command"));
+		assert.notEqual(row, -1);
 		const pending = host.handleBodyClick(click(2, row, 100, 50));
 		assert.ok(pending?.whenSingleClick);
 		finish("second-call");
@@ -236,7 +240,7 @@ test("in an attached chat, calls that join a group after a click expanded its fi
 	};
 	try {
 		finish("first-call");
-		clickOn("first-call");
+		clickOn("Ran 1 shell command");
 		assert.ok(shows(/first-call line 1$/), body().join("\n"));
 
 		finish("second-call");
@@ -275,7 +279,7 @@ test("a running tool block a click expanded stays expanded as its live output ar
 		update(20);
 		const expanded = () => chat.screen().some((line) => line.trimEnd().endsWith("live line 1"));
 		assert.ok(!expanded(), chat.screen().join("\n"));
-		assert.equal(chat.clickOn(/live-cmd/, "live-cmd")?.handled, true);
+		assert.equal(chat.clickOn(/Running 1 shell command…/, "Running")?.handled, true);
 		assert.ok(expanded(), chat.screen().join("\n"));
 
 		update(25);
@@ -375,7 +379,7 @@ test("pressing Ctrl+O twice before the next paint collapses a block a click expa
 	});
 	try {
 		const expanded = () => chat.screen().some((line) => line.trimEnd().endsWith("child line 1"));
-		assert.equal(chat.clickOn(/child-cmd/, "child-cmd")?.handled, true);
+		assert.equal(chat.clickOn(/Ran 1 shell command/, "Ran")?.handled, true);
 		assert.ok(expanded(), chat.screen().join("\n"));
 
 		chat.press("\x0f");
@@ -408,7 +412,7 @@ test("a click on a block header in a task's transcript does nothing while the ta
 		await flush();
 		const expanded = () => chat.screen().some((line) => line.trimEnd().endsWith("child line 1"));
 		assert.match(chat.screen().join("\n"), /Ship it\?/, "the question is shown below the transcript");
-		assert.equal(chat.clickOn(/child-cmd/, "child-cmd"), undefined);
+		assert.equal(chat.clickOn(/Ran 1 shell command/, "Ran"), undefined);
 		assert.ok(!expanded(), chat.screen().join("\n"));
 	} finally {
 		controller.abort();
@@ -440,10 +444,10 @@ test("a click in a chat's open task transcript reaches the blocks of that transc
 		const screen = () => host.renderBody(100, 50).map((line) => stripVTControlCharacters(line));
 		const expanded = () => screen().some((line) => line.trimEnd().endsWith("child line 1"));
 		assert.ok(!expanded(), screen().join("\n"));
-		const shown = screen().findIndex((line) => line.trimEnd().endsWith("child line 19"));
+		const shown = screen().findIndex((line) => line.includes("Ran 1 shell command"));
 		assert.notEqual(shown, -1, screen().join("\n"));
 		assert.equal(
-			settled(host.handleBodyClick(click(screen()[shown]!.indexOf("child"), shown, 100, 50)))?.handled,
+			settled(host.handleBodyClick(click(screen()[shown]!.indexOf("Ran"), shown, 100, 50)))?.handled,
 			true,
 		);
 		assert.ok(expanded(), screen().join("\n"));

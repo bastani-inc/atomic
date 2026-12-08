@@ -165,12 +165,13 @@ test("a subagent chat opened from the agent panel takes a click on a block's out
 			content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "child-cmd" } }],
 			stopReason: "toolUse",
 		});
+		// A failed call is drawn on its own, with its output, where a finished one folds into its group's summary row.
 		await session.appendMessage({
 			role: "toolResult",
 			toolCallId: "call-1",
 			toolName: "bash",
 			content: [{ type: "text", text: output("child") }],
-			isError: false,
+			isError: true,
 			timestamp: 2_000,
 		});
 		await session.appendMessage(assistant("Done."));
