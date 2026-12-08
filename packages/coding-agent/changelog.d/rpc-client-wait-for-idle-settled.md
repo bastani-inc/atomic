@@ -1,0 +1,3 @@
+### Fixed
+
+- `RpcClient.waitForIdle()`, `RpcClient.collectEvents()`, and `RpcClient.promptAndWait()` now wait for `agent_settled` instead of `agent_end`, so callers that send an immediate follow-up `prompt()` no longer race run teardown or retries/continuations and hit `agent_session_busy`. `promptAndWait()` also returns early on `disposition: "handled"`, rejects without suggesting a resend on `disposition: "queued"`, ignores stale pre-response `agent_settled` events, tracks per-frame stdin handoff across stdout terminal drain so in-flight or written prompts are never classified as retry-safe on disconnect, and releases listeners, timers, hooks, and buffered event payloads immediately on timeout or failure.

@@ -29,6 +29,7 @@ import { createInterface } from "node:readline";
 createInterface({ input: process.stdin }).on("line", (line) => {
 	const command = JSON.parse(line);
 	process.stdout.write(JSON.stringify({ type: "agent_end", messages: [] }) + "\\n");
+	process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + "\\n");
 	process.stdout.write(JSON.stringify({ id: command.id, type: "response", command: command.type, success: true }) + "\\n");
 });
 `),
@@ -40,7 +41,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		const idle = client.waitForIdle(5000);
 		await client.abort();
 
-		assert.deepEqual(await collected, [{ type: "agent_end", messages: [] }]);
+		assert.deepEqual(await collected, [
+			{ type: "agent_end", messages: [] },
+			{ type: "agent_settled", aborted: false },
+		]);
 		assert.equal(await idle, undefined);
 	});
 });

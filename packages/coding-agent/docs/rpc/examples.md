@@ -50,47 +50,15 @@ Keep these timing rules in mind:
 
 ### Send a prompt and wait for it to settle
 
-<Warning>
-`promptAndWait()`, `waitForIdle()`, and `collectEvents()` stop on the first `agent_end` instead of `agent_settled`. They resolve before automatic retries (`retryPending: true`), post-compaction continuations, or queued turns finish. In addition, `promptAndWait()` doesn't check `disposition`, so if an extension command returns `"handled"`, no turn starts and `promptAndWait()` hangs until its 60-second timeout fires. For production clients, call `client.prompt()`, return early when `disposition === "handled"`, and wait for `event.type === "agent_settled"`.
-</Warning>
+`waitForIdle()` and `collectEvents()` wait for the next `agent_settled` event rather than `agent_end`, so they stay pending through automatic retries (`retryPending: true`), post-compaction continuations, and follow-up turns already attached to the active run, and leave the session idle for an immediate follow-up `prompt()`. `promptAndWait()` follows the same `agent_settled` boundary after `prompt` responds with `disposition: "started"`, returns early with collected events when `prompt` responds with `disposition: "handled"`, and rejects if `prompt` responds with `disposition: "queued"` (for example when the queue is paused or compaction is running)—in that case the message is already queued and shouldn't be resent. All three helpers reject promptly after stdout drains if the child process exits before settling.
 
-The following example runs one prompt, streams text deltas, handles `"handled"` dispositions, waits for `agent_settled`, and stops the child in `finally`:
+To stream text deltas during a run, attach `client.onEvent()` before calling `promptAndWait()`. For prompts that might be handled without starting a turn, use `promptAndWait()`, or subscribe to `client.onEvent()` before calling `client.prompt()` so you can unsubscribe when `disposition === "handled"` (`waitForIdle()` has no cancellation method). For future prompts that might be queued while the queue is paused or compaction is running, call `client.prompt()`, inspect the returned disposition, and track queue state rather than assuming the next `agent_settled` belongs to the queued message.
+
+The following example streams text deltas, sends one prompt through `promptAndWait()`, and stops the child in `finally`:
 
 ```typescript
 import { fileURLToPath } from "node:url";
-import { RpcClient, type RpcEvent } from "@bastani/atomic";
-
-async function runPromptUntilSettled(
-  client: RpcClient,
-  message: string,
-): Promise<RpcEvent[]> {
-  const events: RpcEvent[] = [];
-  let resolveSettled!: () => void;
-  const settled = new Promise<void>((resolve) => {
-    resolveSettled = resolve;
-  });
-
-  const unsubscribe = client.onEvent((event) => {
-    events.push(event);
-    if (
-      event.type === "message_update" &&
-      event.assistantMessageEvent.type === "text_delta"
-    ) {
-      process.stdout.write(event.assistantMessageEvent.delta);
-    }
-    if (event.type === "agent_settled") resolveSettled();
-  });
-
-  try {
-    const disposition = await client.prompt(message);
-    if (disposition === "handled") return events;
-    await settled;
-    process.stdout.write("\n");
-    return events;
-  } finally {
-    unsubscribe();
-  }
-}
+import { RpcClient } from "@bastani/atomic";
 
 const client = new RpcClient({
   runtimeExecutable: process.execPath,
@@ -99,10 +67,21 @@ const client = new RpcClient({
   requestTimeoutMs: 30_000,
 });
 
+const unsubscribe = client.onEvent((event) => {
+  if (
+    event.type === "message_update" &&
+    event.assistantMessageEvent.type === "text_delta"
+  ) {
+    process.stdout.write(event.assistantMessageEvent.delta);
+  }
+});
+
 try {
   await client.start();
-  await runPromptUntilSettled(client, "Explain this repository");
+  await client.promptAndWait("Explain this repository");
+  process.stdout.write("\n");
 } finally {
+  unsubscribe();
   await client.stop();
 }
 ```
@@ -323,7 +302,7 @@ Use the following table to resolve common RPC client errors:
 | Error or symptom | Cause | Fix |
 | --- | --- | --- |
 | `client.start()` fails with `ENOENT` for `bun` or `dist/cli.js` | `RpcClient` defaults to `runtimeExecutable: "bun"` and `cliPath: "dist/cli.js"`. | Set `runtimeExecutable: process.execPath` and `cliPath: fileURLToPath(import.meta.resolve("@bastani/atomic/rpc-entry"))`, or set `runtimeExecutable: "atomic"` and `cliPath: ""`. |
-| `promptAndWait()` hangs for 60 seconds after a slash command | The command returned `disposition: "handled"` and started no turn. | Call `client.prompt()`, return when `disposition === "handled"`, and listen for `agent_settled`. |
+| `waitForIdle()` times out after `client.prompt()` | The turn settled before `waitForIdle()` subscribed, or the prompt returned `disposition: "handled"` and started no turn. | Use `client.promptAndWait()` for prompts that might be handled, or subscribe to `client.onEvent()` before calling `client.prompt()` so you can unsubscribe when `disposition === "handled"`. |
 | `client.loginProvider()` fails in standalone RPC mode | `loginProvider()` omits `authType` and defaults to `"api_key"`, which requires an interactive host. | Use `client.saveProviderCredential()` for API keys, or `client.requestInternal({ type: "login_provider", provider, authType: "oauth", loginId })` for OAuth. |
 | Subprocess exits immediately with `StorageConfigError` in `client.getStderr()` | Invalid `--storage`, `--storage-file`, `--session-store`, or `ATOMIC_STORAGE` configuration. | Inspect `client.getStderr()` and fix the session storage flag or environment variable. |
 

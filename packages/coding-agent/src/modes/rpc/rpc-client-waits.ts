@@ -6,37 +6,71 @@ import type { RpcEvent, RpcResponse } from "./rpc-types.ts";
 export interface RpcEventSource {
 	onEvent(listener: (event: RpcEvent) => void): () => void;
 	getStderr(): string;
+	onEventWaitFailure?(reject: (error: Error) => void): () => void;
 }
 
 export function waitForRpcIdle(source: RpcEventSource, timeout: number): Promise<void> {
 	return new Promise((resolve, reject) => {
-		const timer = setLongTimeout(() => {
-			unsubscribe();
-			reject(new Error(`Timeout waiting for agent to become idle. Stderr: ${source.getStderr()}`));
-		}, timeout);
-		const unsubscribe = source.onEvent((event) => {
-			if (event.type !== "agent_end") return;
+		let settled = false;
+		let unsubscribe = () => {};
+		let unsubscribeFailure = () => {};
+		const finish = (outcome: () => void): void => {
+			if (settled) return;
+			settled = true;
 			timer.clear();
 			unsubscribe();
-			resolve();
+			unsubscribeFailure();
+			outcome();
+		};
+		const timer = setLongTimeout(() => {
+			finish(() => reject(new Error(`Timeout waiting for agent to become idle. Stderr: ${source.getStderr()}`)));
+		}, timeout);
+		unsubscribe = source.onEvent((event) => {
+			if (event.type !== "agent_settled") return;
+			finish(() => resolve());
 		});
+		unsubscribeFailure = source.onEventWaitFailure?.((error) => finish(() => reject(error))) ?? (() => {});
 	});
 }
 
 export function collectRpcEvents(source: RpcEventSource, timeout: number): Promise<RpcEvent[]> {
 	return new Promise((resolve, reject) => {
-		const events: RpcEvent[] = [];
-		const timer = setLongTimeout(() => {
-			unsubscribe();
-			reject(new Error(`Timeout collecting events. Stderr: ${source.getStderr()}`));
-		}, timeout);
-		const unsubscribe = source.onEvent((event) => {
-			events.push(event);
-			if (event.type !== "agent_end") return;
+		let events: RpcEvent[] | undefined = [];
+		let settled = false;
+		let unsubscribe = () => {};
+		let unsubscribeFailure = () => {};
+		const finish = (outcome: () => void): void => {
+			if (settled) return;
+			settled = true;
 			timer.clear();
 			unsubscribe();
-			resolve(events);
+			unsubscribeFailure();
+			outcome();
+		};
+		const timer = setLongTimeout(() => {
+			finish(() => {
+				if (events) events.length = 0;
+				events = undefined;
+				reject(new Error(`Timeout collecting events. Stderr: ${source.getStderr()}`));
+			});
+		}, timeout);
+		unsubscribe = source.onEvent((event) => {
+			events?.push(event);
+			if (event.type !== "agent_settled") return;
+			finish(() => {
+				const collected = events ?? [];
+				events = undefined;
+				resolve(collected);
+			});
 		});
+		unsubscribeFailure =
+			source.onEventWaitFailure?.((error) =>
+				finish(() => {
+					if (events) events.length = 0;
+					events = undefined;
+					reject(error);
+				}),
+			) ?? (() => {});
 	});
 }
 
