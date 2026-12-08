@@ -3301,10 +3301,16 @@ async function isUndescribedLoopBlocking(entry: string, skipMissingDevNodesForBa
 	return !(await isLinuxSysfsLoopUnbound(entry));
 }
 
+type LinuxImageLoopAttachmentResult =
+	| { readonly kind: "attached"; readonly matchingDevices: readonly string[] }
+	| { readonly kind: "detached" }
+	| { readonly kind: "unconfirmed" }
+	| { readonly kind: "probe-failed" };
+
 /**
  * Scans all accessible Linux loop devices in the kernel via `losetup` + `/sys/block` to check whether any loop device
  * still holds `image`'s `(dev, ino)` at any offset.
- * - `"attached"`: at least one loop device holds `(image.dev, image.ino)` at any offset.
+ * - `"attached"`: at least one loop device holds `(image.dev, image.ino)` at any offset (with matching `/dev/loopN` names).
  * - `"detached"`: no listed loop device holds `(image.dev, image.ino)` and every undescribed `/sys/block/loop*` device
  *   is confirmed unbound (or, on the normal-release fast path when `/dev/loopN` is `ENOENT`, has a readable sysfs
  *   `backing_file` naming a different basename).
@@ -3319,16 +3325,17 @@ async function linuxImageLoopAttachment(
 	},
 	signal?: AbortSignal,
 	options?: { readonly skipMissingDevNodesForBasename?: string },
-): Promise<"attached" | "detached" | "unconfirmed" | "probe-failed"> {
+): Promise<LinuxImageLoopAttachmentResult> {
 	const listed = await runLinuxSystemTool(
 		"losetup",
 		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
 		"list the loop devices",
 		signal,
 	).catch(() => undefined);
-	if (listed === undefined) return "probe-failed";
+	if (listed === undefined) return { kind: "probe-failed" };
 	const imageNums = deviceNumbers(image.dev);
 	const described = new Set<string>();
+	const matchingDevices: string[] = [];
 	for (const rawLine of listed.stdout.split(/\r?\n/u)) {
 		if (rawLine === "") continue;
 		const match = /^(\/dev\/loop\d+)[ \t]+(\d+):(\d+)[ \t]+(\d+)$/u.exec(rawLine);
@@ -3339,18 +3346,20 @@ async function linuxImageLoopAttachment(
 		const backIno = BigInt(match[4]!);
 		if ((backMajor === 0n && backMinor === 0n) || backIno === 0n) continue;
 		if (backMajor === imageNums.major && backMinor === imageNums.minor && backIno === image.ino) {
-			return "attached";
+			matchingDevices.push(name);
+			continue;
 		}
 		described.add(basename(name));
 	}
+	if (matchingDevices.length > 0) return { kind: "attached", matchingDevices };
 	const blockDevices = await readdir("/sys/block").catch(() => undefined);
-	if (blockDevices === undefined) return "unconfirmed";
+	if (blockDevices === undefined) return { kind: "unconfirmed" };
 	const skipBasename = options?.skipMissingDevNodesForBasename;
 	for (const entry of blockDevices) {
 		if (!/^loop\d+$/u.test(entry) || described.has(entry)) continue;
-		if (await isUndescribedLoopBlocking(entry, skipBasename)) return "unconfirmed";
+		if (await isUndescribedLoopBlocking(entry, skipBasename)) return { kind: "unconfirmed" };
 	}
-	return "detached";
+	return { kind: "detached" };
 }
 
 /**
@@ -3363,14 +3372,14 @@ async function linuxImageIdentityDetached(image: FileIdentity): Promise<boolean>
 		const left = deadline - performance.now();
 		if (left <= 0) return false;
 		const timeout = createTimeoutSignal(Math.max(1, Math.ceil(left)));
-		let status: Awaited<ReturnType<typeof linuxImageLoopAttachment>>;
+		let status: LinuxImageLoopAttachmentResult;
 		try {
 			status = await linuxImageLoopAttachment(image, timeout.signal);
 		} finally {
 			timeout.clear();
 		}
-		if (status === "detached") return true;
-		if (status === "attached") return false;
+		if (status.kind === "detached") return true;
+		if (status.kind === "attached") return false;
 		if (reading + 1 < 5 && deadline - performance.now() > LINUX_LOOP_LET_GO_PAUSE_MS) {
 			await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
 		}
@@ -3378,10 +3387,17 @@ async function linuxImageIdentityDetached(image: FileIdentity): Promise<boolean>
 	return false;
 }
 
+type LinuxLoopDeviceBindingResult =
+	| { readonly kind: "same"; readonly originalDeviceMatched: boolean }
+	| { readonly kind: "other" }
+	| { readonly kind: "unconfirmed" }
+	| { readonly kind: "probe-failed" };
+
 /**
  * Asks the kernel (via system `losetup` after verifying that `/dev/loopN` is a non-symlink block device whose `rdev`
  * matches `device`) whether `device` or any other loop device still backs `image`'s `(dev, ino)` at any offset.
- * - Returns `"same"` when any loop device holds `image`'s `(dev, ino)` (regardless of offset).
+ * - Returns `"same"` when any loop device holds `image`'s `(dev, ino)` (regardless of offset), noting whether `device`
+ *   itself matched.
  * - Returns `"other"` only when `device` itself holds a valid non-zero `(dev, ino)` distinct from `image`, no listed
  *   loop device holds `image`'s `(dev, ino)`, and every `/sys/block/loop*` device not described by that listing is
  *   confirmed unbound (`loop/backing_file` missing AND `size` missing or `"0"`).
@@ -3393,19 +3409,21 @@ async function linuxLoopDeviceBinding(
 	device: bigint,
 	image: { readonly dev: bigint; readonly ino: bigint },
 	signal?: AbortSignal,
-): Promise<"same" | "other" | "unconfirmed" | "probe-failed"> {
+): Promise<LinuxLoopDeviceBindingResult> {
 	const devPath = await verifiedLinuxLoopDevPath(device);
-	if (devPath === undefined) return "unconfirmed";
+	if (devPath === undefined) return { kind: "unconfirmed" };
 	const listed = await runLinuxSystemTool(
 		"losetup",
 		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
 		`read backing identity of "${devPath}"`,
 		signal,
 	).catch(() => undefined);
-	if (listed === undefined) return "probe-failed";
+	if (listed === undefined) return { kind: "probe-failed" };
 	const imageNums = deviceNumbers(image.dev);
 	const described = new Set<string>();
 	let deviceReboundToOther = false;
+	let matchedAny = false;
+	let originalDeviceMatched = false;
 	for (const rawLine of listed.stdout.split(/\r?\n/u)) {
 		if (rawLine === "") continue;
 		const match = /^(\/dev\/loop\d+)[ \t]+(\d+):(\d+)[ \t]+(\d+)$/u.exec(rawLine);
@@ -3416,19 +3434,214 @@ async function linuxLoopDeviceBinding(
 		const backIno = BigInt(match[4]!);
 		if ((backMajor === 0n && backMinor === 0n) || backIno === 0n) continue;
 		if (backMajor === imageNums.major && backMinor === imageNums.minor && backIno === image.ino) {
-			return "same";
+			matchedAny = true;
+			if (name === devPath) originalDeviceMatched = true;
+			continue;
 		}
 		described.add(basename(name));
 		if (name === devPath) deviceReboundToOther = true;
 	}
-	if (!deviceReboundToOther) return "unconfirmed";
+	if (matchedAny) return { kind: "same", originalDeviceMatched };
+	if (!deviceReboundToOther) return { kind: "unconfirmed" };
 	const blockDevices = await readdir("/sys/block").catch(() => undefined);
-	if (blockDevices === undefined) return "unconfirmed";
+	if (blockDevices === undefined) return { kind: "unconfirmed" };
 	for (const entry of blockDevices) {
 		if (!/^loop\d+$/u.test(entry) || described.has(entry)) continue;
-		if (await isUndescribedLoopBlocking(entry)) return "unconfirmed";
+		if (await isUndescribedLoopBlocking(entry)) return { kind: "unconfirmed" };
 	}
-	return "other";
+	return { kind: "other" };
+}
+
+type LinuxLoopLetGoOutcome =
+	| { readonly status: "detached" }
+	| {
+			readonly status: "held";
+			readonly carriedOver: boolean;
+			readonly originalDeviceMatched: boolean;
+			readonly lastHeldAtMs: number;
+	  }
+	| { readonly status: "unconfirmed" };
+
+async function waitForLinuxLoopDeviceLetGo(
+	device: bigint,
+	image: { readonly dev: bigint; readonly ino: bigint },
+	imagePath?: string,
+): Promise<LinuxLoopLetGoOutcome> {
+	const { major, minor } = deviceNumbers(device);
+	const record = `/sys/dev/block/${major}:${minor}`;
+	const skipBasename = imagePath !== undefined && imagePath !== "" ? basename(imagePath) : undefined;
+	const deadline = performance.now() + LINUX_LOOP_LET_GO_WAIT_MS;
+	let nextLosetupAt = 0;
+	let unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
+	let lastCheckedKey: string | undefined;
+	let lastObservedHeld = false;
+	let lastHeldAtMs: number | undefined;
+	let lastHeldOnOriginalDevice = false;
+	let heldCarriedOver = false;
+	let consecutiveProbeFailures = 0;
+	const runBounded = async <T>(
+		fn: (signal: AbortSignal) => Promise<T>,
+	): Promise<{ readonly value: T; readonly timedOut: boolean } | undefined> => {
+		const left = deadline - performance.now();
+		if (left <= 0) return undefined;
+		const timeout = createTimeoutSignal(Math.max(1, Math.ceil(left)));
+		try {
+			const value = await fn(timeout.signal);
+			return { value, timedOut: timeout.signal.aborted };
+		} finally {
+			timeout.clear();
+		}
+	};
+	const clearHeld = (): void => {
+		lastObservedHeld = false;
+		lastHeldAtMs = undefined;
+		lastHeldOnOriginalDevice = false;
+		heldCarriedOver = false;
+	};
+	const markHeldCarriedOver = (): void => {
+		if (!lastObservedHeld) return;
+		heldCarriedOver = true;
+		lastHeldOnOriginalDevice = false;
+	};
+	const recordProbeOutcome = (
+		outcome:
+			| { readonly kind: "held"; readonly originalDeviceMatched: boolean }
+			| { readonly kind: "unconfirmed" }
+			| { readonly kind: "probe-failed" },
+		timedOut: boolean,
+	): void => {
+		if (outcome.kind === "held") {
+			const observedAt = performance.now();
+			lastObservedHeld = true;
+			lastHeldAtMs = observedAt;
+			lastHeldOnOriginalDevice = outcome.originalDeviceMatched;
+			heldCarriedOver = false;
+			consecutiveProbeFailures = 0;
+			nextLosetupAt = observedAt + LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS;
+			unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
+			return;
+		}
+		if (outcome.kind === "unconfirmed") {
+			clearHeld();
+			consecutiveProbeFailures = 0;
+		} else if (!timedOut) {
+			consecutiveProbeFailures += 1;
+			if (consecutiveProbeFailures >= LINUX_LOOP_LET_GO_MAX_TRANSIENT_PROBE_FAILURES) {
+				clearHeld();
+			} else {
+				markHeldCarriedOver();
+			}
+		} else {
+			markHeldCarriedOver();
+		}
+		nextLosetupAt = performance.now() + unknownBackoffMs;
+		unknownBackoffMs = Math.min(LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS, unknownBackoffMs * 2);
+	};
+	for (;;) {
+		const backing = await readLinuxLoopSysfsRecord(record, "loop/backing_file");
+		if (backing.kind === "error") return { status: "unconfirmed" };
+		if (backing.kind === "transient") {
+			markHeldCarriedOver();
+		} else if (backing.kind === "missing") {
+			const size = await readLinuxLoopSysfsRecord(record, "size");
+			if (size.kind === "error") return { status: "unconfirmed" };
+			if (size.kind === "missing" || (size.kind === "value" && size.text.trim() === "0")) {
+				const now = performance.now();
+				if (now >= nextLosetupAt || lastCheckedKey !== "<empty>") {
+					if (now >= deadline) {
+						markHeldCarriedOver();
+					} else {
+						if (lastCheckedKey !== "<empty>") unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
+						const probe = await runBounded((sig) =>
+							linuxImageLoopAttachment(
+								image,
+								sig,
+								skipBasename !== undefined ? { skipMissingDevNodesForBasename: skipBasename } : undefined,
+							),
+						);
+						if (probe === undefined) {
+							markHeldCarriedOver();
+						} else {
+							lastCheckedKey = "<empty>";
+							if (probe.value.kind === "detached") return { status: "detached" };
+							if (probe.value.kind === "attached") {
+								const origDevPath = await verifiedLinuxLoopDevPath(device);
+								recordProbeOutcome(
+									{
+										kind: "held",
+										originalDeviceMatched:
+											origDevPath !== undefined && probe.value.matchingDevices.includes(origDevPath),
+									},
+									probe.timedOut,
+								);
+							} else {
+								recordProbeOutcome(probe.value, probe.timedOut);
+							}
+						}
+					}
+				}
+			} else {
+				// Transient ENODEV/ENXIO or non-zero size (concurrent reattach / loop_configure): retry until deadline.
+				markHeldCarriedOver();
+			}
+		} else if (backing.kind === "value") {
+			const backingPath = backing.text.trim();
+			const named =
+				backingPath === "" ? undefined : await stat(backingPath, { bigint: true }).catch(() => undefined);
+			const sameByPath = named !== undefined && named.dev === image.dev && named.ino === image.ino;
+			if (sameByPath) {
+				const observedAt = performance.now();
+				lastObservedHeld = true;
+				lastHeldAtMs = observedAt;
+				lastHeldOnOriginalDevice = true;
+				heldCarriedOver = false;
+				consecutiveProbeFailures = 0;
+				if (observedAt >= deadline) {
+					return {
+						status: "held",
+						carriedOver: false,
+						originalDeviceMatched: true,
+						lastHeldAtMs: observedAt,
+					};
+				}
+			} else {
+				const now = performance.now();
+				if (now >= nextLosetupAt || backingPath !== lastCheckedKey) {
+					if (now >= deadline) {
+						markHeldCarriedOver();
+					} else {
+						if (backingPath !== lastCheckedKey) unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
+						const probe = await runBounded((sig) => linuxLoopDeviceBinding(device, image, sig));
+						if (probe === undefined) {
+							markHeldCarriedOver();
+						} else {
+							lastCheckedKey = backingPath;
+							if (probe.value.kind === "other") return { status: "detached" };
+							if (probe.value.kind === "same") {
+								recordProbeOutcome(
+									{ kind: "held", originalDeviceMatched: probe.value.originalDeviceMatched },
+									probe.timedOut,
+								);
+							} else {
+								recordProbeOutcome(probe.value, probe.timedOut);
+							}
+						}
+					}
+				}
+			}
+		}
+		if (performance.now() >= deadline) {
+			return lastObservedHeld && lastHeldAtMs !== undefined
+				? {
+						status: "held",
+						carriedOver: heldCarriedOver,
+						originalDeviceMatched: lastHeldOnOriginalDevice,
+						lastHeldAtMs,
+					}
+				: { status: "unconfirmed" };
+		}
+		await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
+	}
 }
 
 /**
@@ -3444,100 +3657,60 @@ export async function linuxLoopDeviceLetGo(
 	image: { readonly dev: bigint; readonly ino: bigint },
 	imagePath?: string,
 ): Promise<boolean | undefined> {
-	const { major, minor } = deviceNumbers(device);
-	const record = `/sys/dev/block/${major}:${minor}`;
-	const skipBasename = imagePath !== undefined && imagePath !== "" ? basename(imagePath) : undefined;
-	const deadline = performance.now() + LINUX_LOOP_LET_GO_WAIT_MS;
-	let nextLosetupAt = 0;
-	let unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
-	let lastCheckedKey: string | undefined;
-	let lastObservedHeld = false;
-	let consecutiveProbeFailures = 0;
-	const runBounded = async <T>(
-		fn: (signal: AbortSignal) => Promise<T>,
-	): Promise<{ readonly value: T; readonly timedOut: boolean } | undefined> => {
-		const left = deadline - performance.now();
-		if (left <= 0) return undefined;
-		const timeout = createTimeoutSignal(Math.max(1, Math.ceil(left)));
-		try {
-			const value = await fn(timeout.signal);
-			return { value, timedOut: timeout.signal.aborted };
-		} finally {
-			timeout.clear();
-		}
-	};
-	const recordProbeOutcome = (outcome: "held" | "unconfirmed" | "probe-failed", timedOut: boolean): void => {
-		if (outcome === "held") {
-			lastObservedHeld = true;
-			consecutiveProbeFailures = 0;
-			nextLosetupAt = performance.now() + LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS;
-			unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
-			return;
-		}
-		if (outcome === "unconfirmed") {
-			lastObservedHeld = false;
-			consecutiveProbeFailures = 0;
-		} else if (!timedOut) {
-			consecutiveProbeFailures += 1;
-			if (consecutiveProbeFailures >= LINUX_LOOP_LET_GO_MAX_TRANSIENT_PROBE_FAILURES) {
-				lastObservedHeld = false;
-			}
-		}
-		nextLosetupAt = performance.now() + unknownBackoffMs;
-		unknownBackoffMs = Math.min(LINUX_LOOP_LET_GO_LOSETUP_INTERVAL_MS, unknownBackoffMs * 2);
-	};
-	for (;;) {
-		const backing = await readLinuxLoopSysfsRecord(record, "loop/backing_file");
-		if (backing.kind === "error") return undefined;
-		if (backing.kind === "missing") {
-			const size = await readLinuxLoopSysfsRecord(record, "size");
-			if (size.kind === "error") return undefined;
-			if (size.kind === "missing" || (size.kind === "value" && size.text.trim() === "0")) {
-				const now = performance.now();
-				if (now < deadline && (now >= nextLosetupAt || lastCheckedKey !== "<empty>")) {
-					if (lastCheckedKey !== "<empty>") unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
-					const probe = await runBounded((sig) =>
-						linuxImageLoopAttachment(
-							image,
-							sig,
-							skipBasename !== undefined ? { skipMissingDevNodesForBasename: skipBasename } : undefined,
-						),
-					);
-					if (probe !== undefined) {
-						lastCheckedKey = "<empty>";
-						if (probe.value === "detached") return true;
-						recordProbeOutcome(probe.value === "attached" ? "held" : probe.value, probe.timedOut);
-					}
-				}
-			}
-			// Transient ENODEV/ENXIO or non-zero size (concurrent reattach / loop_configure): retry until deadline.
-		} else if (backing.kind === "value") {
-			const backingPath = backing.text.trim();
-			const named =
-				backingPath === "" ? undefined : await stat(backingPath, { bigint: true }).catch(() => undefined);
-			const sameByPath = named !== undefined && named.dev === image.dev && named.ino === image.ino;
-			if (sameByPath) {
-				lastObservedHeld = true;
-				consecutiveProbeFailures = 0;
-				if (performance.now() >= deadline) return false;
-			} else {
-				const now = performance.now();
-				if (now < deadline && (now >= nextLosetupAt || backingPath !== lastCheckedKey)) {
-					if (backingPath !== lastCheckedKey) unknownBackoffMs = LINUX_LOOP_LET_GO_PAUSE_MS;
-					const probe = await runBounded((sig) => linuxLoopDeviceBinding(device, image, sig));
-					if (probe !== undefined) {
-						lastCheckedKey = backingPath;
-						if (probe.value === "other") return true;
-						recordProbeOutcome(probe.value === "same" ? "held" : probe.value, probe.timedOut);
-					}
-				}
-			}
-		}
-		if (performance.now() >= deadline) {
-			return lastObservedHeld ? false : undefined;
-		}
-		await sleepFor(LINUX_LOOP_LET_GO_PAUSE_MS);
+	const outcome = await waitForLinuxLoopDeviceLetGo(device, image, imagePath);
+	if (outcome.status === "detached") return true;
+	if (outcome.status === "held") return false;
+	return undefined;
+}
+
+function formatLastSeenAttachedAge(ageMs: number): string {
+	const roundedMs = Math.max(0, Math.round(ageMs));
+	if (roundedMs < 1_000) return `${roundedMs} ms ago`;
+	const seconds = roundedMs / 1_000;
+	return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)} s ago`;
+}
+
+async function verifyDeviceStillBacksImage(device: bigint, image: FileIdentity): Promise<boolean> {
+	const timeout = createTimeoutSignal(LINUX_LOOP_LET_GO_WAIT_MS);
+	try {
+		return await loopDeviceBacksInode(device, image, timeout.signal).catch(() => false);
+	} finally {
+		timeout.clear();
 	}
+}
+
+/**
+ * Waits for `image` to have no remaining Linux loop-device attachment after detaching `device`, returning `undefined`
+ * once detachment is confirmed or a `busy` `SnapshotError` refusal otherwise.
+ *
+ * Holder process names from `device` are included only when `device` was freshly confirmed as holding `image` and
+ * re-verified at message time (before scanning `/proc` and again after if any holders were found) to still back the
+ * exact same `(dev, ino)`. Carried-over or uncorroborated holds report when a loop attachment was last seen without
+ * naming foreign processes or unverified loop devices.
+ */
+export async function confirmLinuxLoopDetachedOrRefusal(
+	mountPoint: string,
+	device: bigint,
+	image: FileIdentity,
+	imagePath?: string,
+): Promise<SnapshotError | undefined> {
+	const outcome = await waitForLinuxLoopDeviceLetGo(device, image, imagePath);
+	if (outcome.status === "detached") return undefined;
+	if (outcome.status === "unconfirmed") {
+		return mountedElsewhereError(mountPoint, [], "unconfirmed");
+	}
+	const lastSeenAgo = () => formatLastSeenAttachedAge(Math.max(0, performance.now() - outcome.lastHeldAtMs));
+	if (outcome.carriedOver || !outcome.originalDeviceMatched) {
+		return mountedElsewhereError(mountPoint, [], "last-observed-held", lastSeenAgo());
+	}
+	if (!(await verifyDeviceStillBacksImage(device, image))) {
+		return mountedElsewhereError(mountPoint, [], "last-observed-held", lastSeenAgo());
+	}
+	const holders = await linuxNamespacesHoldingDevice(device).catch(() => []);
+	if (holders.length > 0 && !(await verifyDeviceStillBacksImage(device, image))) {
+		return mountedElsewhereError(mountPoint, [], "last-observed-held", lastSeenAgo());
+	}
+	return mountedElsewhereError(mountPoint, holders, "held");
 }
 
 /** How many processes' mount tables the look for other mount namespaces reads at once. */
@@ -3701,13 +3874,16 @@ async function linuxNamespacesHoldingDevice(device: bigint, limit = 6): Promise<
 
 /**
  * The refusal of a release save whose worktree's file system lives on in another mount namespace, found before the
- * save changed anything (`before`: the worktree is still mounted), or after its unmount here: still held there
- * (`held`), or not shown to have ended (`unconfirmed`). After the unmount, the caller mounts the worktree again.
+ * save changed anything (`before`: the worktree is still mounted), or after its unmount here: corroborated as still
+ * held on the worktree's loop device (`held`), last observed attached before a failed/aborted check or on an
+ * uncorroborated device (`last-observed-held`), or not shown to have ended (`unconfirmed`). After the unmount, the
+ * caller mounts the worktree again.
  */
 function mountedElsewhereError(
 	mountPoint: string,
 	holders: readonly string[],
-	when: "before" | "held" | "unconfirmed",
+	when: "before" | "held" | "last-observed-held" | "unconfirmed",
+	lastSeenAttachedAgo?: string,
 ): SnapshotError {
 	const heldBy = holders.length > 0 ? `, held by ${holders.join(", ")}` : "";
 	const message =
@@ -3720,8 +3896,12 @@ function mountedElsewhereError(
 					`mount namespace or folder${heldBy}, so its image can still change. Nothing was saved. Stop the programs ` +
 					"that hold it (such as a container or sandbox started while the worktree was mounted), then run the " +
 					"command again."
-				: `Atomic couldn't confirm that detaching the worktree at "${mountPoint}" ended its file system, so its ` +
-					"image could still change. Nothing was saved. Run the command again.";
+				: when === "last-observed-held"
+					? `Atomic couldn't confirm the image was released for the worktree at "${mountPoint}": a loop attachment ` +
+						`to its image was last seen ${lastSeenAttachedAgo ?? "recently"}, so its image could still change. ` +
+						"Nothing was saved. Check for programs or mounts still using the image, then run the command again."
+					: `Atomic couldn't confirm that detaching the worktree at "${mountPoint}" ended its file system, so its ` +
+						"image could still change. Nothing was saved. Run the command again.";
 	return new SnapshotError({ code: "busy", message, retryable: true });
 }
 
@@ -10806,14 +10986,13 @@ async function detachForDiff(
 		// can still change it. Mounting the worktree again then takes the loop device that still holds the image (`mount -o
 		// loop` uses it, not a second one), so the file system is never mounted twice.
 		if (flushed !== undefined) {
-			const letGo = await linuxLoopDeviceLetGo(flushed.device, flushed.image, context.imagePath);
-			if (letGo !== true) {
-				const holders = letGo === false ? await linuxNamespacesHoldingDevice(flushed.device).catch(() => []) : [];
-				const refusal = mountedElsewhereError(
-					context.mountPoint,
-					holders,
-					letGo === false ? "held" : "unconfirmed",
-				);
+			const refusal = await confirmLinuxLoopDetachedOrRefusal(
+				context.mountPoint,
+				flushed.device,
+				flushed.image,
+				context.imagePath,
+			);
+			if (refusal !== undefined) {
 				throw await remountAfterFailedRelease(controller, context, refusal, {
 					bareFolder,
 					...(afterMount ? { afterMount } : {}),

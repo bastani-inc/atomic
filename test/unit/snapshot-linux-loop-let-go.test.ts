@@ -4,6 +4,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	assertNoReadOnlyCheckMounted,
+	confirmLinuxLoopDetachedOrRefusal,
 	createDefaultMountController,
 	imageMayBeAttached,
 	linuxLoopDeviceLetGo,
@@ -40,6 +41,7 @@ type OpenOutcome =
 			readonly isDirectory?: boolean;
 			readonly dev: bigint;
 			readonly ino: bigint;
+			readonly content?: string;
 	  }
 	| NodeJS.ErrnoException;
 type CmdOutcome = {
@@ -288,6 +290,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 					dev: configured.dev,
 					ino: configured.ino,
 				}),
+				read: async (buffer: Buffer, offset: number = 0, length: number = buffer.length) => {
+					const bytes = Buffer.from(configured.content ?? "", "latin1");
+					const written = bytes.copy(buffer, offset, 0, Math.min(bytes.length, length));
+					return { bytesRead: written, buffer };
+				},
 				close: async () => {
 					state.ioEvents.push(`close:${key}`);
 				},
@@ -968,6 +975,133 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.ok(
 			state.timeoutDeadlines.some((ms) => ms === 50),
 			`exercised churn-triggered rebound probe at 50 ms remaining (deadlines: ${JSON.stringify(state.timeoutDeadlines)})`,
+		);
+	});
+
+	test("confirmLinuxLoopDetachedOrRefusal uses honest last-observed wording on carried-over or reused devices, never names foreign holders, and names holders on a fresh corroborated hold", async () => {
+		const mnt = "/worktrees/a/wt";
+		const ownMountInfo = "21 1 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n";
+		const configureHolderProcess = (pid: string, comm: string) => {
+			const otherMountInfo = `900 1 8:1 / / rw - ext4 /dev/sda1 rw\n901 900 7:3 / /container/wt rw - xfs /dev/loop3 rw\n`;
+			state.readDefault.set("/proc/self/mountinfo", ownMountInfo);
+			state.readdirMap.set("/proc", [pid]);
+			state.openMap.set(`/proc/${pid}/mountinfo`, {
+				fd: 91,
+				isFile: true,
+				dev: 0n,
+				ino: 0n,
+				content: otherMountInfo,
+			});
+			state.readDefault.set(`/proc/${pid}/mountinfo`, otherMountInfo);
+			state.readDefault.set(`/proc/${pid}/comm`, `${comm}\n`);
+		};
+
+		// 1. Stale/carried-over held result (final probe aborted at deadline) with /dev/loop3 reused by OTHER_FILE
+		//    and held by a foreign process: must say "couldn't confirm the image was released", report last-seen age,
+		//    and name neither the foreign process nor /dev/loop3.
+		configureHolderProcess("99999", "foreign-container");
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n", durationMs: 26 };
+
+		const staleRefusal = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		assert.ok(staleRefusal instanceof SnapshotError);
+		assert.equal(staleRefusal.code, "busy");
+		assert.equal(staleRefusal.retryable, true);
+		assert.match(staleRefusal.message, /couldn't confirm the image was released/u);
+		assert.match(staleRefusal.message, /last seen \d+(?:\.\d+)? (?:ms|s) ago/u);
+		assert.doesNotMatch(staleRefusal.message, /foreign-container|99999|\/dev\/loop3|still mounted in another/u);
+
+		// 2. Non-original loop (/dev/loop9) holds our image while /dev/loop3 is reused by OTHER_FILE (no abort):
+		//    must NOT scan /dev/loop3 for foreign process names.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" };
+		const otherMinorRefusal = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(otherMinorRefusal instanceof SnapshotError);
+		assert.equal(otherMinorRefusal.code, "busy");
+		assert.equal(otherMinorRefusal.retryable, true);
+		assert.match(otherMinorRefusal.message, /couldn't confirm the image was released/u);
+		assert.match(otherMinorRefusal.message, /last seen \d+(?:\.\d+)? (?:ms|s) ago/u);
+		assert.doesNotMatch(otherMinorRefusal.message, /foreign-container|99999|\/dev\/loop3|still mounted in another/u);
+
+		// 3. Fresh confirmed hold on /dev/loop3 (sameByPath), then /dev/loop3 is reused by another image BEFORE the
+		//    message-time re-verification: must NOT name foreign holders.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
+		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		state.losetupQueue = [{ exitCode: 0, stdout: "9:0 2002\n" }];
+		state.losetupDefault = { exitCode: 0, stdout: "9:0 2002\n" };
+		const reusedBeforeScanRefusal = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(reusedBeforeScanRefusal instanceof SnapshotError);
+		assert.equal(reusedBeforeScanRefusal.code, "busy");
+		assert.equal(reusedBeforeScanRefusal.retryable, true);
+		assert.match(reusedBeforeScanRefusal.message, /couldn't confirm the image was released/u);
+		assert.doesNotMatch(
+			reusedBeforeScanRefusal.message,
+			/foreign-container|99999|\/dev\/loop3|still mounted in another/u,
+		);
+
+		// 4. Fresh confirmed hold on /dev/loop3 (sameByPath), pre-scan re-verify passes (9:0 1001), then /dev/loop3
+		//    is reused by another image DURING the /proc holder scan (post-scan re-verify sees 9:0 2002):
+		//    must discard foreign holder names and fall back to last-observed wording.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		state.losetupQueue = [
+			{ exitCode: 0, stdout: "9:0 1001\n" },
+			{ exitCode: 0, stdout: "9:0 2002\n" },
+		];
+		const reusedDuringScanRefusal = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(reusedDuringScanRefusal instanceof SnapshotError);
+		assert.equal(reusedDuringScanRefusal.code, "busy");
+		assert.equal(reusedDuringScanRefusal.retryable, true);
+		assert.match(reusedDuringScanRefusal.message, /couldn't confirm the image was released/u);
+		assert.doesNotMatch(
+			reusedDuringScanRefusal.message,
+			/foreign-container|99999|\/dev\/loop3|still mounted in another/u,
+		);
+
+		// 5. Fresh confirmed hold on /dev/loop3 where message-time re-verification confirms 9:0 1001 BOTH before and
+		//    after the /proc holder scan: must name the corroborated holder process.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.losetupCalls = [];
+		configureHolderProcess("88888", "sandbox-shell");
+		state.losetupQueue = [];
+		state.losetupDefault = { exitCode: 0, stdout: "9:0 1001\n" };
+		const freshConfirmedRefusal = await confirmLinuxLoopDetachedOrRefusal(mnt, LOOP_DEV, {
+			dev: IMAGE_DEV,
+			ino: IMAGE_INO,
+		});
+		assert.ok(freshConfirmedRefusal instanceof SnapshotError);
+		assert.equal(freshConfirmedRefusal.code, "busy");
+		assert.equal(freshConfirmedRefusal.retryable, true);
+		assert.match(
+			freshConfirmedRefusal.message,
+			/still mounted in another mount namespace or folder, held by sandbox-shell \(pid 88888\)/u,
+		);
+		assert.equal(
+			state.losetupCalls.length,
+			2,
+			"re-verified loop backing both before and after scanning /proc holders",
 		);
 	});
 
