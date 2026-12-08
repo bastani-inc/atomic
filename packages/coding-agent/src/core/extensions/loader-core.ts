@@ -13,7 +13,6 @@ import {
 import { endTimingSpan, startTimingSpan } from "../timings.ts";
 import { getBuiltinExtensionEntryLabel } from "./builtin-extension-entry-labels.ts";
 import { installBuiltinChildRecordWriter } from "./builtin-subagent-record-writer.js";
-import { installBuiltinRestoredPath } from "./builtin-subagent-restored-path.js";
 import { installBuiltinTaskOwnerIdentity } from "./builtin-subagent-task-owner.js";
 import { createLazyBuiltinFactory, getLazyBuiltinSpec } from "./lazy-builtin.js";
 import { ensureDefaultLazyBuiltinsRegistered } from "./lazy-builtins/index.js";
@@ -306,7 +305,6 @@ async function loadOwnedExtensionFromFactory(
 		if (subagentFactories.has(factory)) {
 			installBuiltinChildRecordWriter(transaction.api, () => resolveInvocationRuntime(runtime));
 			installBuiltinTaskOwnerIdentity(transaction.api);
-			installBuiltinRestoredPath(transaction.api);
 		}
 		await factory(transaction.api);
 		transaction.commit();

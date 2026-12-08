@@ -9,13 +9,11 @@ import {
 	agentWakeDispatcher,
 	currentWorktreeRootMappings,
 	type DetachedToolResult,
-	type ExtensionAPI,
 	type ExtensionContext,
 	type WorktreeRootMapping,
-	withWorktreeRootMappings,
 } from "@bastani/atomic";
 import { afterEach, test, vi } from "vitest";
-import { installBuiltinRestoredPath } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-restored-path.js";
+import { withWorktreeRootMappings } from "../../packages/coding-agent/src/core/resume/path-mapping.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { SessionSpillError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
@@ -49,7 +47,6 @@ import {
 	indexSubagentChildOwner,
 	observeSubagentChildRecord,
 } from "../../packages/subagents/src/runs/foreground/subagent-child-card-state.js";
-import { bindSubagentChildOwner } from "../../packages/subagents/src/runs/foreground/subagent-child-owner.js";
 import {
 	bindSubagentChildHeldToolResults,
 	createSubagentChildRecordSink,
@@ -1782,21 +1779,6 @@ test("a woken child whose record holds something other than a list of restores i
 
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
 	assert.deepEqual(notices, []);
-});
-
-test("a woken child continues in the worktree the session it wakes in restored its directory into", async () => {
-	const h = harness();
-	const record = await releasedChild(h, "wake-in-restores");
-	const restoredDir = makeTempDirectory("subagent-wake-restored-");
-	cleanups.push(() => removeTempDirectory(restoredDir));
-	// As Atomic gives the shipped extension how to read the restores the current work runs in, and as the shipped
-	// extension binds its session as the owner of its children, so the wake goes through the owner's live operations.
-	installBuiltinRestoredPath(h.deps.pi as unknown as ExtensionAPI);
-	cleanups.push(bindSubagentChildOwner(h.deps.pi, h.ctx));
-
-	await withWorktreeRootMappings([restoreOf(h.cwd, restoredDir)], () => restored(h, record.childId, MESSAGE_WAKE));
-
-	assert.equal(h.runs.at(-1)?.options.cwd, restoredDir);
 });
 
 test("a child launched inside restores runs inside them and records none of them", async () => {

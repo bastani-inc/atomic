@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, test } from "vitest";
 import { useTemporaryAgentDir } from "../../../test/helpers/temporary-agent-dir.js";
 import { getBinDir } from "../src/config.ts";
 import { STORAGE_JOIN_COMMAND } from "../src/core/agent-rehydrate-errors.ts";
+import { mapPathForCwd, withWorktreeRootMappings } from "../src/core/resume/path-mapping.ts";
 import { StorageAdapterLoadError, StorageTransientError, StorageUnavailableError } from "../src/core/storage/errors.js";
 import { resetStorageHomeCacheForTests } from "../src/core/storage/file-identity.js";
 import type { StorageSelection } from "../src/core/storage/provider.js";
@@ -19,7 +20,6 @@ import {
 	isResumeNotFoundError,
 	isResumePreconditionError,
 	isRetryableResumeError,
-	mapPathForCwd,
 	ResumeCatalogUnavailableError,
 	ResumeError,
 	ResumeNotFoundError,
@@ -31,7 +31,6 @@ import {
 	resumeNotFoundError,
 	serializeResumeError,
 	storagePreconditionProblems,
-	withWorktreeRootMappings,
 } from "../src/index.ts";
 import { GitProvisionTimeoutError } from "../src/utils/git-errors.ts";
 
