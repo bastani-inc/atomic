@@ -38,7 +38,16 @@ Replace `PROVIDER_ID` with a provider ID such as `anthropic`, `openai`, `openai-
     /login
     ```
 
-    Select **Use a subscription** for subscriptions and OAuth accounts, or select **Use an API key**. Then select your provider. You can sign in with these subscriptions and accounts: Anthropic (Claude Pro/Max), OpenAI (Sign in with ChatGPT), OpenAI Codex (ChatGPT Plus/Pro), GitHub Copilot, OpenRouter, Kimi Code, Meta, and xAI.
+    Select **Use a subscription** for subscriptions and OAuth accounts, or select **Use an API key**. Then select your provider. You can sign in with these subscriptions and accounts:
+
+    - Anthropic (Claude Pro/Max)
+    - OpenAI (Sign in with ChatGPT)
+    - OpenAI Codex (ChatGPT Plus/Pro)
+    - GitHub Copilot
+    - OpenRouter
+    - Kimi Code
+    - Meta
+    - xAI
 
     To go directly to a provider, give its ID:
 

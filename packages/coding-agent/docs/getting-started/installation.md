@@ -342,7 +342,10 @@ If an install or update fails, examine these causes and fixes:
 - **You cannot write to the install directory:** Run `atomic update` as the operating-system account that owns the installation.
 - **Permission denied in `~/.atomic`:** Atomic can stop with "Atomic can't create", "can't open", or "can't write to" and a path in `~/.atomic`. This error means that your account cannot write to that path. A frequent cause is a run of Atomic as root with `sudo -E` or `sudo env HOME=$HOME`.
   - Run the command that the error shows, then start Atomic again. On macOS and Linux, this command is `chmod` or `sudo chown -R`. On Windows, it is `icacls` in PowerShell.
-  - In some cases, Atomic does not show a command: when `~/.atomic` is a symlink, when the failed path follows a symlink outside `~/.atomic`, or when a different account owns your home folder. Then ask the person who manages that folder for access.
+  - In some cases, Atomic does not show a command. Then ask the person who manages the folder for access. These cases are:
+    - `~/.atomic` is a symlink.
+    - The failed path follows a symlink outside `~/.atomic`.
+    - A different account owns your home folder.
   - On a read-only file system, set the environment variable that the error names. Set it to a folder on a file system that you can write to.
 - **`atomic --version` still shows the old version after an update:** Find which binary your shell uses. On macOS and Linux, run `command -v atomic`. In PowerShell, run `Get-Command atomic`. Then put the updated launcher directory earlier on `PATH`.
 - **Archive updates are not supported:** This error occurs when your current version does not support archive updates, for example after a downgrade to `0.10.18`. It also occurs when you unpacked an archive manually. In these cases, run the [native installer](#release-archive) again. If a different package manager installed Atomic, update through that tool, or [configure a custom update command](/reference/cli#custom-update-command).
@@ -356,7 +359,7 @@ Remove the Atomic launcher and the installation directory for your installation 
     Delete `~/.local/share/atomic` and `~/.local/bin/atomic`. If you set `ATOMIC_INSTALL_DIR` or `ATOMIC_BIN_DIR`, delete those locations.
   </Tab>
   <Tab title="Native: Windows">
-    Delete `%LOCALAPPDATA%\atomic`, or your custom `ATOMIC_INSTALL_DIR`. If you set `ATOMIC_BIN_DIR` to a different folder, remove these items from that folder: `atomic.cmd`, the `atomic-current` folder link, and all Atomic update links with names such as `.atomic-a1b2c3`. Remove the folder from your user `PATH` only if the folder contains no other commands.
+    Delete `%LOCALAPPDATA%\atomic`, or your custom `ATOMIC_INSTALL_DIR`. If you set `ATOMIC_BIN_DIR` to a different folder, delete `atomic.cmd` and the `atomic-current` folder link from that folder. Also delete the Atomic update links with names such as `.atomic-a1b2c3`. Remove the folder from your user `PATH` only if the folder contains no other commands.
   </Tab>
   <Tab title="Package manager">
     Run the [uninstall command for your package manager](#switch-to-the-native-installer).
