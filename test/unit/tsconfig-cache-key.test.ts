@@ -40,11 +40,25 @@ test("a setting that an extended file gives, named without .json, is part of the
 	);
 });
 
-test("a module that no tsconfig.json includes, or that is not TypeScript, gets the key of no settings", () => {
+test("a module that no tsconfig.json includes gets the key of no settings, and a virtual module gets no key", () => {
 	const module = moduleOf({ compilerOptions: { useDefineForClassFields: true } }, { include: ["other/**/*.ts"] });
 	assert.equal(tsconfigKey(module), "no tsconfig");
-	assert.equal(tsconfigKey(module.replace(/\.ts$/, ".js")), undefined);
 	assert.equal(tsconfigKey("src/a.ts"), undefined);
+});
+
+test("a JSX module's key holds the JSX settings that the transform reads", () => {
+	const jsxModule = (jsxFactory: string): string => {
+		const module = moduleOf(
+			{ compilerOptions: { allowJs: true, jsx: "react", jsxFactory } },
+			{ extends: "./tsconfig.base", include: ["src/**/*"] },
+		).replace(/\.ts$/, ".jsx");
+		writeFileSync(module, "export const element = <div />;\n");
+		return module;
+	};
+	const alpha = tsconfigKey(jsxModule("alpha"));
+	assert.notEqual(alpha, undefined);
+	assert.notEqual(alpha, "no tsconfig");
+	assert.notEqual(alpha, tsconfigKey(jsxModule("beta")));
 });
 
 test("every Vitest configuration in the repository adds the TypeScript settings to the module cache key", () => {

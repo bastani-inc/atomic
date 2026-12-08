@@ -17,11 +17,12 @@ const { resolveTsconfig } = (await import(
 
 /**
  * A key of the TypeScript settings that Vite's transform reads for `file`: the compiler options that `resolveTsconfig`
- * gives after it follows `extends` and `references`. A file that is not TypeScript gets no key, because the transform
- * reads no settings for it.
+ * gives after it follows `extends` and `references`. Every file gets a key, because the transform also reads settings
+ * such as `jsxFactory` for JavaScript and JSX files that a `tsconfig.json` includes. Only a module that is not a file,
+ * such as a virtual module, gets no key.
  */
 export function tsconfigKey(file: string): string | undefined {
-	if (!isAbsolute(file) || !/\.[cm]?tsx?$/.test(file)) return undefined;
+	if (!isAbsolute(file)) return undefined;
 	const result = resolveTsconfig(file);
 	return result === null ? "no tsconfig" : JSON.stringify(result.tsconfig.compilerOptions ?? {});
 }
