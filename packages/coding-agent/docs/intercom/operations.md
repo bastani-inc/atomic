@@ -86,7 +86,7 @@ If the recipient does not confirm saving within about eight seconds, the sender 
 Clean exits and dropped connections behave differently on receipt confirmation:
 
 - **Same-broker clean exit:** A recipient can start to exit before it confirms. Then the wait ends immediately with `outcome: "unknown"`, also while the recipient closes subagents and runs shutdown handlers. New messages that arrive during shutdown get the same answer. After the recipient disconnects, new messages fail with `Session not found`, while messages confirmed before exit stay delivered. The broker still holds the unconfirmed message for a session that reconnects with the same identity. An example is after a dropped socket, but not a resumed print run.
-- **Crashes and multi-node delivery:** The full eight-second confirmation wait still applies in these cases. A recipient drops without an exit, such as in a crash. Or it gets a message through a different broker under [multi-node routing](#running-intercom-across-machines).
+- **Crashes and multi-node delivery:** The full eight-second confirmation wait still applies when a recipient drops without an exit, such as in a crash. It also applies when the recipient gets a message through a different broker under [multi-node routing](#running-intercom-across-machines).
 
 ### Local files, logs, and locks {#local-files-logs-and-locks}
 

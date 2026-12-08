@@ -226,7 +226,11 @@ To stop the note without a repair of the startup file, set `"loadShellStartupFil
 
 ### The first command of a session is slow
 
-Your shell starts reading its startup files during the first model turn that runs for a quarter of a second. The first command waits for whatever is left, for at most 10 seconds in all. The first PowerShell command of the session waits for all PowerShell profiles, because PowerShell reads them only then. This command comes from the `powershell` tool of the model, or a `!` or `!!` command on native Windows. A `!` command you run before that turn waits for all of it. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands do not need with an `ATOMIC_SESSION_ID` check.
+Your shell starts reading its startup files during the first model turn that runs for a quarter of a second. The first command waits for whatever is left, for at most 10 seconds in all.
+
+The first PowerShell command of the session waits for all PowerShell profiles, because PowerShell reads them only then. This command comes from the `powershell` tool of the model, or a `!` or `!!` command on native Windows.
+
+A `!` command that you run before that first model turn waits for all of the startup files. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands do not need with an `ATOMIC_SESSION_ID` check.
 
 ### An alias would prompt or behaves differently than you expect
 
@@ -235,7 +239,7 @@ A command cannot answer a prompt. For this reason, Atomic does not load aliases 
 - Aliases that add `-i`, `-I`, or `--interactive` to `rm`, `cp`, `mv`, or `ln`, such as `alias rm='rm -i'` of RHEL. This applies for all quoting of the words. `r'm' -i` also runs `rm -i`.
 - Aliases that run `read`.
 
- The first command of the session ends with one note that lists them:
+The first command of the session ends with one note that lists them:
 
 ```text
 Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: cp='cp -i', mv='mv -i', rm='rm -i'.

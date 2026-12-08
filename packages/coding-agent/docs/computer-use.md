@@ -112,7 +112,7 @@ Confirm that `agent-desktop status` reports the expected platform permissions an
 
 Keep these installation and permission rules in mind:
 
-- **Interactive versus script install policy.** In interactive sessions, Atomic's default system prompt lets the agent make one bounded `npm install -g agent-desktop` attempt when `agent-desktop version` fails and report what it installed. Reusable scripts in a [skill's `scripts/` folder](/skills/authoring) must check `agent-desktop version` and `agent-desktop status` before they start. They must report missing binaries or permissions as blocked, and must not install during the run.
+- **Interactive versus script install policy.** In interactive sessions, Atomic's default system prompt lets the agent make one bounded `npm install -g agent-desktop` attempt when `agent-desktop version` fails and report what it installed. In reusable scripts in a [skill's `scripts/` folder](/skills/authoring), check `agent-desktop version` and `agent-desktop status` before the script starts. Report missing binaries or permissions as blocked, and do not install during the run.
 - **Avoid slow startup or shadowed installs.** If npm blocks `postinstall` scripts, the CLI falls back to a slower Node launcher. Approve its install script (`npm install-scripts approve agent-desktop` on npm 12, or `npm install -g agent-desktop --allow-scripts=agent-desktop` on npm 11) and reinstall. Remove older Homebrew tap or Scoop bucket copies that can shadow npm. Do not run `npx skills add` for `agent-desktop`, because Atomic already bundles the skill.
 - **Readiness check.** `agent-desktop status` reports OS permissions (`accessibility`, `automation`, `screen_recording`), readable overlay surfaces (`window`, `sheet`, `alert`, `menu`), and the state folder (`~/.agent-desktop`, overridden by `AGENT_DESKTOP_HOME`). Atomic pauses for you to approve OS consent dialogs rather than clicking through them.
 
@@ -125,7 +125,9 @@ Do these steps:
 3. Act on a ref.
 4. Wait for the postcondition, and read it back.
 
-When you already know the control, use `find --app APP_NAME --role ROLE --name LABEL --exact`:
+When you already know the control, use `find --app APP_NAME --role ROLE --name LABEL --exact`.
+
+The following commands do these steps:
 
 ```bash
 agent-desktop snapshot --app "Notes" --skeleton -i --compact
@@ -140,9 +142,17 @@ Follow six operational rules when using `agent-desktop`:
 
 - **Retry only when safe.** Action responses report delivery status (`disposition.retry` on `data` or `error`). Retry automatically only when `retry` is `"safe"`, or on a `TIMEOUT` where element identity could not be resolved, which means that nothing was sent. In other cases, examine the live state (`get`, `is`, a new snapshot, or `details.post_state`) before you act again. As a result, you do not submit a form two times, or reverse a setting. If `details.retryable` is `false`, waiting will not resolve the error.
 - **Refresh stale refs.** Refs belong to one snapshot. Drilling with `--root` replaces old refs inside that subtree (returning `STALE_REF` if reused) while keeping refs outside it valid. On `STALE_REF` or `SNAPSHOT_NOT_FOUND`, take a fresh snapshot.
-- **Handle repeated twin controls on Windows and Linux.** On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref. On Windows and Linux, a ref resolves only when it is unique in the window, or in its nearest unique ancestor. An example of an ancestor is a table cell in its row. Identical twins without a unique ancestor return `AMBIGUOUS_TARGET`. Choose a different control. Or, with approval for physical input, use `--headed mouse-click --xy X,Y`. This takes focus, and Linux Wayland refuses it. If a snapshot was incomplete, retake it with a larger `--timeout-ms`.
+- **Handle repeated twin controls on Windows and Linux.**
+  - On macOS, identical twin buttons (such as Delete buttons in a list) each keep a distinct ref.
+  - On Windows and Linux, a ref resolves only when it is unique in the window, or in its nearest unique ancestor. An example of an ancestor is a table cell in its row.
+  - Identical twins without a unique ancestor return `AMBIGUOUS_TARGET`. Choose a different control. Or, with approval for physical input, use `--headed mouse-click --xy X,Y`. This takes focus, and Linux Wayland refuses it.
+  - If a snapshot was incomplete, retake it with a larger `--timeout-ms`.
 - **Stay headless first and inspect overlays.** Ref actions use semantic accessibility APIs without stealing focus, cursor, or clipboard. Use `--headed` only when physical input (double-click, hover, drag) is needed and approved—never as a fallback for a failed headless call. Destructive actions (`close-app --force`, blocked shortcuts) require explicit approval and `--force`. When an action opens a menu, sheet, or alert, snapshot that overlay directly without `--skeleton`.
-- **Use sessions, PowerShell quoting, and Electron CDP safely.** Isolate concurrent runs with `agent-desktop session start --name run-1` and `--session` (or `AGENT_DESKTOP_SESSION`), ending only your own session. In PowerShell, quote every ref (`'@s8f3k2p9:e12'`) so `@` does not trigger splatting. To inspect web content inside a freshly launched Chromium or Electron app, run `agent-desktop launch "APP_NAME" --cdp` and connect with `agent-browser connect PORT`. Close the app with `close-app` immediately after you finish. An open DevTools port has no authentication. As a result, while it stays open, all local processes on the machine can control the web contents of that app. This includes processes of other accounts.
+- **Use sessions, PowerShell quoting, and Electron CDP safely.**
+  - Isolate concurrent runs with `agent-desktop session start --name run-1` and `--session` (or `AGENT_DESKTOP_SESSION`), ending only your own session.
+  - In PowerShell, quote every ref (`'@s8f3k2p9:e12'`) so `@` does not trigger splatting.
+  - To inspect web content inside a freshly launched Chromium or Electron app, run `agent-desktop launch "APP_NAME" --cdp` and connect with `agent-browser connect PORT`.
+  - Close the app with `close-app` immediately after you finish. An open DevTools port has no authentication. As a result, while it stays open, all local processes on the machine can control the web contents of that app. This includes processes of other accounts.
 - **Keep an app open across tool calls.** On Windows, and for `agent-desktop` apps on Linux, an app or browser that a `bash` or `powershell` call opens ends when that call finishes. As a result, the next call cannot find it. Start it in a background call that stays open, with `wait: { kind: "background" }`. Use `agent-desktop launch notepad; sleep infinity` in `bash`, or `agent-desktop launch notepad; Start-Sleep -Seconds 86400` in `powershell`. Drive it from later calls, and stop that task with `kill` when finished, which also closes the app.
 
 ### macOS VM sandboxes
