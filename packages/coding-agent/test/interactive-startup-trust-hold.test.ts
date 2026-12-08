@@ -13,7 +13,6 @@ import {
 } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, beforeEach, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import { handleStartupFailures } from "../src/cli/startup-failures.ts";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
@@ -465,38 +464,25 @@ test("a trust prompt in the interface opens on the choice that trusts and saves 
 	assert.equal(await answer, "Do not trust (this session only)");
 });
 
-// Last in this file: the failure it reports stays claimed for this file's modules.
-test("a failure reported while startup waits for project trust keeps the session from taking failures and the terminal (#8016)", async () => {
+test("a failure claimed while startup waits for project trust keeps the session from taking failures and the terminal (#8016)", async () => {
 	const decision = deferred();
 	startup.trustSettled.mockReturnValue(decision.promise);
 	const { mode, start } = createMode({ holdTuiForStartupTrust: true });
-	const printed: string[] = [];
-	const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
-	const error = vi.spyOn(console, "error").mockImplementation((text?: unknown) => {
-		printed.push(String(text));
-	});
-	handleStartupFailures();
-	const onException = process.listeners("uncaughtException").at(-1) as (failure: Error) => void;
-	const onRejection = process.listeners("unhandledRejection").at(-1) as (...args: unknown[]) => void;
+	// What the CLI's entry shares with the modules that start the session, as its handler leaves it once it took a failure.
+	const holder = globalThis as { [key: symbol]: unknown };
+	const key = Symbol.for("atomic.startup-failures");
+	const previous = holder[key];
 	try {
-		const init = mode.init();
+		holder[key] = { claimed: false };
+		void mode.init();
 		await flush();
-		onException(new Error("THE FAILURE"));
+		(holder[key] as { claimed: boolean }).claimed = true;
 		decision.resolve();
-		for (let turn = 0; turn < 200 && exit.mock.calls.length === 0; turn++) await flush();
+		for (let turn = 0; turn < 20; turn++) await flush();
 
-		assert.deepEqual(exit.mock.calls, [[1]]);
-		assert.ok(
-			printed.some((text) => text.includes("THE FAILURE")),
-			`the failure is reported:\n${printed.join("\n")}`,
-		);
 		assert.equal(mode.registerSignalHandlers.mock.calls.length, 0, "the session took failures over");
 		assert.equal(start.mock.calls.length, 0, "the session's interface started");
-		void init;
 	} finally {
-		process.off("uncaughtException", onException);
-		process.off("unhandledRejection", onRejection);
-		exit.mockRestore();
-		error.mockRestore();
+		holder[key] = previous;
 	}
 });

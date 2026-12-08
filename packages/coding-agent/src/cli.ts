@@ -11,7 +11,7 @@
  */
 // First: an older Node.js stops here with a message naming the version Atomic needs.
 import "./node-version-check.ts";
-import { handleStartupFailures } from "./cli/startup-failures.ts";
+import { startupNodeOptions } from "@bastani/atomic-codemode/node-options";
 import { APP_NAME, getPackageDir, VERSION } from "./config.js";
 import { installLifecycleTraceFromEnv, markLifecycleTiming } from "./core/lifecycle-timings.ts";
 import { engineHeapRuntimeArgsForHost } from "./modes/interactive-engine/engine-heap.ts";
@@ -66,8 +66,63 @@ process.env[`${APP_NAME.toUpperCase()}_CODING_AGENT`] = "true";
 process.env.AI_AGENT = ATOMIC_AI_AGENT;
 process.emitWarning = (() => {}) as typeof process.emitWarning;
 
-// An interactive session's start reports a failure nothing else handles itself, redacted, until the session's
-// interface handles failures (#8016).
+/**
+ * Until the session's interface handles failures, an interactive session's start reports an exception nothing catches
+ * or a rejected promise nothing handles itself: with exit status 1, redacted, on the screen the user returns to (#8016).
+ * The handlers are this entry's own code, sharing their state with `cli/startup-failures.ts` through the process: a
+ * module this entry loaded for them would change the files a running process of an earlier release imports from this
+ * installation. A rejection another listener claims, or one `--unhandled-rejections` keeps alive, is left as it is, as
+ * `utils/unhandled-rejections.ts` decides for the session.
+ */
+function handleStartupFailures(): void {
+	const holder = globalThis as { [key: symbol]: unknown };
+	const key = Symbol.for("atomic.startup-failures");
+	holder[key] ??= { claimed: false };
+	const state = holder[key] as { claimed: boolean; release?: () => void; beforeReport?: () => void };
+	if (state.release !== undefined) return;
+	const fail = (error: unknown) => {
+		if (state.claimed) return;
+		state.claimed = true;
+		process.exitCode = 1;
+		try {
+			state.beforeReport?.();
+		} catch {
+			// The report is printed all the same.
+		}
+		void import("./cli/settings-startup.ts").then(
+			({ exitOnUnhandledStartupFailure }) => exitOnUnhandledStartupFailure(error),
+			() => {
+				console.error(
+					"Error: Atomic failed to start, and its report could not load. Start Atomic again; if it fails the same way, install it again.",
+				);
+				process.exit(1);
+			},
+		);
+	};
+	const owner = Symbol.for("atomic.unhandled-rejection-owner");
+	const onRejection = (reason: unknown, rejected: Promise<unknown>) => {
+		for (const listener of process.listeners("unhandledRejection")) {
+			if (listener === onRejection) continue;
+			const owns = (listener as { [owner]?: (promise: Promise<unknown>, reason: unknown) => boolean })[owner];
+			if (typeof owns !== "function" || owns(rejected, reason)) return;
+		}
+		let mode = "throw";
+		for (const option of startupNodeOptions())
+			if (option.name === "--unhandled-rejections" && option.value !== undefined) mode = option.value;
+		if (mode === "none" || mode === "warn") return;
+		if (mode === "warn-with-error-code") {
+			process.exitCode = 1;
+			return;
+		}
+		fail(reason);
+	};
+	process.on("uncaughtException", fail);
+	process.on("unhandledRejection", onRejection);
+	state.release = () => {
+		process.off("uncaughtException", fail);
+		process.off("unhandledRejection", onRejection);
+	};
+}
 if (!engineChild && isPlainInteractiveSessionInvocation(args, terminal)) handleStartupFailures();
 
 if (args[0] === "--version" || args[0] === "-v") {
