@@ -675,9 +675,9 @@ export async function ensureSessionEntryLinksSchema(
 		triggerNames.every((name) => catalog.hasObject(name))
 	) {
 		if (catalog.hasObject(legacyTrigger)) {
-			await refuseLegacyTriggerDropUnlessOwner(database, dialect, entries, legacyTrigger);
 			await database.transaction(
 				async (tx) => {
+					await refuseLegacyTriggerDropUnlessOwner(tx, dialect, entries, legacyTrigger);
 					await tx.exec(dialect.dropTrigger(legacyTrigger, entries, true));
 				},
 				{ retryTransientFailures: true, concurrency: { kind: "serial", domain: ledger } },
