@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
+import { dialectOf, storageMigrationTable } from "@bastani/atomic/storage";
 import { afterEach, test } from "vitest";
-import type {
-	BrokerLeaseStore,
-	BrokerMembershipSubject,
-	IntercomBrokerStateOptions,
-	OutboxStore,
-	PendingAsk,
-	ReplyRoute,
+import {
+	type BrokerLeaseStore,
+	type BrokerMembershipSubject,
+	type IntercomBrokerStateOptions,
+	OUTBOX_CLAIM_STALE_AFTER_MS,
+	type OutboxStore,
+	type PendingAsk,
+	type ReplyRoute,
 } from "../../packages/intercom/broker/multinode-state-store.js";
 import { openSqlKnownSessionStore } from "../../packages/intercom/broker/sql-known-session-store.js";
 import { openSqlBrokerLeaseStore } from "../../packages/intercom/broker/sql-lease-store.js";
@@ -420,14 +422,34 @@ for (const backend of storageBackends) {
 			await queueReply("reply-unknown", "unknown", "stranger-identity");
 
 			const upgraded = await openSqlPendingAskStore(await options());
-			for (const route of [
+			const heldRoutes = [
 				routeOf("twice"),
 				{ replySenderSessionId: "replier", replyTargetSessionId: "stranger", replyTo: "unknown" },
-			]) {
+			];
+			for (const route of heldRoutes) {
 				assert.deepEqual(await upgraded.matchesReply(route), { status: "claimed" }, "no upgraded reply answers it");
 				assert.equal(await upgraded.heldClaim(route), undefined, "and none of those replies is handed over again");
 				assert.equal(await upgraded.isSettled(route), false);
 			}
+			// Before the outbox claim staleness bound elapses since cutover, held routes stay held.
+			assert.deepEqual(await upgraded.settleTerminalClaims!(), { status: "settled", settled: 0, reopened: 0 });
+			for (const route of heldRoutes) {
+				assert.deepEqual(await upgraded.matchesReply(route), { status: "claimed" });
+				assert.equal(await upgraded.isSettled(route), false);
+			}
+			// Once the staleness bound has passed since cutover, no earlier-release consumer can renew a claim;
+			// the terminal sweep closes each held route with a tombstone so new replies get a final refusal.
+			const admin = await options();
+			await admin.database.run(
+				`UPDATE ${admin.prefix}intercom_reply_routes SET held_at = held_at - ? WHERE replied = 1`,
+				OUTBOX_CLAIM_STALE_AFTER_MS + 1_000,
+			);
+			assert.deepEqual(await upgraded.settleTerminalClaims!(), { status: "settled", settled: 2, reopened: 0 });
+			for (const route of heldRoutes) {
+				assert.deepEqual(await upgraded.matchesReply(route), { status: "no-match" });
+				assert.equal(await upgraded.isSettled(route), true);
+			}
+			assert.deepEqual(await upgraded.record(ask("twice")), { status: "settled" });
 		},
 	);
 
@@ -495,6 +517,84 @@ for (const backend of storageBackends) {
 				"left to that release",
 			);
 			assert.equal(await upgraded.heldClaim(routeOf("failed")), undefined, "and no later reply takes it");
+		},
+	);
+
+	run(
+		`${backend.name}: an existing intercom_reply_routes table without held_at upgrades cleanly, supports advanceGeneration, and settles pre-existing held rows`,
+		async () => {
+			const { options } = await openScope(backend);
+			const seed = await options();
+			const { types, nowMs } = dialectOf(seed.database);
+			const routes = `${seed.prefix}intercom_reply_routes`;
+			const settled = `${seed.prefix}intercom_reply_settled`;
+			const ledger = storageMigrationTable(seed.prefix);
+			// Seed the exact #8011 schema (without `held_at`) and stamp its schema domains as current.
+			await seed.database.exec(`
+				CREATE TABLE ${routes}(
+					"order" ${types.serialKey},
+					sender_session_id TEXT NOT NULL,
+					target_session_id TEXT NOT NULL,
+					message_id TEXT NOT NULL,
+					park_owner TEXT,
+					park_key TEXT,
+					replied ${types.int},
+					reply_id TEXT,
+					ended_at ${types.int},
+					UNIQUE(sender_session_id, target_session_id, message_id)
+				);
+				CREATE TABLE ${settled}(
+					sender_session_id TEXT NOT NULL,
+					target_session_id TEXT NOT NULL,
+					message_id TEXT NOT NULL,
+					settled_at ${types.int} NOT NULL,
+					PRIMARY KEY(sender_session_id, target_session_id, message_id)
+				);
+				CREATE TABLE IF NOT EXISTS ${ledger}(
+					domain TEXT NOT NULL,
+					version ${types.int} NOT NULL,
+					applied_at ${types.int} NOT NULL,
+					PRIMARY KEY (domain, version)
+				);
+			`);
+			for (const domain of ["intercom-reply-routes", "intercom-reply-routes-cutover"]) {
+				await seed.database.run(
+					`INSERT INTO ${ledger}(domain, version, applied_at) VALUES (?, 1, ${nowMs}) ON CONFLICT DO NOTHING`,
+					domain,
+				);
+			}
+			await seed.database.run(
+				`INSERT INTO ${routes}(sender_session_id, target_session_id, message_id, replied, reply_id) VALUES (?, ?, ?, 1, NULL)`,
+				"asker",
+				"replier",
+				"preexisting-held",
+			);
+			await seed.database.run(
+				`INSERT INTO ${routes}(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)`,
+				"asker",
+				"replier",
+				"preexisting-open",
+			);
+
+			const store = await openSqlPendingAskStore(await options());
+			const bumped = await store.record(ask("preexisting-open"), { advanceGeneration: true });
+			assert.equal(bumped.status, "duplicate");
+			assert.equal(typeof bumped.order, "number");
+			assert.deepEqual(await store.matchesReply(routeOf("preexisting-held")), { status: "claimed" });
+			// Pre-existing held rows have no prior `held_at`: first sweep conservatively stamps `held_at` and keeps them
+			// held for the full staleness window, then settles them once that bound elapses.
+			assert.deepEqual(await store.settleTerminalClaims!(), { status: "settled", settled: 0, reopened: 0 });
+			assert.deepEqual(await store.matchesReply(routeOf("preexisting-held")), { status: "claimed" });
+			assert.equal(await store.isSettled(routeOf("preexisting-held")), false);
+			await seed.database.run(
+				`UPDATE ${routes} SET held_at = held_at - ? WHERE message_id = ?`,
+				OUTBOX_CLAIM_STALE_AFTER_MS + 1_000,
+				"preexisting-held",
+			);
+			assert.deepEqual(await store.settleTerminalClaims!(), { status: "settled", settled: 1, reopened: 0 });
+			assert.deepEqual(await store.matchesReply(routeOf("preexisting-held")), { status: "no-match" });
+			assert.equal(await store.isSettled(routeOf("preexisting-held")), true);
+			assert.deepEqual(await store.matchesReply(routeOf("preexisting-open")), { status: "match" });
 		},
 	);
 }

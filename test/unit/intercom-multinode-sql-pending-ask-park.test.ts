@@ -82,6 +82,8 @@ test("an older broker's table gains the park columns once, and its asks can be p
 		`ALTER TABLE ${TABLE} ADD COLUMN replied INTEGER`,
 		// #4992: when the ask's target ended, while its asker is owed a failure.
 		`ALTER TABLE ${TABLE} ADD COLUMN ended_at INTEGER`,
+		// When cutover held a route for an earlier release (`replied = 1`), so the sweep settles it past staleness.
+		"ALTER TABLE intercom_reply_routes ADD COLUMN held_at INTEGER",
 	]);
 	assert.deepEqual(
 		await store.parkForTarget("child", { ownerSessionId: "owner", reservationKey: "released:worker" }),
@@ -109,8 +111,9 @@ test("a park column another broker added meanwhile is not an error, however the 
 		await openSqlPendingAskStore({ database, prefix: "" });
 		const wrapped = failingAlter(database, wording, true);
 		await openSqlPendingAskStore({ database: wrapped.database, prefix: "" });
-		// The four columns go in the open's single batched transaction; duplicate-column errors are ignored per column (#6709).
-		assert.equal(wrapped.alters.length, 4);
+		// The four legacy columns plus `held_at` on `intercom_reply_routes` go in the open's single batched transaction;
+		// duplicate-column errors are ignored per column (#6709).
+		assert.equal(wrapped.alters.length, 5);
 	}
 });
 
