@@ -58,8 +58,11 @@ test("a profile summary counts every sample where it was and under what, idle ap
 	]);
 });
 
-/** The monitor has no platform branches, so the tests that start Node and Bun on it run on one platform. */
-const SPAWNS_RUNTIMES = process.platform === "linux";
+/**
+ * The monitor has no platform branch, so Node's summary run checks it on one platform. Bun's runs on every platform:
+ * its profiler on Windows samples about 20 times a second with no idle samples, which only this test feeds a summary.
+ */
+const runsOnThisPlatform = (runtime: string) => runtime === "Bun" || process.platform === "linux";
 
 const ROOT = resolve(moduleDir(import.meta.url), "../..");
 const FIXTURE = join(ROOT, "test/fixtures/event-loop-profile-boundaries.ts");
@@ -70,7 +73,7 @@ for (const runtime of [
 	{ name: "Node", command: () => [process.execPath, "--import", "jiti/register"] },
 	{ name: "Bun", command: () => [bunExecutable()] },
 ])
-	test.runIf(SPAWNS_RUNTIMES)(
+	test.runIf(runsOnThisPlatform(runtime.name))(
 		`a monitor on ${runtime.name} asked for profile summaries logs where short tasks spent the thread, which no stall shows (#7111)`,
 		() => {
 			const root = makeTempDirectory("event-loop-profile-summary-");
