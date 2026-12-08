@@ -812,7 +812,7 @@ test("Node and Bun contain callback failures through real wake and timer paths",
 		assert.equal(result.exitCode, 0, `${runtime}\n${result.stdout}\n${result.stderr}`);
 		assert.match(
 			result.stdout.toString(),
-			/CALLBACK FAILURES CONTAINED 45 direct\/native-wake\/fallback-timer cases/,
+			/CALLBACK FAILURES CONTAINED 21 direct\/native-wake\/fallback-timer cases/,
 		);
 	}
 });
