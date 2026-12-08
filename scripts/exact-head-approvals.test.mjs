@@ -562,3 +562,36 @@ test("readBoundedUtf8 and readEventFile enforce the byte cap during reads even i
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("CLI --pr mode fails closed on missing GH_TOKEN or malformed flags before any API or event-file read", () => {
+	const scriptPath = fileURLToPath(new URL("./exact-head-approvals.mjs", import.meta.url));
+	const baseEnv = { PATH: process.env.PATH, GITHUB_EVENT_PATH: "/nonexistent/event.json" };
+
+	const missingToken = spawnSync(process.execPath, [scriptPath, "--pr", "8020"], {
+		env: baseEnv,
+		encoding: "utf8",
+	});
+	assert.notEqual(missingToken.status, 0);
+	assert.match(missingToken.stderr, /missing GH_TOKEN/u);
+
+	const badPr = spawnSync(process.execPath, [scriptPath, "--pr", "8020/../../orgs/x"], {
+		env: { ...baseEnv, GH_TOKEN: "dummy-token" },
+		encoding: "utf8",
+	});
+	assert.notEqual(badPr.status, 0);
+	assert.match(badPr.stderr, /pull request number/u);
+
+	const badRepo = spawnSync(process.execPath, [scriptPath, "--pr", "8020", "--repo", "../bad"], {
+		env: { ...baseEnv, GH_TOKEN: "dummy-token" },
+		encoding: "utf8",
+	});
+	assert.notEqual(badRepo.status, 0);
+	assert.match(badRepo.stderr, /unexpected repository/u);
+
+	const unknownFlag = spawnSync(process.execPath, [scriptPath, "--unknown"], {
+		env: { ...baseEnv, GH_TOKEN: "dummy-token" },
+		encoding: "utf8",
+	});
+	assert.notEqual(unknownFlag.status, 0);
+	assert.match(unknownFlag.stderr, /unexpected argument/u);
+});
