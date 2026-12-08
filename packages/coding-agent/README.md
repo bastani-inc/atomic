@@ -350,7 +350,7 @@ Use `/settings` in interactive mode, or edit the JSON files directly in these lo
 | Location | Scope |
 | --- | --- |
 | `~/.atomic/agent/settings.json` | Global. The legacy `~/.pi/agent/settings.json` also works. |
-| `.atomic/settings.json` | Project override. After you trust the project, the legacy `.pi/settings.json` also works. |
+| `.atomic/settings.json` | Project override. Atomic reads it only after you trust the project. The legacy `.pi/settings.json` also works. |
 
 For all options and defaults, see [Settings](docs/settings.md).
 
@@ -433,10 +433,9 @@ description: Run the repository release checks before tagging a version.
 
 Atomic finds skills in these locations:
 
-- `~/.atomic/agent/skills/` and `~/.agents/skills/`
-- `.atomic/skills/` in the project, and `.agents/skills/` in `cwd` and its parent directories, up to the Git repository root. Atomic reads these locations only in trusted projects.
-- The legacy `.pi/skills/`
-- [Atomic packages](#atomic-packages)
+- `~/.atomic/agent/skills/` (legacy `~/.pi/agent/skills/`) and `~/.agents/skills/`.
+- In trusted projects only: `.atomic/skills/` (legacy `.pi/skills/`), and `.agents/skills/` in `cwd` and its parent directories. Atomic stops at the Git repository root, or at the file system root outside a repository.
+- [Atomic packages](#atomic-packages).
 
 For the rules to write skills and for precedence, see [Skills](docs/skills.md).
 
