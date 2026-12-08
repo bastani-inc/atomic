@@ -24,7 +24,7 @@ import { hasAssistantVisibleContent, interruptedNotice } from "./components/assi
 import { AtomicWorkedStatusComponent, AtomicWorkingLoader } from "./components/atomic-working-status.ts";
 import { mountIdleStatus } from "./components/idle-status.ts";
 import { retryCancelHint, retryWaitFromEvent, retryWaitMessage } from "./components/retry-status-line.ts";
-import { toolResultGroupState } from "./components/tool-group-tracker.ts";
+import { toolResultGroupState, toolResultHasImages } from "./components/tool-group-tracker.ts";
 import { compactionMeta, runInProgress, type WorkingRunSnapshot } from "./components/working-run-meter.ts";
 import { DELIVERY_OVERDUE_STATUS_KEY, DeliveryOverdueStatus } from "./delivery-overdue-status.ts";
 import { appendNewChildrenBeforeAttachedChild } from "./interactive-child-ordering.ts";
@@ -667,7 +667,12 @@ async function handleAgentEvent(this: InteractiveModeBase, event: StartupEvent, 
 				const awaiting = toolRowsAwaitingResult.get(this) ?? new Map<string, object>();
 				toolRowsAwaitingResult.set(this, awaiting);
 				awaiting.set(event.toolCallId, component);
-				settleMainTool(this, event.toolCallId, toolResultGroupState(event.result, event.isError));
+				settleMainTool(
+					this,
+					event.toolCallId,
+					toolResultGroupState(event.result, event.isError),
+					toolResultHasImages(event.result),
+				);
 				this.ui.requestRender();
 			}
 			break;

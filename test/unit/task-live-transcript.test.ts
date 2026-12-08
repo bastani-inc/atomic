@@ -47,7 +47,8 @@ test("open agent transcript streams text and tool results without task activity 
 		for (const listener of listeners) listener(event);
 	};
 	let renders = 0;
-	const environment = taskTranscriptEnvironment();
+	// With tool output expanded, a call's output is drawn, rather than its group's summary row.
+	const environment = taskTranscriptEnvironment({ getChatRenderSettings: () => ({ toolOutputExpanded: true }) });
 	const inspector = new TaskInspector(
 		fixture.store,
 		() => {

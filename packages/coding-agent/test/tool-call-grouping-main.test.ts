@@ -10,6 +10,7 @@ import {
 import { Container, stripTerminalSequences, Text } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, beforeEach, test, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager.js";
+import { ATOMIC_WORKING_FRAME_MS } from "../src/modes/interactive/components/atomic-working-status.js";
 import { WorkingRunMeter } from "../src/modes/interactive/components/working-run-meter.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
 import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
@@ -155,7 +156,37 @@ function assertNoDoubleBlankRows(lines: readonly string[]): void {
 		assert.ok(lines[index] !== "" || lines[index - 1] !== "", `two blank rows at ${index}:\n${lines.join("\n")}`);
 }
 
-test("the live main chat groups done reads, keeps bash, failures and running calls alone, and splits on prose (#5350)", async () => {
+test("a running group animates while a call runs and stops once it settles, even while its row is not drawn (#8017)", async () => {
+	const mode = makeMode(() => []);
+	await streamToolTurn(
+		mode,
+		fauxAssistantMessage(
+			[fauxToolCall("read", { path: "a.ts" }, { id: "a" }), fauxToolCall("read", { path: "b.ts" }, { id: "b" })],
+			{ stopReason: "toolUse" },
+		),
+	);
+	await runTool(mode, "a", "read");
+	await runTool(mode, "b", "read", { finish: false });
+	assert.match(rows(mode, 80).join("\n"), /Reading 2 files…/);
+	mode.ui.requestRender.mockClear();
+	vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS * 3);
+	assert.ok(mode.ui.requestRender.mock.calls.length >= 3, "the running group animates");
+	// The last read settles while the group's row is scrolled out of view: nothing draws it.
+	await emit(mode, {
+		type: "tool_execution_end",
+		toolCallId: "b",
+		toolName: "read",
+		result: { content: [{ type: "text", text: "ok" }] },
+		isError: false,
+	});
+	vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS);
+	mode.ui.requestRender.mockClear();
+	vi.advanceTimersByTime(ATOMIC_WORKING_FRAME_MS * 5);
+	assert.equal(mode.ui.requestRender.mock.calls.length, 0, "the settled group stopped animating");
+	assert.match(rows(mode, 80).join("\n"), /Read 2 files/);
+});
+
+test("the live main chat groups reads as they run, keeps bash and failures alone, and splits on prose (#5350, #8017)", async () => {
 	const mode = makeMode(() => []);
 	await streamToolTurn(
 		mode,
@@ -172,8 +203,8 @@ test("the live main chat groups done reads, keeps bash, failures and running cal
 	);
 	await runTool(mode, "c", "read", { finish: false });
 	let lines = rows(mode, 80);
-	assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 1, lines.join("\n"));
-	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 1, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Reading 3 files…/.test(line)).length, 1, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 0, lines.join("\n"));
 	await emit(mode, {
 		type: "tool_execution_end",
 		toolCallId: "c",
@@ -211,7 +242,8 @@ test("the live main chat groups done reads, keeps bash, failures and running cal
 		lines = rows(mode, width);
 		assert.equal(lines.filter((line) => /Read 3 files/.test(line)).length, 1, lines.join("\n"));
 		assert.equal(lines.filter((line) => /Bash\(/.test(line)).length, 1, lines.join("\n"));
-		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 2, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read 1 file\b/.test(line)).length, 1, lines.join("\n"));
 		assert.equal(
 			lines.filter((line) => /Listed 1 directory, searched 1 file pattern/.test(line)).length,
 			1,
@@ -241,7 +273,8 @@ test("a notice between calls in the main chat splits the group (#5350)", async (
 	);
 	await runTool(mode, "b", "read");
 	const lines = rows(mode, 80);
-	assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 2, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Read 1 file\b/.test(line)).length, 2, lines.join("\n"));
+	assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 0, lines.join("\n"));
 });
 
 test("a main-chat rebuild regroups the replayed calls and keeps a running call's elapsed time (#5350)", async () => {
@@ -282,8 +315,15 @@ test("a main-chat rebuild regroups the replayed calls and keeps a running call's
 	vi.advanceTimersByTime(6_000);
 	(Reflect.get(InteractiveMode.prototype, "rebuildChatFromMessages") as (this: Mode) => void).call(mode);
 	let lines = rows(mode, 80);
-	assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 1, lines.join("\n"));
-	assert.match(lines.find((line) => /Read\(/.test(line)) ?? "", /· 6s/);
+	assert.equal(lines.filter((line) => /Reading 3 files…/.test(line)).length, 1, lines.join("\n"));
+	const expandable = mode.chatContainer.children.filter(
+		(child): child is typeof child & { setExpanded(expanded: boolean): void } =>
+			"setExpanded" in child && typeof child.setExpanded === "function",
+	);
+	for (const child of expandable) child.setExpanded(true);
+	lines = rows(mode, 80);
+	assert.match(lines.find((line) => /Read\(c\.ts\)/.test(line)) ?? "", /· 6s/, lines.join("\n"));
+	for (const child of expandable) child.setExpanded(false);
 	await emit(mode, {
 		type: "tool_execution_end",
 		toolCallId: "c",
@@ -322,7 +362,8 @@ test("the live main chat splits on visible thinking and on text streamed after a
 	for (const width of [80, 160]) {
 		const lines = rows(mode, width);
 		assert.equal(lines.filter((line) => /Read 2 files/.test(line)).length, 3, lines.join("\n"));
-		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read 1 file\b/.test(line)).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((line) => /Read\(/.test(line)).length, 0, lines.join("\n"));
 		assertNoDoubleBlankRows(lines);
 	}
 });

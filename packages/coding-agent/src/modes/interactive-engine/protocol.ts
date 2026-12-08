@@ -625,7 +625,7 @@ function parseToolGroupRole(value: JsonValue | undefined): ToolGroupRole | undef
 	if (value === undefined || !isJsonObject(value)) return undefined;
 	if (value.kind === "standalone" || value.kind === "hidden") return { kind: value.kind };
 	if (value.kind !== "head" || !Array.isArray(value.clauses)) return undefined;
-	const clauses: { family: ToolGroupFamily; count: number }[] = [];
+	const clauses: { family: ToolGroupFamily; count: number; images?: number }[] = [];
 	for (const clause of value.clauses) {
 		if (
 			!isJsonObject(clause) ||
@@ -636,9 +636,16 @@ function parseToolGroupRole(value: JsonValue | undefined): ToolGroupRole | undef
 			return undefined;
 		const family = TOOL_GROUP_FAMILIES.find((candidate) => candidate === clause.family);
 		if (family === undefined) return undefined;
-		clauses.push({ family, count: clause.count });
+		const images = clause.images;
+		if (
+			images !== undefined &&
+			(typeof images !== "number" || !Number.isInteger(images) || images < 1 || images > clause.count)
+		)
+			return undefined;
+		clauses.push(images === undefined ? { family, count: clause.count } : { family, count: clause.count, images });
 	}
-	return clauses.length > 0 ? { kind: "head", clauses } : undefined;
+	if (clauses.length === 0) return undefined;
+	return value.running === true ? { kind: "head", clauses, running: true } : { kind: "head", clauses };
 }
 
 function parseStringRecord(value: JsonValue | undefined): Record<string, string> | undefined {

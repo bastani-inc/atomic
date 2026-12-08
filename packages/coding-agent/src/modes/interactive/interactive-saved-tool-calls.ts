@@ -96,10 +96,12 @@ interface HeldAnswer {
  * as a whole transcript draws it.
  */
 class HeldCallSlot extends Container {
-	answer?: HeldAnswer;
+	private answer?: HeldAnswer;
 	private revealed = false;
 	private readonly chat: SavedChat;
 	private readonly draw: (entry: ToolChatEntry, key: string, own: boolean) => Component[];
+	/** Tells the page's group of calls what became of the call, before the call is drawn. */
+	private readonly settled: (toolCallId: string, result: ToolResultMessage) => void;
 	private readonly scope: SavedRendererInstances;
 	/** Drawn for a copy: it keeps no instance and releases only what no saved page keeps. */
 	private readonly transient: boolean;
@@ -112,6 +114,7 @@ class HeldCallSlot extends Container {
 		chat: SavedChat,
 		scope: SavedRendererInstances,
 		draw: (entry: ToolChatEntry, key: string, own: boolean) => Component[],
+		settled: (toolCallId: string, result: ToolResultMessage) => void,
 		transient = false,
 	) {
 		super();
@@ -120,6 +123,7 @@ class HeldCallSlot extends Container {
 		this.chat = chat;
 		this.scope = scope;
 		this.draw = draw;
+		this.settled = settled;
 		this.transient = transient;
 	}
 
@@ -127,11 +131,19 @@ class HeldCallSlot extends Container {
 		return !this.revealed && this.answer === undefined;
 	}
 
+	/** The call's saved result, from the page after this one. */
+	answerWith(answer: HeldAnswer): void {
+		this.answer = answer;
+		this.settled(this.entry.toolCallId, answer.message);
+	}
+
 	/** No result was saved for the call: it shows as `turn`, the turn after it, leaves it. */
 	reveal(turn: ChatMessageEntry | undefined): void {
 		if (!this.waiting) return;
 		this.revealed = true;
 		if (turn) settleUnansweredCalls(turn, [this.entry]);
+		if (this.entry.isPartial === false && this.entry.result)
+			this.settled(this.entry.toolCallId, this.entry.result as ToolResultMessage);
 		this.children.push(...this.draw(this.entry, this.key ?? "", true));
 	}
 
@@ -250,15 +262,19 @@ export class SavedPageCallsBuilder {
 	private readonly chat: SavedChat;
 	/** The page is drawn for a copy: it keeps no renderer instance and joins no mounted page. */
 	private readonly transient: boolean;
+	/** Tells the page's group of calls that a held call settled with `result`. */
+	private readonly settled: (toolCallId: string, result: ToolResultMessage) => void;
 	constructor(
 		mode: InteractiveModeBase,
 		chat: Container,
 		seqs: readonly number[],
 		scope: SavedRendererInstances,
+		settled: (toolCallId: string, result: ToolResultMessage) => void,
 		transient = false,
 	) {
 		this.mode = mode;
 		this.chat = chat;
+		this.settled = settled;
 		this.transient = transient;
 		this.calls = {
 			first: seqs[0] ?? 0,
@@ -291,6 +307,7 @@ export class SavedPageCallsBuilder {
 				if (row) followChosenExpansion(mode, scope, row, components);
 				return [...components];
 			},
+			this.settled,
 			transient,
 		);
 		this.calls.held.set(entry.toolCallId, slot);
@@ -375,7 +392,7 @@ function joinPages(older: SavedPageCalls, newer: SavedPageCalls): void {
 				result.card?.updateArgs(slot.entry.args);
 			}
 			if (result.entry.result !== undefined)
-				slot.answer = { message: result.entry.result as ToolResultMessage, key: result.key, card: result.card };
+				slot.answerWith({ message: result.entry.result as ToolResultMessage, key: result.key, card: result.card });
 			continue;
 		}
 		if (newer.turn !== undefined) slot.reveal(newer.turn);
@@ -428,7 +445,7 @@ async function readAfter(
 			const message = entry.message;
 			if (message.role === "toolResult") {
 				const slot = page.held.get(message.toolCallId);
-				if (slot?.waiting) slot.answer = { message, key: `${read!.seq}:0` };
+				if (slot?.waiting) slot.answerWith({ message, key: `${read!.seq}:0` });
 				continue;
 			}
 			const turn = turnEntry(message);

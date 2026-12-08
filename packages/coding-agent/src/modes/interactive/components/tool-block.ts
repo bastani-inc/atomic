@@ -22,7 +22,14 @@ export type ToolGroupRole =
 	| { readonly kind: "hidden" }
 	| {
 			readonly kind: "head";
-			readonly clauses: readonly { readonly family: ToolGroupFamily; readonly count: number }[];
+			readonly clauses: readonly {
+				readonly family: ToolGroupFamily;
+				readonly count: number;
+				/** How many of the `count` calls returned images, which the collapsed row names but does not draw. */
+				readonly images?: number;
+			}[];
+			/** A call of the group is still running: the group is drawn as work in progress. */
+			readonly running?: boolean;
 	  };
 export interface ToolBlockSpec {
 	readonly status: ToolBlockStatus;

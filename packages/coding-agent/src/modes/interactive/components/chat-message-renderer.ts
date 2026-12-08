@@ -41,6 +41,7 @@ import {
 	type ToolGroupRoleSink,
 	ToolGroupTracker,
 	toolResultGroupState,
+	toolResultHasImages,
 } from "./tool-group-tracker.ts";
 import type { RowRange } from "./transcript-block-clicks.ts";
 import { UserMessageComponent } from "./user-message.ts";
@@ -209,7 +210,14 @@ export function groupChatEntries(
 	for (const entry of entries) {
 		if (isChatMessageEntry(entry) && entry.kind === "tool") {
 			if (breakBefore.has(entry.toolCallId)) tracker.break();
-			tracker.append(entry.toolCallId, entry.toolName, toolEntryState(entry), toolEntryRoleSink(entry), entry);
+			tracker.append(
+				entry.toolCallId,
+				entry.toolName,
+				toolEntryState(entry),
+				toolEntryRoleSink(entry),
+				entry,
+				toolEntryImages(entry),
+			);
 			noticeTracker?.break();
 		} else if (isChatMessageEntry(entry) && entry.kind === "assistant") {
 			const calls = assistantCallBreaks(entry.message.content, carried);
@@ -244,6 +252,10 @@ export function groupChatEntries(
 function toolEntryState(entry: ToolChatEntry): ToolGroupMemberState {
 	if (entry.isPartial !== false || entry.result === undefined) return "pending";
 	return toolResultGroupState(entry.result, entry.result.isError);
+}
+/** Whether the finished call `entry` returned images, which a collapsed group row names. */
+function toolEntryImages(entry: ToolChatEntry): boolean {
+	return entry.isPartial === false && toolResultHasImages(entry.result);
 }
 /** For a call folded into a group, the entry of the group's first call, as the tracker last gave it. */
 const toolEntryGroupHeads = new WeakMap<ToolChatEntry, ToolChatEntry>();
@@ -1019,7 +1031,14 @@ export class LiveChatEntriesController {
 			if (update.breakBefore === true) this.tracker.break();
 			this.noticeTracker?.break();
 			this.entries.push(next);
-			this.tracker.append(toolCallId, next.toolName, toolEntryState(next), toolEntryRoleSink(next), next);
+			this.tracker.append(
+				toolCallId,
+				next.toolName,
+				toolEntryState(next),
+				toolEntryRoleSink(next),
+				next,
+				toolEntryImages(next),
+			);
 		}
 		if (update.source) {
 			const result = rowSource(next)?.result;
@@ -1032,7 +1051,7 @@ export class LiveChatEntriesController {
 		carryRowSource(this.entries[index], next);
 		this.entries[index] = next;
 		this.tracker.bind(next.toolCallId, toolEntryRoleSink(next), next);
-		this.tracker.settle(next.toolCallId, toolEntryState(next));
+		this.tracker.settle(next.toolCallId, toolEntryState(next), toolEntryImages(next));
 	}
 	private startedToolEntries(): Map<string, { readonly startedAt?: number }> {
 		const started = new Map<string, { readonly startedAt?: number }>();

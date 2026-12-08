@@ -117,7 +117,10 @@ function makeScreen() {
 	return { terminal, tui, screen, click, pressAndRelease, settle, fastClicks, mount };
 }
 
-/** A session holding one finished bash call with 20 lines of output. */
+/**
+ * A session holding one bash call that failed with 20 lines of output: a failed call is drawn on its own, with its
+ * output, where a finished one folds into its group's summary row.
+ */
 async function sessionWithBash(command: string, label: string): Promise<SessionManager> {
 	const session = SessionManager.inMemory();
 	await session.appendMessage({ role: "user", content: "Do the work", timestamp: 0 });
@@ -144,7 +147,7 @@ async function sessionWithBash(command: string, label: string): Promise<SessionM
 		toolCallId: "call-1",
 		toolName: "bash",
 		content: [{ type: "text", text: lines(20, label) }],
-		isError: false,
+		isError: true,
 		timestamp: 2,
 	});
 	return session;

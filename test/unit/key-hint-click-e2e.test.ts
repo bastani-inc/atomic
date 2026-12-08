@@ -207,7 +207,8 @@ test("a subagent chat's hints in /tasks run their keys: pgup and pgdn by the hal
 		// Enter on the subagent's row opens its chat (a host without the single screen, such as an SDK host's /tasks).
 		ui.terminal.input("\r");
 		await flush();
-		const lastLine = () => ui.screen().some((line) => /child line 120\s*$/.test(line));
+		// The chat's last row: the call, drawn as its group's summary row.
+		const lastLine = () => ui.screen().some((line) => /Ran 1 shell command/.test(line));
 		assert.ok(ui.shows(/pgup\/pgdn scroll/), ui.screen().join("\n"));
 		await ui.click(/ctrl\+o expand/, "ctrl+o");
 		assert.equal(expanded.value, true, "ctrl+o expands tool output");
@@ -245,12 +246,15 @@ test("in a subagent chat, a click on a tool block's expand hint expands that blo
 		await flush();
 		ui.terminal.input("\r");
 		await flush();
-		assert.ok(ui.shows(/earlier lines.*ctrl\+o/), ui.screen().join("\n"));
-		await ui.click(/earlier lines.*ctrl\+o/, "ctrl+o");
+		assert.ok(ui.shows(/Ran 1 shell command.*ctrl\+o/), ui.screen().join("\n"));
+		await ui.click(/Ran 1 shell command.*ctrl\+o/, "ctrl+o");
 		await pastDoubleClick();
 		ui.tui.renderNow();
 		assert.equal(expanded.value, false, "the block's hint is its own toggle, not a press of ctrl+o");
-		assert.ok(!ui.shows(/earlier lines/), `the block shows its whole output:\n${ui.screen().join("\n")}`);
+		assert.ok(
+			!ui.shows(/Ran 1 shell command/) && ui.shows(/child line \d+/),
+			`the block shows its output:\n${ui.screen().join("\n")}`,
+		);
 
 		await ui.click(/ctrl\+o expand/, "ctrl+o");
 		assert.equal(expanded.value, true, "the footer's hint expands every block");

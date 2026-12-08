@@ -79,7 +79,13 @@ test("a hosted subagent's page opened mid-tool shows the factual elapsed time th
 		readTaskTranscript: (): TaskViewResult<TaskTranscriptView> => ({ ok: true, value: page }),
 		followTaskTranscript: () => ({ historyOnly: true }),
 	});
-	const view = new TaskAgentTranscriptPage(source, "hosted" as TaskId, taskTranscriptEnvironment(), () => {});
+	// A collapsed call is drawn in its group's summary row; expanded, it is drawn on its own with its elapsed time.
+	const view = new TaskAgentTranscriptPage(
+		source,
+		"hosted" as TaskId,
+		taskTranscriptEnvironment({ getChatRenderSettings: () => ({ toolOutputExpanded: true }) }),
+		() => {},
+	);
 	const header = () =>
 		view
 			.render(100, 30)

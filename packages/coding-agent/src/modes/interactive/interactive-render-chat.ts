@@ -80,6 +80,8 @@ import {
 	type ToolGroupMemberState,
 	type ToolGroupRoleSink,
 	ToolGroupTracker,
+	toolResultGroupState,
+	toolResultHasImages,
 } from "./components/tool-group-tracker.ts";
 import { imageHoldOf } from "./components/tool-image-hold.ts";
 import { isClickExpandableBlock } from "./components/transcript-block-clicks.ts";
@@ -450,9 +452,14 @@ export function trackMainToolComponent(
 	grouping.lastMember = component;
 }
 
-export function settleMainTool(mode: InteractiveModeBase, toolCallId: string, state: ToolGroupMemberState): void {
+export function settleMainTool(
+	mode: InteractiveModeBase,
+	toolCallId: string,
+	state: ToolGroupMemberState,
+	images = false,
+): void {
 	const grouping = mainToolGrouping(mode);
-	grouping.tracker.settle(toolCallId, state);
+	grouping.tracker.settle(toolCallId, state, images);
 	if (state !== "pending") grouping.starts.delete(toolCallId);
 }
 
@@ -1989,7 +1996,14 @@ function savedChatComponents(
 		};
 		// The page's saved lines go where the whole chat draws them: after the last row of their entry's group.
 		const layout = records ? new ChatReaderLayout(entries, scratch, { root: records.root }) : undefined;
-		const steps = planTranscript(mode, entries, { saved }, layout);
+		// The page's own groups of calls: a call the page ends with settles when its result is read from a later page.
+		const grouping: MainToolGrouping = {
+			tracker: new ToolGroupTracker({ groupBash: false }),
+			starts: new Map(),
+			lastMember: undefined,
+			carriedBreak: false,
+		};
+		const steps = planTranscript(mode, entries, { saved, localGrouping: grouping }, layout);
 		/** Each drawn row's saved leaf, for the saved lines drawn after it. */
 		const leaves = new Map<Component, HistoryLeaf>();
 		const held = new Set(
@@ -1997,7 +2011,19 @@ function savedChatComponents(
 				? callsAwaitingLaterResults(steps.flatMap((step) => (step.kind === "entry" ? [step.entry] : [])))
 				: [],
 		);
-		const calls = new SavedPageCallsBuilder(mode, chat, seqs, exceptions, copy !== undefined);
+		const calls = new SavedPageCallsBuilder(
+			mode,
+			chat,
+			seqs,
+			exceptions,
+			(toolCallId, result) =>
+				grouping.tracker.settle(
+					toolCallId,
+					toolResultGroupState(result, result.isError),
+					toolResultHasImages(result),
+				),
+			copy !== undefined,
+		);
 		const mark = (components: readonly Component[], key: string, provisional: boolean) => {
 			const { seq, block } = savedLeaf(key);
 			for (let part = 0; part < components.length; part++)
@@ -2034,6 +2060,13 @@ function savedChatComponents(
 			else addTranscriptStep(mode, step, false, true);
 			layout?.paint(step.kind === "cost" ? step : step.entry, scratch, index);
 			const drawn = scratch.children.slice(index);
+			// A copy draws its own rows into its own groups; a row it reuses keeps the place the chat gave it.
+			const row =
+				step.kind === "entry" && step.entry.kind === "tool" && !(copy && kept)
+					? drawn.find(isGroupedToolComponent)
+					: undefined;
+			if (row && step.kind === "entry" && step.entry.kind === "tool")
+				grouping.tracker.bind(step.entry.toolCallId, groupedRowSink(row, step.entry), row);
 			if (key) {
 				const { seq, block } = savedLeaf(key);
 				for (let part = 0; part < drawn.length; part++)

@@ -73,6 +73,8 @@ function hostOptions(chatSession: object): ChatSessionHostOpts {
 		requestRender: () => {},
 		getCwd: () => "/workspace",
 		getChatBoxSession: () => chatSession as ReturnType<NonNullable<ChatSessionHostOpts["getChatBoxSession"]>>,
+		// A collapsed call is drawn in its group's summary row; expanded, it is drawn on its own with its elapsed time.
+		getChatRenderSettings: () => ({ toolOutputExpanded: true }),
 	};
 }
 

@@ -255,10 +255,10 @@ describe("the viewed subagent's transcript in the main transcript area", () => {
 		try {
 			await switcher.view(fixture.store.tasks[0]!.ref.taskId);
 			const before = ui.screen();
-			assert.ok(!has(before, /build line 1$/), before.join("\n"));
-			const row = before.findIndex((line) => /build line 12$/.test(line));
+			assert.ok(!has(before, /build line/), before.join("\n"));
+			const row = before.findIndex((line) => /Ran 1 shell command/.test(line));
 			assert.notEqual(row, -1, before.join("\n"));
-			const column = before[row]!.indexOf("build") + 1;
+			const column = before[row]!.indexOf("Ran") + 1;
 			ui.terminal.input(`\x1b[<0;${column};${row + 1}M`);
 			ui.terminal.input(`\x1b[<0;${column};${row + 1}m`);
 			await new Promise((resolve) => setTimeout(resolve, MULTI_CLICK_INTERVAL_MS + 50));
