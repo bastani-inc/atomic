@@ -399,7 +399,7 @@ A trim can't be undone. A `history://` search still finds what each trimmed resu
 Store compatibility for `--trim-tool-output`:
 
 - **SQLite and PostgreSQL:** Supported. On PostgreSQL, the trailing `VACUUM (ANALYZE)` makes freed space reusable for later writes.
-- **PostgreSQL 0.11.0 requirement:** Upgrade every machine using the store to 0.11.0 first. If cleanup detects an older schema or pre-0.11.0 open session before trimming, it refuses with exit code `3` and changes nothing; if one appears mid-run, it stops with exit code `1`, reports what was trimmed (`kind: "stopped"` in `--json`), and leaves later sessions untouched.
+- **PostgreSQL 0.11.0 requirement:** Upgrade every machine using the store to 0.11.0 first, then run `atomic storage migrate` as the owner role, which installs the fence the trim needs (see [Before you run migrate](/storage/postgres#before-you-run-migrate)). If cleanup detects an older schema, a missing fence, or a pre-0.11.0 open session before trimming, it refuses with exit code `3` and changes nothing; if one appears mid-run, it stops with exit code `1`, reports what was trimmed (`kind: "stopped"` in `--json`), and leaves later sessions untouched.
 - **JSONL and in-memory:** Refused with exit code `3` and no changes.
 
 1. See what it would trim. A dry run changes nothing:

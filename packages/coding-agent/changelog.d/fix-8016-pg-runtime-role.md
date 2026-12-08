@@ -1,0 +1,3 @@
+### Fixed
+
+- On PostgreSQL, a runtime role (DML privileges only) no longer stops Atomic from starting on tables an earlier Atomic version set up. Sessions open as before, and the runtime role tries no schema change or table lock. Multi-node Intercom and `atomic storage cleanup --trim-tool-output` wait for the newer tables: until then, brokers deliver only between sessions on the same machine and the trim refuses with exit code `3`, each naming the command to run. After you upgrade, run `atomic storage migrate` as the owner role. See [Before you run migrate](https://docs.bastani.ai/storage/postgres#before-you-run-migrate) ([#8016](https://github.com/bastani-inc/atomic/issues/8016))

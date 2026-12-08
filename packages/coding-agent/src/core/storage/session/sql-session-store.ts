@@ -325,6 +325,8 @@ const SESSION_FORK_STAGING_TABLES = Object.freeze({ forkStaging: "fork_staging" 
 
 /** The schema domain, in the prefix's migration ledger, of the table of open sessions (#4971). */
 export const SESSION_PRESENCE_DOMAIN = "session-presence";
+/** The session presence version that installs the open-marker trim fence trigger, on PostgreSQL only (#7841). */
+const SESSION_PRESENCE_TRIM_FENCE_VERSION = 4;
 export const SESSION_PRESENCE_TABLES = Object.freeze({ open: "open" });
 
 type Tables = Readonly<Record<keyof typeof SESSION_TABLES, string>>;
@@ -1142,6 +1144,8 @@ export class SqlSessionStore implements SessionStore {
 		// The open's catalog may predate the table: a new database's is created with the column.
 		if (catalog?.hasColumn(tables.sessions, "resume_index") === true || (await found())) return true;
 		if (database.readOnly === true) return false;
+		// Only the table's owner may add it: a runtime role leaves it to `atomic storage migrate` (#8016).
+		if (dialect.name === "postgres" && !(await SqlSessionStore.mayAlter(database, tables.sessions))) return false;
 		const exists = dialect.name === "postgres" ? "IF NOT EXISTS " : "";
 		try {
 			// One process at a time adds it; on PostgreSQL its table lock waits only briefly, so writers never queue long
@@ -1456,6 +1460,8 @@ export class SqlSessionStore implements SessionStore {
 			});
 		}
 		if (current === undefined && !batchedSqliteSetup) {
+			const installsTrimFence =
+				dialect.name === "postgres" && (await SqlSessionStore.installsTrimFence(database, ledger, presence.open));
 			const [sessionsSchema] = await applyStorageMigrationsTogether(database, [
 				{
 					domain: SESSION_DOMAIN,
@@ -1482,10 +1488,10 @@ export class SqlSessionStore implements SessionStore {
 							up: (tx, dialect) => SqlSessionOpenMarkers.addSchemaVersion(tx, dialect, presence.open),
 						},
 						{ version: 3, up: (tx, dialect) => SqlSessionOpenMarkers.addBuild(tx, dialect, presence.open) },
-						...(dialect.name === "postgres"
+						...(installsTrimFence
 							? [
 									{
-										version: 4,
+										version: SESSION_PRESENCE_TRIM_FENCE_VERSION,
 										up: (tx: SqliteExecutor, d: StorageDialect) =>
 											SqlSessionOpenMarkers.installTrimFence(tx, d, presence.open),
 									},
@@ -1633,6 +1639,38 @@ export class SqlSessionStore implements SessionStore {
 		try {
 			await tryCleanupForkStaging(this.database, this.dialect, this.forkStagingTable);
 		} catch {}
+	}
+
+	/**
+	 * Whether this open installs PostgreSQL's open-marker trim fence, session presence version 4: DDL, so only where this
+	 * role owns the open-marker table or creates it now. A runtime role with DML privileges only leaves it to `atomic
+	 * storage migrate` and opens with the domain at version 3: the fence guards in-place tool-output trims against
+	 * clients older than 0.11.0, and a trim refuses to run without it, while this build's own markers take the session's
+	 * open lock themselves (#8016). Reads the table's owner only while the ledger records no version 4.
+	 */
+	private static async installsTrimFence(database: SqliteDatabase, ledger: string, open: string): Promise<boolean> {
+		if (database.readOnly === true) return false;
+		const catalog = await schemaCatalogOf(database, ledger);
+		if (
+			catalog !== undefined &&
+			catalog.recordedVersion(SESSION_PRESENCE_DOMAIN) >= SESSION_PRESENCE_TRIM_FENCE_VERSION
+		)
+			return true;
+		return SqlSessionStore.mayAlter(database, open);
+	}
+
+	/**
+	 * Whether this PostgreSQL role may change `table`: it owns the table, directly or through a role it belongs to, or
+	 * there is no such table yet, which the role that creates it will own. One catalog read and no lock, so a runtime role
+	 * with DML privileges only can ask before a change only the owner may make (#8016).
+	 */
+	private static async mayAlter(database: SqliteDatabase, table: string): Promise<boolean> {
+		const owner = await database.get<SqliteRow & { owned: boolean | number }>(
+			`SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') AS owned
+			FROM pg_catalog.pg_class c WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?`,
+			dialectOf(database).identifier(table),
+		);
+		return owner === undefined || owner.owned === true || Number(owner.owned) === 1;
 	}
 
 	/**

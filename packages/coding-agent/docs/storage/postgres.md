@@ -103,19 +103,35 @@ Run `atomic storage migrate` once as the owner role before starting a fleet of a
   </Step>
 </Steps>
 
-If the runtime role lacks a required grant—or tables are behind the running Atomic version—opening fails with `StorageConfigError` (`reason: "missing-privilege"`), naming the exact `GRANT` or `atomic storage migrate` command to run.
+If the runtime role lacks a required grant, opening fails with `StorageConfigError` (`reason: "missing-privilege"`), naming the exact `GRANT` to run. If the tables are behind the running Atomic version, see [Before you run migrate](#before-you-run-migrate).
 
 ### After each Atomic upgrade
 
 Run `atomic storage migrate` once as the owner role after upgrading Atomic and before scaling up agents. Because the runtime role can't run DDL, running `migrate` handles everything that requires table ownership:
 
-- **Schema and lazy objects:** creates new tables and columns, lazily initialized tables/functions (fork staging, chat records, the single-round-trip session append function, and Intercom's reply-route and ended-child queue tables), and shared-history fork upgrades. Run every Intercom broker sharing the database on the same Atomic version after migrating. This includes the sessions table's `resume_index` column, which lets an append skip rewriting a long session's whole resume index. Until the column exists, sessions opened with the runtime role keep that index in their summary state, as before.
+- **Schema and lazy objects:** creates new tables and columns, lazily initialized tables/functions (fork staging, chat records, the single-round-trip session append function, and Intercom's reply-route and ended-child queue tables), and shared-history fork upgrades. This includes the sessions table's `resume_index` column, which lets an append skip rewriting a long session's whole resume index. Until the column exists, sessions opened with the runtime role keep that index in their summary state, as before. It also installs the triggers that keep older Atomic versions out: the open-session fence that `atomic storage cleanup --trim-tool-output` needs, and the write fences on Intercom's lease and outbox tables. Run every Intercom broker sharing the database on the same Atomic version after migrating.
 - **Non-blocking index rebuilds:** rebuilds the `snapshot_session_links` index concurrently without blocking writes (with a 6-hour statement timeout for large tables).
 - **Table tuning:** applies `fillfactor`, autovacuum thresholds, search index parameters, unlogged wake-up notices, and `lz4` compression where supported (see [Server tuning](/storage/postgres/tuning)). Each table tuning statement uses a 2-second `lock_timeout` and gracefully skips busy tables rather than failing the migration—re-run later if any table was reported busy.
 - **Search trigram index:** installs `pg_trgm` after you allow it on a managed provider (see [Managed PostgreSQL services](#managed-postgresql-services)).
 - **History page indexes:** adds the sessions table indexes that `history://sessions` reads one page at a time (see [How searches across sessions use the index](/sessions#searches-across-sessions)).
 
 Running `atomic storage migrate` on an already up-to-date database is a no-op.
+
+### Before you run migrate {#before-you-run-migrate}
+
+Only the owner role changes Atomic's tables. When a machine runs a newer Atomic than the tables were last migrated for, its runtime role makes no schema change and takes no table lock:
+
+- Atomic starts and opens sessions as before.
+- A feature that needs the newer tables, or a fence against older Atomic versions that share the database, waits for `atomic storage migrate`. It fails with `StorageConfigError` (`reason: "missing-privilege"`) and names the command to run. Other features keep working.
+
+In 0.11.x, these features wait for `migrate` when the tables come from 0.10.x:
+
+| Feature | Until you run `atomic storage migrate` as the owner role |
+| --- | --- |
+| Multi-node Intercom (brokers on different machines sharing the database) | Each broker delivers messages only between sessions on its own machine and tries the database again. `atomic storage status` on that machine shows `multi-node:  unavailable` with the error. Messages to sessions on other machines fail until then. |
+| `atomic storage cleanup --trim-tool-output` | Refuses with exit code `3` and changes nothing, because the open-session fence isn't installed. |
+
+After you run `atomic storage migrate` as the owner role, each broker connects on its next try, within 30 seconds. Confirm that `atomic storage status` shows `multi-node:  on`.
 
 ### Pre-0.11.0 snapshot cleanup compatibility {#enable-faster-worktree-snapshot-cleanup}
 
@@ -567,7 +583,7 @@ WHERE backend_type = 'client backend';
 | `unsupported-auth` | Use `azure`, `aws`, or `gcp` (or `azure-entra`, `aws-iam`, `gcp-iam`). |
 | `adapter-not-installed` | Run `atomic install npm:@bastani/atomic-storage-postgres` as the Atomic user. |
 | `auth-unavailable` | Install the cloud SDK library named in the error and confirm the host has a valid cloud identity (not retried). |
-| `missing-privilege` (PG `42501` or `3F000`) | Run the named `GRANT` (see [Set up the database](#set-up-the-database)) or run `atomic storage migrate` as the owner role. |
+| `missing-privilege` (PG `42501` or `3F000`) | Run the named `GRANT` (see [Set up the database](#set-up-the-database)) or run `atomic storage migrate` as the owner role (see [Before you run migrate](#before-you-run-migrate)). |
 | `This database was upgraded since this process started` | `atomic storage migrate` moved tables from `public` to `atomic` while this process was open; restart the process. |
 | Password/token refused (PG `28P01`, or `28000` on Azure) | Check username, token expiry, or token format. On Azure, use `--auth azure` or request a token for `https://ossrdbms-aad.database.windows.net` (`az account get-access-token --resource-type oss-rdbms`). |
 | Could not open the database | Check credentials (`28P01`/`28000`), whether the database exists (`3D000`), and whether the server is PostgreSQL 16 or newer. |

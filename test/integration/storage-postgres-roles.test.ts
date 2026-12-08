@@ -247,6 +247,25 @@ const ddl = (sql: string): string[] =>
 		.map((statement) => statement.trim())
 		.filter((statement) => /^(CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|DO)\b/i.test(statement));
 
+/** The statements of `sql` that change the schema or lock a whole table, which only the owner role may need. */
+const ownerOnly = (sql: string): string[] => [
+	...ddl(sql),
+	...sql
+		.split(";")
+		.map((statement) => statement.trim())
+		.filter((statement) => /^LOCK\b/i.test(statement)),
+];
+
+/** The `StorageConfigError` that `error` is or was caused by. */
+function configErrorOf(error: unknown): { readonly reason?: string; readonly message: string } | undefined {
+	let at = error;
+	for (let depth = 0; depth < 4 && at instanceof Error; depth++) {
+		if (at.name === "StorageConfigError") return at as Error & { readonly reason?: string };
+		at = at.cause;
+	}
+	return undefined;
+}
+
 describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime roles (#5218)", () => {
 	test.skipIf(process.platform === "win32")(
 		"a runtime role with only the documented grants reads sessions and receives Intercom notifications without using the public tables (#5218)",
@@ -1550,6 +1569,119 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL owner and runtime 
 			await store.write(key, observation);
 			assert.deepEqual(await store.read(key), observation);
 			assert.deepEqual(statements.flatMap(ddl), []);
+		});
+	});
+
+	test("a runtime role opens sessions on a schema from before the open-marker trim fence without trying DDL, and migrate as the owner installs the fence (#8016)", async () => {
+		await withRoles(async (_scope, roles) => {
+			const migrated = await migrateAs(roles, "owner");
+			assert.equal(migrated.code, 0, migrated.err);
+			const owner = await roles.open("owner");
+			const schema = await grantRuntime(owner, roles);
+			const open = `${schema}.${PREFIX}session_open`;
+			const ledger = `${schema}.${PREFIX}atomic_migrations`;
+			const presence = async () =>
+				Number(
+					(
+						await owner.get<{ version: number | bigint }>(
+							`SELECT max(version) AS version FROM ${ledger} WHERE domain = 'session-presence'`,
+						)
+					)?.version,
+				);
+			const fenced = async () =>
+				(await owner.get(
+					"SELECT 1 AS found FROM pg_catalog.pg_trigger WHERE tgrelid = to_regclass(?) AND tgname = ?",
+					open,
+					`${PREFIX}session_open_trim_fence`,
+				)) !== undefined;
+			const resumeIndex = async () =>
+				(await owner.get(
+					"SELECT 1 AS found FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = 'resume_index'",
+					schema,
+					`${PREFIX}session_sessions`,
+				)) !== undefined;
+			assert.deepEqual([await presence(), await fenced(), await resumeIndex()], [4, true, true]);
+			// As 0.10.x left the schema: no trim fence, session presence at version 3, and no resume index column.
+			await owner.exec(`DROP TRIGGER ${PREFIX}session_open_trim_fence ON ${open}`);
+			await owner.exec(`DROP FUNCTION ${schema}.${PREFIX}session_open_trim_fence_fn()`);
+			await owner.run(`DELETE FROM ${ledger} WHERE domain = 'session-presence' AND version = 4`);
+			await owner.exec(`ALTER TABLE ${schema}.${PREFIX}session_sessions DROP COLUMN resume_index`);
+			const useSessions = async (statements: string[]) => {
+				const sessions = await SqlSessionStore.open(recording(await roles.open("runtime"), statements), {
+					prefix: PREFIX,
+				});
+				const id = `s-${randomUUID()}`;
+				const created = await sessions.create(
+					{ id, version: SESSION_FORMAT_VERSION, cwd: "/work", createdAt: "2026-12-08T00:00:00.000Z" },
+					[],
+				);
+				const entry = {
+					type: "message",
+					id: "m1",
+					parentId: null,
+					timestamp: "2026-12-08T00:00:01.000Z",
+					message: { role: "user", content: "hello", timestamp: 1 },
+				} as SessionEntry;
+				await sessions.append(id, [entry], { expectSeq: created.lastSeq, epoch: created.epoch });
+				assert.deepEqual(
+					(await sessions.load(id)).entries.map((loaded) => loaded.id),
+					["m1"],
+				);
+				await sessions.close();
+			};
+			const before: string[] = [];
+			await useSessions(before);
+			assert.deepEqual(before.flatMap(ownerOnly), [], "the runtime role tried no DDL");
+			assert.deepEqual([await presence(), await fenced(), await resumeIndex()], [3, false, false]);
+
+			const again = await migrateAs(roles, "owner");
+			assert.equal(again.code, 0, again.err);
+			assert.deepEqual([await presence(), await fenced(), await resumeIndex()], [4, true, true]);
+			const after: string[] = [];
+			await useSessions(after);
+			assert.deepEqual(after.flatMap(ownerOnly), [], "the runtime role tried no DDL");
+		});
+	});
+
+	test("a runtime role's Intercom broker on a schema from before the write fences is refused with the migrate it needs, before any DDL or table lock, and opens once the owner migrates (#8016)", async () => {
+		await withRoles(async (_scope, roles) => {
+			const migrated = await migrateAs(roles, "owner");
+			assert.equal(migrated.code, 0, migrated.err);
+			const owner = await roles.open("owner");
+			const schema = await grantRuntime(owner, roles);
+			// As 0.10.x left the schema: no write mark and no fence triggers on the lease and outbox tables.
+			for (const table of [`${PREFIX}intercom_leases`, `${PREFIX}intercom_outbox`]) {
+				for (const trigger of [`${table}_marked_insert`, `${table}_marked_update`]) {
+					await owner.exec(`DROP TRIGGER ${trigger} ON ${schema}.${table}`);
+					await owner.exec(`DROP FUNCTION ${schema}.${trigger}_fn()`);
+				}
+				await owner.exec(`ALTER TABLE ${schema}.${table} DROP COLUMN write_mark`);
+			}
+			await owner.run(
+				`DELETE FROM ${schema}.${PREFIX}atomic_migrations WHERE domain IN ('schema:intercom-lease-fence', 'schema:intercom-outbox-fence')`,
+			);
+			const statements: string[] = [];
+			const open = async () => recording(await roles.open("runtime"), statements);
+			const refused = await openIntercomBrokerState({ prefix: PREFIX, openDatabase: open }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const config = configErrorOf(refused);
+			assert.equal(config?.reason, "missing-privilege", inspect(refused));
+			assert.match(
+				config?.message ?? "",
+				new RegExp(`does not own ${PREFIX}intercom_leases\\b.*\`atomic storage migrate\` as the owner role`),
+			);
+			assert.deepEqual(statements.flatMap(ownerOnly), [], "the runtime role tried no DDL and locked no table");
+			// Sessions need no fence: they open as before.
+			await (await SqlSessionStore.open(await open(), { prefix: PREFIX })).close();
+
+			const again = await migrateAs(roles, "owner");
+			assert.equal(again.code, 0, again.err);
+			const broker = await openIntercomBrokerState({ prefix: PREFIX, openDatabase: open });
+			await broker.bus.close();
+			await broker.state.close();
+			assert.deepEqual(statements.flatMap(ownerOnly), [], "the runtime role tried no DDL and locked no table");
 		});
 	});
 
