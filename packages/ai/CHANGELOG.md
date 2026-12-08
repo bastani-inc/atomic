@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.12.0-alpha.1] - 2026-12-08
+
 ### Breaking Changes
 
 - `@bastani/atomic-ai` and `@bastani/atomic-ai/utils/identity` no longer export `PI_ATTRIBUTION`. It was a second name for `ATOMIC_ATTRIBUTION` ([#8036](https://github.com/bastani-inc/atomic/pull/8036)):
