@@ -916,16 +916,18 @@ test("an away session's asks move to the shared state only once it has them, and
 	const question = () => ({ senderSessionId: randomUUID(), targetSessionId: randomUUID(), messageId: randomUUID() });
 	const [moved, refused, takenUp, failed] = [question(), question(), question(), question()];
 	let failedAttempted = false;
+	let forgetBlockedWhilePublishing: boolean | undefined;
 	Object.assign(pendingAsks, {
-		record: async (ask: Parameters<typeof record>[0]) => {
+		record: async (ask: Parameters<typeof record>[0], options?: Parameters<typeof record>[1]) => {
 			if (ask.messageId === refused.messageId) return { status: "invalid", reason: "empty-target-identity" };
 			if (ask.messageId === failed.messageId) {
 				failedAttempted = true;
 				throw new Error("shared database stopped answering");
 			}
-			const recorded = await record(ask);
-			// This broker answers it while its shared route is being written.
-			if (ask.messageId === takenUp.messageId) a!.pendingQuestions.forgetDormant(takenUp);
+			const recorded = await record(ask, options);
+			// #4997: local removal is fenced (`publishing = 1`) while the shared route write is in flight.
+			if (ask.messageId === takenUp.messageId)
+				forgetBlockedWhilePublishing = a!.pendingQuestions.forgetDormant(takenUp);
 			return recorded;
 		},
 	});
@@ -942,8 +944,9 @@ test("an away session's asks move to the shared state only once it has them, and
 	void a!.router.publishAwayRoutes(kept);
 
 	await vi.waitFor(() => assert.equal(failedAttempted, true), { timeout: CROSS_NODE_WAIT_MS, interval: 10 });
-	// Taken up here while its shared route was written, so the shared route is settled.
-	await vi.waitFor(async () => assert.equal(await shared(takenUp), "no-match"), { timeout: CROSS_NODE_WAIT_MS });
+	// Fenced while publishing, so local forget was refused and ownership transferred cleanly to shared state.
+	assert.equal(forgetBlockedWhilePublishing, false, "fenced row cannot be dropped locally mid-publish");
+	assert.equal(await shared(takenUp), "match", "fenced ask transfers cleanly to shared state");
 	assert.equal(await shared(moved), "match", "the shared state has the moved ask");
 	assert.equal(a!.pendingQuestions.isDormant(refused), true, "a refused ask stays kept here");
 	assert.equal(a!.pendingQuestions.isDormant(failed), true, "an ask the shared state failed to take stays kept here");
@@ -951,9 +954,15 @@ test("an away session's asks move to the shared state only once it has them, and
 	assert.equal(await shared(failed), "no-match");
 	assert.equal(a!.pendingQuestions.isDormant(takenUp), false);
 
-	// Both of its peers are back on this broker, which takes the moved ask up again: its shared route is settled.
-	a!.router.settleRestoredRoutes([moved]);
-	await vi.waitFor(async () => assert.equal(await shared(moved), "no-match"), { timeout: CROSS_NODE_WAIT_MS });
+	// Both of its peers are back on this broker, which takes the moved asks up again: their shared routes are settled.
+	a!.router.settleRestoredRoutes([moved, takenUp]);
+	await vi.waitFor(
+		async () => {
+			assert.equal(await shared(moved), "no-match");
+			assert.equal(await shared(takenUp), "no-match");
+		},
+		{ timeout: CROSS_NODE_WAIT_MS },
+	);
 });
 
 test(

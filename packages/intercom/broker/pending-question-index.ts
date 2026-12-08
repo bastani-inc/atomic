@@ -140,9 +140,9 @@ export class PendingQuestionIndex {
     return this.away?.forReleasedAsker(senderSessionId) ?? [];
   }
 
-  /** A kept question answered through its released asker's owner no longer waits for its peers (#4765). */
-  forgetDormant(question: PendingQuestion): void {
-    this.away?.forget(question);
+  /** A kept question answered through its released asker's owner no longer waits for its peers (#4765). Refuses fenced rows. */
+  forgetDormant(question: PendingQuestion): boolean {
+    return this.away?.forget(question) === true;
   }
 
   /** #4997: whether the question still waits here for an away peer. */
@@ -153,6 +153,72 @@ export class PendingQuestionIndex {
   /** #4997: the kept question no longer waits here, as another store took it. Whether it was still kept. */
   takeDormant(question: PendingQuestion): boolean {
     return this.away?.forget(question) === true;
+  }
+
+  private readonly publishingWaiters = new Map<string, Array<() => void>>();
+
+  private static publishingKey(senderSessionId: string, targetSessionId: string, messageId: string): string {
+    return JSON.stringify([senderSessionId, targetSessionId, messageId]);
+  }
+
+  /** #4997: durably fence `question` (`publishing = 1`) before transferring it to shared storage. */
+  beginPublishingDormant(question: PendingQuestion): boolean {
+    return this.away?.beginPublishing(question) === true;
+  }
+
+  /** #4997: whether `question` is fenced awaiting shared-store confirmation. */
+  isPublishingDormant(question: PendingQuestion): boolean {
+    return this.away?.isPublishing(question) === true;
+  }
+
+  /** #4997: finish a confirmed shared transfer by deleting the fenced local row and waking local reply waiters. */
+  completePublishingDormant(question: PendingQuestion): boolean {
+    const removed = this.away?.completePublishing(question) === true;
+    this.notifyPublished(question);
+    return removed;
+  }
+
+  /** #4997: clear the local publish fence ONLY when shared storage refused without writing (`invalid`). */
+  abortPublishingDormant(question: PendingQuestion): void {
+    this.away?.abortPublishing(question);
+    this.notifyPublished(question);
+  }
+
+  /** #4997: defer a local reply while the ask's dormant row is fenced for shared transfer. */
+  whenPublished(senderSessionId: string, targetSessionId: string, messageId: string, onSettled: () => void): boolean {
+    if (!this.isPublishingDormant({ senderSessionId, targetSessionId, messageId })) return false;
+    const key = PendingQuestionIndex.publishingKey(senderSessionId, targetSessionId, messageId);
+    const waiters = this.publishingWaiters.get(key);
+    if (waiters !== undefined) waiters.push(onSettled);
+    else this.publishingWaiters.set(key, [onSettled]);
+    return true;
+  }
+
+  private notifyPublished(question: PendingQuestion): void {
+    const key = PendingQuestionIndex.publishingKey(
+      question.senderSessionId,
+      question.targetSessionId,
+      question.messageId,
+    );
+    const waiters = this.publishingWaiters.get(key);
+    if (waiters === undefined) return;
+    this.publishingWaiters.delete(key);
+    for (const waiter of waiters) waiter();
+  }
+
+  /** #4997: persist a local `"clear"` settlement marker so reconciliation survives broker restarts. */
+  recordPendingSharedSettlement(question: PendingQuestion, mode: "clear"): void {
+    this.away?.recordPendingSettlement(question, mode);
+  }
+
+  /** #4997: remove a persisted local shared-settlement marker once confirmed in the shared store. */
+  forgetPendingSharedSettlement(question: PendingQuestion): void {
+    this.away?.forgetPendingSettlement(question);
+  }
+
+  /** #4997: list persisted local shared-settlement markers awaiting reconciliation. */
+  pendingSharedSettlements(): Array<{ readonly question: PendingQuestion; readonly mode: "clear" }> {
+    return this.away?.pendingSettlements() ?? [];
   }
 
   /** Whether `replierSessionId` answers the kept question `questionId`, whose asker is away (#4751). */

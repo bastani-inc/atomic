@@ -991,7 +991,9 @@ export function handleBrokerSend(
 			return;
 		if (
 			pendingQuestions.whenRestored(target.info.id, decideAgain) ||
-			pendingQuestions.whenRestored(fromSession.info.id, decideAgain)
+			pendingQuestions.whenRestored(fromSession.info.id, decideAgain) ||
+			(message.replyTo !== undefined &&
+				pendingQuestions.whenPublished(target.info.id, fromSession.info.id, message.replyTo, decideAgain))
 		) {
 			bound = setTimeout(() => {
 				refused = true;

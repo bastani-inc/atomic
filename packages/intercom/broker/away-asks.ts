@@ -98,16 +98,26 @@ const AWAY_ASKS_SCHEMA = `
 		message_json TEXT NOT NULL,
 		held_at INTEGER NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS pending_shared_settlements (
+		message_id TEXT NOT NULL,
+		sender_session_id TEXT NOT NULL,
+		target_session_id TEXT NOT NULL,
+		mode TEXT NOT NULL,
+		recorded_at INTEGER NOT NULL,
+		PRIMARY KEY (message_id, sender_session_id, target_session_id)
+	);
 `;
 
 /**
  * Columns added later. A file from an older broker gets them; an older broker ignores them. #4829: an ask's recipient's
- * return address. #4997: whether an ask's peers were both top-level sessions, so it may move brokers.
+ * return address. #4997: whether an ask's peers were both top-level sessions, so it may move brokers, and whether a
+ * dormant row is fenced (`publishing = 1`) while transferring ownership to shared storage.
  */
 const AWAY_ASKS_ADDED_COLUMNS: readonly AddedColumn[] = [
 	{ table: "away_questions", column: "target_return_address", definition: "TEXT NOT NULL DEFAULT ''" },
 	{ table: "live_questions", column: "movable", definition: "INTEGER NOT NULL DEFAULT 0" },
 	{ table: "away_questions", column: "movable", definition: "INTEGER NOT NULL DEFAULT 0" },
+	{ table: "away_questions", column: "publishing", definition: "INTEGER NOT NULL DEFAULT 0" },
 ];
 
 /**
@@ -207,7 +217,7 @@ export class AwayAsks {
 		if (foreign === undefined && foreignHeld === undefined) return;
 		this.batch(() => {
 			this.statement(
-				"INSERT OR REPLACE INTO away_questions (message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, kept_at, movable) SELECT message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, recorded_at, movable FROM live_questions WHERE broker_instance <> ?",
+				"INSERT OR IGNORE INTO away_questions (message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, kept_at, movable) SELECT message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, recorded_at, movable FROM live_questions WHERE broker_instance <> ?",
 			).run(this.instance);
 			this.statement("DELETE FROM live_questions WHERE broker_instance <> ?").run(this.instance);
 			this.statement(
@@ -275,19 +285,93 @@ export class AwayAsks {
 	}
 
 	/**
-	 * #4997: the kept asks between two top-level sessions, including those a broker that is gone left behind. Either
-	 * session may come back on another broker, so with multi-node routing they move to the shared state.
+	 * #4997: the kept asks between two top-level sessions (plus any ask already fenced for shared transfer,
+	 * `publishing = 1`), including those a broker that is gone left behind. Either session may come back on another
+	 * broker, so with multi-node routing they move to the shared state.
 	 */
 	movable(): PendingQuestion[] {
 		this.adoptLiveFromPreviousBrokers();
 		return this.statement(
-			"SELECT message_id, sender_session_id, target_session_id FROM away_questions WHERE movable = 1 ORDER BY kept_at",
+			"SELECT message_id, sender_session_id, target_session_id FROM away_questions WHERE movable = 1 OR publishing = 1 ORDER BY kept_at",
 		)
 			.all()
 			.map((row) => ({
 				messageId: String(row.message_id),
 				senderSessionId: String(row.sender_session_id),
 				targetSessionId: String(row.target_session_id),
+			}));
+	}
+
+	/**
+	 * #4997: durably fence a kept dormant ask (`publishing = 1`) before transferring it to shared storage so no local
+	 * restoration, answer, hold, drop, purge, or failure can mutate or authorize it while publication is in flight or
+	 * its outcome is uncertain. Returns false if the ask is no longer kept locally.
+	 */
+	beginPublishing(question: PendingQuestion): boolean {
+		const { changes } = this.statement(
+			"UPDATE away_questions SET publishing = 1 WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
+		).run(question.messageId, question.senderSessionId, question.targetSessionId);
+		return Number(changes) > 0;
+	}
+
+	/** #4997: whether `question` is currently fenced (`publishing = 1`) awaiting shared-store confirmation. */
+	isPublishing(question: PendingQuestion): boolean {
+		return (
+			this.statement(
+				"SELECT 1 FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ? AND publishing = 1",
+			).get(question.messageId, question.senderSessionId, question.targetSessionId) !== undefined
+		);
+	}
+
+	/**
+	 * #4997: dedicated publish-completion operation — deletes a fenced (`publishing = 1`) local row only after the
+	 * shared store conclusively accepted or settled the ask.
+	 */
+	completePublishing(question: PendingQuestion): boolean {
+		const { changes } = this.statement(
+			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ? AND publishing = 1",
+		).run(question.messageId, question.senderSessionId, question.targetSessionId);
+		return Number(changes) > 0;
+	}
+
+	/**
+	 * #4997: clear the local publish fence ONLY when the shared store refused the ask without writing (`invalid`).
+	 * Never call on an uncertain or thrown write.
+	 */
+	abortPublishing(question: PendingQuestion): void {
+		this.statement(
+			"UPDATE away_questions SET publishing = 0 WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
+		).run(question.messageId, question.senderSessionId, question.targetSessionId);
+	}
+
+	/** #4997: persist a pending shared-store settlement (`"clear"`) so reconciliation survives broker restarts. */
+	recordPendingSettlement(question: PendingQuestion, mode: "clear"): void {
+		this.statement(
+			"INSERT INTO pending_shared_settlements (message_id, sender_session_id, target_session_id, mode, recorded_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (message_id, sender_session_id, target_session_id) DO UPDATE SET mode = excluded.mode, recorded_at = excluded.recorded_at",
+		).run(question.messageId, question.senderSessionId, question.targetSessionId, mode, this.now());
+	}
+
+	/** #4997: remove a persisted pending shared-store settlement once confirmed in the shared store. */
+	forgetPendingSettlement(question: PendingQuestion): void {
+		this.statement(
+			"DELETE FROM pending_shared_settlements WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
+		).run(question.messageId, question.senderSessionId, question.targetSessionId);
+	}
+
+	/** #4997: list persisted pending shared-store settlements awaiting reconciliation. */
+	pendingSettlements(): Array<{ readonly question: PendingQuestion; readonly mode: "clear" }> {
+		return this.statement(
+			"SELECT message_id, sender_session_id, target_session_id, mode FROM pending_shared_settlements ORDER BY recorded_at",
+		)
+			.all()
+			.filter((row) => row.mode === "clear")
+			.map((row) => ({
+				question: {
+					messageId: String(row.message_id),
+					senderSessionId: String(row.sender_session_id),
+					targetSessionId: String(row.target_session_id),
+				},
+				mode: "clear" as const,
 			}));
 	}
 
@@ -371,10 +455,11 @@ export class AwayAsks {
 
 	private purge(): void {
 		const cutoff = this.now() - this.retentionMs;
-		this.statement("DELETE FROM away_questions WHERE kept_at < ?").run(cutoff);
+		this.statement("DELETE FROM away_questions WHERE kept_at < ? AND publishing = 0").run(cutoff);
 		this.statement("DELETE FROM parked_targets WHERE parked_at < ?").run(cutoff);
 		this.statement("DELETE FROM released_askers WHERE kept_at < ?").run(cutoff);
 		this.statement("DELETE FROM held_messages WHERE held_at < ?").run(cutoff);
+		this.statement("DELETE FROM pending_shared_settlements WHERE recorded_at < ?").run(cutoff);
 	}
 
 	/**
@@ -390,7 +475,7 @@ export class AwayAsks {
 	): void {
 		if (questions.length === 0) return;
 		const insert = this.statement(
-			"INSERT OR REPLACE INTO away_questions (message_id, sender_session_id, target_session_id, sender_return_address, kept_at, movable) VALUES (?, ?, ?, ?, ?, ?)",
+			"INSERT INTO away_questions (message_id, sender_session_id, target_session_id, sender_return_address, kept_at, movable) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (message_id, sender_session_id, target_session_id) DO UPDATE SET sender_return_address = excluded.sender_return_address, kept_at = excluded.kept_at, movable = excluded.movable WHERE away_questions.publishing = 0",
 		);
 		const dropLive = this.statement(
 			"DELETE FROM live_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
@@ -485,10 +570,10 @@ export class AwayAsks {
 			}));
 	}
 
-	/** The kept question was answered some other way: it no longer waits here. Whether it was kept. */
+	/** The kept question was answered some other way: it no longer waits here. Refuses fenced (`publishing = 1`) rows. */
 	forget(question: PendingQuestion): boolean {
 		const { changes } = this.statement(
-			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
+			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ? AND publishing = 0",
 		).run(question.messageId, question.senderSessionId, question.targetSessionId);
 		return Number(changes) > 0;
 	}
@@ -509,7 +594,7 @@ export class AwayAsks {
 		replierReturnAddress = "",
 	): (PendingQuestion & { readonly senderReturnAddress?: string }) | undefined {
 		const row = this.statement(
-			`SELECT sender_session_id, sender_return_address FROM away_questions WHERE message_id = ? AND target_session_id = ? AND ${PROVEN_RECIPIENT} LIMIT 1`,
+			`SELECT sender_session_id, sender_return_address FROM away_questions WHERE message_id = ? AND target_session_id = ? AND ${PROVEN_RECIPIENT} AND publishing = 0 LIMIT 1`,
 		).get(questionId, replierSessionId, replierReturnAddress);
 		if (typeof row?.sender_session_id !== "string") return undefined;
 		const returnAddress = typeof row.sender_return_address === "string" ? row.sender_return_address : "";
@@ -541,13 +626,13 @@ export class AwayAsks {
 		// address was kept (#4829), only to the session that proves it.
 		const proven = returnAddress ?? "";
 		const rows = this.statement(
-			`SELECT message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, kept_at FROM away_questions WHERE (sender_return_address <> '' AND sender_return_address = ?) OR (sender_return_address = '' AND sender_session_id = ?) OR (target_session_id = ? AND ${PROVEN_RECIPIENT}) ORDER BY kept_at`,
+			`SELECT message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, kept_at FROM away_questions WHERE publishing = 0 AND ((sender_return_address <> '' AND sender_return_address = ?) OR (sender_return_address = '' AND sender_session_id = ?) OR (target_session_id = ? AND ${PROVEN_RECIPIENT})) ORDER BY kept_at`,
 		).all(proven, sessionId, sessionId, proven);
 		const remove = this.statement(
-			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
+			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ? AND publishing = 0",
 		);
 		const rebind = this.statement(
-			"INSERT OR REPLACE INTO away_questions (message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, kept_at) VALUES (?, ?, ?, ?, ?, ?)",
+			"INSERT INTO away_questions (message_id, sender_session_id, target_session_id, sender_return_address, target_return_address, kept_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (message_id, sender_session_id, target_session_id) DO UPDATE SET sender_return_address = excluded.sender_return_address, target_return_address = excluded.target_return_address, kept_at = excluded.kept_at WHERE away_questions.publishing = 0",
 		);
 		const restored: PendingQuestion[] = [];
 		for (const row of rows) {
@@ -614,7 +699,7 @@ export class AwayAsks {
 		skipMovable: boolean,
 	): { failed: PendingQuestion[]; live: PendingQuestion[] } {
 		const rows = this.statement(
-			`SELECT message_id, sender_session_id, sender_return_address FROM away_questions WHERE target_session_id = ? AND ${PROVEN_RECIPIENT} AND (? = 0 OR movable = 0) ORDER BY kept_at`,
+			`SELECT message_id, sender_session_id, sender_return_address FROM away_questions WHERE target_session_id = ? AND ${PROVEN_RECIPIENT} AND (? = 0 OR movable = 0) AND publishing = 0 ORDER BY kept_at`,
 		).all(target.id, targetReturnAddress, skipMovable ? 1 : 0);
 		const failed: PendingQuestion[] = [];
 		const live: PendingQuestion[] = [];
@@ -688,7 +773,7 @@ export class AwayAsks {
 			const name = String(target.child_name);
 			const from: SessionInfo = { id: targetSessionId, name, cwd: "", model: "", pid: 0, startedAt: 0, lastActivity: this.now() };
 			const rows = this.statement(
-				"SELECT message_id, sender_session_id, sender_return_address FROM away_questions WHERE target_session_id = ? ORDER BY kept_at",
+				"SELECT message_id, sender_session_id, sender_return_address FROM away_questions WHERE target_session_id = ? AND publishing = 0 ORDER BY kept_at",
 			).all(targetSessionId);
 			for (const row of rows) {
 				const askerReturnAddress = typeof row.sender_return_address === "string" ? row.sender_return_address : "";
@@ -726,7 +811,7 @@ export class AwayAsks {
 	/** The asker that proves itself by its return address ended for good: nothing waits for it any more. */
 	drop(returnAddress: string | undefined): void {
 		if (returnAddress === undefined || returnAddress === "") return;
-		this.statement("DELETE FROM away_questions WHERE sender_return_address = ?").run(returnAddress);
+		this.statement("DELETE FROM away_questions WHERE sender_return_address = ? AND publishing = 0").run(returnAddress);
 		this.statement("DELETE FROM held_messages WHERE asker_return_address = ?").run(returnAddress);
 	}
 
@@ -750,6 +835,8 @@ export class AwayAsks {
 		from: SessionInfo,
 		message: Message,
 	): void {
+		// #4997: never answer/hold or drop a dormant ask fenced for shared-store transfer (`publishing = 1`).
+		if (this.isPublishing(question)) return;
 		this.statement(
 			"INSERT OR IGNORE INTO held_messages (message_id, asker_session_id, asker_return_address, replier_session_id, from_json, message_json, held_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
 		).run(
@@ -762,7 +849,7 @@ export class AwayAsks {
 			this.now(),
 		);
 		this.statement(
-			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ?",
+			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ? AND publishing = 0",
 		).run(question.messageId, question.senderSessionId, question.targetSessionId);
 		const released = this.releasedAsker(question.senderReturnAddress);
 		if (released !== undefined) this.heldForReleasedAsker(released.ownerSessionId, released.childName);

@@ -193,6 +193,7 @@ import {
 	sessionGroups,
 	setSessionGroups,
 } from "./group-membership.js";
+import { ROUTE_UNAVAILABLE_REASON } from "./delivery-failure-reason.js";
 import { replyToList } from "./list-reply.js";
 import {
 	admitsMemberships,
@@ -2373,11 +2374,24 @@ class IntercomBroker {
       });
       return true;
     }
-    this.pendingQuestions.forgetDormant({
+    const ask = {
       messageId: route.questionId,
       senderSessionId: route.askerSessionId,
       targetSessionId: route.replierSessionId,
-    });
+    };
+    // #4997: refuse local released-asker hand-off while the ask is fenced for shared-store transfer.
+    if (this.pendingQuestions.isPublishingDormant(ask)) {
+      this.releasedAskerReplies.restore(route, route.ownerSessionId);
+      writeMessageIfOpen(socket, {
+        type: "delivery_failed",
+        messageId: message.id,
+        ...(attemptId === undefined ? {} : { attemptId }),
+        reason: ROUTE_UNAVAILABLE_REASON,
+        routeUnavailable: true,
+      });
+      return true;
+    }
+    this.pendingQuestions.forgetDormant(ask);
     this.handOffReleasedReply(route, from.info, message, socket, attemptId);
     return true;
   };

@@ -122,13 +122,32 @@ async function openPendingAskStoreInCatalog({
 
 	return {
 		...(name === "postgres" ? { coordinatesLostSweep: true as const } : {}),
-		async record(ask): Promise<PendingAskRecordResult> {
+		async record(ask, options): Promise<PendingAskRecordResult> {
 			const bad = invalidAsk(ask);
 			if (bad !== undefined) return bad;
 			const params = [ask.senderSessionId, ask.targetSessionId, ask.messageId] as const;
 			return database.transaction(async (tx) => {
 				const done = await tx.get(`SELECT 1 AS found FROM ${settled} WHERE ${reverseRoute}`, ...params);
 				if (done !== undefined) return { status: "settled" } as const;
+				if (options?.advanceGeneration === true) {
+					const existing = await tx.get<SqliteRow & { park_owner: string | null; park_key: string | null; replied: number | null; ended_at: number | bigint | null }>(
+						`SELECT park_owner, park_key, replied, ended_at FROM ${table} WHERE ${reverseRoute}`,
+						...params,
+					);
+					if (existing !== undefined) {
+						await tx.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...params);
+						await tx.run(
+							`INSERT INTO ${table}(sender_session_id, target_session_id, message_id, park_owner, park_key, replied, ended_at)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+							...params,
+							existing.park_owner,
+							existing.park_key,
+							existing.replied,
+							existing.ended_at === null ? null : Number(existing.ended_at),
+						);
+						return { status: "duplicate" } as const;
+					}
+				}
 				const { changes } = await tx.run(
 					`INSERT INTO ${table}(sender_session_id, target_session_id, message_id) VALUES (?, ?, ?)
 					 ON CONFLICT DO NOTHING`,
@@ -142,6 +161,14 @@ async function openPendingAskStoreInCatalog({
 			if (bad !== undefined) return bad;
 			const row = await database.get(`SELECT 1 AS found FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
 			return row === undefined ? { status: "no-match" } : { status: "match" };
+		},
+		async routeOrder(route): Promise<number | undefined> {
+			if (invalidRoute(route) !== undefined) return undefined;
+			const row = await database.get<SqliteRow & { order: number | bigint }>(
+				`SELECT "order" FROM ${table} WHERE ${reverseRoute}`,
+				...reverseParams(route),
+			);
+			return row === undefined ? undefined : Number(row.order);
 		},
 		async clearReply(route): Promise<PendingAskClearResult> {
 			const bad = invalidRoute(route);
@@ -161,10 +188,17 @@ async function openPendingAskStoreInCatalog({
 			if (invalidRoute(route) !== undefined) return false;
 			return (await database.get(`SELECT 1 AS found FROM ${settled} WHERE ${reverseRoute}`, ...reverseParams(route))) !== undefined;
 		},
-		async releaseRoute(route): Promise<PendingAskClearResult> {
+		async releaseRoute(route, expectedOrder): Promise<PendingAskClearResult> {
 			const bad = invalidRoute(route);
 			if (bad !== undefined) return bad;
-			const { changes } = await database.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route));
+			const { changes } =
+				expectedOrder === undefined
+					? await database.run(`DELETE FROM ${table} WHERE ${reverseRoute}`, ...reverseParams(route))
+					: await database.run(
+							`DELETE FROM ${table} WHERE ${reverseRoute} AND "order" = ?`,
+							...reverseParams(route),
+							expectedOrder,
+						);
 			return changes === 0 ? { status: "no-match" } : { status: "cleared" };
 		},
 		async markReplied(route): Promise<PendingAskMarkResult> {
