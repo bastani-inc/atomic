@@ -53,7 +53,11 @@ Top-level fields follow these rules:
 - **`name`:** Required non-empty unique string without `/`. The name `system` is reserved, and Atomic ignores custom themes named `system`. Do not use other built-in names again (`dark`, `light`, or `catppuccin-*`). They override interactive rendering, but `/export` still uses the built-in theme, and live hot reload is disabled.
 - **`vars`:** Optional map of reusable color variables referenced from `colors`, `workingIndicator`, `export`, or other `vars` entries. Chained variable references work; circular references fail with `"Circular variable reference detected"`, and undefined names fail with `"Variable reference not found"`.
 - **`colors`:** Required map defining all 51 required tokens. `scrollbarThumb` is optional and falls back to `selectedBg` when omitted. `searchMatchBg` and `searchMatchText` remain accepted for compatibility with older theme files and are unused.
-- **`workingIndicator`:** Optional overrides for Atomic's busy indicator (`∀`), which pulses across a six-step brightness gradient (`dark` → `lift` → `muted` → `accent` → `bright` → `peak`) and back. Atomic derives omitted tones from the theme's selected background, accent, and text colors. Explicit numeric values from `0` through `255` stay exact terminal palette indices. A basic ANSI index (`0` through `15`) can be the start value of an omitted tone. Then Atomic mixes from its built-in approximation of common ANSI RGB values. The terminal renders the explicit index itself. Both explicit and derived tones update on theme hot reload.
+- **`workingIndicator`:** Optional overrides for Atomic's busy indicator (`∀`), which pulses across a six-step brightness gradient (`dark` → `lift` → `muted` → `accent` → `bright` → `peak`) and back.
+  - Atomic derives omitted tones from the theme's selected background, accent, and text colors.
+  - Explicit numeric values from `0` through `255` stay exact terminal palette indices.
+  - A basic ANSI index (`0` through `15`) can be the start value of an omitted tone. Then Atomic mixes from its built-in approximation of common ANSI RGB values. The terminal renders the explicit index itself.
+  - Both explicit and derived tones update on theme hot reload.
 
 The `$schema` field enables editor completion and validation against the [theme JSON schema](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/schemas/theme.schema.json). Atomic rejects unknown top-level keys and unknown properties under `colors`, `workingIndicator`, or `export`. Put reusable custom colors in `vars`.
 

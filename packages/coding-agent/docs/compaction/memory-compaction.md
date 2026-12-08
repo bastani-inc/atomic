@@ -50,7 +50,12 @@ See [Recall earlier work](/sessions#recalling-earlier-work) for how `history://`
 The boundary instructs the agent to recover information in priority order:
 
 1. Every `<keepContext>` span verbatim and whole by searching the session URL for `keepContext`.
-2. Your goals and latest requests, constraints and prohibitions, and key decisions and rationale. Then important identifiers (branches, worktrees, pull requests, run IDs, file paths, commands), open work, and needed tool results. Newest items come first.
+2. These items, with the newest items first:
+   - Your goals and latest requests.
+   - Constraints and prohibitions.
+   - Key decisions and rationale.
+   - Important identifiers (branches, worktrees, pull requests, run IDs, file paths, commands).
+   - Open work, and needed tool results.
 
 ## Pin critical rules with `<keepContext>` tags
 
