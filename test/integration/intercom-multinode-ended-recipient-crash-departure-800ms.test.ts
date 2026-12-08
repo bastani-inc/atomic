@@ -9,7 +9,7 @@ import {
 useEndedRecipientCrashBrokers();
 
 test(
-	"an asker on another broker gets its failure once when the ended recipient's broker crashes 300 ms into the departure (#4992)",
-	() => runDepartureCrashScenario(300),
+	"an asker on another broker gets its failure once when the ended recipient's broker crashes 800 ms into the departure (#4992)",
+	() => runDepartureCrashScenario(800),
 	CRASH_TEST_TIMEOUT_MS + SWEPT_WITHIN_MS,
 );
