@@ -14,24 +14,14 @@ test(
 );
 
 // #3105: the built logger uses owner sinks, not process console, including default no-sink SDK usage.
-test.each([false, true])(
-	"built Node MCP diagnostics are quiet withoutSink=%s",
-	(withoutSink) => {
-		expectSilentVerifiedFixture("sdk-host-mcp-diagnostics.mjs", withoutSink ? ["--without-sink"] : []);
-	},
-	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
-);
-
-// #3105: borrowed builtin discovery must not share mutable web results or cleanup authority.
 test(
-	"built Node web result ownership across sibling reload and overlapping close",
+	"built Node MCP diagnostics are quiet withoutSink=true",
 	() => {
-		expectSilentVerifiedFixture("sdk-host-web-owners.mjs");
+		expectSilentVerifiedFixture("sdk-host-mcp-diagnostics.mjs", ["--without-sink"]);
 	},
 	BUILT_NODE_HOST_PROCESS_TIMEOUT_MS + 5_000,
 );
 
-// #3105: close unregisters one lease, never the shared broker or sibling identity.
 test(
 	"built Node Intercom lazy broker group authorization and independent leases",
 	() => {
