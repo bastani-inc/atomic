@@ -3,6 +3,7 @@ import { sharedAliases } from "./vitest.base.js";
 import { DurationSequencer } from "./test/helpers/duration-sequencer.js";
 import { skippedReleaseGateTests } from "./test/helpers/release-gate-tests.js";
 import { TEST_TIMEOUT_MS } from "./test/helpers/test-timeout.js";
+import { tsconfigCacheKey } from "./test/helpers/tsconfig-cache-key.js";
 
 export { TEST_TIMEOUT_MS };
 
@@ -58,6 +59,7 @@ const project = (
 	} = {},
 ) => ({
 	resolve: { alias: sharedAliases },
+	plugins: [tsconfigCacheKey()],
 	test: {
 		name,
 		root: import.meta.dirname,
