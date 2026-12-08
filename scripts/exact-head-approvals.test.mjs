@@ -45,10 +45,10 @@ const review = (body, commit = HEAD, extra = {}) => ({
 	state: "COMMENTED",
 	body,
 	commit_id: commit,
-	submitted_at: `2026-12-06T20:${String(clock++).padStart(2, "0")}:00Z`,
+	submitted_at: new Date(Date.UTC(2026, 11, 6, 20, 0, clock++)).toISOString(),
 	...extra,
 });
-const approve = (commit = HEAD) => review(`**APPROVE** at \`${commit}\`.`, commit);
+const approve = (commit = HEAD) => review(`**Code review: APPROVE** at \`${commit}\`.`, commit);
 
 test("an approval of the exact head, naming it, passes", () => {
 	assert.deepEqual(decide({ head: HEAD, labels: [], reviews: [approve()] }).ok, true);
@@ -61,27 +61,107 @@ test("an approval of an older head fails, even when the head was only rebased", 
 });
 
 test("an approval posted on the head but naming another commit fails", () => {
-	const result = decide({ head: HEAD, labels: [], reviews: [review(`**APPROVE** at \`${OLD}\`.`, HEAD)] });
+	const result = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [review(`**Code review: APPROVE** at \`${OLD}\`.`, HEAD)],
+	});
 	assert.equal(result.ok, false);
 });
 
 test("the latest verdict decides: changes requested after an approval fails, an approval after changes requested passes", () => {
 	assert.equal(
-		decide({ head: HEAD, labels: [], reviews: [approve(), review(`**Changes requested** at \`${HEAD}\`.`)] }).ok,
+		decide({
+			head: HEAD,
+			labels: [],
+			reviews: [approve(), review(`**Code review: Changes requested** at \`${HEAD}\`.`)],
+		}).ok,
 		false,
 	);
 	assert.equal(
-		decide({ head: HEAD, labels: [], reviews: [review(`**Changes requested** at \`${HEAD}\`.`), approve()] }).ok,
+		decide({
+			head: HEAD,
+			labels: [],
+			reviews: [review(`**Code review: Changes requested** at \`${HEAD}\`.`), approve()],
+		}).ok,
 		true,
 	);
 });
 
 test("reviews by other accounts, dismissed reviews and wording that only mentions approval do not count", () => {
-	const outsider = review(`**APPROVE** at \`${HEAD}\`.`, HEAD, { user: { login: "someone-else" } });
-	const dismissed = review(`**APPROVE** at \`${HEAD}\`.`, HEAD, { state: "DISMISSED" });
+	const outsider = review(`**Code review: APPROVE** at \`${HEAD}\`.`, HEAD, { user: { login: "someone-else" } });
+	const dismissed = review(`**Code review: APPROVE** at \`${HEAD}\`.`, HEAD, { state: "DISMISSED" });
 	const prose = review(`I don't approve at ${HEAD} yet.`);
 	for (const reviews of [[outsider], [dismissed], [prose], []])
 		assert.equal(decide({ head: HEAD, labels: [], reviews }).ok, false);
+});
+
+test("bare APPROVE and non-code headings do not count as a code review verdict", () => {
+	const nonCodeApprovals = [
+		`**APPROVE** at \`${HEAD}\`.`,
+		`**Approve** at \`${HEAD}\`.`,
+		`**Docs review: APPROVE** at \`${HEAD}\`.`,
+		`Docs review: APPROVE at \`${HEAD}\`.`,
+		`Docs review: **APPROVE** at \`${HEAD}\`.`,
+		`Code review: APPROVE at \`${HEAD}\`.`,
+	];
+	for (const heading of nonCodeApprovals) {
+		const alone = decide({ head: HEAD, labels: [], reviews: [review(heading)] });
+		assert.equal(alone.ok, false, `expected ${heading} alone to fail`);
+		assert.match(alone.reasons.join("\n"), /no code review verdict/u);
+
+		const afterReject = decide({
+			head: HEAD,
+			labels: [],
+			reviews: [review(`**Code review: Changes requested** at \`${HEAD}\`.`), review(heading)],
+		});
+		assert.equal(afterReject.ok, false, `expected ${heading} not to override Code review: Changes requested`);
+		assert.match(afterReject.reasons.join("\n"), /not an approval/u);
+
+		const afterApprove = decide({
+			head: HEAD,
+			labels: [],
+			reviews: [approve(), review(heading)],
+		});
+		assert.equal(afterApprove.ok, true, `expected ${heading} after Code review: APPROVE to leave approval intact`);
+	}
+
+	const nonCodeRejects = [
+		`**Changes requested** at \`${HEAD}\`.`,
+		`**Docs review: Changes requested** at \`${HEAD}\`.`,
+	];
+	for (const heading of nonCodeRejects) {
+		const afterApprove = decide({
+			head: HEAD,
+			labels: [],
+			reviews: [approve(), review(heading)],
+		});
+		assert.equal(afterApprove.ok, true, `expected ${heading} not to match Code review or Security review`);
+		assert.equal(afterApprove.securityScope, false);
+	}
+});
+
+test("bare Clean and non-security headings do not count as a security review verdict", () => {
+	const nonSecurityClean = [
+		`**Clean** at \`${HEAD}\`.`,
+		`**Docs review: Clean** at \`${HEAD}\`.`,
+		`Docs review: **Clean** at \`${HEAD}\`.`,
+		`Security review: Clean at \`${HEAD}\`.`,
+	];
+	for (const heading of nonSecurityClean) {
+		const inScope = decide({ head: HEAD, labels: ["security"], reviews: [approve(), review(heading)] });
+		assert.equal(inScope.ok, false, `expected ${heading} not to satisfy security scope`);
+		assert.equal(inScope.securityScope, true);
+		assert.match(inScope.reasons.join("\n"), /no security verdict/u);
+
+		const afterReject = decide({
+			head: HEAD,
+			labels: [],
+			reviews: [approve(), review(`**Security review: Changes requested** at \`${HEAD}\`.`), review(heading)],
+		});
+		assert.equal(afterReject.ok, false, `expected ${heading} not to override Security review: Changes requested`);
+		assert.match(afterReject.reasons.join("\n"), /not clean/u);
+	}
 });
 
 test("a pull request in security scope needs a clean security verdict on the exact head", () => {
@@ -129,7 +209,7 @@ test("a short or missing head never passes", () => {
 	assert.equal(decide({ head: HEAD.slice(0, 10), labels: [], reviews: [approve()] }).ok, false);
 });
 
-test("verdicts headed 'Code review:' and 'Security review:' in bold count like the earlier headings", () => {
+test("verdicts require the 'Code review:' and 'Security review:' prefixes", () => {
 	const code = (word, commit = HEAD) => review(`**Code review: ${word}** at \`${commit}\`.`, commit);
 	const sec = (word, commit = HEAD) => review(`**Security review: ${word}** at \`${commit}\`.`, commit);
 	assert.equal(decide({ head: HEAD, labels: [], reviews: [code("APPROVE")] }).ok, true);
