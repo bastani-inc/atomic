@@ -621,9 +621,9 @@ Settings resolve from highest to lowest precedence across surfaces: **RPC** → 
 
 Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
 
-Snapshot and resume settings removed in 0.11.0 are ignored like any unknown key, and Atomic says nothing about them. If your `settings.json` still holds one, this is what replaces it:
+Atomic ignores the snapshot and resume settings that 0.11.0 removed, as it ignores any unknown key. Atomic shows no notice for these settings. If your `settings.json` has one of them, use its replacement:
 
-- **`snapshots.enabled`:** Atomic 0.10's switch doesn't turn snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL`, which writes `snapshots.on`, then delete the old key.
+- **`snapshots.enabled`:** The switch of Atomic 0.10 does not enable snapshots, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` to write `snapshots.on`. Then remove the old key.
 - **`snapshots.includeUntracked`, `snapshots.includeIgnored`:** Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts.
 - **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
 - **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.

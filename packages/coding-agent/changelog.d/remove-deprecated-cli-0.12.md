@@ -1,6 +1,6 @@
 ### Breaking Changes
 
-- Five old settings names are no longer read or rewritten on load. Use the current names: `queueMode` is `steeringMode`, the `websockets` boolean is `transport`, the `skills` object is the `skills` list plus top-level `enableSkillCommands`, `retry.maxDelayMs` is `retry.provider.maxRetryDelayMs`, and `routerModel` is `decisionModel`. A file that still uses an old name keeps it, and Atomic ignores it like any unknown key ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+- Atomic no longer reads five old settings names. If a file keeps an old name, Atomic ignores that key, as it ignores any unknown key. Use the current names: `steeringMode` replaces `queueMode`, and `transport` replaces the `websockets` boolean. `retry.provider.maxRetryDelayMs` replaces `retry.maxDelayMs`, and `decisionModel` replaces `routerModel`. The `skills` list and the top-level `enableSkillCommands` replace the `skills` object ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
   ```json
   {
     "steeringMode": "one-at-a-time",
@@ -11,23 +11,23 @@
     "decisionModel": "openai/gpt-6.1-sol"
   }
   ```
-- Settings that earlier releases removed are now ignored without a notice, and startup no longer rewrites a settings file to delete them. This covers `modelRouting`, `taskNeeds` and `modelConstraints` in `subagents.agentOverrides`, the 0.10 `snapshots.enabled` switch, `resume.setupCommand`, and the `snapshots.*` keys removed in 0.11.0. `atomic snapshots status` no longer lists them, in text or `--json`, and `atomic snapshots on` and `off` leave a `snapshots.enabled` key in place. In the SDK, `SnapshotStatusReport.removedSettings` and the `SnapshotRemovedSettingNotice` type are removed. To turn worktree snapshots on, write `snapshots.on` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+- Atomic no longer shows a notice for settings that earlier releases removed. Startup also no longer deletes these settings from the settings files. This applies to `modelRouting`, and to `taskNeeds` and `modelConstraints` in `subagents.agentOverrides`. It also applies to the 0.10 `snapshots.enabled` key, to `resume.setupCommand`, and to the `snapshots.*` keys that 0.11.0 removed. The text and `--json` output of `atomic snapshots status` no longer list these keys. `atomic snapshots on` and `atomic snapshots off` keep a `snapshots.enabled` key in the file. The SDK no longer has `SnapshotStatusReport.removedSettings` or the `SnapshotRemovedSettingNotice` type. To enable worktree snapshots, run `atomic snapshots on` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
   ```bash
   atomic snapshots on --storage s3://my-bucket/snapshots
   ```
-- Startup no longer migrates files from older layouts. Keybindings use current action names only. Prompt templates are read from `prompts/`, not `commands/`. Extensions go in `extensions/`, so the startup screen that warned about `hooks/` and `tools/` folders is gone. Credentials are read from `auth.json`, not `oauth.json` or `apiKeys` in `settings.json`. A credential in `auth.json` or `models.json` that names an environment variable needs the `$` prefix. Atomic also no longer moves fd and rg from `tools/` to `bin/`, or moves sessions saved in the agent directory itself into `sessions/`. In the SDK, `InteractiveModeOptions.migratedProviders` is removed ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+- Startup no longer migrates files from older layouts. Use the current action names in `keybindings.json`. Keep prompt templates in `prompts/`, not in `commands/`. Keep extensions in `extensions/`. Atomic no longer shows the startup screen about `hooks/` and `tools/` folders. Keep credentials in `auth.json`, because Atomic does not read `oauth.json` or `apiKeys` in `settings.json`. In `auth.json` and `models.json`, write an environment variable name with the `$` prefix. Atomic no longer moves fd and rg from `tools/` to `bin/`. Atomic also no longer moves sessions from the agent directory into `sessions/`. The SDK no longer has `InteractiveModeOptions.migratedProviders` ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
   ```json
   { "anthropic": { "type": "api_key", "key": "$ANTHROPIC_API_KEY" } }
   ```
-- `atomic --snapshots-storage`, `--snapshots-credential-file`, `--snapshots-base-storage`, `--snapshots-base-credential-file` and `--snapshots-chain` are now plain unknown options. They stop the run with `Unknown option` and no longer suggest the variable to use. Set the variable for one run ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+- `atomic` no longer gives a special message for the removed flags `--snapshots-storage`, `--snapshots-credential-file`, `--snapshots-base-storage`, `--snapshots-base-credential-file`, and `--snapshots-chain`. These flags are unknown options, so the run stops with `Unknown option`. To set these values for one run, use the `ATOMIC_SNAPSHOTS_*` environment variables ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
   ```bash
   ATOMIC_SNAPSHOTS_STORAGE=s3://my-bucket/snapshots ATOMIC_SNAPSHOTS_CHAIN=main atomic
   ```
-- The subagent tool no longer takes `runId`, `sessionDir`, `share`, `taskNeeds` or `modelConstraints`. A call that passes one at the top level is refused, and in a `tasks` entry `taskNeeds` and `modelConstraints` are ignored like any unknown field. Pass `id` where you passed `runId`, and leave the others out. Subagent `config.json` no longer reads `defaultSessionDir`, and agent files and saved overrides that set `taskNeeds` or `modelConstraints` no longer get a notice. A subagent's session is kept in its launching session's storage, as before ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
+- The subagent tool no longer accepts `runId`, `sessionDir`, `share`, `taskNeeds`, or `modelConstraints`. If a call sends one of these parameters at the top level, the tool refuses the call. In a `tasks` entry, the tool ignores `taskNeeds` and `modelConstraints`, as it ignores any unknown field. Use `id` instead of `runId`, and remove the other parameters. Subagent `config.json` no longer reads `defaultSessionDir`. Atomic no longer shows a notice for `taskNeeds` or `modelConstraints` in agent files and saved overrides. A subagent keeps its session in the storage of the session that started it, as before ([#8040](https://github.com/bastani-inc/atomic/pull/8040)):
   ```typescript
   subagent({ action: "status", id: "a1b2c3d4:0" }); // was { action: "status", runId: "a1b2c3d4:0" }
   ```
 
 ### Changed
 
-- Startup does less work: it no longer runs the legacy layout and settings migrations removed in 0.12.0, and no longer reads or writes `shown-notices.json` in the agent directory, which recorded the removed-setting notices already shown ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
+- Startup does less work. It no longer runs the old layout and settings migrations that 0.12.0 removes. It also no longer reads or writes `shown-notices.json` in the agent directory. That file recorded the removed-setting notices that Atomic already showed ([#8040](https://github.com/bastani-inc/atomic/pull/8040))
