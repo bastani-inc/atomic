@@ -120,7 +120,7 @@ Model entries define context limits, supported modalities, pricing, thinking con
 
 Key display and modality rules:
 
-- `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id`, and then the active thinking level. An example is `anthropic/claude-sonnet-4-6 high`. When the provider is clear, they show only `id`. That is the exact value `--model provider/id:level` accepts.
+- `/model`, [`--list-models`](/reference/cli#model-options), the footer, fallback notices, and subagent labels show the raw `provider/id`, and then the active thinking level, such as `anthropic/claude-sonnet-4-6 high`. That is the exact value `--model provider/id:level` accepts. When the provider is clear, they show `id` in place of `provider/id`.
 - `name` is used for `--model` and `enabledModels` fuzzy matching and secondary text in `/model`; it never replaces `id`.
 - `input` declares the modalities Atomic sends: `["text"]`, `["text", "image"]`, or `["text", "image", "pdf"]`.
 - `promptCache` accepts `{ "short": <seconds>, "long": <seconds> }` (positive numbers) declaring best-effort prompt-cache lifetimes for [cache warming](/settings#models-and-thinking); see [Set prompt cache lifetimes](/models#prompt-cache-lifetimes).
@@ -244,7 +244,11 @@ Other APIs ignore `samplingParams`. Per-request keys override model defaults, an
 
 Atomic clamps unsupported thinking levels to the nearest supported level, then merges model `samplingParams`, the effective level's override, and request-level `samplingParams` in order. In `modelOverrides`, each level merges per key with the base model's entry for that level. On `openai-completions` models with `compat.supportsTemperature: false`, restricted keys (`temperature`, `top_p`, `top_k`) are still stripped from the final body.
 
-For OpenAI-compatible servers that share reasoning and answer budgets (vLLM, Qwen/DashScope/SGLang, `llama.cpp`), set `compat.thinkingTokenBudgetField` (or its vLLM alias `compat.supportsThinkingTokenBudget: true`). Atomic sends the capped thinking budget and reserves at least 1,024 tokens for the answer. The default budgets of Atomic are 1,024 (`minimal`), 2,048 (`low`), 8,192 (`medium`), and 16,384 (`high`). You can override them with `thinkingBudgets`. `xhigh` and `max` use the `high` budget. If no positive budget remains, Atomic does not send the field. Avoid putting a fixed thinking-token cap in `samplingParams`, because it ignores `thinkingBudgets` and answer reservation.
+For OpenAI-compatible servers that share reasoning and answer budgets (vLLM, Qwen/DashScope/SGLang, `llama.cpp`), set `compat.thinkingTokenBudgetField` (or its vLLM alias `compat.supportsThinkingTokenBudget: true`). Atomic sends the capped thinking budget and reserves at least 1,024 tokens for the answer.
+
+The default budgets of Atomic are 1,024 (`minimal`), 2,048 (`low`), 8,192 (`medium`), and 16,384 (`high`). You can override them with `thinkingBudgets`. `xhigh` and `max` use the `high` budget. If no positive budget remains, Atomic does not send the field.
+
+Avoid putting a fixed thinking-token cap in `samplingParams`, because it ignores `thinkingBudgets` and answer reservation.
 
 ### Request-wide cost tiers
 
@@ -628,8 +632,6 @@ The following example configures OpenRouter provider routing. These rules apply:
 
 - `max_price` accepts `prompt`, `completion`, `image`, `audio`, and `request` as numbers or strings.
 - `preferred_min_throughput` and `preferred_max_latency` accept `p50`, `p75`, `p90`, and `p99` cutoffs. A single number is a shorthand for `p50`.
-
-
 
 ```json
 {

@@ -482,10 +482,10 @@ Rebuilt context contains one visible `custom` message with `customType: "compact
 - `usage`: compactor usage.
 - `fromHook`: `true` when an extension supplied compacted text.
 - `systemMessage`: replayed system prompt and tool checkpoint.
-- `coveredThroughEntryId`.
+- `coveredThroughEntryId`: see the next paragraph.
 - `recallSessionId`: legacy fork history link source.
 
-- **`coveredThroughEntryId`.** Atomic writes it during resume-budget compaction on Claude models with fixed thinking budgets. As a result, added resume context replays after the boundary. This context is updated instructions, blueprint context, or recovery notices. It is also on boundaries that earlier versions wrote while a tool call waited for its result. Atomic does not write a boundary while a tool call waits.
+**`coveredThroughEntryId`.** Atomic writes it during resume-budget compaction on Claude models with fixed thinking budgets. As a result, added resume context replays after the boundary. This context is updated instructions, blueprint context, or recovery notices. It is also on boundaries that earlier versions wrote while a tool call waited for its result. Atomic does not write a boundary while a tool call waits.
 
 Key `details` fields include:
 
@@ -710,7 +710,11 @@ Generated one-line session summary written when the agent goes idle and shown in
 
 ### WorktreeSnapshotEntry (retired in 0.11.0) {#worktreesnapshotentry}
 
-Atomic 0.10.x and earlier wrote `type: "worktree_snapshot"` entries storing Git-patch worktree state inside session history. Atomic 0.11.0+ no longer writes `worktree_snapshot` entries; active disk-image snapshots store data in external `snapshots.storage` and record only small `custom` (`customType: "atomic.snapshot"`) pointers in session history. Atomic lazily replaces existing pre-0.11.0 `worktree_snapshot` entries in place with `custom` (`customType: "atomic.snapshot.removed"`) tombstones. It does this after your first prompt settles. For unopened sessions, it does this after a 24-hour quiet window. Conversations, branches, and forks stay unchanged. See [Save and restore worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
+Atomic 0.10.x and earlier wrote `type: "worktree_snapshot"` entries storing Git-patch worktree state inside session history. Atomic 0.11.0+ no longer writes `worktree_snapshot` entries; active disk-image snapshots store data in external `snapshots.storage` and record only small `custom` (`customType: "atomic.snapshot"`) pointers in session history.
+
+Atomic lazily replaces existing pre-0.11.0 `worktree_snapshot` entries in place with `custom` (`customType: "atomic.snapshot.removed"`) tombstones. It does this after your first prompt settles. For unopened sessions, it does this after a 24-hour quiet window. Conversations, branches, and forks stay unchanged.
+
+See [Save and restore worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Saved diagnostic notices
 
