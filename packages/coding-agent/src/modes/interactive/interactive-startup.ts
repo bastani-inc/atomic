@@ -93,6 +93,7 @@ import {
 } from "./post-startup-highlight.ts";
 import { sessionLoadingDock, withSessionLoading } from "./session-loading.js";
 import { showSessionNotices } from "./session-notices.ts";
+import { showSessionStoreStatus } from "./session-store-status.ts";
 import {
 	abortStartupShell,
 	handOverStartupShell,
@@ -719,6 +720,11 @@ InteractiveModeBase.prototype.run = async function (this: InteractiveModeBase): 
 
 	showSessionNotices(this, startupDiagnostics);
 	showResumeNotices(this, resumeNotices);
+	// Deferred startup rebuilds the chat; a store's error goes into the chat once that is done. The input loop starts
+	// that startup; a failure that comes first waits for it there.
+	showSessionStoreStatus(this, this.sessionManager, () =>
+		this.deferredStartupPending || this.deferredStartupPromise ? this.ensureDeferredStartupComplete() : undefined,
+	);
 
 	const modelsJsonError = this.session.modelRuntime.getError();
 	if (modelsJsonError) {

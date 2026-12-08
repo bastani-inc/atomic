@@ -12,6 +12,7 @@ import { acquireLiveSessionClaim } from "../../core/session-claims.js";
 import type { SessionInfo } from "../../core/session-manager.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
 import { createSessionId } from "../../core/session-manager-validation.ts";
+import { sessionStoreReady } from "../../core/session-store-binding.ts";
 import { commandInFolder, quoteShellWord, type RestoreFilesReport } from "../../core/snapshots/index.js";
 import { canonicalizePathAsync } from "../../utils/paths.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
@@ -483,9 +484,14 @@ InteractiveModeBase.prototype.showTreeSelector = async function (
 InteractiveModeBase.prototype.showSessionSelector = function (this: InteractiveModeBase): void {
 	this.showSelector((done) => {
 		const selector = new SessionSelectorComponent(
-			(onProgress) =>
-				SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionStore(), onProgress),
-			(onProgress) => SessionManager.listAll(this.sessionManager.getSessionStore(), onProgress),
+			async (onProgress) => {
+				await sessionStoreReady(this.sessionManager);
+				return SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionStore(), onProgress);
+			},
+			async (onProgress) => {
+				await sessionStoreReady(this.sessionManager);
+				return SessionManager.listAll(this.sessionManager.getSessionStore(), onProgress);
+			},
 			async (selected) => {
 				done();
 				await resumeCatalogSelection(this, selected);
@@ -559,9 +565,10 @@ InteractiveModeBase.prototype.handleResumeTarget = async function (
 		return;
 	}
 	try {
-		const sessions = await withSessionLoading(this, "Finding session", () =>
-			SessionManager.listAll(this.sessionManager.getSessionStore()),
-		);
+		const sessions = await withSessionLoading(this, "Finding session", async () => {
+			await sessionStoreReady(this.sessionManager);
+			return SessionManager.listAll(this.sessionManager.getSessionStore());
+		});
 		const resolution = resolveResumeTarget(target, sessions);
 		if (resolution.kind === "session") {
 			await resumeCatalogSelection(this, resolution.session);

@@ -31,12 +31,14 @@ import { historyLoadingMessage, type SessionLoadPhase } from "./core/session-loa
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { classifiedWorkflowMetadata } from "./core/session-manager-classification.ts";
 import { createSessionId } from "./core/session-manager-validation.ts";
-import { assertSessionNotOpenElsewhere } from "./core/session-open-markers.js";
+import { acquireSessionOpenMarker, assertSessionNotOpenElsewhere } from "./core/session-open-markers.js";
 import {
 	resolveSessionStore,
+	type SessionStorageOptions,
 	selectSessionStorageWithSettings,
 	selectSessionStorageWithSettingsAsync,
 } from "./core/session-storage.js";
+import { bindSessionStoreLater, sessionStoreBinding, sessionStoreFailureText } from "./core/session-store-binding.ts";
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { type StorageSelection, storageSelectionKey } from "./core/storage/provider.js";
 import { MemorySessionStore } from "./core/storage/session/memory-session-store.js";
@@ -51,6 +53,7 @@ import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/global-th
 import { isSessionIdPrefix, resolveSessionIdTargetAcrossScopes } from "./session-id-target.js";
 import { isInteractiveEngineChild } from "./utils/interactive-engine-env.ts";
 import { createSessionCwdMatcherAsync, resolvePath } from "./utils/paths.ts";
+import { terminalDisplayText } from "./utils/terminal-text.ts";
 
 type ResolvedSession =
 	| { type: "local" | "global"; id: string; cwd: string }
@@ -385,21 +388,32 @@ export async function refreshSessionStorage(
 	settingsManager: SettingsManager,
 	sessionStore?: SessionStore | StorageSelection,
 ): Promise<SessionStore | undefined> {
-	const planned = await plannedSessionStorage(manager, parsed, settingsManager, sessionStore);
-	if (planned === undefined) return undefined;
-	const { options, key } = planned;
-	const previous = manager.getSessionStore();
-	const next = await resolveSessionStore(manager.getCwd(), options);
+	if ((await plannedSessionStorage(manager, parsed, settingsManager, sessionStore)) === undefined) return undefined;
+	// A session still on its way to the store its startup selected does not wait for that store: the move there waits
+	// while the project's own store takes the session, and ends once it did.
+	const binding = sessionStoreBinding(manager);
+	const releaseMoves = binding?.holdMoves();
 	try {
-		await manager.rebindStore(next, true);
-	} catch (error) {
-		await next.close();
-		throw error;
+		const planned = await plannedSessionStorage(manager, parsed, settingsManager, sessionStore);
+		if (planned === undefined) return undefined;
+		const { options, key } = planned;
+		const next = await resolveSessionStore(manager.getCwd(), options);
+		let previous: SessionStore | undefined;
+		try {
+			// The store the session leaves is the one the move itself replaced, after any startup move that ran first.
+			previous = await manager.rebindStore(next, true);
+		} catch (error) {
+			await next.close();
+			throw error;
+		}
+		await binding?.retire();
+		initialStorageKeys.set(manager, key);
+		ownedSessionManagerStores.set(manager, next);
+		await previous?.close();
+		return next;
+	} finally {
+		releaseMoves?.();
 	}
-	initialStorageKeys.set(manager, key);
-	ownedSessionManagerStores.set(manager, next);
-	await previous.close();
-	return next;
 }
 
 export async function createSessionManager(
@@ -415,37 +429,98 @@ export async function createSessionManager(
 	},
 	progress?: SessionOpeningProgress,
 	reserve?: ReserveCliSession,
+	storeOpensLater = false,
 ): Promise<SessionManager> {
 	validateImportFlags(parsed);
+	const storageOptions = {
+		sessionStore,
+		settings: settingsManager.getSettings(),
+		noSession: parsed.noSession,
+		sessionDir: parsed.sessionDir ?? sessionDir,
+		sessionStorePath: parsed.sessionStorePath,
+		sessionPrefix: parsed.sessionPrefix,
+	};
+	const selection =
+		probe || !storeOpensLater ? undefined : await selectSessionStorageWithSettingsAsync(cwd, storageOptions);
+	if (selection !== undefined && !("load" in selection) && selection.kind === "adapter" && startsNewSession(parsed)) {
+		return createSessionManagerOpeningStoreLater(cwd, storageOptions, selection, reserve);
+	}
 	const store = await timeStep("store", "resume", () =>
 		probe
 			? openProbedSessionStorage(cwd, probe.selection, probe.agentDir, parsed.session, probe.timeoutMs)
-			: resolveSessionStore(cwd, {
-					sessionStore,
-					settings: settingsManager.getSettings(),
-					noSession: parsed.noSession,
-					sessionDir: parsed.sessionDir ?? sessionDir,
-					sessionStorePath: parsed.sessionStorePath,
-					sessionPrefix: parsed.sessionPrefix,
-				}),
+			: resolveSessionStore(cwd, storageOptions),
 	);
 	try {
 		const manager = await createSessionManagerWithStore(parsed, cwd, settingsManager, store, progress, reserve);
 		if (store !== sessionStore) ownedSessionManagerStores.set(manager, store);
-		const selection = await selectSessionStorageWithSettingsAsync(cwd, {
-			sessionStore,
-			settings: settingsManager.getSettings(),
-			noSession: parsed.noSession,
-			sessionDir: parsed.sessionDir ?? sessionDir,
-			sessionStorePath: parsed.sessionStorePath,
-			sessionPrefix: parsed.sessionPrefix,
-		});
-		if (!("load" in selection)) initialStorageKeys.set(manager, storageSelectionKey(selection, getAgentDir()));
+		const selected = await selectSessionStorageWithSettingsAsync(cwd, storageOptions);
+		if (!("load" in selected)) initialStorageKeys.set(manager, storageSelectionKey(selected, getAgentDir()));
 		return manager;
 	} catch (error) {
 		if (store !== sessionStore) await closeStoreAfter(store, error);
 		throw error;
 	}
+}
+
+/** Whether the flags start a new session, which needs nothing from the store to begin. */
+function startsNewSession(parsed: Args): boolean {
+	return (
+		parsed.import === undefined &&
+		!parsed.noSession &&
+		parsed.fork === undefined &&
+		parsed.session === undefined &&
+		!parsed.resume &&
+		!parsed.continue &&
+		parsed.sessionId === undefined
+	);
+}
+
+/**
+ * A new session on a storage adapter, such as PostgreSQL, starts on an in-memory store at once, while the adapter's
+ * store opens in the background; the session then moves there with all its entries, in order. Startup never waits on
+ * the store's connection or its table checks. A failed open leaves the session in memory, unsaved, until
+ * something that needs the store opens it again.
+ */
+async function createSessionManagerOpeningStoreLater(
+	cwd: string,
+	storageOptions: SessionStorageOptions,
+	selection: Extract<StorageSelection, { kind: "adapter" }>,
+	reserve: ReserveCliSession | undefined,
+): Promise<SessionManager> {
+	// No released-history files: nothing of this session is kept outside the store its settings select.
+	const provisional: SessionStore = new MemorySessionStore(createSessionCwdMatcherAsync);
+	let manager: SessionManager;
+	try {
+		manager = await createProvisionalSession(provisional, cwd, undefined, reserve);
+	} catch (error) {
+		await closeStoreAfter(provisional, error);
+		throw error;
+	}
+	const binding = bindSessionStoreLater(manager, {
+		open: () => resolveSessionStore(cwd, storageOptions),
+		holdOpen: (store, sessionId) => acquireSessionOpenMarker(sessionId, { store, agentDir: getAgentDir() }),
+		onUnsaved: (error) => console.error(chalk.yellow(terminalDisplayText(sessionNotSavedMessage(error)))),
+	});
+	const closeProvisional = provisional.close.bind(provisional);
+	let closing: Promise<void> | undefined;
+	provisional.close = () => {
+		closing ??= (async () => {
+			try {
+				await binding.close();
+			} finally {
+				await closeProvisional();
+			}
+		})();
+		return closing;
+	};
+	ownedSessionManagerStores.set(manager, provisional);
+	initialStorageKeys.set(manager, storageSelectionKey(selection, getAgentDir()));
+	return manager;
+}
+
+/** What an exit says when the session's store never opened, with the store's own error and its fix. */
+export function sessionNotSavedMessage(error: unknown): string {
+	return `This session was not saved: ${sessionStoreFailureText(error)}`;
 }
 
 async function createSessionManagerWithStore(
@@ -727,6 +802,11 @@ export interface OpenCliSessionOptions {
 	readonly eagerHistoryEntries?: number;
 	/** The isolated engine can open a session already claimed by the host that is starting it. */
 	readonly hostClaimPid?: number;
+	/**
+	 * Whether a new session on a storage adapter may start on an in-memory store while the adapter's store opens in the
+	 * background: true for an interactive terminal, whose session moves there once the TUI is up.
+	 */
+	readonly storeOpensLater?: boolean;
 }
 
 export interface OpenedCliSession {
@@ -799,6 +879,7 @@ export async function openCliSession(
 			probe,
 			progress,
 			reserveClaim,
+			options.storeOpensLater === true,
 		);
 	const sessionManager = await (progress !== undefined &&
 	(resuming || parsed.fork !== undefined || parsed.sessionId !== undefined || parsed.import !== undefined)

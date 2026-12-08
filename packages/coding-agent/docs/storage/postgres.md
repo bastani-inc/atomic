@@ -248,6 +248,14 @@ For SDK apps using `openPostgresDatabase()`, see [`@bastani/atomic-storage-postg
 
 ## When a live session is waiting for PostgreSQL
 
+When you start an interactive session, Atomic does not wait for PostgreSQL. Atomic shows the prompt immediately and connects in the background. When the connection is ready, Atomic saves the session to PostgreSQL. The save includes all entries from before the connection, in the same order.
+
+When you resume a session with `--resume`, `--continue`, `--session` or `--fork`, Atomic connects first, because it reads the saved sessions. Runs with `--print`, `--mode json` or `--mode rpc` also connect first.
+
+If Atomic cannot connect, the session continues, but Atomic does not save it. The footer shows **Session not saved** and the reason. The chat shows the full error and its fix. Atomic does not save the session to a different store.
+
+To connect again, open `/resume` or use `/new`. Atomic removes the footer line only after it saves the session. A working connection is not always sufficient. An earlier save can stop after it writes part of the session to PostgreSQL. In that case, Atomic does not overwrite that record, and the session stays unsaved. If you quit before Atomic saves the session, Atomic shows **This session was not saved** and the reason.
+
 If a save takes about 10 seconds, Atomic shows **Waiting for PostgreSQL to save this session**. If it knows the connection was lost, the notice says it is waiting to reconnect. You'll see another notice about once a minute until the save finishes. In print and `--mode json`, these notices go to stderr. When the save completes, Atomic tells you it saved the changes and continues the session.
 
 Leave the session running during a stall, restart, or temporary disconnection. Atomic keeps pending messages and subagent records in order, checks what the database already saved, and continues without dropping or duplicating those records. There is no overall recovery timeout for a live session. The wait ends early if you stop Atomic, or if another process actually writes to the same session and takes over. If you stop Atomic before the recovery notice, changes that haven't been saved may not be available when you resume. If you see **Another process wrote to session**, continue with that process or reopen the session after it stops; don't start a second copy only to clear a waiting notice.

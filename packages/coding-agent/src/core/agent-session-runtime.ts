@@ -70,6 +70,7 @@ import {
 } from "./session-load-events.js";
 import { SessionEntryError, SessionManager } from "./session-manager.ts";
 import { createSessionId } from "./session-manager-validation.ts";
+import { sessionStoreReady } from "./session-store-binding.ts";
 import { type StorageFailureCause, StorageRollbackError } from "./storage/errors.js";
 import { JsonlSessionStore } from "./storage/session/jsonl-session-store.js";
 import type { SessionImportResult } from "./storage/session/parent-links.js";
@@ -246,7 +247,11 @@ export class AgentSessionRuntime {
 		return withSessionLoadEvents(
 			target,
 			(event) => this.emitEvent(event),
-			(phase) => this.replaceOperation((claim) => operation(phase, claim)),
+			async (phase) => {
+				// Another session lives in the store this one is still moving to: wait for that store, or fail as it does.
+				await sessionStoreReady(this.session.sessionManager);
+				return this.replaceOperation((claim) => operation(phase, claim));
+			},
 			({ cancelled }) => cancelled,
 		);
 	}
@@ -1125,6 +1130,7 @@ export class AgentSessionRuntime {
 		history?: "tail" | "full",
 		phase?: SessionLoadPhase,
 	): Promise<AgentSession> {
+		await sessionStoreReady(this.session.sessionManager);
 		phase?.("Reading session history");
 		const store = this.session.sessionManager.getSessionStore();
 		if ((await this.boundedSessionLookup(store.readHeader(sessionId), sessionId)) === undefined) {
