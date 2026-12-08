@@ -4,9 +4,14 @@ sidebarTitle: "JSON event stream"
 description: "Run prompts with atomic --mode json and parse newline-delimited JSON session events in scripts and CI."
 ---
 
-This guide is for developers running Atomic in shell scripts, CI pipelines, and batch jobs that need structured event output. By the end of this page, you can run one or more prompts with `atomic --mode json`, parse the emitted newline-delimited JSON (NDJSON) events, filter output with `jq`, and handle exit codes reliably.
+This guide is for developers running Atomic in shell scripts, CI pipelines, and batch jobs that need structured event output. With this page, you can do these tasks:
 
-If you only need plain text output, see [Non-interactive mode](/guides/non-interactive). If you need to send follow-up commands to a live process or embed Atomic in Node.js, compare [RPC mode](/rpc) and the [TypeScript SDK](/sdk) on [Choose an integration mode](/programmatic).
+- Run one or more prompts with `atomic --mode json`.
+- Parse the emitted newline-delimited JSON (NDJSON) events.
+- Filter output with `jq`.
+- Handle exit codes reliably.
+
+If you only need plain text output, see [Non-interactive mode](/guides/non-interactive). You can need to send follow-up commands to a live process, or embed Atomic in Node.js. Then compare [RPC mode](/rpc) and the [TypeScript SDK](/sdk) on [Choose an integration mode](/programmatic).
 
 ## Before you begin
 
@@ -43,7 +48,7 @@ JSON mode supports the following input and isolation options:
 - **Per-process session storage isolation:** Pass `--storage <json>`, `--storage-file <path>`, or `--session-store <path>` (with optional `--session-prefix <prefix>`), or set `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE`, to isolate CI or script runs without editing saved settings. See [Selecting storage per process](/storage#selecting-storage-per-process).
 
 <Note>
-If a saved default `provider/model` names an unsupported provider or a session storage override fails with `StorageConfigError`, JSON mode writes the diagnostic to stderr and exits with code `1`. Stdout can contain loading events, but not a model reply. Supported providers with an unknown model or missing credentials fall back through normal model selection.
+A saved default `provider/model` can name a provider that is not supported. Or a session storage override can fail with `StorageConfigError`. Then JSON mode writes the diagnostic to stderr, and exits with code `1`. Stdout can contain loading events, but not a model reply. Supported providers with an unknown model or missing credentials fall back through normal model selection.
 </Note>
 
 ## Output format
@@ -71,7 +76,7 @@ Session events follow as the turn runs:
 {"type":"agent_settled","aborted":false}
 ```
 
-Unlike RPC mode, JSON mode doesn't add `entryId` or `seq` fields to `message_end`.
+Unlike RPC mode, JSON mode does not add `entryId` or `seq` fields to `message_end`.
 
 ### Wire format for `message_update`
 
@@ -88,7 +93,7 @@ Atomic treats a non-assistant message on `message_update` as a protocol violatio
 
 ## Event reference
 
-Use the following sections to look up every event type emitted in JSON mode.
+Use these sections to find all event types that JSON mode emits.
 
 ### Session and agent events
 
@@ -141,7 +146,7 @@ The following table lists the session and agent events emitted on stdout:
 | `snapshot_save_failed` | A worktree snapshot was not saved, conflicted or was skipped; the turn is unaffected. A turn-end failure is reported once per error code until a save succeeds | `reason`, `report`, `notice?` |
 | `snapshot_restored` | The worktree snapshot restore that ran while the session opened, once per session | `report`, `notice?` |
 
-Final assistant messages and tool results include optional `durationMs` timing. On `tool_execution_end`, `durationMs` measures how long `execute()` ran with a monotonic clock; Atomic omits it when the tool didn't run.
+Final assistant messages and tool results include optional `durationMs` timing. On `tool_execution_end`, `durationMs` measures how long `execute()` ran with a monotonic clock; Atomic omits it when the tool did not run.
 
 ### PostgreSQL session storage reconnection
 
@@ -156,7 +161,11 @@ In `--mode json`, Atomic also writes a human-readable `Warning:` or `Info:` line
 
 ### Delivery reports {#delivery-reports}
 
-Atomic reports a background task's completion notice that is late. When a notice has waited 60 seconds without reaching the session it's for, Atomic emits `delivery_overdue` once for it. A notice kept for a subagent that isn't running waits for that subagent to run again, and Atomic reports it only if it is still waiting 60 seconds after the subagent runs. When the notice arrives, Atomic emits `delivery_recovered` with the total wait. A notice for one of your subagents carries `subagentSessionId`, and `agentName` while that subagent runs. A notice for the session itself carries neither:
+Atomic reports a background task's completion notice that is late. When a notice has waited 60 seconds without reaching the session it is for, Atomic emits `delivery_overdue` once for it.
+
+A notice kept for a subagent that does not run waits for that subagent to run again. Atomic reports it only if it still waits 60 seconds after the subagent runs.
+
+When the notice arrives, Atomic emits `delivery_recovered` with the total wait. A notice for one of your subagents carries `subagentSessionId`, and `agentName` while that subagent runs. A notice for the session itself carries neither:
 
 ```json
 {"type":"delivery_overdue","kind":"notice","taskId":"task-3-1-17","completionId":"3d6c…","subagentSessionId":"019a6f2e-…","agentName":"worker-3","waitedMs":60012}
@@ -167,7 +176,7 @@ Use the pair to measure how long notices wait, or to show your own warning. Atom
 
 ### Blueprint build events
 
-When resuming a session whose worktree blueprint build runs in the background (see [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)), the CLI runner emits two events outside `AgentSessionEvent`:
+You can resume a session whose worktree blueprint build runs in the background. See [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs). Then the CLI runner emits two events outside `AgentSessionEvent`:
 
 ```json
 {"type":"blueprint_build_waiting","root":"/home/user/.atomic/agent/worktree-snapshots/worktrees/3f9c2a1b7d4e5f60718293a4-1","message":"Waiting for ..."}
@@ -180,8 +189,8 @@ When resuming a session whose worktree blueprint build runs in the background (s
 
 Keep the following lifecycle details in mind when parsing event streams:
 
-- **Automatic compaction:** `compaction_end.result.form` is `"cleared"` when Atomic cleared the context window and `"compacted"` when a compactor model or extension replaced it. When `willRetry` is `true`, Atomic retries the interrupted turn automatically, for example after context overflow. If overflow recovery is exhausted, `unresolvedOverflow: true` and `errorMessage` are set; check `result` and `errorMessage` independently because both can appear when a saved boundary still exceeded the provider's input limit.
-- **Branch summaries versus compaction:** Branch summaries use the retry policy and emit `summarization_retry_*` events. Compaction doesn't retry a failing compactor call; it clears context instead and emits no `compaction_usage` when clearing.
+- **Automatic compaction:** `compaction_end.result.form` is `"cleared"` when Atomic cleared the context window and `"compacted"` when a compactor model or extension replaced it. When `willRetry` is `true`, Atomic retries the interrupted turn automatically, for example after context overflow. If overflow recovery has no more options, `unresolvedOverflow: true` and `errorMessage` are set. Check `result` and `errorMessage` independently. Both can appear when a saved boundary was still larger than the input limit of the provider.
+- **Branch summaries versus compaction:** Branch summaries use the retry policy and emit `summarization_retry_*` events. Compaction does not retry a failing compactor call; it clears context instead and emits no `compaction_usage` when clearing.
 - **`agent_end` versus `agent_settled`:** `agent_end` finishes one low-level agent loop while automatic retries (`retryPending: true`), compaction recovery, or queued messages might still continue. Wait for `agent_settled` to track full turn-chain completion.
 
 <Accordion title="TypeScript AgentSessionEvent union (SDK reference)">
@@ -387,8 +396,8 @@ Use the following table to resolve common JSON stream issues:
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| First line on stdout isn't `type: "session"` | Loading events (`session_load_*`) or `blueprint_build_waiting` can precede the session header. | Filter by `.type == "session"` instead of reading line 1 positionally. |
-| `jq` prints nothing until the command exits | `jq` buffers output by default when stdout isn't an interactive terminal (TTY) or when chained in a pipeline. | Pass `--unbuffered` to `jq` when streaming `message_update` deltas. |
+| First line on stdout is not `type: "session"` | Loading events (`session_load_*`) or `blueprint_build_waiting` can precede the session header. | Filter by `.type == "session"` instead of reading line 1 positionally. |
+| `jq` prints nothing until the command exits | `jq` buffers output by default when stdout is not an interactive terminal (TTY) or when chained in a pipeline. | Pass `--unbuffered` to `jq` when streaming `message_update` deltas. |
 | Command stops with exit code `75` | The session passed to `--session` is open in another live Atomic process. | Wait for the other process to finish, or omit `--session` / pass `--no-session` for isolated runs. |
 | Parser exits early during a retry or compaction | `agent_end` fires after one low-level attempt, even when `retryPending` is `true` or compaction recovery follows. | Wait for `agent_settled` before treating the prompt chain as finished. |
 | Command exits `1` with no assistant reply | The configured provider is unsupported or a session storage override failed with `StorageConfigError`. | Inspect stderr instead of suppressing it with `2>/dev/null`, and fix the provider or session storage flag. |
