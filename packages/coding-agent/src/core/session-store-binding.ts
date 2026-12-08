@@ -17,12 +17,19 @@ export type SessionStoreBindingState =
 /** The part of a session manager a binding moves: the session's entries, in order, into another store. */
 export interface BindableSessionManager {
 	rebindStore(store: SessionStore, removeProvisionalRecord: boolean): Promise<void>;
-	getEntries(): readonly unknown[];
+	getEntries(): readonly { readonly id: string }[];
+	getSessionId(): string;
+	getHeader(): { readonly createdAt: string; readonly cwd: string } | null;
 }
 
 export interface SessionStoreBindingOptions {
 	/** Opens the selected store: one call per attempt. */
 	readonly open: () => Promise<SessionStore>;
+	/**
+	 * Marks the session open in the selected store before its record appears there, so other hosts never delete or
+	 * trim it, and resolves with what removes the mark. Rejects when the mark cannot be made; the move then fails.
+	 */
+	readonly holdOpen?: (store: SessionStore, sessionId: string) => Promise<() => Promise<void>>;
 	/** Told once when the binding closes with entries the selected store never received. */
 	readonly onUnsaved?: (error: unknown) => void;
 }
@@ -45,6 +52,10 @@ export class SessionStoreBinding {
 	private bound: SessionStore | undefined;
 	/** A move into an opened store is in progress: a close waits for it instead of leaving that store open. */
 	private moving = false;
+	/** Another move of the session holds this binding's moves until it ends: see {@link holdMoves}. */
+	private held: Promise<void> | undefined;
+	/** Removes the open mark this binding holds in the store the session moved to. */
+	private releaseOpenMark: (() => Promise<void>) | undefined;
 	private closing: Promise<void> | undefined;
 	/** The binding no longer moves the session: it closed, or another move took the session. */
 	private ended = false;
@@ -82,6 +93,7 @@ export class SessionStoreBinding {
 	ready(): Promise<void> {
 		if (this.current.status === "open" || this.current.status === "retired") return Promise.resolve();
 		if (this.closing !== undefined || this.ended) return Promise.reject(new BindingClosedError());
+		if (this.held !== undefined) return this.held.then(() => this.ready());
 		this.allowMove();
 		if (this.attempt !== undefined) return this.attempt;
 		return this.start();
@@ -105,14 +117,32 @@ export class SessionStoreBinding {
 	}
 
 	/**
+	 * Holds this binding's moves while another move (a project's own storage setting) takes the session: an open that
+	 * resolves meanwhile waits, and a caller that needs the store waits too. The returned function ends the hold; call
+	 * {@link retire} first when the other move succeeded.
+	 */
+	holdMoves(): () => void {
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		this.held = held;
+		return () => {
+			if (this.held === held) this.held = undefined;
+			release();
+		};
+	}
+
+	/**
 	 * Hands the session over to another move, which took it to the store a project's own settings select: this binding
 	 * moves nothing more, reports nothing at close, and an open still in flight closes the store it opens.
 	 */
-	retire(): void {
+	async retire(): Promise<void> {
 		if (this.ended) return;
 		this.ended = true;
 		bindings.delete(this.manager);
 		this.transition({ status: "retired" });
+		await this.dropOpenMark();
 	}
 
 	/**
@@ -129,9 +159,16 @@ export class SessionStoreBinding {
 			this.ended = true;
 			if (!retired && this.current.status === "failed" && this.unsaved())
 				this.options.onUnsaved?.(this.current.error);
+			await this.dropOpenMark();
 			if (this.bound !== undefined) await this.bound.close();
 		})();
 		return this.closing;
+	}
+
+	private async dropOpenMark(): Promise<void> {
+		const release = this.releaseOpenMark;
+		this.releaseOpenMark = undefined;
+		await release?.().catch(() => undefined);
 	}
 
 	private unsaved(): boolean {
@@ -147,6 +184,7 @@ export class SessionStoreBinding {
 			},
 			(error: unknown) => {
 				this.attempt = undefined;
+				redactFailure(error);
 				this.transition({ status: "failed", error });
 				throw error;
 			},
@@ -159,20 +197,46 @@ export class SessionStoreBinding {
 	private async bind(): Promise<void> {
 		const store = await this.options.open();
 		await this.moveAllowed;
+		while (this.held !== undefined) await this.held;
 		if (this.ended) {
 			await store.close().catch(() => undefined);
 			throw new BindingClosedError();
 		}
 		this.moving = true;
+		const sessionId = this.manager.getSessionId();
+		let releaseOpenMark: (() => Promise<void>) | undefined;
 		try {
+			releaseOpenMark = await this.options.holdOpen?.(store, sessionId);
+			await this.removeOwnRecord(store);
 			await this.manager.rebindStore(store, true);
 		} catch (error) {
+			await this.removeOwnRecord(store).catch(() => undefined);
+			await releaseOpenMark?.().catch(() => undefined);
 			await store.close().catch(() => undefined);
 			throw error;
 		} finally {
 			this.moving = false;
 		}
 		this.bound = store;
+		this.releaseOpenMark = releaseOpenMark;
+	}
+
+	/**
+	 * Removes a record of this session that an earlier move wrote before it failed, but only when it is that move's own
+	 * copy: the same header, and entries that are, in order, the first of the session's own. Any other record stays,
+	 * and the move then fails on it.
+	 */
+	private async removeOwnRecord(store: SessionStore): Promise<void> {
+		const sessionId = this.manager.getSessionId();
+		const found = await store.readHeader(sessionId);
+		if (found === undefined) return;
+		const header = this.manager.getHeader();
+		if (header === null || found.createdAt !== header.createdAt || found.cwd !== header.cwd) return;
+		const saved = await store.load(sessionId);
+		const own = this.manager.getEntries();
+		if (saved.entries.length > own.length || saved.entries.some((entry, index) => own[index]?.id !== entry.id))
+			return;
+		await store.delete(sessionId);
 	}
 
 	private transition(state: SessionStoreBindingState): void {
@@ -226,6 +290,27 @@ export function sessionStoreSettled(manager: object): Promise<void> {
 export function sessionStoreMove(manager: object): Promise<void> | undefined {
 	const binding = bindings.get(manager);
 	return binding?.state.status === "opening" ? binding.settled() : undefined;
+}
+
+/** How far {@link redactFailure} follows `cause`. */
+const MAX_REDACTED_CAUSES = 8;
+
+/**
+ * Removes the user info of every URL in a failure this binding owns and in its causes, in place, so every surface
+ * that shows the failure, its message included, shows none.
+ */
+function redactFailure(error: unknown): void {
+	let current: unknown = error;
+	for (let depth = 0; depth < MAX_REDACTED_CAUSES && current instanceof Error; depth++) {
+		const redacted = redactUrlCredentials(current.message);
+		if (redacted !== current.message) {
+			// A frozen error keeps its message; sessionStoreFailureText still redacts it wherever the session shows it.
+			try {
+				Object.defineProperty(current, "message", { value: redacted, configurable: true, writable: true });
+			} catch {}
+		}
+		current = current.cause;
+	}
 }
 
 /**

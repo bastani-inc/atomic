@@ -721,8 +721,11 @@ InteractiveModeBase.prototype.run = async function (this: InteractiveModeBase): 
 
 	showSessionNotices(this, startupDiagnostics);
 	showResumeNotices(this, resumeNotices);
-	// Deferred startup rebuilds the chat; the store's error goes into the chat once that is done.
-	showSessionStoreStatus(this, this.sessionManager, this.ensureDeferredStartupComplete());
+	// Deferred startup rebuilds the chat; a store's error goes into the chat once that is done. The input loop starts
+	// that startup; a failure that comes first waits for it there.
+	showSessionStoreStatus(this, this.sessionManager, () =>
+		this.deferredStartupPending || this.deferredStartupPromise ? this.ensureDeferredStartupComplete() : undefined,
+	);
 
 	if (migratedProviders && migratedProviders.length > 0) {
 		this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
