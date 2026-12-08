@@ -460,12 +460,7 @@ export async function createSessionManager(
 	}
 	let probed: ProbedHeader | undefined;
 	const store = await timeStep("store", "resume", async () => {
-		if (!probe) {
-			const resolved = await resolveSessionStore(cwd, storageOptions);
-			// A fork reads its source next.
-			if (parsed.fork !== undefined) openReaderEarly(resolved);
-			return resolved;
-		}
+		if (!probe) return resolveSessionStore(cwd, storageOptions);
 		const opened = await openProbedSessionStorage(
 			cwd,
 			probe.selection,
@@ -491,7 +486,7 @@ export async function createSessionManager(
 		if (!("load" in selected)) initialStorageKeys.set(manager, storageSelectionKey(selected, getAgentDir()));
 		return manager;
 	} catch (error) {
-		if (store !== sessionStore) await closeStoreAfter(store, error);
+		if (store !== sessionStore) await closeFailedStore(store, error);
 		throw error;
 	}
 }
@@ -780,12 +775,28 @@ export function cliSessionStorageSelection(
 /** An id no session has, for probing storage when the resume names none. */
 const PROBE_SESSION_ID = "00000000-0000-7000-8000-000000000000";
 
+/** Stores whose read connection a resume opened before the session's read: see {@link openReaderEarly}. */
+const readersOpenedEarly = new WeakSet<SessionStore>();
+
 /**
  * Starts opening `store`'s read connection, for a read of a saved session that comes soon, so that on a network
  * database its handshake runs beside the lookup and claim before that read.
  */
 function openReaderEarly(store: SessionStore): void {
-	(store as { openReaderEarly?: () => void }).openReaderEarly?.();
+	const early = (store as { openReaderEarly?: () => void }).openReaderEarly;
+	if (early === undefined) return;
+	early.call(store);
+	readersOpenedEarly.add(store);
+}
+
+/**
+ * Closes the store of an open that failed. A store whose read connection the resume opened early closes in the
+ * background, so the failure, such as a session that another process holds, does not wait for a connection that the
+ * resume did not use.
+ */
+async function closeFailedStore(store: SessionStore, failure: unknown): Promise<void> {
+	if (readersOpenedEarly.has(store)) void closeStoreAfter(store, failure);
+	else await closeStoreAfter(store, failure);
 }
 
 /**
@@ -806,7 +817,7 @@ async function openProbedSessionStorage(
 			const header = await store.readHeader(sessionId ?? PROBE_SESSION_ID);
 			return { store, ...(sessionId === undefined ? {} : { probed: { sessionId, header } }) };
 		} catch (error) {
-			await closeStoreAfter(store, error);
+			await closeFailedStore(store, error);
 			throw error;
 		}
 	})();

@@ -1,14 +1,15 @@
 /**
  * A resume on a storage adapter, such as PostgreSQL, waits for each round trip to the database in turn. It reads the
- * session's header once, and it opens the store's read connection while the steps before the session's read run.
+ * session's header once, and it opens the store's read connection while the steps before the session's read run. A
+ * resume that fails before that read does not wait for the read connection.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { parseArgs } from "../src/cli/args.ts";
-import { SessionManager } from "../src/core/session-manager.ts";
+import { SessionAlreadyOpenError, SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
 import type { StorageSelection } from "../src/core/storage/provider.ts";
@@ -16,8 +17,12 @@ import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.t
 import { openCliSession } from "../src/main-session.ts";
 
 const STEPS = Symbol.for("atomic.test.resume-store-round-trips");
+const READER_GATE = Symbol.for("atomic.test.resume-store-round-trips.reader-gate");
 
-/** An adapter over a SQLite file that records each header read of the store and each open of its reader. */
+/**
+ * An adapter over a SQLite file that records each header read of the store and each open of its reader. A reader opens
+ * only once the reader gate, when the test sets one, settles.
+ */
 const ADAPTER_SOURCE = `import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 const record = (step) => globalThis[Symbol.for("atomic.test.resume-store-round-trips")].push(step);
 export default {
@@ -30,8 +35,9 @@ export default {
 			return get(sql, ...params);
 		};
 		const openReader = database.openReader.bind(database);
-		database.openReader = () => {
+		database.openReader = async () => {
 			record("reader");
+			await globalThis[Symbol.for("atomic.test.resume-store-round-trips.reader-gate")];
 			return openReader();
 		};
 		return database;
@@ -61,6 +67,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	delete (globalThis as Record<symbol, unknown>)[STEPS];
+	delete (globalThis as Record<symbol, unknown>)[READER_GATE];
 	rmSync(root, { recursive: true, force: true });
 });
 
@@ -115,6 +122,31 @@ describe("a resume by session id on a storage adapter", () => {
 			assert.ok(steps.indexOf("reader") < steps.indexOf("header"), `steps: ${steps.join(", ")}`);
 		} finally {
 			await manager.getSessionStore().close();
+		}
+	});
+
+	test("refuses at once when another process holds the session, while the read connection still opens", async () => {
+		const id = await savedSession();
+		// Another live process, the one that started this test, holds the session's claim.
+		mkdirSync(join(agentDir, "session-claims"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "session-claims", `${id}.json`),
+			JSON.stringify({ token: "another-process", pid: process.ppid, host: hostname() }),
+		);
+		const reader = Promise.withResolvers<void>();
+		(globalThis as Record<symbol, unknown>)[READER_GATE] = reader.promise;
+		try {
+			const outcome = await Promise.race([
+				resume(["--session", id]).then(
+					() => "opened",
+					(error: unknown) => error,
+				),
+				new Promise((resolve) => setTimeout(() => resolve("still waiting"), 5_000)),
+			]);
+			assert.ok(outcome instanceof SessionAlreadyOpenError, `outcome: ${String(outcome)}`);
+			assert.ok(steps.includes("reader"), "the read connection was still opening");
+		} finally {
+			reader.resolve();
 		}
 	});
 });
