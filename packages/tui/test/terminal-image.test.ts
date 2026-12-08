@@ -983,13 +983,16 @@ describe("Kitty command parsing linear-time and equivalence checks", () => {
 	});
 
 	it("handles repeated unterminated Kitty prefixes in linear time", () => {
-		const adversarial = "\x1b_G:".repeat(30_000);
+		// A linear scan of this line takes milliseconds in each call; the backtracking regular expression it replaced took
+		// over ten seconds in each. The budget leaves a loaded CI runner generous headroom, far below that.
+		const budgetMs = 2_000;
+		const adversarial = "\x1b_G:".repeat(100_000);
 		const start = performance.now();
 		registerKittyImageLines([adversarial]);
 		assert.strictEqual(getKittyImagePlacementRows(adversarial), undefined);
 		assert.strictEqual(getKittyImagePlacement(adversarial), undefined);
 		assert.strictEqual(cropKittyImageLine(adversarial, 0, 1), adversarial);
 		const elapsedMs = performance.now() - start;
-		assert.ok(elapsedMs < 250, `Expected linear-time handling, took ${elapsedMs.toFixed(1)} ms`);
+		assert.ok(elapsedMs < budgetMs, `Expected linear-time handling, took ${elapsedMs.toFixed(1)} ms`);
 	});
 });

@@ -36,18 +36,21 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/private-state.js", async
 	};
 });
 
-/** The folder holding this test's stand-in `powershell.exe`. */
-const standIn = vi.hoisted(() => ({ bin: "" }));
+/** The folder holding this test's stand-in `powershell.exe`, and when it was last looked up to be started. */
+const standIn = vi.hoisted(() => ({ bin: "", lookedUpAt: 0 }));
 
 // Windows PowerShell is started from Windows' own folder, which this machine doesn't have; here it is the stand-in.
 vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
 	return {
 		...real,
-		findProgram: async (command: string, ...rest: [NodeJS.ProcessEnv?, NodeJS.Platform?]) =>
-			process.platform === "win32" && command.toLowerCase() === "powershell.exe"
-				? join(standIn.bin, "powershell.exe")
-				: real.findProgram(command, ...rest),
+		findProgram: async (command: string, ...rest: [NodeJS.ProcessEnv?, NodeJS.Platform?]) => {
+			if (process.platform !== "win32" || command.toLowerCase() !== "powershell.exe") {
+				return real.findProgram(command, ...rest);
+			}
+			standIn.lookedUpAt = performance.now();
+			return join(standIn.bin, "powershell.exe");
+		},
 	};
 });
 
@@ -237,10 +240,16 @@ describe.skipIf(process.platform === "win32")("what is mounted at a folder, told
 		const logLine = readFileSync(join(bin, "powershell.log"), "utf8").trim().split("\n").at(-1) ?? "";
 		assert.ok(logLine.includes(`$target = '${link}';`), logLine);
 
-		const adversarial = `C:\\${"\\".repeat(60_000)}x`;
+		// Trimming this path takes milliseconds; the backtracking regular expression it replaced took seconds. Only the
+		// time until PowerShell is looked up counts, since starting it is a round trip of its own. The path stays shorter
+		// than the longest argument Linux passes to a program (128 KiB).
+		const budgetMs = 1_000;
+		const adversarial = `C:\\${"\\".repeat(120_000)}x`;
+		standIn.lookedUpAt = 0;
 		const start = performance.now();
 		await mountedImage(adversarial);
-		const elapsedMs = performance.now() - start;
-		assert.ok(elapsedMs < 500, `Expected linear-time mountPoint trimming, took ${elapsedMs.toFixed(1)} ms`);
+		assert.ok(standIn.lookedUpAt > start, "PowerShell was started for the folder");
+		const elapsedMs = standIn.lookedUpAt - start;
+		assert.ok(elapsedMs < budgetMs, `Expected linear-time mountPoint trimming, took ${elapsedMs.toFixed(1)} ms`);
 	});
 });

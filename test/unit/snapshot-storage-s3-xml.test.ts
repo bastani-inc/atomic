@@ -20,6 +20,8 @@ afterEach(async () => {
 
 async function startXmlCopyServer(initialSha: string) {
 	const responses: string[] = [];
+	/** When the server last started sending a copy answer. */
+	const answered = { at: 0 };
 	const etag = '"v1"';
 	const checksum = Buffer.from(initialSha, "hex").toString("base64");
 	const server = createServer((req, res) => {
@@ -36,6 +38,7 @@ async function startXmlCopyServer(initialSha: string) {
 		}
 		if (req.method === "PUT" && req.headers["x-amz-copy-source"]) {
 			const body = responses.shift() ?? '<CopyObjectResult><ETag>"v2"</ETag></CopyObjectResult>';
+			answered.at = performance.now();
 			res.writeHead(200, { "content-type": "application/xml" });
 			res.end(body);
 			return;
@@ -46,7 +49,7 @@ async function startXmlCopyServer(initialSha: string) {
 	servers.push(server);
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
 	const { port } = server.address() as AddressInfo;
-	return { url: `http://127.0.0.1:${port}`, responses };
+	return { url: `http://127.0.0.1:${port}`, responses, answered };
 }
 
 describe("S3 HTTP 200 XML classification", () => {
@@ -100,6 +103,10 @@ describe("S3 HTTP 200 XML classification", () => {
 	});
 
 	test("handles adversarial repeated XML comments and unclosed Code tags in linear time", async () => {
+		// Each answer is read in milliseconds; the backtracking regular expressions the reading replaced took tens of
+		// seconds on the first and last. Only the time from the server's answer to the refusal counts, and the budget
+		// leaves a loaded CI runner generous headroom, far below that.
+		const budgetMs = 2_000;
 		const sha = createHash("sha256").update("data").digest("hex");
 		const key = dataObjectKey(sha);
 		const srv = await startXmlCopyServer(sha);
@@ -113,8 +120,7 @@ describe("S3 HTTP 200 XML classification", () => {
 			srv.responses.push('<CopyObjectResult><ETag>"warm"</ETag></CopyObjectResult>');
 			assert.equal(await store.touch(key, { expectedSha256: sha }), true);
 
-			srv.responses.push(`<!--${"--><!--".repeat(28)}`);
-			const t1 = performance.now();
+			srv.responses.push(`<!--${"--><!--".repeat(32)}`);
 			await assert.rejects(
 				() => store.touch(key, { expectedSha256: sha }),
 				(err: unknown) =>
@@ -122,11 +128,10 @@ describe("S3 HTTP 200 XML classification", () => {
 					err.code === "unreachable" &&
 					(err.cause as Error | undefined)?.message === "Copy answered HTTP 200 without a CopyObjectResult",
 			);
-			const d1 = performance.now() - t1;
-			assert.ok(d1 < 500, `Expected linear-time XML prolog scan, took ${d1.toFixed(1)} ms`);
+			const d1 = performance.now() - srv.answered.at;
+			assert.ok(d1 < budgetMs, `Expected linear-time XML prolog scan, took ${d1.toFixed(1)} ms`);
 
 			srv.responses.push(`<!--${"--><!--".repeat(10_000)}`);
-			const t1Large = performance.now();
 			await assert.rejects(
 				() => store.touch(key, { expectedSha256: sha }),
 				(err: unknown) =>
@@ -134,11 +139,13 @@ describe("S3 HTTP 200 XML classification", () => {
 					err.code === "unreachable" &&
 					(err.cause as Error | undefined)?.message === "Copy answered HTTP 200 without a CopyObjectResult",
 			);
-			const d1Large = performance.now() - t1Large;
-			assert.ok(d1Large < 500, `Expected linear-time XML prolog scan on large input, took ${d1Large.toFixed(1)} ms`);
+			const d1Large = performance.now() - srv.answered.at;
+			assert.ok(
+				d1Large < budgetMs,
+				`Expected linear-time XML prolog scan on large input, took ${d1Large.toFixed(1)} ms`,
+			);
 
-			srv.responses.push(`<Error>${"<Code>".repeat(40_000)}`);
-			const t2 = performance.now();
+			srv.responses.push(`<Error>${"<Code>".repeat(160_000)}`);
 			await assert.rejects(
 				() => store.touch(key, { expectedSha256: sha }),
 				(err: unknown) =>
@@ -146,8 +153,8 @@ describe("S3 HTTP 200 XML classification", () => {
 					err.code === "unreachable" &&
 					(err.cause as Error | undefined)?.message === "Copy answered HTTP 200 with error InternalError",
 			);
-			const d2 = performance.now() - t2;
-			assert.ok(d2 < 500, `Expected linear-time XML tag extraction, took ${d2.toFixed(1)} ms`);
+			const d2 = performance.now() - srv.answered.at;
+			assert.ok(d2 < budgetMs, `Expected linear-time XML tag extraction, took ${d2.toFixed(1)} ms`);
 		} finally {
 			await store.close();
 		}
