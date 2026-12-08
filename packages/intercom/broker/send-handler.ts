@@ -411,6 +411,27 @@ export function answerAs(clientMessage: SendClientMessage, sender: BrokerConnect
   sendersAtReceipt.set(clientMessage, sender);
 }
 
+/** #4997: one-shot shared-route authorization attached to a single local reply frame without installing a local route. */
+export interface SharedReplyAuthorization {
+  readonly senderSessionId: string;
+  readonly targetSessionId: string;
+  readonly replyTo: string;
+  readonly onDelivered: () => Promise<void>;
+}
+
+const sharedReplyAuthorizations = new WeakMap<SendClientMessage, SharedReplyAuthorization>();
+
+/**
+ * #4997: authorize a single local reply on its existing shared `pending_asks` route (settling via `clearReply` on
+ * confirmed delivery) instead of installing a local route in `PendingQuestionIndex` or deleting the shared row early.
+ */
+export function authorizeSharedReply(
+  clientMessage: SendClientMessage,
+  authorization: SharedReplyAuthorization,
+): void {
+  sharedReplyAuthorizations.set(clientMessage, authorization);
+}
+
 /** Durable wake queue: the sender of `clientMessage` as the broker took it, once it has. */
 export function senderAtReceipt(clientMessage: SendClientMessage): BrokerConnectedSession | undefined {
   return sendersAtReceipt.get(clientMessage);
@@ -952,9 +973,18 @@ export function handleBrokerSend(
 		refuseReserved();
 		return;
 	}
-	const correlatedReply =
+	const sharedReply = sharedReplyAuthorizations.get(clientMessage);
+	if (sharedReply !== undefined) sharedReplyAuthorizations.delete(clientMessage);
+	const sharedReplyMatches =
+		sharedReply !== undefined &&
 		message.replyTo !== undefined &&
-		pendingQuestions.matchesReply(fromSession.info.id, target.info.id, message.replyTo);
+		sharedReply.senderSessionId === fromSession.info.id &&
+		sharedReply.targetSessionId === target.info.id &&
+		sharedReply.replyTo === message.replyTo;
+	const correlatedReply =
+		(message.replyTo !== undefined &&
+			pendingQuestions.matchesReply(fromSession.info.id, target.info.id, message.replyTo)) ||
+		sharedReplyMatches;
 	if (requirePendingReply && !correlatedReply) {
 		// #5101: a peer back on this broker whose routes it has not restored yet (its registration is still completing)
 		// may hold this reply's route. The reply waits for that restoration and is decided again; one still waiting when
@@ -1295,9 +1325,12 @@ export function handleBrokerSend(
         if (recipient.info.id !== target.info.id && clientMessage.resolveReplyTarget === true && senderAttemptId !== undefined)
           notify({ type: "question_target", messageId: message.id, attemptId: senderAttemptId, sessionId: recipient.info.id });
 	  }
-      if (message.replyTo !== undefined && pendingQuestions.clearReply(fromSession.info.id, recipient.info.id, message.replyTo)) {
-        deliveredMessages.settleQuestion(message.replyTo);
+      const localCleared =
+        message.replyTo !== undefined && pendingQuestions.clearReply(fromSession.info.id, recipient.info.id, message.replyTo);
+      if (localCleared || sharedReplyMatches) {
+        deliveredMessages.settleQuestion(message.replyTo!);
       }
+      const settleShared = sharedReplyMatches ? sharedReply.onDelivered() : undefined;
       if (message.replyTo !== undefined)
         pendingQuestions.releaseHeldFailures(message.replyTo, fromSession.info.id, recipient.registrationReturnAddress);
       if (supervisorSend) supervisorCache.record(message.id, fromSession.info.id, recipient.info.id);
@@ -1307,13 +1340,17 @@ export function handleBrokerSend(
       // before: an older client takes `queued` for an ask as a send it may forget.
       // The sender learns the message arrived only once the accepted record is durable, so its retry after a broker
       // that stopped first is answered from that record rather than delivered again.
+      const reportDelivered = (): void =>
+        notify(
+          paused === true && clientMessage.wakeEndedRecipient === true
+            ? { type: "queued", messageId: message.id, attemptId: senderAttemptId, target: PAUSED_LIVE_RECIPIENT_TARGET, position: 1 }
+            : { type: "delivered", messageId: message.id, attemptId: senderAttemptId },
+        );
       afterDurable(
-        () =>
-          notify(
-            paused === true && clientMessage.wakeEndedRecipient === true
-              ? { type: "queued", messageId: message.id, attemptId: senderAttemptId, target: PAUSED_LIVE_RECIPIENT_TARGET, position: 1 }
-              : { type: "delivered", messageId: message.id, attemptId: senderAttemptId },
-          ),
+        () => {
+          if (settleShared === undefined) reportDelivered();
+          else void settleShared.then(reportDelivered, reportDelivered);
+        },
         () =>
           notify({
             type: "delivery_failed",

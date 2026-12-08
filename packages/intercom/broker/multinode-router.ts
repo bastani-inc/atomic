@@ -113,6 +113,7 @@ import {
 } from "./send-order-gate.js";
 import {
 	answerAs,
+	authorizeSharedReply,
 	type BrokerConnectedSession,
 	deliveryTargetIdentity,
 	messageFrameFor,
@@ -891,8 +892,6 @@ export function isPlainSend(request: {
  */
 const UNCERTAIN_ALIAS = "uncertain-alias";
 const UNCERTAIN_ROUTE = "uncertain-route";
-/** #4997: reply to a local target whose ask route stays in shared storage and delivers through the shared outbox. */
-const SHARED_ROUTE = "shared-route";
 
 /** #5607: an id a session holds as an alias, by the token it owns it with, and whether it is confirmed its own now. */
 interface HeldAlias {
@@ -4844,7 +4843,7 @@ export class MultiNodeRouter {
 	private async adoptSharedRouteWithin(
 		request: RemoteSendRequest,
 		target: BrokerConnectedSession,
-	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE | typeof SHARED_ROUTE> {
+	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | typeof UNCERTAIN_ROUTE> {
 		const late = { abandoned: false };
 		const adopted = this.adoptSharedRoute(request, target, late);
 		// A reply that must answer an open ask can only be authorized by the shared state when this broker's routes do not
@@ -4886,7 +4885,7 @@ export class MultiNodeRouter {
 		request: RemoteSendRequest,
 		target: BrokerConnectedSession,
 		late: { readonly abandoned: boolean },
-	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | typeof SHARED_ROUTE> {
+	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS> {
 		const replyTo = request.message.replyTo;
 		if (replyTo === undefined || !this.sameLocalTarget(target)) return request;
 		// #5607: an ask to the id its sender holds as an alias, received under that id, is answered as that id.
@@ -4912,6 +4911,12 @@ export class MultiNodeRouter {
 		if (moved !== undefined && alias !== undefined && moved === alias.id) await this.confirmAlias(request, alias);
 		if (moved !== undefined) return answering(moved);
 		for (const replySenderSessionId of repliers) {
+			const settledAsk = {
+				senderSessionId: target.info.id,
+				targetSessionId: replySenderSessionId,
+				messageId: replyTo,
+			};
+			if (this.pendingRouteSettlements.get(askKey(settledAsk))?.mode === "clear") continue;
 			const route = { replySenderSessionId, replyTargetSessionId: target.info.id, replyTo };
 			const matched = await this.state.pendingAsks.matchesReply(route);
 			this.markRoutingProgress(request);
@@ -4927,10 +4932,28 @@ export class MultiNodeRouter {
 			// Its alias lost meanwhile authorizes nothing; one held unconfirmed leaves the shared route where it is.
 			if (sending === UNCERTAIN_ALIAS || (sending === request && replySenderSessionId !== request.from.info.id))
 				return sending;
-			// #4997: keep the ask on its existing shared route and deliver through the shared outbox (which settles
-			// `pendingAsks.clearReply` only on confirmed delivery), instead of installing a duplicate local route or
-			// risking a lost ask on a committed-but-unacknowledged `releaseRoute`.
-			return SHARED_ROUTE;
+			// #4997: keep the ask on its existing shared route (non-destructive `markReplied`, zero `releaseRoute`, zero
+			// local `pendingQuestions.record`), authorizing only this single reply frame and settling `clearReply` when
+			// delivery is confirmed.
+			const marked = await this.state.pendingAsks.markReplied(route);
+			this.markRoutingProgress(request);
+			if (late.abandoned || !this.sameLocalTarget(target)) return request;
+			if (marked.status !== "marked") continue;
+			authorizeSharedReply(sending.clientMessage, {
+				senderSessionId: replySenderSessionId,
+				targetSessionId: target.info.id,
+				replyTo,
+				onDelivered: () => {
+					const clearing = this.settleOrQueueSharedRoute(settledAsk, "clear").catch((error: Error) => {
+						this.report(error);
+						this.scheduleAwayRouteRetry();
+					});
+					this.settling.add(clearing);
+					void clearing.finally(() => this.settling.delete(clearing));
+					return clearing;
+				},
+			});
+			return sending;
 		}
 		return request;
 	}
@@ -5585,10 +5608,6 @@ export class MultiNodeRouter {
 					const adopted = await this.adoptSharedRouteWithin(request, target);
 					if (adopted === UNCERTAIN_ALIAS || adopted === UNCERTAIN_ROUTE)
 						return this.refuseRouteUnavailable(request);
-					if (adopted === SHARED_ROUTE) {
-						await this.deliverSharedReplyToLocal(request, target, ticket, openingDeadlineAt);
-						return;
-					}
 					// #4997: a reply whose ask's route may be on a broker that is down is refused as retryable here too, not by
 					// the local path's final refusal just because the outbox lookup was slow.
 					if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
@@ -5634,10 +5653,6 @@ export class MultiNodeRouter {
 				const decisionStartedAt = performance.now();
 				const adopted = await this.adoptSharedRouteWithin(request, target);
 				if (adopted === UNCERTAIN_ALIAS || adopted === UNCERTAIN_ROUTE) return this.refuseRouteUnavailable(request);
-				if (adopted === SHARED_ROUTE) {
-					await this.deliverSharedReplyToLocal(request, target, ticket, openingDeadlineAt);
-					return;
-				}
 				if (await this.routeUnreachable(adopted, target, decisionStartedAt)) return;
 				sending = adopted;
 			}
@@ -5647,60 +5662,6 @@ export class MultiNodeRouter {
 			await this.commitLocalNotFound(sending, ticket, openingDeadlineAt);
 		} finally {
 			clearTimeout(bound);
-		}
-	}
-
-	/**
-	 * #4997: answer a shared-route ask for a local target on its existing shared route through the outbox, so shared
-	 * authority is settled via `clearReply` only on confirmed delivery and no local route is installed prematurely.
-	 */
-	private async deliverSharedReplyToLocal(
-		request: RemoteSendRequest,
-		target: BrokerConnectedSession,
-		ticket: SendOrderTicket,
-		openingDeadlineAt: number,
-	): Promise<void> {
-		const progress = this.sendProgress.get(request.clientMessage);
-		if (progress !== undefined) {
-			progress.reportingEnabled = true;
-			if (progress.hadProgress) this.scheduleProgressHold(progress);
-		}
-		const entry = this.presence.get(target);
-		const names: string[] = [];
-		if (target.info.name !== undefined) names.push(target.info.name);
-		if (target.registrationName !== undefined && target.registrationName !== target.info.name)
-			names.push(target.registrationName);
-		const aliases: string[] = [];
-		if (entry?.awaits !== undefined) aliases.push(entry.awaits.id);
-		if (entry?.alias !== undefined) aliases.push(entry.alias.intercomSessionId);
-		const targetMatch: TargetMatchInfo = {
-			sessionId: target.info.id,
-			...(names.length === 0 ? {} : { names }),
-			...(target.registrationReturnAddress === undefined ? {} : { atomicSessionId: target.registrationReturnAddress }),
-			...(aliases.length === 0 ? {} : { aliases }),
-		};
-		try {
-			await this.deliverThroughOutbox(
-				request,
-				{
-					identity: deliveryTargetIdentity(target),
-					sessionId: target.info.id,
-					groups: sessionGroups(target.info),
-					gates: target.info,
-					hostBrokerId: this.brokerId,
-				},
-				ticket,
-				openingDeadlineAt,
-				targetMatch,
-			);
-		} catch (error) {
-			this.report(error);
-			if (this.closed) return;
-			if (this.mayHaveSaved.has(request.clientMessage)) {
-				this.failOutcomeUnknown(request, SAVED_SEND_STORAGE_UNAVAILABLE_REASON);
-				return;
-			}
-			this.refuseRouteUnavailable(request);
 		}
 	}
 
@@ -6013,9 +5974,18 @@ export class MultiNodeRouter {
 	): Promise<RemoteSendRequest | typeof UNCERTAIN_ALIAS | undefined> {
 		const replyTo = request.message.replyTo;
 		if (replyTo === undefined) return undefined;
-		const answers = async (replySenderSessionId: string) =>
-			(await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
-				.status === "match";
+		const answers = async (replySenderSessionId: string) => {
+			if (
+				this.pendingRouteSettlements.get(
+					askKey({ senderSessionId: asker, targetSessionId: replySenderSessionId, messageId: replyTo }),
+				)?.mode === "clear"
+			)
+				return false;
+			return (
+				(await this.state.pendingAsks.matchesReply({ replySenderSessionId, replyTargetSessionId: asker, replyTo }))
+					.status === "match"
+			);
+		};
 		if (await answers(request.from.info.id)) return request;
 		const alias = this.replyAlias(request);
 		if (alias === undefined || !(await answers(alias.id))) return undefined;

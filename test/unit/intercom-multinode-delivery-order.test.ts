@@ -1838,7 +1838,7 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 		// Inject healthy 90ms per shared-DB reply step (< 300ms per step, but 5 serialized steps including clearReply = 450ms > 300ms).
 		const pendingAsks = a.opened.state.pendingAsks;
 		const origMatches = pendingAsks.matchesReply.bind(pendingAsks);
-		const origRelease = pendingAsks.releaseRoute.bind(pendingAsks);
+		const origMarkReplied = pendingAsks.markReplied.bind(pendingAsks);
 		const origClearReply = pendingAsks.clearReply.bind(pendingAsks);
 		const stepMs = 90;
 		const stepsStarted = [deferred(), deferred(), deferred(), deferred(), deferred()];
@@ -1852,13 +1852,13 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 		};
 		Object.assign(pendingAsks, {
 			matchesReply: (...args: Parameters<typeof origMatches>) => runStep(() => origMatches(...args)),
-			releaseRoute: (...args: Parameters<typeof origRelease>) => runStep(() => origRelease(...args)),
+			markReplied: (...args: Parameters<typeof origMarkReplied>) => runStep(() => origMarkReplied(...args)),
 			clearReply: (...args: Parameters<typeof origClearReply>) => runStep(() => origClearReply(...args)),
 		});
 		cleanups.push(async () => {
 			Object.assign(pendingAsks, {
 				matchesReply: origMatches,
-				releaseRoute: origRelease,
+				markReplied: origMarkReplied,
 				clearReply: origClearReply,
 			});
 		});
@@ -1913,11 +1913,11 @@ test("a single shared-route local reply spanning multiple healthy 120ms store st
 		const { outbox, pendingAsks } = a.opened.state;
 		const origRead = outbox.read.bind(outbox);
 		const origMatches = pendingAsks.matchesReply.bind(pendingAsks);
-		const origRelease = pendingAsks.releaseRoute.bind(pendingAsks);
+		const origMarkReplied = pendingAsks.markReplied.bind(pendingAsks);
 		const rttMs = 120;
 		const readStarted = deferred();
 		const matchesStarted = deferred();
-		const releaseStarted = deferred();
+		const markRepliedStarted = deferred();
 		Object.assign(outbox, {
 			read: async (id: string) => {
 				const res = await origRead(id);
@@ -1935,16 +1935,16 @@ test("a single shared-route local reply spanning multiple healthy 120ms store st
 				await new Promise((resolve) => setTimeout(resolve, rttMs));
 				return res;
 			},
-			releaseRoute: async (...args: Parameters<typeof origRelease>) => {
-				const res = await origRelease(...args);
-				releaseStarted.resolve();
+			markReplied: async (...args: Parameters<typeof origMarkReplied>) => {
+				const res = await origMarkReplied(...args);
+				markRepliedStarted.resolve();
 				await new Promise((resolve) => setTimeout(resolve, rttMs));
 				return res;
 			},
 		});
 		cleanups.push(async () => {
 			Object.assign(outbox, { read: origRead });
-			Object.assign(pendingAsks, { matchesReply: origMatches, releaseRoute: origRelease });
+			Object.assign(pendingAsks, { matchesReply: origMatches, markReplied: origMarkReplied });
 		});
 
 		// Reply takes 3 * 120ms = 360ms (> 300ms), while plain's outbox.read finishes immediately!
@@ -1955,7 +1955,7 @@ test("a single shared-route local reply spanning multiple healthy 120ms store st
 		await vi.advanceTimersByTimeAsync(rttMs); // t = 120ms
 		await matchesStarted.promise;
 		await vi.advanceTimersByTimeAsync(rttMs); // t = 240ms
-		await releaseStarted.promise;
+		await markRepliedStarted.promise;
 		// Cross plainMsg's initial 300ms bound while reply's releaseRoute is still in flight (last progress at 240ms).
 		await vi.advanceTimersByTimeAsync(60); // t = 300ms
 		await flushImmediate();
@@ -2103,14 +2103,14 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 		});
 
 		// Simulate a single healthy-but-contended SQLite write (450 ms > 300 ms LOCAL_RETRY_LOOKUP_BOUND_MS) on ask2's
-		// route release while the shared store is alive and answering other reads.
+		// shared-route reply mark while the shared store is alive and answering other reads.
 		const pendingAsks = a.opened.state.pendingAsks;
-		const origRelease = pendingAsks.releaseRoute.bind(pendingAsks);
+		const origMarkReplied = pendingAsks.markReplied.bind(pendingAsks);
 		const slowStepMs = LOCAL_RETRY_LOOKUP_BOUND_MS + 150;
 		const ask2ReleaseStarted = deferred();
 		const ask2ReleaseDone = deferred();
 		Object.assign(pendingAsks, {
-			releaseRoute: async (...args: Parameters<typeof origRelease>) => {
+			markReplied: async (...args: Parameters<typeof origMarkReplied>) => {
 				if (args[0].replyTo === ask2) {
 					ask2ReleaseStarted.resolve();
 					const timer = setTimeout(() => ask2ReleaseDone.resolve(), slowStepMs);
@@ -2120,12 +2120,12 @@ test("mixed burst with two serialized shared-route local replies preserves FIFO 
 						clearTimeout(timer);
 					}
 				}
-				return origRelease(...args);
+				return origMarkReplied(...args);
 			},
 		});
 		cleanups.push(async () => {
 			ask2ReleaseDone.resolve();
-			Object.assign(pendingAsks, { releaseRoute: origRelease });
+			Object.assign(pendingAsks, { markReplied: origMarkReplied });
 		});
 
 		const expected: string[] = [];

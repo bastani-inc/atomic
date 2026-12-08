@@ -853,17 +853,17 @@ test("answering a shared-route ask for a local target stays on the shared route 
 		},
 	});
 
-	// Inject a transient outbox enqueue error while the first reply runs: no local route may be installed and the
-	// shared route must remain intact for retry.
-	const origEnqueue = a!.opened.state.outbox.enqueue.bind(a!.opened.state.outbox);
-	let failEnqueueOnce = true;
-	Object.assign(a!.opened.state.outbox, {
-		enqueue: async (...args: Parameters<typeof origEnqueue>) => {
-			if (failEnqueueOnce) {
-				failEnqueueOnce = false;
-				throw new Error("transient outbox error");
+	// Inject a transient markReplied error while the first reply runs: no local route may be installed,
+	// releaseRoute is never called, and the shared route remains intact for retry.
+	const origMarkReplied = a!.opened.state.pendingAsks.markReplied.bind(a!.opened.state.pendingAsks);
+	let failMarkOnce = true;
+	Object.assign(a!.opened.state.pendingAsks, {
+		markReplied: async (...args: Parameters<typeof origMarkReplied>) => {
+			if (args[0].replyTo === askId && failMarkOnce) {
+				failMarkOnce = false;
+				throw new Error("transient markReplied error");
 			}
-			return origEnqueue(...args);
+			return origMarkReplied(...args);
 		},
 	});
 
@@ -871,6 +871,7 @@ test("answering a shared-route ask for a local target stays on the shared route 
 	a!.send(replier, asker.info.id, firstReply, { requirePendingReply: true, expectedRecipientId: asker.info.id });
 	const firstOutcome = await waitFor(() => outcomeOf(replier, firstReply.id));
 	assert.equal(firstOutcome.type, "delivery_failed");
+	assert.equal(firstOutcome.type === "delivery_failed" && firstOutcome.routeUnavailable, true, reasonOf(firstOutcome));
 	assert.equal(
 		a!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, askId),
 		false,
@@ -883,9 +884,9 @@ test("answering a shared-route ask for a local target stays on the shared route 
 	const retryReply = message({ replyTo: askId, content: { text: "retry-attempt" } });
 	a!.send(replier, asker.info.id, retryReply, { requirePendingReply: true, expectedRecipientId: asker.info.id });
 	await waitFor(() => messageFrames(asker, retryReply.id)[0]);
-	a!.router.received(asker, retryReply.id);
 	const delivered = await waitFor(() => outcomeOf(replier, retryReply.id));
 	assert.equal(delivered.type, "delivered", reasonOf(delivered));
+	assert.equal(a!.pendingQuestions.matchesReply(replier.info.id, asker.info.id, askId), false);
 	assert.equal(releaseCalls, 0);
 	assert.equal(await a!.opened.state.pendingAsks.isSettled(route), true);
 

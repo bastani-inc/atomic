@@ -208,7 +208,7 @@ export class PendingQuestionIndex {
 
   /** #4997: persist a local `"clear"` settlement marker so reconciliation survives broker restarts. */
   recordPendingSharedSettlement(question: PendingQuestion, mode: "clear"): void {
-    this.away?.recordPendingSettlement(question, mode);
+    this.awayAsks().recordPendingSettlement(question, mode);
   }
 
   /** #4997: remove a persisted local shared-settlement marker once confirmed in the shared store. */
