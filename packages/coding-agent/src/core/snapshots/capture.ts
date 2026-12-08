@@ -107,6 +107,7 @@ import {
 	defaultMountHelperImagePath,
 	deferWindowsMountCwdRestore,
 	detachStaleLogReplayCopy,
+	type FileIdentity,
 	fdatasyncFile,
 	formatBytesHuman,
 	getWindowsMountReceipt,
@@ -3037,6 +3038,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	/** Whether this save diffed the image in place where it couldn't clone it, so the kept copy is advanced instead. */
 	let advanceKeptCopyAfterPublish = false;
 	let releaseDismount: SnapshotCheckpointContext | undefined;
+	let releaseExpectedIdentity: FileIdentity | undefined;
+	let releaseVerifiedHandle: { close(): Promise<void> } | undefined;
 	// The PowerShell session of an idle release's read-only check on Windows, started before the detach.
 	let windowsCheck: WindowsReadOnlyCheckSession | undefined;
 	let releaseBareFolder = false;
@@ -3616,16 +3619,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				}
 			}
 		}
-		const stageCheckpoint = async (targetPath: string, expectedCopy?: BackingFileStatStamp): Promise<void> => {
+		const stageCheckpoint = async (
+			targetPath: string,
+			expectedCopy?: BackingFileStatStamp,
+			verifiedFd?: number,
+		): Promise<void> => {
 			if (!keptCheckpoints) return;
-			if (targetPath !== imagePath) {
+			if (verifiedFd === undefined && targetPath !== imagePath) {
 				stagedCheckpoint = await stageCheckpointClone(stateDir, targetPath, expectedCopy);
 				return;
 			}
 			// The image itself, detached or never mounted, is diffed in place: keep a reflink (or APFS) clone of it as it is
-			// now. Where the folder can't clone, the kept copy is brought up to this save's image once it is published.
+			// now. When a Linux verified fd is open, clone through `/proc/self/fd/<fd>` so ancestor renames cannot swap it.
+			const sourcePath = verifiedFd !== undefined ? `/proc/self/fd/${verifiedFd}` : imagePath;
 			const stagedPath = join(stateDir, `checkpoint-staged-${randomUUID()}.img`);
-			stagedCheckpoint = await cloneImageReflinkOrCopy(imagePath, stagedPath, { requireReflink: true, mode: 0o400 })
+			stagedCheckpoint = await cloneImageReflinkOrCopy(sourcePath, stagedPath, { requireReflink: true, mode: 0o400 })
 				.then(async () => {
 					const staged = await captureStagedCheckpointWitness(stagedPath, { requireSingleLink: true });
 					if (staged === undefined) await discardCheckpointClone(stagedPath);
@@ -3660,15 +3668,23 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? undefined
 				: rangeBudgetForOneDiff({ historyBytes, chunkSizeBytes: config.chunkSizeBytes, maxDiffBytes: room });
 		};
-		/** Diffs the image at `targetPath` against the verified kept parent descriptor when stacking is right, else against the base. */
+		/** Diffs the image at `targetPath` (or directly via `verifiedFd` when pinned) against the verified kept parent descriptor when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
 			targetPath: string,
+			verifiedFd?: number,
 		): Promise<{
 			readonly created: BlockdiffCreateResult;
 			readonly stacked: boolean;
 			readonly parentPath?: string;
 			readonly parentIdentity?: KeptCopyIdentity;
 		}> => {
+			const measureTarget =
+				verifiedFd !== undefined ? { targetFd: verifiedFd, targetFile: stateDir } : { targetFile: targetPath };
+			const createTarget = verifiedFd !== undefined ? { targetFd: verifiedFd } : { targetFile: targetPath };
+			if (verifiedFd !== undefined) {
+				// Populate the per-device CoW probe cache from `stateDir` so extent-map diffing never depends on `dirname(targetPath)`.
+				await native.blockdiffProbe(stateDir).catch(() => undefined);
+			}
 			const verifiedParent =
 				canStack && headCheckpoint !== undefined
 					? await openVerifiedKeptStackParent(stateDir, headCheckpoint, imagePath)
@@ -3680,7 +3696,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					// Omit baseFile so an older native binary that doesn't recognize baseFd fails argument validation
 					// instead of silently reopening parentPath, and require explicit usedBaseFd confirmation on results.
 					const delta = await native
-						.blockdiffMeasure({ targetFile: targetPath, baseFd: parentHandle.fd })
+						.blockdiffMeasure({ ...measureTarget, baseFd: parentHandle.fd })
 						.catch((error: unknown) => {
 							measurable = (error as { code?: unknown } | undefined)?.code !== "UNSUPPORTED";
 							return undefined;
@@ -3689,7 +3705,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						delta === undefined || delta.usedBaseFd !== true
 							? undefined
 							: await native
-									.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
+									.blockdiffMeasure({ ...measureTarget, baseFile: localBasePath })
 									.catch(() => undefined);
 					// On macOS a worktree image made by a full copy (before Atomic cloned images there) shares no blocks with
 					// its base, and a base cache on another volume can't be measured against: the stack is bounded as where
@@ -3708,7 +3724,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const created = await native
 							.blockdiffCreate({
 								bdiffOutput: rawBdiffPath,
-								targetFile: targetPath,
+								...createTarget,
 								baseFd: parentHandle.fd,
 								engine: "auto",
 								verify: true,
@@ -3778,7 +3794,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const created = await native
 							.blockdiffCreate({
 								bdiffOutput: rawBdiffPath,
-								targetFile: targetPath,
+								...createTarget,
 								baseFd: parentHandle.fd,
 								engine: "metadata-only",
 								verify: true,
@@ -3800,7 +3816,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 			const created = await native.blockdiffCreate({
 				bdiffOutput: rawBdiffPath,
-				targetFile: targetPath,
+				...createTarget,
 				baseFile: localBasePath,
 				engine: "auto",
 				verify: true,
@@ -3951,6 +3967,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							? { listingOf: savedContentListing(format, options.signal) }
 							: {}),
 						...(verifyWindowsRemountAccessPaths ? { afterMount: verifyWindowsRemountAccessPaths } : {}),
+						...(releaseMount ? { keepVerifiedHandle: true } : {}),
 					},
 					async (target) => {
 						// The release detached the worktree: confirm on the image it leaves behind that nothing changed.
@@ -4015,7 +4032,69 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							};
 						}
 						const targetPath = target.path ?? imagePath;
+						if (target.verifiedFd !== undefined) {
+							const verifiedFd = target.verifiedFd;
+							const pre = await readFdStatStamp(verifiedFd);
+							if (
+								target.expectedIdentity !== undefined &&
+								(BigInt(pre.dev) !== target.expectedIdentity.dev ||
+									BigInt(pre.ino) !== target.expectedIdentity.ino)
+							) {
+								throw new SnapshotError({
+									code: "changed-during-save",
+									message: `Backing image "${targetPath}" was replaced before blockdiff creation; chain head was not advanced.`,
+									retryable: false,
+								});
+							}
+							await stageCheckpoint(targetPath, undefined, verifiedFd);
+							const { created, stacked, parentPath, parentIdentity } = await diffAgainstParentOrBase(
+								targetPath,
+								verifiedFd,
+							);
+							await scanChangedRanges({ fd: verifiedFd }, rawBdiffPath);
+							const post = await readFdStatStamp(verifiedFd);
+							if (!backingFileUnchanged(pre, post)) {
+								throw new SnapshotError({
+									code: "changed-during-save",
+									message: `Backing image "${targetPath}" changed during blockdiff creation; chain head was not advanced.`,
+									retryable: true,
+								});
+							}
+							const targetRawSha256 = options.verifyTarget
+								? (await sha256FdStreaming(verifiedFd, options.signal)).sha256
+								: undefined;
+							if (targetRawSha256 !== undefined) {
+								const postHash = await readFdStatStamp(verifiedFd);
+								if (!backingFileUnchanged(pre, postHash)) {
+									throw new SnapshotError({
+										code: "changed-during-save",
+										message: `Backing image "${targetPath}" changed during verification; chain head was not advanced.`,
+										retryable: true,
+									});
+								}
+							}
+							return {
+								kind: "diffed" as const,
+								created,
+								stacked,
+								parentPath,
+								parentIdentity,
+								targetRawSha256,
+								attestation: target.attestation,
+							};
+						}
 						const pre = await readBackingFileStamp(targetPath);
+						if (
+							target.expectedIdentity !== undefined &&
+							(BigInt(pre.dev) !== target.expectedIdentity.dev ||
+								BigInt(pre.ino) !== target.expectedIdentity.ino)
+						) {
+							throw new SnapshotError({
+								code: "changed-during-save",
+								message: `Backing image "${targetPath}" was replaced before blockdiff creation; chain head was not advanced.`,
+								retryable: false,
+							});
+						}
 						// The image itself is copied inside the window the two stamps check; a private copy only once it is
 						// known unchanged, since giving it a second name moves its change time.
 						if (targetPath === imagePath) await stageCheckpoint(targetPath);
@@ -4033,6 +4112,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
+						if (target.expectedIdentity !== undefined && targetRawSha256 !== undefined) {
+							const postHash = await readBackingFileStamp(targetPath);
+							if (!backingFileUnchanged(pre, postHash)) {
+								throw new SnapshotError({
+									code: "changed-during-save",
+									message: `Backing image "${targetPath}" changed during verification; chain head was not advanced.`,
+									retryable: true,
+								});
+							}
+						}
 						return {
 							kind: "diffed" as const,
 							created,
@@ -4045,6 +4134,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					},
 				));
 
+		if ("verifiedHandle" in quiescedOutcome && quiescedOutcome.verifiedHandle !== undefined) {
+			releaseVerifiedHandle = quiescedOutcome.verifiedHandle;
+		}
 		const quiescedValue = quiescedOutcome.value;
 		if (quiescedValue.kind === "check-stopped") {
 			// The image may still be attached: the worktree stays detached, and the error says how to mount it again.
@@ -4060,6 +4152,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// From here on a failure mounts the worktree again if this save detached it.
 		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
 			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
+			releaseExpectedIdentity = "verifiedIdentity" in quiescedOutcome ? quiescedOutcome.verifiedIdentity : undefined;
 			releaseBareFolder = quiescedOutcome.bareFolder === true;
 			releaseAfterMount = verifyWindowsRemountAccessPaths;
 		}
@@ -4865,6 +4958,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			? await remountAfterFailedRelease(controller, releaseDismount, toSnapshotError(error), {
 					bareFolder: releaseBareFolder,
 					...(releaseAfterMount ? { afterMount: releaseAfterMount } : {}),
+					...(releaseExpectedIdentity ? { expectedIdentity: releaseExpectedIdentity } : {}),
 				})
 			: toSnapshotError(error);
 		return {
@@ -4874,6 +4968,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			ms: Math.round(performance.now() - started),
 		};
 	} finally {
+		await releaseVerifiedHandle?.close().catch(() => {});
 		for (const file of memoryFiles ?? []) closeMountHelperDescriptor(file.fd);
 		if (stagedCheckpoint !== undefined) await discardCheckpointClone(stagedCheckpoint.path);
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});

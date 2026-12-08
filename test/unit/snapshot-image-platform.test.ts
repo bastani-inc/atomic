@@ -409,6 +409,8 @@ describe("whether an image file may be attached", () => {
 				const run = asRoot([
 					"unshare",
 					"-m",
+					"--propagation",
+					"slave",
 					"sh",
 					"-c",
 					'mount --bind "$1" "$2" && cd "$3" && exec "$4" "$5" "$6"',

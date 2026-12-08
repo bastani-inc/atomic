@@ -1,0 +1,819 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import {
+	assertNoReadOnlyCheckMounted,
+	createDefaultMountController,
+	imageMayBeAttached,
+	linuxLoopDeviceLetGo,
+	remountAfterFailedRelease,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.ts";
+
+/** Encodes Linux major/minor numbers into a 64-bit `dev_t` matching `deviceNumbers`. */
+function makeDev(major: bigint, minor: bigint): bigint {
+	return (minor & 0xffn) | ((major & 0xfffn) << 8n) | ((minor & ~0xffn) << 12n) | ((major & ~0xfffn) << 32n);
+}
+
+function errnoError(code: string, path = ""): NodeJS.ErrnoException {
+	return Object.assign(new Error(`${code}: ${path}`), { code });
+}
+
+type ReadOutcome = string | NodeJS.ErrnoException;
+type StatOutcome = { readonly dev: bigint; readonly ino: bigint } | NodeJS.ErrnoException;
+type LstatOutcome =
+	| {
+			readonly isBlockDevice?: boolean;
+			readonly isDirectory?: boolean;
+			readonly isFile?: boolean;
+			readonly rdev?: bigint;
+			readonly dev?: bigint;
+			readonly ino?: bigint;
+	  }
+	| NodeJS.ErrnoException;
+type OpenOutcome =
+	| {
+			readonly fd: number;
+			readonly isFile?: boolean;
+			readonly isDirectory?: boolean;
+			readonly dev: bigint;
+			readonly ino: bigint;
+	  }
+	| NodeJS.ErrnoException;
+type CmdOutcome = { readonly exitCode: number; readonly stdout: string; readonly stderr?: string };
+
+const state = vi.hoisted(() => ({
+	nowMs: 1_000,
+	sleepCalls: [] as number[],
+	timeoutDeadlines: [] as number[],
+	readQueue: new Map<string, ReadOutcome[]>(),
+	readDefault: new Map<string, ReadOutcome>(),
+	statMap: new Map<string, StatOutcome>(),
+	realpathMap: new Map<string, string | NodeJS.ErrnoException>(),
+	lstatMap: new Map<string, LstatOutcome>(),
+	lstatQueue: new Map<string, LstatOutcome[]>(),
+	openQueue: new Map<string, OpenOutcome[]>(),
+	openMap: new Map<string, OpenOutcome>(),
+	mkdirMocked: new Set<string>(),
+	readdirMap: new Map<string, readonly string[]>(),
+	losetupCalls: [] as Array<readonly string[]>,
+	losetupQueue: [] as CmdOutcome[],
+	losetupDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
+	mountCalls: [] as Array<readonly string[]>,
+	mountDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
+	umountCalls: [] as Array<readonly string[]>,
+	umountDefault: { exitCode: 0, stdout: "" } as CmdOutcome,
+}));
+
+vi.mock("@bastani/atomic-timers", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
+	return {
+		...actual,
+		createTimeoutSignal: (ms: number) => {
+			state.timeoutDeadlines.push(ms);
+			return actual.createTimeoutSignal(ms);
+		},
+		sleepFor: async (delayMs: number) => {
+			state.sleepCalls.push(delayMs);
+			state.nowMs += delayMs;
+		},
+	};
+});
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
+	return {
+		...real,
+		findPrivilegedProgram: (command: string) =>
+			command === "sudo"
+				? "/usr/bin/sudo"
+				: command === "mount"
+					? "/usr/bin/mount"
+					: command === "umount"
+						? "/usr/bin/umount"
+						: real.findProgram(command),
+	};
+});
+
+vi.mock("node:child_process", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:child_process")>();
+	const makeMockChild = (reply: CmdOutcome) => {
+		const child = Object.assign(new EventEmitter(), {
+			stdout: new PassThrough(),
+			stderr: new PassThrough(),
+			stdin: new PassThrough(),
+			pid: 424242,
+			kill: () => true,
+		});
+		queueMicrotask(() => {
+			if (reply.stdout) child.stdout.write(reply.stdout);
+			child.stdout.end();
+			if (reply.stderr) child.stderr.write(reply.stderr);
+			child.stderr.end();
+			child.emit("close", reply.exitCode, null);
+		});
+		return child;
+	};
+	const spawn = ((command: string, args: readonly string[] = []) => {
+		const isLosetup =
+			args.includes("losetup") || command.endsWith("/losetup") || args.some((a) => a.includes("losetup"));
+		if (isLosetup) {
+			state.losetupCalls.push([command, ...args]);
+			return makeMockChild(state.losetupQueue.shift() ?? state.losetupDefault);
+		}
+		const isUmount =
+			args.includes("umount") || command.endsWith("/umount") || args.some((a) => a === "/usr/bin/umount");
+		if (isUmount) {
+			state.umountCalls.push([command, ...args]);
+			return makeMockChild(state.umountDefault);
+		}
+		const isMount = args.includes("mount") || command.endsWith("/mount") || args.some((a) => a === "/usr/bin/mount");
+		if (isMount) {
+			state.mountCalls.push([command, ...args]);
+			return makeMockChild(state.mountDefault);
+		}
+		return actual.spawn(command, args);
+	}) as typeof actual.spawn;
+	return { ...actual, default: { ...actual, spawn }, spawn };
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const readFile = (async (path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) => {
+		const key = String(path);
+		const queued = state.readQueue.get(key);
+		if (queued !== undefined && queued.length > 0) {
+			const next = queued.shift()!;
+			if (next instanceof Error) throw next;
+			return next;
+		}
+		const fallback = state.readDefault.get(key);
+		if (fallback !== undefined) {
+			if (fallback instanceof Error) throw fallback;
+			return fallback;
+		}
+		return await (actual.readFile as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.readFile;
+
+	const stat = (async (path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) => {
+		const key = String(path);
+		const configured = state.statMap.get(key);
+		if (configured !== undefined) {
+			if (configured instanceof Error) throw configured;
+			return configured;
+		}
+		return await (actual.stat as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.stat;
+
+	const lstat = (async (path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) => {
+		const key = String(path);
+		const queued = state.lstatQueue.get(key);
+		const configured = queued !== undefined && queued.length > 0 ? queued.shift()! : state.lstatMap.get(key);
+		if (configured !== undefined) {
+			if (configured instanceof Error) throw configured;
+			return {
+				isBlockDevice: () => configured.isBlockDevice === true,
+				isDirectory: () => configured.isDirectory === true,
+				isFile: () => configured.isFile === true,
+				rdev: configured.rdev ?? 0n,
+				dev: configured.dev ?? 0n,
+				ino: configured.ino ?? 0n,
+			};
+		}
+		return await (actual.lstat as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.lstat;
+
+	const open = (async (path: Parameters<typeof actual.open>[0], ...rest: unknown[]) => {
+		const key = String(path);
+		const queued = state.openQueue.get(key);
+		const configured = queued !== undefined && queued.length > 0 ? queued.shift()! : state.openMap.get(key);
+		if (configured !== undefined) {
+			if (configured instanceof Error) throw configured;
+			return {
+				fd: configured.fd,
+				stat: async () => ({
+					isFile: () => configured.isFile === true,
+					isDirectory: () => configured.isDirectory === true,
+					dev: configured.dev,
+					ino: configured.ino,
+				}),
+				close: async () => {},
+			};
+		}
+		return await (actual.open as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.open;
+
+	const mkdir = (async (path: Parameters<typeof actual.mkdir>[0], ...rest: unknown[]) => {
+		if (state.mkdirMocked.has(String(path))) return undefined;
+		return await (actual.mkdir as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.mkdir;
+
+	const realpath = (async (path: Parameters<typeof actual.realpath>[0], ...rest: unknown[]) => {
+		const key = String(path);
+		const configured = state.realpathMap.get(key);
+		if (configured !== undefined) {
+			if (configured instanceof Error) throw configured;
+			return configured;
+		}
+		return await (actual.realpath as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.realpath;
+
+	const readdir = (async (path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) => {
+		const key = String(path);
+		const configured = state.readdirMap.get(key);
+		if (configured !== undefined) return [...configured];
+		return await (actual.readdir as (...a: unknown[]) => Promise<unknown>)(path, ...rest);
+	}) as typeof actual.readdir;
+
+	return {
+		...actual,
+		default: { ...actual, readFile, stat, lstat, open, mkdir, realpath, readdir },
+		readFile,
+		stat,
+		lstat,
+		open,
+		mkdir,
+		realpath,
+		readdir,
+	};
+});
+
+const LOOP_DEV = makeDev(7n, 3n);
+const LOOP_RECORD = "/sys/dev/block/7:3";
+const BACKING_PATH = `${LOOP_RECORD}/loop/backing_file`;
+const SIZE_PATH = `${LOOP_RECORD}/size`;
+const IMAGE_DEV = makeDev(9n, 0n);
+const IMAGE_INO = 1001n;
+const IMAGE_FILE = "/worktrees/a/worktree.img";
+const OTHER_FILE = "/worktrees/b/other.img";
+
+function setupValidLoopNode(dev = LOOP_DEV, loopName = "loop3") {
+	const major = (dev >> 8n) & 0xfffn;
+	const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+	state.realpathMap.set(`/sys/dev/block/${major}:${minor}`, `/sys/devices/virtual/block/${loopName}`);
+	state.lstatMap.set(`/dev/${loopName}`, { isBlockDevice: true, rdev: dev });
+	state.readdirMap.set("/sys/block", [loopName]);
+	state.readDefault.set(
+		`/sys/block/${loopName}/loop/backing_file`,
+		errnoError("ENOENT", `/sys/block/${loopName}/loop/backing_file`),
+	);
+	state.readDefault.set(`/sys/block/${loopName}/size`, "0\n");
+}
+
+describe.runIf(process.platform === "linux")("Linux loop-device release confirmation", () => {
+	beforeEach(() => {
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.timeoutDeadlines = [];
+		state.readQueue.clear();
+		state.readDefault.clear();
+		state.statMap.clear();
+		state.realpathMap.clear();
+		state.lstatMap.clear();
+		state.lstatQueue.clear();
+		state.openQueue.clear();
+		state.openMap.clear();
+		state.mkdirMocked.clear();
+		state.readdirMap.clear();
+		state.losetupCalls = [];
+		state.losetupQueue = [];
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+		state.mountCalls = [];
+		state.mountDefault = { exitCode: 0, stdout: "" };
+		state.umountCalls = [];
+		state.umountDefault = { exitCode: 0, stdout: "" };
+		vi.spyOn(performance, "now").mockImplementation(() => state.nowMs);
+		setupValidLoopNode();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	test("confirms an unbound loop device only after verifying no other loop holds our image", async () => {
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop3"]);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		assert.equal(state.losetupCalls.length, 1);
+		assert.equal(state.sleepCalls.length, 0);
+
+		// Even when /dev/loop3 is empty (ENOENT + size "0"), a second loop device /dev/loop9 holding our (dev, ino)
+		// must keep the image classified as held (false), never detached!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001\n" };
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), false);
+		assert.ok(state.nowMs >= 11_000);
+
+		// When /dev/loop3 is empty but an accessible undescribed in-use /sys/block/loop9 cannot be inspected by losetup, fail closed.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+		state.lstatMap.set("/dev/loop9", { isBlockDevice: true, rdev: makeDev(7n, 9n) });
+		state.readDefault.set("/sys/block/loop9/loop/backing_file", "/host/hidden.img\n");
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.ok(state.nowMs >= 11_000);
+	});
+
+	test("selected-device container skips missing-/dev host loops with different backing basename, fails closed on matching/unreadable basename and on rebound branch", async () => {
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop0", "loop3"]);
+		state.lstatMap.set("/dev/loop0", errnoError("ENOENT", "/dev/loop0"));
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/var/lib/snapd/snaps/core22.snap\n");
+		state.readDefault.set("/sys/block/loop0/size", "131072\n");
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+
+		// Different basename ("core22.snap" !== "worktree.img") -> not ours -> succeeds immediately!
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE), true);
+		assert.equal(state.sleepCalls.length, 0);
+
+		// Matching basename ("worktree.img") on a host loop with no /dev node -> potential holder -> fails closed!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/host/shared/worktree.img\n");
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE),
+			undefined,
+			"matching basename on missing-/dev loop must fail closed",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// Matching basename with literal " (deleted)" suffix (e.g. a file literally named "worktree.img (deleted)" or unlinked "worktree.img") -> fails closed!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/host/shared/worktree.img (deleted)\n");
+		assert.equal(
+			await linuxLoopDeviceLetGo(
+				LOOP_DEV,
+				{ dev: IMAGE_DEV, ino: IMAGE_INO },
+				"/worktrees/a/worktree.img (deleted)",
+			),
+			undefined,
+			"literal (deleted) basename on missing-/dev loop must fail closed",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// Trailing whitespace in basename must not be trimmed into a false non-match:
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/host/shared/worktree.img \n");
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, "/worktrees/a/worktree.img "),
+			undefined,
+			"trailing whitespace in image basename must not be trimmed away",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// Unreadable backing_file on a missing-/dev loop -> fails closed!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set(
+			"/sys/block/loop0/loop/backing_file",
+			errnoError("EACCES", "/sys/block/loop0/loop/backing_file"),
+		);
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE),
+			undefined,
+			"unreadable backing_file on missing-/dev loop must fail closed",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// Rebound-to-another-image proof stays strict even when host loop has a different basename!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readDefault.set("/sys/block/loop0/loop/backing_file", "/var/lib/snapd/snaps/core22.snap\n");
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }, IMAGE_FILE),
+			undefined,
+			"rebound branch never skips missing-/dev active host loops",
+		);
+		assert.ok(state.nowMs >= 11_000);
+	});
+
+	test("retries transient ENODEV and ENXIO on backing_file and size until sysfs settles", async () => {
+		state.readQueue.set(BACKING_PATH, [
+			errnoError("ENODEV", BACKING_PATH),
+			errnoError("ENXIO", BACKING_PATH),
+			errnoError("ENOENT", BACKING_PATH),
+			errnoError("ENOENT", BACKING_PATH),
+		]);
+		state.readQueue.set(SIZE_PATH, [errnoError("ENODEV", SIZE_PATH), "0\n"]);
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		assert.equal(state.losetupCalls.length, 1);
+		assert.equal(state.sleepCalls.length, 3);
+	});
+
+	test("retries when backing_file is missing while size is still non-zero (mid-reattach race)", async () => {
+		state.readQueue.set(BACKING_PATH, [
+			errnoError("ENOENT", BACKING_PATH),
+			errnoError("ENOENT", BACKING_PATH),
+			`${OTHER_FILE}\n`,
+		]);
+		state.readQueue.set(SIZE_PATH, ["655360\n", "655360\n"]);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		assert.equal(state.sleepCalls.length, 2);
+		assert.equal(state.losetupCalls.length, 1);
+	});
+
+	test("confirms immediately on the first poll when another process reuses the freed loop device", async () => {
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		assert.equal(state.sleepCalls.length, 0, "does not stall for 10 seconds");
+		assert.equal(state.losetupCalls.length, 1);
+	});
+
+	test("treats the same backing (dev, ino) as still held regardless of offset or another loop device holding it", async () => {
+		// Same (dev, ino) on /dev/loop3 even when path no longer stats to image: STILL held!
+		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
+		state.statMap.set(IMAGE_FILE, errnoError("ENOENT", IMAGE_FILE));
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 1001\n" };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"same inode is always held regardless of offset",
+		);
+		assert.ok(state.nowMs >= 11_000);
+
+		// /dev/loop3 was rebound to another image, BUT /dev/loop9 still holds our (dev, ino): STILL held!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			false,
+			"a second loop device holding the same inode keeps the image held",
+		);
+		assert.ok(state.nowMs >= 11_000);
+	});
+
+	test("never trusts a sysfs path mismatch when the kernel still holds our image (renamed, unlinked, or replaced)", async () => {
+		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
+		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: 9999n });
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 1001\n" };
+
+		const result = await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		assert.equal(result, false, "classified as held, never detached");
+		assert.ok(state.nowMs >= 11_000, "waited the full 10-second window");
+		assert.ok(
+			state.losetupCalls.length <= 25,
+			`throttled losetup polling (ran ${state.losetupCalls.length} times across 10 s)`,
+		);
+	});
+
+	test("does not spawn losetup when sysfs path stats to our own still-held image", async () => {
+		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
+		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: IMAGE_INO });
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), false);
+		assert.equal(state.losetupCalls.length, 0);
+		assert.ok(state.nowMs >= 11_000);
+	});
+
+	test("fails closed on permanent EACCES immediately and on persistent ENODEV/size-mismatch at deadline", async () => {
+		state.readDefault.set(BACKING_PATH, errnoError("EACCES", BACKING_PATH));
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.equal(state.sleepCalls.length, 0);
+
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set(BACKING_PATH, errnoError("ENODEV", BACKING_PATH));
+		state.losetupDefault = { exitCode: 0, stdout: " \n" };
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.ok(state.nowMs >= 11_000);
+
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "655360\n");
+		state.losetupDefault = { exitCode: 0, stdout: " \n" };
+		state.readDefault.set("/sys/block/loop3/loop/backing_file", `${OTHER_FILE}\n`);
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.ok(state.nowMs >= 11_000);
+	});
+
+	test("fails closed on blank, zeroed, newline-split, undescribed, or failing losetup output and on remapped /dev/loopN", async () => {
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+
+		for (const reply of [
+			{ exitCode: 0, stdout: " \n" },
+			{ exitCode: 0, stdout: "/dev/loop3   \n" },
+			{ exitCode: 0, stdout: "/dev/loop3 0:0 0\n" },
+			{ exitCode: 0, stdout: "/dev/loop3 00:00 000\n" },
+			{ exitCode: 0, stdout: "/dev/loop3 9:0 0\n" },
+			{ exitCode: 0, stdout: "/dev/loop3 9:0\n2002\n" },
+			{ exitCode: 1, stdout: "/dev/loop3 9:0 2002\n", stderr: "losetup: failed\n" },
+		]) {
+			state.nowMs = 1_000;
+			state.sleepCalls = [];
+			state.losetupCalls = [];
+			state.losetupDefault = reply;
+			assert.equal(
+				await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+				undefined,
+				`fails closed for losetup reply ${JSON.stringify(reply)}`,
+			);
+		}
+
+		// Undescribed accessible in-use loop device in /sys/block must fail closed.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.lstatMap.set("/dev/loop9", { isBlockDevice: true, rdev: makeDev(7n, 9n) });
+		state.readDefault.set("/sys/block/loop9/loop/backing_file", "/host/hidden.img\n");
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		state.readdirMap.set("/sys/block", ["loop3"]);
+
+		// Container-remapped /dev/loop3 (wrong rdev), non-block device (symlink), and non-loop major must never invoke losetup.
+		for (const badNode of [
+			{ label: "wrong-rdev", isBlockDevice: true, rdev: makeDev(7n, 9n) },
+			{ label: "non-block", isBlockDevice: false, rdev: LOOP_DEV },
+		]) {
+			state.nowMs = 1_000;
+			state.sleepCalls = [];
+			state.losetupCalls = [];
+			state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+			state.lstatMap.set("/dev/loop3", badNode);
+			assert.equal(
+				await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+				undefined,
+				`fails closed for bad /dev/loop3 (${badNode.label})`,
+			);
+			assert.equal(state.losetupCalls.length, 0, "does not invoke losetup on unverified device node");
+		}
+
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		const nonLoop = makeDev(8n, 1n);
+		state.readDefault.set("/sys/dev/block/8:1/loop/backing_file", `${OTHER_FILE}\n`);
+		assert.equal(await linuxLoopDeviceLetGo(nonLoop, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.equal(state.losetupCalls.length, 0, "does not invoke losetup for non-loop major");
+	});
+
+	test("imageMayBeAttached retries transient ENODEV and transient losetup failures before failing closed", async () => {
+		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: IMAGE_INO });
+		state.readdirMap.set("/sys/block", ["loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+		state.readQueue.set("/sys/block/loop9/loop/backing_file", [
+			errnoError("ENODEV", "/sys/block/loop9/loop/backing_file"),
+			errnoError("ENOENT", "/sys/block/loop9/loop/backing_file"),
+		]);
+
+		assert.equal(await imageMayBeAttached(IMAGE_FILE), false);
+		assert.equal(state.losetupCalls.length, 2);
+
+		// Transient losetup --list failure while another loop device disappears retries and succeeds.
+		state.losetupCalls = [];
+		state.losetupQueue = [
+			{ exitCode: 1, stdout: "", stderr: "losetup: /dev/loop9: failed to use device: No such device\n" },
+			{ exitCode: 0, stdout: "" },
+		];
+		state.readDefault.set(
+			"/sys/block/loop9/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop9/loop/backing_file"),
+		);
+		assert.equal(await imageMayBeAttached(IMAGE_FILE), false);
+		assert.equal(state.losetupCalls.length, 2);
+
+		// Persistent ENODEV across all 5 readings still fails closed (true).
+		state.losetupCalls = [];
+		state.readDefault.set(
+			"/sys/block/loop9/loop/backing_file",
+			errnoError("ENODEV", "/sys/block/loop9/loop/backing_file"),
+		);
+		assert.equal(await imageMayBeAttached(IMAGE_FILE), true);
+		assert.equal(state.losetupCalls.length, 5);
+	});
+
+	test("linux controller attachedDevices retries transient ENODEV on unrelated loop devices", async () => {
+		state.realpathMap.set(IMAGE_FILE, IMAGE_FILE);
+		state.readdirMap.set("/sys/block", ["loop9"]);
+		state.readQueue.set("/sys/block/loop9/loop/backing_file", [
+			errnoError("ENODEV", "/sys/block/loop9/loop/backing_file"),
+			errnoError("ENOENT", "/sys/block/loop9/loop/backing_file"),
+		]);
+		const controller = createDefaultMountController("linux");
+		assert.deepEqual(await controller.attachedDevices!(IMAGE_FILE), []);
+
+		// Persistent ENODEV still rejects so callers fail closed.
+		state.readDefault.set(
+			"/sys/block/loop9/loop/backing_file",
+			errnoError("ENODEV", "/sys/block/loop9/loop/backing_file"),
+		);
+		await assert.rejects(() => controller.attachedDevices!(IMAGE_FILE), { code: "ENODEV" });
+	});
+
+	test("all-loop absence scan treats an undescribed loop with missing backing_file and non-zero size as indeterminate until it settles", async () => {
+		state.readDefault.set(BACKING_PATH, errnoError("ENOENT", BACKING_PATH));
+		state.readDefault.set(SIZE_PATH, "0\n");
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.lstatMap.set("/dev/loop9", { isBlockDevice: true, rdev: makeDev(7n, 9n) });
+		state.readDefault.set(
+			"/sys/block/loop3/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop3/loop/backing_file"),
+		);
+		state.readDefault.set("/sys/block/loop3/size", "0\n");
+		state.readDefault.set(
+			"/sys/block/loop9/loop/backing_file",
+			errnoError("ENOENT", "/sys/block/loop9/loop/backing_file"),
+		);
+		state.readQueue.set("/sys/block/loop9/size", ["655360\n", "0\n"]);
+		state.losetupDefault = { exitCode: 0, stdout: "" };
+
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
+		assert.ok(state.sleepCalls.length >= 1, "waited for loop9 size to clear to 0 before confirming");
+
+		// Persistent non-zero size on an undescribed loop must fail closed at deadline.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readDefault.set("/sys/block/loop9/size", "655360\n");
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		assert.ok(state.nowMs >= 11_000);
+		assert.ok(
+			state.losetupCalls.length <= 35,
+			`backed off repeated unknown losetup queries (ran ${state.losetupCalls.length} times across 10 s)`,
+		);
+		assert.ok(
+			state.timeoutDeadlines.length >= state.losetupCalls.length,
+			"every losetup query has a bounded timeout",
+		);
+		assert.ok(
+			state.timeoutDeadlines.every((ms) => ms > 0 && ms <= 10_000),
+			`timeouts stay within remaining 10 s budget (${JSON.stringify(state.timeoutDeadlines)})`,
+		);
+	});
+
+	test("assertNoReadOnlyCheckMounted still checks kernel RO loops for a pinned identity even when dirname(imagePath) is ENOENT", async () => {
+		const missingDir = "/nonexistent-worktree-dir-for-ro-guard";
+		state.readdirMap.set(missingDir, [] as readonly string[]);
+		// Override readdir to throw ENOENT for missingDir by removing it from readdirMap (real fs returns ENOENT).
+		state.readdirMap.delete(missingDir);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop9 9:0 1001 1\n" };
+		// Use a short aborted signal after first check? No, our mocked sleepFor advances state.nowMs fast!
+		await assert.rejects(
+			() =>
+				assertNoReadOnlyCheckMounted(`${missingDir}/worktree.img`, undefined, { dev: IMAGE_DEV, ino: IMAGE_INO }),
+			(error: unknown) => error instanceof Error && /read-only/u.test(error.message),
+		);
+	});
+
+	test("post-mount recovery rollback reports truthful still-mounted state on umount EBUSY and skips umount if mount swapped", async () => {
+		const mnt = "/worktrees/a/wt";
+		const imgDir = "/worktrees/a";
+		const controller = createDefaultMountController("linux");
+		const origErr = new SnapshotError({ code: "io", message: "upload failed", retryable: true });
+		const context = {
+			imagePath: IMAGE_FILE,
+			mountPoint: mnt,
+			format: "xfs-raw" as const,
+			chain: "main",
+			generation: 2,
+			baseId: "base-1",
+		};
+		const setupCommon = (
+			mountInfoAfterMount = `21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		) => {
+			state.nowMs = 1_000;
+			state.sleepCalls = [];
+			state.timeoutDeadlines = [];
+			state.losetupCalls = [];
+			state.mountCalls = [];
+			state.umountCalls = [];
+			state.mkdirMocked.add(mnt);
+			state.readdirMap.set(imgDir, []);
+			state.readQueue.set("/proc/self/mountinfo", ["21 1 8:1 / / rw - ext4 /dev/sda1 rw\n", mountInfoAfterMount]);
+			state.readDefault.set("/proc/self/mountinfo", mountInfoAfterMount);
+			state.readDefault.set("/proc/self/fdinfo/88", "pos:\t0\nflags:\t02004000\nmnt_id:\t500\n");
+			state.readDefault.set("/proc/self/status", "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n");
+			state.lstatMap.set("/dev/loop-control", { isBlockDevice: false, rdev: 0n });
+			state.openMap.set(IMAGE_FILE, { fd: 77, isFile: true, dev: IMAGE_DEV, ino: IMAGE_INO });
+			state.openMap.set(mnt, { fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n });
+			state.losetupQueue = [
+				{ exitCode: 0, stdout: "" },
+				{ exitCode: 0, stdout: "9:0 9999 0 0 0\n" },
+			];
+		};
+
+		// Case 1: rollback umount fails with EBUSY -> must NOT claim detached, must name /dev/loop3 + EBUSY + sudo umount!
+		setupCommon();
+		state.lstatMap.set(mnt, { isDirectory: true, dev: LOOP_DEV, ino: 128n });
+		state.umountDefault = { exitCode: 32, stdout: "", stderr: "umount: /worktrees/a/wt: target is busy.\n" };
+		const busyResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.umountCalls.length, 1, "attempted rollback umount");
+		assert.doesNotMatch(
+			busyResult.message,
+			/left the worktree detached/u,
+			"must not falsely claim detached on EBUSY",
+		);
+		assert.match(busyResult.message, /\/dev\/loop3/u, "names the mounted loop device");
+		assert.match(busyResult.message, /target is busy/u, "preserves actual umount failure");
+		assert.match(busyResult.message, /sudo umount/u, "gives safe manual unmount guidance");
+		assert.ok(state.timeoutDeadlines.length >= 2, "bounded post-mount verification with its own timeout");
+
+		// Case 2: older mount ID (400) moved on top of our mount (500) so 400 sorts BEFORE 500 in mountinfo ->
+		// live reopened fd sees mnt_id 400 (not 500) -> must NOT call umount by path!
+		setupCommon(
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n400 500 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+		);
+		state.openQueue.set(mnt, [
+			{ fd: 88, isDirectory: true, dev: LOOP_DEV, ino: 128n },
+			{ fd: 89, isDirectory: true, dev: LOOP_DEV, ino: 128n },
+		]);
+		state.readDefault.set("/proc/self/fdinfo/89", "pos:\t0\nflags:\t02004000\nmnt_id:\t400\n");
+		state.lstatMap.set(mnt, { isDirectory: true, dev: LOOP_DEV, ino: 128n });
+		state.umountDefault = { exitCode: 0, stdout: "" };
+		const swappedResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.umountCalls.length, 0, "never unmounts a newer stacked/swapped mount ID by path");
+		assert.doesNotMatch(swappedResult.message, /left the worktree detached/u, "must not falsely claim detached");
+		assert.doesNotMatch(
+			swappedResult.message,
+			/sudo umount/u,
+			"must not instruct user to blindly umount a changed/unknown target",
+		);
+		assert.match(swappedResult.message, /\/dev\/loop3/u, "names the unverified loop device");
+		assert.match(swappedResult.message, /changed before rollback/u, "explains why path umount was skipped");
+
+		// Case 3: rollback umount exits 0, but post-umount mountinfo is unreadable -> must NOT report detached!
+		setupCommon();
+		state.readQueue.set("/proc/self/mountinfo", [
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			errnoError("EACCES", "/proc/self/mountinfo"),
+		]);
+		state.readDefault.set("/proc/self/mountinfo", errnoError("EACCES", "/proc/self/mountinfo"));
+		state.lstatMap.set(mnt, { isDirectory: true, dev: makeDev(8n, 1n), ino: 10n });
+		state.umountDefault = { exitCode: 0, stdout: "" };
+		const unreadableResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.umountCalls.length, 1, "attempted rollback umount");
+		assert.doesNotMatch(
+			unreadableResult.message,
+			/left the worktree detached/u,
+			"unreadable mountinfo after umount must fail closed, never claim detached",
+		);
+		assert.match(unreadableResult.message, /could not be confirmed detached/u);
+
+		// Case 4: rollback umount exits 0, mountinfo is empty, but post-umount lstat throws -> must NOT report detached!
+		setupCommon();
+		state.readQueue.set("/proc/self/mountinfo", [
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+			`21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:3 / ${mnt} rw - xfs /dev/loop3 rw\n`,
+			"21 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+		]);
+		state.readDefault.set("/proc/self/mountinfo", "21 1 8:1 / / rw - ext4 /dev/sda1 rw\n");
+		state.lstatMap.set(mnt, errnoError("EACCES", mnt));
+		state.umountDefault = { exitCode: 0, stdout: "" };
+		const lstatErrResult = await remountAfterFailedRelease(controller, context, origErr, {
+			expectedIdentity: { dev: IMAGE_DEV, ino: IMAGE_INO },
+		});
+		assert.equal(state.umountCalls.length, 1);
+		assert.doesNotMatch(
+			lstatErrResult.message,
+			/left the worktree detached/u,
+			"failed lstat after umount must fail closed, never claim detached",
+		);
+	});
+});

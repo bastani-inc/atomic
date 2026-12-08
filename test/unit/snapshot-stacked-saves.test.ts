@@ -7,12 +7,14 @@ import {
 	copyFileSync,
 	existsSync,
 	constants as fsConstants,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	unlinkSync,
@@ -44,7 +46,15 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { reassembleBdiffFromChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
-import { loadImageManifest, manifestLayers } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import {
+	loadImageManifest,
+	manifestLayers,
+	saveSnapshotInternal,
+} from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import {
+	linuxLoopDeviceLetGo,
+	verifyMountedLinuxLoopIdentity,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
 	readChainMarker,
@@ -505,6 +515,579 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			256 * 1024,
 			"the write made before the release is saved",
 		);
+	}, 180_000);
+
+	test("linuxLoopDeviceLetGo confirms a reused real loop device immediately and still refuses when our inode remains bound", async () => {
+		const loopDir = realpathSync(mkdtempSync(join(xfsRoot!, "atomic-stack-loop-let-go-real-")));
+		const imgA = join(loopDir, "image-a.img");
+		const imgB = join(loopDir, "image-b.img");
+		writeFileSync(imgA, Buffer.alloc(1024 * 1024));
+		writeFileSync(imgB, Buffer.alloc(1024 * 1024));
+		const imgAStat = statSync(imgA, { bigint: true });
+		const imgBStat = statSync(imgB, { bigint: true });
+		const identityOf = (st: { readonly dev: bigint; readonly ino: bigint }) => {
+			const major = ((st.dev >> 8n) & 0xfffn) | ((st.dev >> 32n) & ~0xfffn);
+			const minor = (st.dev & 0xffn) | ((st.dev >> 12n) & ~0xffn);
+			return `${major}:${minor} ${st.ino}`;
+		};
+		const imgAIdentity = identityOf(imgAStat);
+		const imgBIdentity = identityOf(imgBStat);
+		const sudoRun = (...args: string[]) =>
+			spawnSync(systemProgram("sudo"), ["-n", ...args], { stdio: ["ignore", "pipe", "pipe"] });
+		const sudo = (...args: string[]) => {
+			const ran = sudoRun(...args);
+			assert.equal(ran.status, 0, `${args.join(" ")}: ${ran.stderr?.toString()}`);
+			return ran.stdout.toString().trim();
+		};
+		// Detaches a loop device ONLY when its current kernel (BACK-MAJ:MIN, BACK-INO) still matches the exact file
+		// this test attached (never detaching a minor reallocated to another test). Keeps ownership records until
+		// detach is confirmed, and preserves `loopDir` if any cleanup fails.
+		const owned: Array<{ readonly dev: string; readonly identity: string }> = [];
+		let cleanupFailed = false;
+		const detachOwnedAt = (index: number) => {
+			const entry = owned[index];
+			if (entry === undefined) return;
+			try {
+				const current = sudoRun(
+					systemProgram("losetup"),
+					"--list",
+					"--noheadings",
+					"--raw",
+					"--output",
+					"BACK-MAJ:MIN,BACK-INO",
+					entry.dev,
+				);
+				assert.equal(current.status, 0, `inspect ${entry.dev} before detach: ${current.stderr?.toString()}`);
+				const actual = current.stdout
+					.toString()
+					.trim()
+					.replace(/[ \t]+/gu, " ");
+				if (actual === entry.identity) {
+					const detached = sudoRun(systemProgram("losetup"), "--detach", entry.dev);
+					assert.equal(
+						detached.status,
+						0,
+						`detach ${entry.dev} (${entry.identity}): ${detached.stderr?.toString()}`,
+					);
+				}
+				owned.splice(index, 1);
+			} catch (error) {
+				cleanupFailed = true;
+				throw error;
+			}
+		};
+		const releaseAllOwned = () => {
+			const errors: unknown[] = [];
+			for (let i = owned.length - 1; i >= 0; i -= 1) {
+				try {
+					detachOwnedAt(i);
+				} catch (error) {
+					errors.push(error);
+				}
+			}
+			if (errors.length > 0) throw errors[0];
+		};
+		try {
+			// 1. Bind imgA, detach it, and rebind the exact same loop device to imgB (retrying if a parallel test grabs
+			//    the freed slot in between): linuxLoopDeviceLetGo must confirm let-go immediately without waiting 10 s.
+			let reusedDev = "";
+			for (let attempt = 0; attempt < 5; attempt += 1) {
+				const dev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
+				owned.push({ dev, identity: imgAIdentity });
+				detachOwnedAt(owned.length - 1);
+				if (sudoRun(systemProgram("losetup"), dev, imgB).status === 0) {
+					owned.push({ dev, identity: imgBIdentity });
+					reusedDev = dev;
+					break;
+				}
+			}
+			assert.ok(reusedDev !== "", "rebound the freed loop device to image-b");
+			const reusedRdev = lstatSync(reusedDev, { bigint: true }).rdev;
+			const reuseStart = performance.now();
+			const reusedResult = await linuxLoopDeviceLetGo(reusedRdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+			});
+			assert.equal(reusedResult, true, "reused loop device is confirmed detached when no loop holds image-a");
+			assert.ok(
+				performance.now() - reuseStart < 5_000,
+				`confirmed loop reuse without 10 s stall (took ${Math.round(performance.now() - reuseStart)} ms)`,
+			);
+
+			// 2. While reusedDev still holds imgB, attach imgA on a SECOND loop device: linuxLoopDeviceLetGo must see
+			//    that imgA's inode is still attached and refuse as held (false), never detached.
+			const secondDev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
+			owned.push({ dev: secondDev, identity: imgAIdentity });
+			const secondHeldResult = await linuxLoopDeviceLetGo(reusedRdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+			});
+			assert.equal(
+				secondHeldResult,
+				false,
+				"reused loop device still reports held when another loop device holds our image's inode",
+			);
+
+			// 3. Detach reusedDev (so reusedDev is now empty/unbound) while secondDev STILL holds imgA:
+			//    even on the empty-device path, linuxLoopDeviceLetGo must still report held (false), never detached!
+			detachOwnedAt(0);
+			const emptyWithSecondHeld = await linuxLoopDeviceLetGo(reusedRdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+			});
+			assert.equal(
+				emptyWithSecondHeld,
+				false,
+				"empty loop device still reports held when a second loop device holds our image's inode",
+			);
+			releaseAllOwned();
+
+			// 4. Bind imgA on a loop device, then replace imgA's path on disk with another inode while the loop device
+			//    still holds imgA: must never confirm detached, and must classify as held (false).
+			const heldDev = sudo(systemProgram("losetup"), "--find", "--show", imgA);
+			owned.push({ dev: heldDev, identity: imgAIdentity });
+			const heldRdev = lstatSync(heldDev, { bigint: true }).rdev;
+			unlinkSync(imgA);
+			writeFileSync(imgA, Buffer.alloc(1024 * 1024));
+			const swappedResult = await linuxLoopDeviceLetGo(heldRdev, {
+				dev: imgAStat.dev,
+				ino: imgAStat.ino,
+			});
+			assert.equal(swappedResult, false, "still-held unlinked/replaced image is classified as held, never detached");
+		} finally {
+			releaseAllOwned();
+			if (!cleanupFailed && owned.length === 0) rmSync(loopDir, { recursive: true, force: true });
+		}
+	}, 180_000);
+
+	test("a release save whose image file is replaced right after unmount refuses and never remounts the replacement", async () => {
+		const t = await setUp("atomic-stack-release-replaced-img-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-replaced");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-replaced");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const movedPath = `${imagePath}.orig`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		const refused = await saveSnapshotInternal({
+			cwd: wt,
+			chain: "release-replaced",
+			reason: "release",
+			onDetached: () => {
+				// Replace imagePath with a different inode immediately after unmount.
+				renameSync(imagePath, movedPath);
+				copyFileSync(movedPath, imagePath);
+			},
+			...t.a.common,
+		});
+		assert.equal(refused.saved, false, "refuses when image file was replaced after detach");
+		if (refused.saved) throw new Error("unreachable");
+		assert.equal(refused.error.code, "io");
+		assert.match(refused.error.message, /changed while detaching/u);
+		assert.match(refused.error.message, /left detached instead of mounting an unverified image/u);
+		// Verify wt was NOT remounted with the replacement image.
+		const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+		assert.equal(
+			mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+			false,
+			"worktree stays detached rather than mounting the unverified replacement image",
+		);
+		assert.equal(
+			(await t.store.getHead("release-replaced"))?.head.snapshotId,
+			first.snapshotId,
+			"chain head did not advance",
+		);
+	}, 180_000);
+
+	test("a release save whose image path is replaced with a FIFO refuses promptly without blocking", async () => {
+		const t = await setUp("atomic-stack-release-fifo-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-fifo");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-fifo");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const movedPath = `${imagePath}.orig`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		let fifoMade = false;
+		const savePromise = saveSnapshotInternal({
+			cwd: wt,
+			chain: "release-fifo",
+			reason: "release",
+			onDetached: () => {
+				renameSync(imagePath, movedPath);
+				const ran = spawnSync(systemProgram("mkfifo"), [imagePath], { stdio: ["ignore", "pipe", "pipe"] });
+				assert.equal(ran.status, 0, `mkfifo: ${ran.stderr?.toString()}`);
+				fifoMade = true;
+			},
+			...t.a.common,
+		});
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const refused = await Promise.race([
+				savePromise,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error("BLOCKED_ON_FIFO")), 5_000);
+				}),
+			]);
+			assert.equal(refused.saved, false, "refuses when image path was replaced with a FIFO");
+			if (refused.saved) throw new Error("unreachable");
+			assert.equal(refused.error.code, "io");
+			assert.match(refused.error.message, /left detached instead of mounting an unverified image/u);
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"worktree stays detached",
+			);
+			assert.equal((await t.store.getHead("release-fifo"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+			if (fifoMade && existsSync(imagePath)) {
+				// Unblock any reader that opened the FIFO without O_NONBLOCK before cleaning up.
+				try {
+					const fd = openSync(imagePath, fsConstants.O_RDWR | fsConstants.O_NONBLOCK);
+					closeSync(fd);
+				} catch {}
+				unlinkSync(imagePath);
+			}
+			await savePromise.catch(() => {});
+		}
+	}, 60_000);
+
+	test("renaming the image's parent directory away and back during a release diff still reads and saves the verified inode", async () => {
+		const t = await setUp("atomic-stack-release-parent-swap-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-parent-swap");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "release-parent-swap");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const parentDir = dirname(imagePath);
+		const movedParent = `${parentDir}.moved`;
+		writeFileSync(join(wt, "original.txt"), "from-original-inode\n");
+		let swapped = false;
+		const restoreParent = () => {
+			if (!swapped) return;
+			const movedTmp = join(movedParent, ".atomic-save-tmp");
+			const fakeTmp = join(parentDir, ".atomic-save-tmp");
+			if (existsSync(fakeTmp) && !existsSync(movedTmp)) renameSync(fakeTmp, movedTmp);
+			rmSync(parentDir, { recursive: true, force: true });
+			renameSync(movedParent, parentDir);
+			swapped = false;
+		};
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			const origPutIfAbsent = store.putIfAbsent.bind(store);
+			return Object.assign(store, {
+				putIfAbsent: async (...args: Parameters<typeof origPutIfAbsent>) => {
+					restoreParent();
+					return await origPutIfAbsent(...args);
+				},
+			});
+		});
+		try {
+			const saved = await saveSnapshotInternal({
+				cwd: wt,
+				chain: "release-parent-swap",
+				reason: "release",
+				verifyTarget: true,
+				onEvent: (event) => {
+					if (event.type === "checkpoint-captured") {
+						renameSync(parentDir, movedParent);
+						mkdirSync(parentDir, { mode: 0o700 });
+						const movedTmp = join(movedParent, ".atomic-save-tmp");
+						if (existsSync(movedTmp)) renameSync(movedTmp, join(parentDir, ".atomic-save-tmp"));
+						writeFileSync(imagePath, Buffer.alloc(1024 * 1024, 0xee));
+						swapped = true;
+					}
+				},
+				...t.a.common,
+			});
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			const woken = t.mount("wt-woken");
+			const woke = await restoreSnapshot({ cwd: woken, chain: "release-parent-swap", ...t.a.common });
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			assert.equal(
+				readFileSync(join(woken, "original.txt"), "utf8"),
+				"from-original-inode\n",
+				"saved bytes came from the verified open inode despite parent-directory swap during diff",
+			);
+		} finally {
+			restoreParent();
+			unregister();
+		}
+	}, 180_000);
+
+	test("a late upload failure after release diff never mounts an image replaced on disk", async () => {
+		const t = await setUp("atomic-stack-release-late-replace-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-late-replace");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-late-replace");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		const movedPath = `${imagePath}.orig`;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		let replaced = false;
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return Object.assign(store, {
+				putIfAbsent: async () => {
+					if (!replaced) {
+						renameSync(imagePath, movedPath);
+						copyFileSync(movedPath, imagePath);
+						replaced = true;
+					}
+					throw new Error("simulated upload failure after diff");
+				},
+			});
+		});
+		try {
+			const refused = await saveSnapshot({
+				cwd: wt,
+				chain: "release-late-replace",
+				reason: "release",
+				...t.a.common,
+			});
+			assert.equal(refused.saved, false, "save fails on upload error");
+			assert.equal(replaced, true, "upload hook replaced imagePath before failing");
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"late recovery leaves worktree detached instead of mounting the unverified replacement",
+			);
+			if (!refused.saved) {
+				assert.match(refused.error.message, /left the worktree detached instead of mounting an unverified image/u);
+			}
+			assert.equal((await t.store.getHead("release-late-replace"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			unregister();
+		}
+	}, 180_000);
+
+	test("late recovery after an upload failure honors the read-only loop guard on the verified inode and never mounts RO", async () => {
+		const t = await setUp("atomic-stack-release-late-ro-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-late-ro");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-late-ro");
+		const marker = (await readChainMarker(await t.a.stateDir(wt)))!;
+		const imagePath = marker.imagePath;
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		// Hold the RO loop open with fd 4 + autoclear armed in one process so closing stdin drops fd 4 and releases
+		// strictly our own attachment (zero separate detach-by-number subprocess).
+		let roHolder: ReturnType<typeof spawn> | undefined;
+		let roHolderClosed: Promise<number | null> | undefined;
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			return Object.assign(store, {
+				putIfAbsent: async () => {
+					if (roHolder === undefined) {
+						const child = spawn(
+							systemProgram("sudo"),
+							[
+								"-n",
+								systemProgram("sh"),
+								"-c",
+								'dev=$("$0" --read-only --find --show -- "$1") || exit 1; command exec 4<"$dev" || exit 1; "$0" --detach "$dev" || { exec 4<&-; exit 1; }; echo "$dev"; read line; exec 4<&-',
+								systemProgram("losetup"),
+								imagePath,
+							],
+							{ stdio: ["pipe", "pipe", "pipe"] },
+						);
+						roHolder = child;
+						roHolderClosed = new Promise<number | null>((resolve) =>
+							child.once("close", (code) => resolve(code)),
+						);
+						await new Promise<void>((resolve, reject) => {
+							let out = "";
+							let err = "";
+							child.stdout.on("data", (d: Buffer) => {
+								out += d.toString();
+								if (out.includes("\n")) resolve();
+							});
+							child.stderr.on("data", (d: Buffer) => {
+								err += d.toString();
+							});
+							child.once("close", (code) => {
+								if (!out.includes("\n")) reject(new Error(`RO loop holder exited ${code}: ${err}`));
+							});
+						});
+					}
+					throw new Error("simulated upload failure while RO loop holds image");
+				},
+			});
+		});
+		try {
+			const refused = await saveSnapshot({
+				cwd: wt,
+				chain: "release-late-ro",
+				reason: "release",
+				...t.a.common,
+			});
+			assert.equal(refused.saved, false, "save fails on upload error");
+			assert.ok(roHolder !== undefined, "attached RO loop device before recovery remount");
+			const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"read-only loop guard refuses recovery remount rather than mounting the worktree read-only",
+			);
+			if (!refused.saved) {
+				assert.match(refused.error.message, /read-only/u);
+			}
+			assert.equal((await t.store.getHead("release-late-ro"))?.head.snapshotId, first.snapshotId);
+		} finally {
+			unregister();
+			if (roHolder !== undefined) {
+				roHolder.stdin?.end();
+				const code = await roHolderClosed;
+				assert.equal(code, 0, `RO loop holder exited cleanly (code=${code})`);
+			}
+		}
+	}, 180_000);
+
+	test("happy-path late recovery after an upload failure remounts the verified image read-write with unsaved edits intact", async () => {
+		const t = await setUp("atomic-stack-release-late-happy-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "release-late-happy");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		const first = await t.a.save(wt, "release-late-happy");
+		writeFileSync(join(wt, "keep.txt"), "keep-on-remount\n");
+		let failUpload = true;
+		const unregister = registerSnapshotObjectStoreProvider("file", (parsed) => {
+			if (parsed.storageType !== "local") throw new Error(`expected file storage, got ${parsed.storageType}`);
+			const store = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl);
+			const origPutIfAbsent = store.putIfAbsent.bind(store);
+			return Object.assign(store, {
+				putIfAbsent: async (...args: Parameters<typeof origPutIfAbsent>) => {
+					if (failUpload) throw new Error("simulated transient upload failure");
+					return await origPutIfAbsent(...args);
+				},
+			});
+		});
+		try {
+			const refused = await saveSnapshot({
+				cwd: wt,
+				chain: "release-late-happy",
+				reason: "release",
+				...t.a.common,
+			});
+			assert.equal(refused.saved, false, "save fails on upload error");
+			const mountLine = readFileSync("/proc/self/mountinfo", "utf8")
+				.split("\n")
+				.find((line) => line.split(" ")[4] === wt);
+			assert.ok(mountLine !== undefined, "worktree was remounted after upload failure");
+			assert.ok(mountLine.split(" ")[5]?.split(",").includes("rw"), `worktree mounted rw (${mountLine})`);
+			assert.equal(readFileSync(join(wt, "keep.txt"), "utf8"), "keep-on-remount\n");
+			writeFileSync(join(wt, "after-remount.txt"), "writable\n");
+			assert.equal((await t.store.getHead("release-late-happy"))?.head.snapshotId, first.snapshotId);
+			// Verify autoclear is armed on the recovered mount: a follow-up release save must detach cleanly and succeed.
+			failUpload = false;
+			const followUp = await t.a.save(wt, "release-late-happy", "release");
+			assert.equal(followUp.saved, true);
+			const afterFollowUp = readFileSync("/proc/self/mountinfo", "utf8");
+			assert.equal(
+				afterFollowUp.split("\n").some((line) => line.split(" ")[4] === wt),
+				false,
+				"recovered mount has autoclear so the next release save detaches cleanly",
+			);
+		} finally {
+			unregister();
+		}
+	}, 180_000);
+
+	test("a release save of an already-detached Linux worktree skips unmount, onDetached, and recovery remount", async () => {
+		const t = await setUp("atomic-stack-already-detached-skip-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "already-detached-skip");
+		writeFileSync(join(wt, "a.txt"), "a\n");
+		await t.a.save(wt, "already-detached-skip");
+		writeFileSync(join(wt, "b.txt"), "b\n");
+		// Externally unmount the worktree so the release takes the already-detached Linux path.
+		const unmounted = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), wt], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		assert.equal(unmounted.status, 0, `umount: ${unmounted.stderr?.toString()}`);
+		let onDetachedCalls = 0;
+		const saved = await saveSnapshotInternal({
+			cwd: wt,
+			chain: "already-detached-skip",
+			reason: "release",
+			onDetached: () => {
+				onDetachedCalls += 1;
+			},
+			...t.a.common,
+		});
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.equal(onDetachedCalls, 0, "already-detached branch skips unmount and onDetached");
+		const mountInfo = readFileSync("/proc/self/mountinfo", "utf8");
+		assert.equal(
+			mountInfo.split("\n").some((line) => line.split(" ")[4] === wt),
+			false,
+			"worktree stays detached",
+		);
+	}, 180_000);
+
+	test("verifyMountedLinuxLoopIdentity accepts an exact whole-image RW mount and rejects mismatched backing inode", async () => {
+		const loopDir = realpathSync(mkdtempSync(join(xfsRoot!, "atomic-stack-verify-mounted-")));
+		const imgA = join(loopDir, "a.img");
+		const imgB = join(loopDir, "b.img");
+		const mnt = join(loopDir, "mnt");
+		mkdirSync(mnt);
+		let mounted = false;
+		let safeToDelete = false;
+		try {
+			writeFileSync(imgA, "");
+			writeFileSync(imgB, "");
+			const mkfsA = spawnSync(systemProgram("mkfs.xfs"), ["-q", "-d", "file,size=320m", imgA], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert.equal(mkfsA.status, 0, `mkfs.xfs A: ${mkfsA.stderr?.toString()}`);
+			const mkfsB = spawnSync(systemProgram("mkfs.xfs"), ["-q", "-d", "file,size=320m", imgB], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert.equal(mkfsB.status, 0, `mkfs.xfs B: ${mkfsB.stderr?.toString()}`);
+			const stA = statSync(imgA, { bigint: true });
+			const stB = statSync(imgB, { bigint: true });
+			const m = spawnSync(
+				systemProgram("sudo"),
+				["-n", systemProgram("mount"), "-w", "-o", "loop,nouuid,nosuid,nodev,noatime", imgA, mnt],
+				{ stdio: ["ignore", "pipe", "pipe"] },
+			);
+			assert.equal(m.status, 0, `mount A: ${m.stderr?.toString()}`);
+			mounted = true;
+			assert.equal(
+				await verifyMountedLinuxLoopIdentity(mnt, { dev: stA.dev, ino: stA.ino }),
+				true,
+				"accepts exact whole-image RW mount matching (dev, ino)",
+			);
+			assert.equal(
+				await verifyMountedLinuxLoopIdentity(mnt, { dev: stB.dev, ino: stB.ino }),
+				false,
+				"rejects mismatched expected (dev, ino)",
+			);
+			const u = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mnt], {
+				stdio: ["ignore", "pipe", "pipe"],
+			});
+			assert.equal(u.status, 0, `umount A: ${u.stderr?.toString()}`);
+			mounted = false;
+			safeToDelete = true;
+		} finally {
+			if (mounted) {
+				const u = spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mnt], {
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				if (u.status === 0) safeToDelete = true;
+			}
+			if (safeToDelete) rmSync(loopDir, { recursive: true, force: true });
+		}
 	}, 180_000);
 
 	test("a release of a worktree unmounted here refuses, changing nothing, while another mount namespace still holds its file system", async () => {
