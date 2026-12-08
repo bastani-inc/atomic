@@ -184,6 +184,21 @@ describe("provider-bound context usage", () => {
 		const afterRewind = scrubPreCompactionAssistantUsageForSession(rewoundMessages, sessionManager);
 		expect(copies).not.toHaveBeenCalled();
 		expect(afterRewind).toBe(rewoundMessages);
+
+		// A session behind only the declared interface (no change-version symbol) must not return stale results
+		// when its branch is replaced at the same sessionId and leafId.
+		let branchEntries = sessionManager.getBranch();
+		const declaredOnly = {
+			getBranch: () => branchEntries,
+			getSessionId: () => sessionManager.getSessionId(),
+			getLeafId: () => "same-leaf",
+			hasFullHistory: () => true,
+		};
+		expect(scrubPreCompactionAssistantUsageForSession(rewoundMessages, declaredOnly)).toBe(rewoundMessages);
+		await appendTestCompaction(sessionManager, 243_928, 84_731);
+		branchEntries = sessionManager.getBranch();
+		const afterReplacedBranch = scrubPreCompactionAssistantUsageForSession(rewoundMessages, declaredOnly);
+		expect(getAssistantAt(afterReplacedBranch, 1).usage.totalTokens).toBe(0);
 	});
 
 	it("transformContext still catches in-place assistant mutation from a context extension handler", async () => {

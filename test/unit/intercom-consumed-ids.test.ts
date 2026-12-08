@@ -117,12 +117,14 @@ test("questions while the leaf stays put read nothing, and a grown branch only s
 	assert.equal(copies.mock.calls.length, 0, "a grown branch still avoids copying the branch array");
 	assert.equal(liveReads.mock.calls.length, 2, "a grown branch is read once more");
 
-	// A session without the active-branch view falls back to getBranch, reading once per leaf change.
+	// A session with change-version but without the active-branch view falls back to getBranch, reading once per change.
+	const changeVersionSym = Symbol.for("@bastani/atomic/session-manager/change-version@1");
 	const fallback = {
 		getBranch: () => manager.getBranch(),
 		getSessionId: () => manager.getSessionId(),
 		getLeafId: () => manager.getLeafId(),
 		hasFullHistory: () => manager.hasFullHistory(),
+		[changeVersionSym]: () => (manager as unknown as Record<symbol, () => number>)[changeVersionSym]!(),
 	};
 	const fallbackReads = vi.spyOn(fallback, "getBranch");
 	const shownFallback = new ConsumedIntercomMessages(() => fallback);
@@ -508,17 +510,28 @@ test("PendingInboundAsks detects replaced history at the same leaf id and partia
 				customType: INTERCOM_SESSION_IDENTITY_ENTRY,
 				data: { sessionId: manager.getSessionId() },
 			};
+			const inbox = {
+				type: "custom",
+				id: "inbox",
+				parentId: "reg",
+				timestamp: "2026-12-06T00:00:01.500Z",
+				customType: INTERCOM_INBOX_ENTRY,
+				data: { from: peerSession("peer-a"), message: peerMessage(`inbox-${askId}`), receivedAt: 1 },
+			};
 			const ask = {
 				type: "custom_message",
 				id: "leaf",
-				parentId: "reg",
+				parentId: "inbox",
 				timestamp: "2026-12-06T00:00:02Z",
 				customType: "intercom_message",
 				content: askId,
 				display: true,
 				details: { from: peerSession("peer-a"), message: peerMessage(askId, true) },
 			};
-			await writeFile(path, `${JSON.stringify(header)}\n${JSON.stringify(reg)}\n${JSON.stringify(ask)}\n`);
+			await writeFile(
+				path,
+				`${JSON.stringify(header)}\n${JSON.stringify(reg)}\n${JSON.stringify(inbox)}\n${JSON.stringify(ask)}\n`,
+			);
 			return path;
 		};
 		await manager.setSessionFile(await writeHistory("first.jsonl", "ask-first"));
@@ -537,6 +550,39 @@ test("PendingInboundAsks detects replaced history at the same leaf id and partia
 			secondTracker.listPending().map((c) => c.message.id),
 			["ask-second"],
 		);
+
+		// Mixed-version fallback: a SessionManager behind only the declared interface (no internal symbols)
+		// must not treat two undefined change versions as fresh when setSessionFile replaces the history at the same leaf.
+		const declaredOnly = {
+			getBranch: () => manager.getBranch(),
+			getSessionId: () => manager.getSessionId(),
+			getLeafId: () => manager.getLeafId(),
+			hasFullHistory: () => manager.hasFullHistory(),
+		};
+		const pendingFallback = new PendingInboundAsks();
+		const savedFallback = new SavedIntercomMessages(() => declaredOnly);
+		const consumedFallback = new ConsumedIntercomMessages(() => declaredOnly);
+
+		await manager.setSessionFile(await writeHistory("first.jsonl", "ask-first"));
+		const fallbackFirst = new ReplyTracker();
+		pendingFallback.restore(fallbackFirst, declaredOnly);
+		assert.deepEqual(
+			fallbackFirst.listPending().map((c) => c.message.id),
+			["ask-first"],
+		);
+		assert.deepEqual(sorted(consumedFallback.ids()), ["ask-first"]);
+		assert.deepEqual(sorted(savedFallback.ids()), ["inbox-ask-first"]);
+
+		await manager.setSessionFile(await writeHistory("second.jsonl", "ask-second"));
+		assert.equal(declaredOnly.getLeafId(), "leaf");
+		const fallbackSecond = new ReplyTracker();
+		pendingFallback.restore(fallbackSecond, declaredOnly);
+		assert.deepEqual(
+			fallbackSecond.listPending().map((c) => c.message.id),
+			["ask-second"],
+		);
+		assert.deepEqual(sorted(consumedFallback.ids()), ["ask-second"]);
+		assert.deepEqual(sorted(savedFallback.ids()), ["inbox-ask-second"]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -572,4 +618,38 @@ test("admittedIntercomMessageId uses getEntry without scanning getEntries, and f
 		),
 		undefined,
 	);
+});
+
+test("admittedIntercomMessageId preserves first-match lookup on damaged histories with duplicate entry ids", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "intercom-dup-entry-id-"));
+	try {
+		const path = join(directory, "damaged.jsonl");
+		const header = {
+			type: "session",
+			version: 4,
+			id: "dup-session",
+			createdAt: "2026-12-06T00:00:00Z",
+			cwd: "/project",
+		};
+		const first = shownCard("msg-first", "shared-id", null);
+		const second = shownCard("msg-second", "shared-id", "shared-id");
+		await writeFile(path, `${JSON.stringify(header)}\n${JSON.stringify(first)}\n${JSON.stringify(second)}\n`);
+
+		const opened = await SessionManager.open(path, undefined, undefined, { history: "full" });
+		assert.notEqual(opened.getHistoryWarning(), undefined, "duplicate entry ids trigger damaged-history warning");
+		assert.equal(
+			admittedIntercomMessageId(
+				{
+					role: "custom",
+					customType: "atomic:protected-streaming-reconciliation",
+					details: { protectedReconciliationOf: "shared-id" },
+				},
+				{ sessionManager: opened },
+			),
+			"msg-first",
+			"damaged history resolves the first matching entry as getEntries().find did",
+		);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
 });

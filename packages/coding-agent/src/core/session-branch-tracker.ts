@@ -70,6 +70,7 @@ export class SessionBranchTracker<TState> {
 			fullHistory === true &&
 			leafId !== undefined &&
 			last.leafId === leafId &&
+			changeVersion !== undefined &&
 			last.changeVersion === changeVersion
 		) {
 			return last.state;

@@ -84,12 +84,14 @@ export class IncrementalBranchState<TState> {
 			last.session === session &&
 			last.sessionId === sessionId &&
 			last.fullHistory === fullHistory;
-		// A partly loaded history can load further or be trimmed with the leaf where it was.
+		// A partly loaded history can load further or be trimmed with the leaf where it was, and a host without a
+		// change version cannot prove another history did not replace the branch at the same leaf.
 		if (
 			same &&
 			fullHistory === true &&
 			leafId !== undefined &&
 			last.leafId === leafId &&
+			changeVersion !== undefined &&
 			last.changeVersion === changeVersion
 		) {
 			return last.state;
