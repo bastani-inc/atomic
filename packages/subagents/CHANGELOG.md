@@ -2,16 +2,7 @@
 
 ## [Unreleased]
 
-### Changed
-
-- Updated the bundled `impeccable` skill to v4.13.4 with engine v0.1.38. The skill's main file shrinks from 12.7 KB to 7.2 KB without dropping rules, new-work prompts ask two or three clarifying questions before building, the live browser overlay handles timed-out steers cleanly, and the launchers skip an older home-directory engine even when it is also on `PATH`. Telemetry, update checks, and sign-in offers stay off by default.
-
-### Fixed
-
-- The feedback skill's `scrub.mjs` reads its input file or standard input as bytes, not through Node's UTF-8 fast path, which Node 24.21 to 24.23 can crash on when a read comes back short, as reads from a pipe do ([#7878](https://github.com/bastani-inc/atomic/pull/7878))
-- Saving a built-in agent override, trimming the run history, and recording the artifacts cleanup marker now write the file under a name of its own and rename it into place. Another process reading `settings.json`, the run history or the marker at that moment finds the old file or the new one, never an empty or half-written file. A `settings.json` that is a symbolic link stays a link, and the file it names is updated. The file keeps its permissions. A write that cannot be staged beside its file fails and leaves the file as it was. The file is still written in place, as before, when the rename cannot replace it, such as a single file mounted into a container, or when on Windows another program keeps it open past the rename's retries.
-
-## [0.11.0] - 2026-12-07
+## [0.11.0] - 2026-12-08
 
 ### Added
 
@@ -24,6 +15,7 @@
 - The instructions a subagent gets for reaching its supervisor say that `contact_supervisor` is a direct tool to call directly, never from a codemode script.
 - Subagent start stalls and worktree setup hook timeouts give durations in words, such as `worktree setup hook timed out after 2 minutes` ([#7467](https://github.com/bastani-inc/atomic/issues/7467)).
 - The built-in orchestration guidance and the subagent docs tell the parent to keep `childId` for `status`, `pause`, `quit`, and `resume`, to read the current `taskId` from `status` after a resume, a wake, or a restart, and to join a subagent's `intercomGroup` before messaging a subagent launched with `group: true` ([#7388](https://github.com/bastani-inc/atomic/pull/7388)).
+- Updated the bundled `impeccable` skill to v4.13.4 with engine v0.1.38. The skill's main file shrinks from 12.7 KB to 7.2 KB without dropping rules, new-work prompts ask two or three clarifying questions before building, the live browser overlay handles timed-out steers cleanly, and the launchers skip an older home-directory engine even when it is also on `PATH`. Telemetry, update checks, and sign-in offers stay off by default.
 
 ### Fixed
 
@@ -49,6 +41,8 @@
 - `pause` and `quit`, by any id or with `all: true`, stop a task only when it runs for that subagent. After a restart, a subagent's saved task number can belong to another subagent's task or to a shell command's task, and these calls used to stop that task instead. A task ID a live subagent runs as now also reaches that subagent before an older saved record with the same number, and `resume` no longer starts another subagent's paused queued launch that has the number a subagent's record carries ([#7374](https://github.com/bastani-inc/atomic/issues/7374))
 - `subagent({ action: "wait", id })`, from a tool call or a codemode script, takes the ids `resume` takes: the subagent's child id `<runId>:<index>`, its Intercom name, or the id of a run that launched only that subagent. A task id still waits for that exact task; a child id, Intercom name or run id waits for the latest task the subagent ran as, a resumed one that already finished too. A subagent with no task to wait for, such as a paused one after its session reopens, is reported with how to resume it, and an id that names no task or subagent says which ids a wait takes, instead of a bare `UnknownTask` ([#7405](https://github.com/bastani-inc/atomic/pull/7405))
 - Temporary subagent worktrees no longer query the `origin` remote for its default branch at every launch. Atomic still reads the default branch from `origin/HEAD` first. When `origin/HEAD` isn't set, Atomic queries the remote and reuses its answer until it exits or `origin` points to another URL; a failed query, or a remote that has no branches yet, is tried again at the next launch. A repository without an `origin` remote no longer starts a query at all; `git remote show origin` used to read `origin` as a local path there and start `git-upload-pack` at every launch. To skip the query entirely, set `origin/HEAD` with `git remote set-head origin --auto` ([#7336](https://github.com/bastani-inc/atomic/pull/7336))
+- The feedback skill's `scrub.mjs` reads its input file or standard input as bytes, not through Node's UTF-8 fast path, which Node 24.21 to 24.23 can crash on when a read comes back short, as reads from a pipe do ([#7878](https://github.com/bastani-inc/atomic/pull/7878))
+- Saving a built-in agent override, trimming the run history, and recording the artifacts cleanup marker now write the file under a name of its own and rename it into place. Another process reading `settings.json`, the run history or the marker at that moment finds the old file or the new one, never an empty or half-written file. A `settings.json` that is a symbolic link stays a link, and the file it names is updated. The file keeps its permissions. A write that cannot be staged beside its file fails and leaves the file as it was. The file is still written in place, as before, when the rename cannot replace it, such as a single file mounted into a container, or when on Windows another program keeps it open past the rename's retries.
 
 ## [0.11.0-alpha.2] - 2026-12-07
 

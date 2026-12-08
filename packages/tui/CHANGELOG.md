@@ -4,7 +4,7 @@ This package is Atomic's fork of `@earendil-works/pi-tui`. Its history up to the
 
 ## [Unreleased]
 
-## [0.11.0] - 2026-12-07
+## [0.11.0] - 2026-12-08
 
 ### Added
 
