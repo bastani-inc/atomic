@@ -4,9 +4,9 @@ sidebarTitle: "@bastani/atomic-tui"
 description: "Build flicker-free interactive terminal UIs with differential rendering, alternate-screen viewports, overlays, keyboard and mouse input, and inline images."
 ---
 
-Use `@bastani/atomic-tui` to build standalone interactive terminal user interfaces (TUIs) in TypeScript with differential rendering, Control Sequence Introducer (CSI) 2026 synchronized output, overlays, keyboard and mouse input, and inline images.
+Use `@bastani/atomic-tui` to build standalone interactive terminal user interfaces (TUIs) in TypeScript. It has differential rendering, Control Sequence Introducer (CSI) 2026 synchronized output, overlays, keyboard and mouse input, and inline images.
 
-If you're building custom UI inside an Atomic extension instead of a standalone CLI app, see [Build TUI components](/tui) and [TUI API reference](/tui/reference). For all published packages, see [Standalone libraries](/libraries).
+If you are building custom UI inside an Atomic extension instead of a standalone CLI app, see [Build TUI components](/tui) and [TUI API reference](/tui/reference). For all published packages, see [Standalone libraries](/libraries).
 
 ## Before you begin
 
@@ -82,8 +82,14 @@ Confirm that running the script in a terminal displays the greeting and appends 
 
 `TUI` is the shared interface for component trees, focus, overlays, input listeners, terminal queries, and rendering. Pick one of two concrete renderers:
 
-- **`new TuiMainScreen(terminal, showHardwareCursor?, logDirectory?)`:** Renders into the main terminal buffer and preserves native terminal scrollback. It outputs all lines on the first render without clearing scrollback, clears and re-renders on width changes or edits outside the viewport, and otherwise updates from the first changed line down.
-- **`new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`:** Renders a fixed-height viewport in the alternate terminal buffer with application-owned scrolling, hover-expanding draggable scrollbars, Operating System Command (OSC) 133 prompt jumps, OSC 8 clickable links, drag-to-select with auto-scroll and OSC 52 copy, and Kitty image cropping. When stopped, it restores the main buffer and prints the complete final document.
+- **`new TuiMainScreen(terminal, showHardwareCursor?, logDirectory?)`:** Renders into the main terminal buffer and preserves native terminal scrollback. On the first render, it writes all lines, and does not clear scrollback. On width changes or edits outside the viewport, it clears and renders again. In other cases, it updates from the first changed line down.
+- **`new TuiAltScreen(terminal, showHardwareCursor?, logDirectory?, options?)`:** Renders a fixed-height viewport in the alternate terminal buffer. It has these features:
+  - Application-owned scrolling, and hover-expanding draggable scrollbars.
+  - Operating System Command (OSC) 133 prompt jumps, and OSC 8 clickable links.
+  - Drag-to-select with auto-scroll and OSC 52 copy.
+  - Kitty image cropping.
+
+  When stopped, it restores the main buffer and prints the complete final document.
 
 Both renderers wrap frames in CSI 2026 synchronized output (`\x1b[?2026h` ... `\x1b[?2026l`) for flicker-free updates.
 
@@ -158,7 +164,7 @@ const text = styleText(
 
 `parseColor()` also accepts OKHSL strings (`okhsl(250 60% 55%)` or `okhsl(250 0.6 0.55)`, with an optional `deg` unit on hue). Use `okhslColor(h, s, l)` and `colorToOkhsl()` in code; OKHSL colors stay inside the sRGB gamut and convert to sRGB on creation.
 
-Because OKLCH conversions aren't cached, convert repeated colors once and reuse the resulting sRGB color or ANSI escape string:
+Because OKLCH conversions are not cached, convert repeated colors once and reuse the resulting sRGB color or ANSI escape string:
 
 ```typescript
 const { r, g, b } = colorToRgb(mixColors(accent, background, 0.2));
@@ -208,7 +214,12 @@ if (isViewportTUI(tui)) {
 }
 ```
 
-Stack entries accept `basis`, `grow`, `shrink`, `minSize`, `maxSize`, and responsive `visible` callbacks. Mouse-wheel input targets the scroll view under the pointer and chains unused delta to outer scroll views by default. The primary scroll view handles alternate-screen keyboard scrolling, OSC 133 prompt jumps, and built-in transcript search (**Ctrl+Shift+F**, with **Enter** / **Ctrl+G** for next match, **Shift+Enter** / **Ctrl+Shift+G** for previous match, and **Escape** to close).
+Stack entries accept `basis`, `grow`, `shrink`, `minSize`, `maxSize`, and responsive `visible` callbacks. Mouse-wheel input targets the scroll view under the pointer and chains unused delta to outer scroll views by default. The primary scroll view handles alternate-screen keyboard scrolling, OSC 133 prompt jumps, and built-in transcript search:
+
+- **Ctrl+Shift+F** opens the search.
+- **Enter** / **Ctrl+G** goes to the next match.
+- **Shift+Enter** / **Ctrl+Shift+G** goes to the previous match.
+- **Escape** closes the search.
 
 The following table summarizes `TuiAltScreenOptions`:
 
@@ -300,7 +311,7 @@ The following table describes each `Component` member:
 | `handleMouse?(event)` | Receives normalized pointer input targeted at the component in `TuiAltScreen`. |
 | `paintedRowKey?(row)` | Returns a stable identity for what the last render drew on `row`, so press and release count as a click only when both hit the same item across repaints. |
 | `selectionRows?()` | For a component that scrolls rows of its own instead of using a `ScrollView`: returns which document row each row of its last render drew. `TuiAltScreen` then holds a text selection over the component in document rows, so the highlight follows the text as the component scrolls and a copy includes rows scrolled out of view. See [Selection over a component that scrolls itself](#selection-over-a-component-that-scrolls-itself). |
-| `selectionTextMayChangeOnReplay` | If true on a `WindowedContainer` child whose text can't be recreated from saved input, keeps selected fragments in memory until dismissed. |
+| `selectionTextMayChangeOnReplay` | If true on a `WindowedContainer` child whose text cannot be recreated from saved input, keeps selected fragments in memory until dismissed. |
 | `historyReplayable` | If true, lets `WindowedContainer` evict the component offscreen and recreate it from saved input without losing state. |
 | `wantsKeyRelease` | If true, delivers Kitty key release events to `handleInput()`. Default: `false`. |
 | `capturesViewportInput` | If true while focused, `TuiAltScreen` forwards viewport navigation keys (`tui.altScreen.pageUp`, `pageDown`, `halfPageUp`, `halfPageDown`, `lineUp`, `lineDown`, `previousPrompt`, `nextPrompt`, `top`, `bottom`) to the component instead of scrolling the viewport (`TuiAltScreen` still handles search keys `tui.altScreen.search*`). `SelectList`, `SettingsList`, and `Editor` (while autocomplete is open) set this flag. |
@@ -325,19 +336,19 @@ if (nextIndex !== undefined && items.length > 0) {
 }
 ```
 
-The TUI appends a full Select Graphic Rendition (SGR) reset and OSC 8 reset at the end of every rendered line so styles never leak across lines; reapply styles per line or use `wrapTextWithAnsi()`.
+The TUI appends a full Select Graphic Rendition (SGR) reset and OSC 8 reset at the end of each rendered line. As a result, styles never leak across lines. Apply styles again on each line, or use `wrapTextWithAnsi()`.
 
 ### Selection over a component that scrolls itself
 
-A component that keeps its own scroll position and draws only the rows in view hides those rows from `TuiAltScreen`, so a text selection over it would stay on the screen rows while other text scrolls beneath it. Implement `selectionRows()` to return a `SelectionRows` object for the last render:
+A component can keep its own scroll position, and draw only the rows in view. Then it hides those rows from `TuiAltScreen`. As a result, a text selection over it would stay on the screen rows while other text scrolls below it. Implement `selectionRows()` to return a `SelectionRows` object for the last render:
 
 | Member | Description |
 | --- | --- |
 | `version` | The document's version in the last render. Rows of one version keep their numbers. |
 | `rows` | The document row each rendered row drew, or `undefined` for a row that drew none, such as a pinned header, a note, or a blank row. |
 | `x`, `width` | The columns of a rendered row that draw document text. Borders and a scrollbar outside them are never selected. |
-| `changes(version)` | How the document changed from `version` to this one, one list of `{ at, remove, insert }` changes per version, or `undefined` when the component can't say. A selection whose rows can't be mapped ends. |
-| `read(from, to)` | Document rows `from` through `to`, as the text columns draw them, for copying rows not drawn now. Returns the rows, a promise of them, or `undefined` when the component can't draw them. |
+| `changes(version)` | How the document changed from `version` to this one, one list of `{ at, remove, insert }` changes per version, or `undefined` when the component cannot say. A selection whose rows cannot be mapped ends. |
+| `read(from, to)` | Document rows `from` through `to`, as the text columns draw them, for copying rows not drawn now. Returns the rows, a promise of them, or `undefined` when the component cannot draw them. |
 
 Increase `version` whenever rows are renumbered (rows inserted or removed above others, a new document, another width), and never reuse a number. `changes(version)` returns the changes since `version`, or `undefined` once your component no longer knows them; the selection then ends instead of marking other text.
 
@@ -386,7 +397,7 @@ class LogView implements Component {
 
 ### Handle mouse input
 
-`TuiAltScreen` normalizes SGR mouse input and hit-tests components and overlays (`TuiMainScreen` doesn't capture mouse input). Events include component-local `x`/`y`, absolute `screenX`/`screenY`, bounds, button, modifiers, `clickCount` (`1`, `2`, or `3`), and wheel delta.
+`TuiAltScreen` normalizes SGR mouse input and hit-tests components and overlays (`TuiMainScreen` does not capture mouse input). Events include component-local `x`/`y`, absolute `screenX`/`screenY`, bounds, button, modifiers, `clickCount` (`1`, `2`, or `3`), and wheel delta.
 
 `isPointerIdle()` returns `true` when no selection, press, drag, pending single click, or search depends on row positions. `onViewportChange(listener)` fires at most once per event-loop turn after input, deferred clicks, or painted frames, and returns an unsubscribe function.
 
@@ -416,10 +427,17 @@ handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 - **`handled`:** Suppresses renderer fallback behavior.
 - **`capture`:** Routes subsequent drag and release events to the same component.
 - **`focus`:** Requests keyboard focus for the component.
-- **`render`:** Overrides default repainting (press, click, drag, and wheel repaint by default; move and release don't).
+- **`render`:** Overrides default repainting (press, click, drag, and wheel repaint by default; move and release do not).
 - **`whenSingleClick` and `onSingleClickCancel`:** Defers a single-click action until `MULTI_CLICK_INTERVAL_MS` (`500` ms) elapses without a second press at the same spot, letting double-clicks select text without triggering single-click toggles. Capture item identity rather than screen coordinates and read mutable state inside the callback; hiding or removing an overlay cancels its pending single click.
 
-Unhandled gestures keep alternate-screen defaults: wheel events scroll the nearest `ScrollView` (chaining unused delta), primary drags select text, OSC 8 links open before parent click handlers, and right-click runs `onRightClickPaste`. Wrap any component with `new MouseRegion(content, handler)` to add mouse handling without changing its rendering.
+Unhandled gestures keep alternate-screen defaults:
+
+- Wheel events scroll the nearest `ScrollView`, and chain unused delta.
+- Primary drags select text.
+- OSC 8 links open before parent click handlers.
+- Right-click runs `onRightClickPaste`.
+
+To add mouse handling to a component without a change to its rendering, wrap it with `new MouseRegion(content, handler)`.
 
 ### Focusable interface (IME support)
 
@@ -447,9 +465,9 @@ class MyInput implements Component, Focusable {
 }
 ```
 
-When a `Focusable` component has focus, the renderer locates `CURSOR_MARKER`, positions the hardware terminal cursor there, and shows the hardware cursor when `showHardwareCursor` is enabled (hiding the directly following `renderFakeCursor()` reverse-video cell so only the real cursor appears). Built-in `Editor` and `Input` implement `Focusable` automatically.
+When a `Focusable` component has focus, the renderer finds `CURSOR_MARKER`, and puts the hardware terminal cursor there. When `showHardwareCursor` is enabled, it shows the hardware cursor. Then it hides the `renderFakeCursor()` reverse-video cell that directly follows, so that only the real cursor appears. Built-in `Editor` and `Input` implement `Focusable` automatically.
 
-Container components wrapping an `Input` or `Editor` must also implement `Focusable` and propagate `focused` down to their child input so IME candidate windows stay positioned accurately:
+Container components that wrap an `Input` or `Editor` must also implement `Focusable`, and send `focused` down to their child input. As a result, IME candidate windows stay in the correct position:
 
 ```typescript
 import { Container, type Focusable, Input } from "@bastani/atomic-tui";
@@ -570,11 +588,17 @@ input.setValue("initial");
 input.getValue();
 ```
 
-`Input` supports **Enter** (submit), **Ctrl+A**/**Ctrl+E** (line start and end), **Ctrl+W**/**Alt+Backspace** (delete previous word), **Ctrl+U**/**Ctrl+K** (delete to start and end), **Ctrl+Left**/**Right** or **Alt+Left**/**Right** (word jump), and standard cursor editing.
+`Input` supports these keys, and standard cursor editing:
+
+- **Enter**: submit.
+- **Ctrl+A**/**Ctrl+E**: line start and end.
+- **Ctrl+W**/**Alt+Backspace**: delete the previous word.
+- **Ctrl+U**/**Ctrl+K**: delete to start and end.
+- **Ctrl+Left**/**Right** or **Alt+Left**/**Right**: word jump.
 
 ### `Editor`
 
-`Editor` provides a multi-line text editor with autocomplete, compact paste markers (for pastes over 10 lines or 1,000 characters), prompt history, click-to-position cursor, and height-aware scrolling:
+`Editor` is a multi-line text editor. It has autocomplete, prompt history, a click-to-position cursor, and height-aware scrolling. It also has compact paste markers, for pastes of more than 10 lines or 1,000 characters:
 
 ```typescript
 interface EditorTheme {
@@ -602,7 +626,7 @@ editor.getPaddingX();
 editor.getHistory(); // Past prompts, newest first
 ```
 
-`autocompleteHint` draws one line under an open completion menu, using `resolvedKeys` when provided (including an empty array when outer shortcuts shadow keys) and keeping `essential` entries on narrow terminals.
+`autocompleteHint` draws one line below an open completion menu. It uses `resolvedKeys` when they are given, also an empty array when outer shortcuts shadow keys. On narrow terminals, it keeps `essential` entries.
 
 `Editor` supports **Enter** (submit), **Shift+Enter**/**Ctrl+Enter**/**Alt+Enter** (newline), **Tab** (autocomplete), **Ctrl+A**/**Ctrl+E**, **Ctrl+U**/**Ctrl+K**, **Ctrl+W**/**Alt+Backspace**, **Alt+D**/**Alt+Delete**, and **Ctrl+]**/**Ctrl+Alt+]** (jump forward or backward to the next typed character).
 
@@ -787,7 +811,7 @@ tui.addChild(image);
 ```
 
 <Note>
-**Alternate-screen image compatibility:** `TuiAltScreen` renders inline Kitty images with partial viewport cropping (Kitty, Ghostty). Because the iTerm2 inline-image protocol can't delete or crop placements during scrolling, `TuiAltScreen` renders text placeholders in iTerm2, while `TuiMainScreen` renders iTerm2 inline images normally.
+**Alternate-screen image compatibility:** `TuiAltScreen` renders inline Kitty images with partial viewport cropping (Kitty, Ghostty). Because the iTerm2 inline-image protocol cannot delete or crop placements during scrolling, `TuiAltScreen` renders text placeholders in iTerm2, while `TuiMainScreen` renders iTerm2 inline images normally.
 </Note>
 
 ## Add autocomplete
@@ -812,7 +836,7 @@ editor.setAutocompleteProvider(provider);
 Keep these lifecycle behaviors in mind when attaching or swapping providers:
 
 - **Pending lookups and drafts:** A lookup triggered before a provider attaches runs automatically after you call `setAutocompleteProvider()` (unless edits, cursor moves, undo, history, or **Escape** cancel it). `snapshotDraft()` and `restoreDraft()` preserve pending lookups across editor swaps, and `setTextAsTyped(text)` inserts text while triggering any completion its last character would start.
-- **Provider swaps:** Pass `{ preserveSelection: true }` to `setAutocompleteProvider()` to keep an open menu active while updating the provider for future lookups, and add `refreshMenu: true` to re-query open menus silently before you pick a row.
+- **Provider swaps:** Give `{ preserveSelection: true }` to `setAutocompleteProvider()` to keep an open menu active while you update the provider for future lookups. To query open menus again silently before you select a row, add `refreshMenu: true`.
 - **Error isolation:** Lookups that throw or reject yield no suggestions; providers that ignore their abort signal hold the next lookup for at most 100 ms.
 
 ## Key detection
@@ -873,7 +897,7 @@ interface Terminal {
 Three hooks support advanced lifecycle and status protocols:
 
 - **`handOff?(held?)` and `continuedFromHandOff`:** Switches from one renderer (such as a fast startup screen) to another without resetting terminal modes or clearing the screen. Input arriving during the hand-off buffers and replays in order after `held` when the next renderer calls `start()`.
-- **`restoreOnExit?(before, after)`:** Synchronously writes terminal mode resets (`before`, the terminal's own resets, then `after`) from a process `exit` handler if `stop()` didn't run.
+- **`restoreOnExit?(before, after)`:** Synchronously writes terminal mode resets (`before`, the terminal's own resets, then `after`) from a process `exit` handler if `stop()` did not run.
 - **`setProgramStatus(status)`:** Emits an [OSC 7501 Program Status](https://www.superlogical.com/rex/docs/build/program-status) update after the terminal confirms support, re-sending the latest state when support is confirmed or the terminal restarts.
 
 ## Utilities
@@ -1089,10 +1113,10 @@ The following table covers common rendering and input issues:
 | Symptom | Cause | How to fix |
 | --- | --- | --- |
 | Renderer throws an error about a line exceeding width | A custom component returned a line from `render(width)` wider than `width` display columns. | Wrap or clip every rendered line with `wrapTextWithAnsi()` or `truncateToWidth()`. |
-| Pressing **Ctrl+C** doesn't exit the app | Raw terminal mode delivers `Ctrl+C` as input bytes instead of raising `SIGINT`. | Register an input listener with `tui.addInputListener()` matching `Key.ctrl("c")` to call `tui.stop()` and `process.exit(0)`. |
+| Pressing **Ctrl+C** does not exit the app | Raw terminal mode delivers `Ctrl+C` as input bytes instead of raising `SIGINT`. | Register an input listener with `tui.addInputListener()` matching `Key.ctrl("c")` to call `tui.stop()` and `process.exit(0)`. |
 | `TuiAltScreen` options are ignored | `options` was passed as the second or third constructor argument instead of the fourth. | Call `new TuiAltScreen(terminal, undefined, undefined, options)`. |
-| IME candidate window appears in the wrong place inside a custom dialog | The wrapper container doesn't implement `Focusable` or doesn't forward `focused` to its child `Input` or `Editor`. | Implement `Focusable` on the container and forward the `focused` setter to the child input. |
-| Inline images show text placeholders in iTerm2 | `TuiAltScreen` disables iTerm2 inline images because the iTerm2 protocol can't crop placements while scrolling. | Use `TuiMainScreen` when you need iTerm2 inline images, or use a Kitty-protocol terminal such as Kitty or Ghostty for `TuiAltScreen`. |
+| IME candidate window appears in the wrong place inside a custom dialog | The wrapper container does not implement `Focusable` or does not forward `focused` to its child `Input` or `Editor`. | Implement `Focusable` on the container and forward the `focused` setter to the child input. |
+| Inline images show text placeholders in iTerm2 | `TuiAltScreen` disables iTerm2 inline images because the iTerm2 protocol cannot crop placements while scrolling. | Use `TuiMainScreen` when you need iTerm2 inline images, or use a Kitty-protocol terminal such as Kitty or Ghostty for `TuiAltScreen`. |
 | **Alt+key** shortcuts split into `Escape` plus a letter over SSH | High network latency exceeded `ATOMIC_TUI_ESC_TIMEOUT`. | Increase `ATOMIC_TUI_ESC_TIMEOUT` (for example, `200` ms) on slow connections. |
 
 ## Next steps
