@@ -6,7 +6,7 @@ description: "Reference for extension lifecycle events, payloads, handler chaini
 
 <div id="events" />
 
-Use this reference to look up every Atomic extension lifecycle event, its payload shape, handler execution order, and return contract. Subscribe with `atomic.on(event, handler)`; every call returns an unsubscribe function `() => void` to detach the listener before reload or shutdown.
+Use this reference to find all Atomic extension lifecycle events, its payload shape, handler execution order, and return contract. Subscribe with `atomic.on(event, handler)`; every call returns an unsubscribe function `() => void` to detach the listener before reload or shutdown.
 
 To learn extension layout and custom tools, see [Write an extension](/extensions/authoring). For `ExtensionContext` properties and `ExtensionAPI` methods, see [Extension API reference](/extensions/api-reference).
 
@@ -142,7 +142,7 @@ Startup events fire before project-local configuration loads.
 
 ### project_trust
 
-Fires before Atomic decides whether to trust a project with local configuration (`.atomic`, legacy `.pi`, or `.agents/skills`). Runs during startup and when switching sessions (such as `/resume`) enters a working directory whose trust hasn't been resolved in this process. Only user, global, and CLI `-e` extensions participate because project extensions load after trust is granted.
+Fires before Atomic decides whether to trust a project with local configuration (`.atomic`, legacy `.pi`, or `.agents/skills`). Runs during startup and when switching sessions (such as `/resume`) enters a working directory whose trust has not been resolved in this process. Only user, global, and CLI `-e` extensions participate because project extensions load after trust is granted.
 
 The following handler prompts interactively and persists a trust decision:
 
@@ -189,7 +189,7 @@ Replace the following:
 - `THEMES_DIR`: the path to a directory of themes to add.
 
 <Note>
-When interactive startup must ask whether to trust a project, user, global, and CLI `-e` extensions start first (receiving `session_start` and `resources_discover`) so they can participate in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions don't receive a second `session_start`. If a `resources_discover` handler fails both passes with the same error, Atomic reports it once (Atomic reports different handlers separately). Non-interactive startup resolves trust before running the normal lifecycle.
+Interactive startup can need to ask if you trust a project. Then user, global, and CLI `-e` extensions start first, and get `session_start` and `resources_discover`. As a result, they can take part in `project_trust`. After trust is granted, project extensions load, receive `session_start`, and `resources_discover` runs again for the full set. Already-started extensions do not receive a second `session_start`. If a `resources_discover` handler fails both passes with the same error, Atomic reports it once (Atomic reports different handlers separately). Non-interactive startup resolves trust before running the normal lifecycle.
 </Note>
 
 ## Session events
@@ -217,13 +217,13 @@ The `reason` values mean the following:
 
 | `reason` | When it fires |
 | --- | --- |
-| `startup` | Atomic starts with a new session, or with a saved session whose worktree wasn't restored from a snapshot. |
+| `startup` | Atomic starts with a new session, or with a saved session whose worktree was not restored from a snapshot. |
 | `reload` | `/reload` rebuilds the extension runtime. |
 | `new` | `/new` replaces the session. |
-| `resume` | `/resume` switches to a saved session, or a session opens and Atomic restores its worktree from a [worktree snapshot](/worktree-snapshots#start-programs-again-after-a-wake). Programs that were running before don't survive either, so start dev servers and watchers again here. |
+| `resume` | `/resume` switches to a saved session, or a session opens and Atomic restores its worktree from a [worktree snapshot](/worktree-snapshots#start-programs-again-after-a-wake). Programs that were running before do not survive either, so start dev servers and watchers again here. |
 | `fork` | `/fork` or `/clone` creates a session from this one. |
 
-If a handler throws, interactive mode shows the error with the extension's path and keeps the session open; print mode, Remote Procedure Call (RPC) mode, and SDK sessions fail startup instead. See [Error handling](/extensions/api-reference#error-handling).
+If a handler throws, interactive mode shows the error with the path of the extension, and keeps the session open. Print mode, Remote Procedure Call (RPC) mode, and SDK sessions fail startup. See [Error handling](/extensions/api-reference#error-handling).
 
 ### session_recovery_restore / session_recovery_replay {#session_recovery_restore}
 
@@ -308,9 +308,9 @@ After a successful fork or clone, Atomic emits `session_shutdown`, reloads exten
 
 Fires on `/compact` and automatic compaction, including when tool output pushes the prospective next-turn context past the threshold. Atomic prepares all context since the last compaction boundary.
 
-Handlers on `session_before_compact` can cancel compaction (`{ cancel: true }`, short-circuiting later handlers) or return `{ compactedText }`. When non-empty `compactedText` is returned, Atomic skips any configured compactor model and inserts that text verbatim into a `Context compacted` boundary message followed by history recovery instructions. Empty or whitespace-only text counts as no replacement so the configured compaction form runs instead.
+Handlers on `session_before_compact` can cancel compaction (`{ cancel: true }`, short-circuiting later handlers) or return `{ compactedText }`. When a handler returns non-empty `compactedText`, Atomic skips the configured compactor model. It inserts that text verbatim into a `Context compacted` boundary message, followed by history recovery instructions. Empty or whitespace-only text counts as no replacement so the configured compaction form runs instead.
 
-Extension-provided `compactedText` has **no built-in size limit** and doesn't fall back to clearing the context. Keep it concise so the rebuilt context fits comfortably in the active model's context window. For automatic compaction, Atomic skips compaction before calling `session_before_compact` if even a cleared context plus the system prompt would still reach the threshold. A successful post-tool compaction feeds its rebuilt context directly into the active turn loop; cancellation or failure stops the follow-up model request:
+Extension-provided `compactedText` has **no built-in size limit** and does not fall back to clearing the context. Keep it concise so the rebuilt context fits comfortably in the active model's context window. For automatic compaction, Atomic skips compaction before calling `session_before_compact` if even a cleared context plus the system prompt would still reach the threshold. A successful post-tool compaction feeds its rebuilt context directly into the active turn loop; cancellation or failure stops the follow-up model request:
 
 ```typescript
 atomic.on("session_before_compact", async (event) => {
@@ -395,7 +395,7 @@ atomic.on("session_tree", async (event) => {
 
 ### session_shutdown
 
-Fires before a started session shuts down, reloads, switches, or forks. Close background resources opened in `session_start` here:
+Fires before a started session stops, reloads, switches, or forks. Close background resources opened in `session_start` here:
 
 ```typescript
 atomic.on("session_shutdown", async (event) => {
@@ -409,10 +409,15 @@ atomic.on("session_shutdown", async (event) => {
 Atomic sets `fromSignal` only when `reason === "quit"` came from an OS signal (`SIGTERM`, `SIGHUP`, or terminal close); `Ctrl+D` and `/quit` leave it unset.
 
 <Warning>
-Unlike most lifecycle events, Atomic doesn't silently ignore uncaught errors from `session_shutdown` handlers (or tracked shutdown work): it collects them into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"` and re-throws it. During retired cleanup on reload or session switch, Atomic ignores `atomic.events.emit()` silently and session-mutating actions throw stale-context errors.
+This event is different from most lifecycle events. Atomic does not silently ignore uncaught errors from `session_shutdown` handlers, or from tracked shutdown work. It collects them into an `AggregateError("Extension shutdown failed")` with `code: "ShutdownFailed"`, and throws it again. During retired cleanup on reload or session switch, Atomic ignores `atomic.events.emit()` silently and session-mutating actions throw stale-context errors.
 </Warning>
 
-Handlers have about five seconds to finish on Linux and macOS quit or signal shutdown (a second `SIGTERM` exits immediately), and about four seconds on Windows console close or OS shutdown after startup finishes. Any running [`atomic.exec`](/extensions/api-reference#atomic-exec-command-args-options) command stops first (1-second grace) so it can't block shutdown handlers; commands started inside `session_shutdown` run without that 1-second pre-shutdown stop.
+Handlers have these time limits to finish:
+
+- On Linux and macOS quit or signal shutdown, approximately five seconds. A second `SIGTERM` exits immediately.
+- On Windows console close or OS shutdown after startup finishes, approximately four seconds.
+
+A running [`atomic.exec`](/extensions/api-reference#atomic-exec-command-args-options) command stops first, with a 1-second grace. As a result, it cannot block shutdown handlers. Commands started inside `session_shutdown` run without that 1-second pre-shutdown stop.
 
 ## Agent events
 
@@ -495,7 +500,7 @@ atomic.on("agent_settled", async (event, ctx) => {
 If aborted during `agent_before_settle`, valid entries still persist while `continue: true` is suppressed. Input queued from `agent_before_settle` with `deliverAs: "steer"` or `"followUp"` joins the requested continuation instead of starting a second run.
 
 <Warning>
-Each provider request builds from the persisted session only after earlier event handlers (`agent_start`, `turn_start`, `message_start`, `message_end`, and `tool_execution_*`) finish, because `message_end` can modify a saved message. Never await work that depends on a later step of the same run inside those handlers; wait in `agent_end` or `agent_settled` instead.
+Each provider request builds from the persisted session only after earlier event handlers finish, because `message_end` can change a saved message. These handlers are `agent_start`, `turn_start`, `message_start`, `message_end`, and `tool_execution_*`. In those handlers, never await work that depends on a later step of the same run. Wait in `agent_end` or `agent_settled`.
 </Warning>
 
 ### ui_prompt_start / ui_prompt_end {#ui_prompt_start}
@@ -505,7 +510,7 @@ Notification-only events wrapping blocking user-facing prompts:
 - `reason: "ui_prompt"`: Prompts opened with `ctx.ui.select()`, `confirm()`, `input()`, `editor()`, and `custom()` (unless `{ purpose: "navigation" }` is passed).
 - `reason: "project_trust"`: Interactive trust dialogs and `/trust`.
 
-Nested or overlapping prompts emit a single start and end pair that closes only after all nested prompts finish, preserving the original `reason`, `kind`, and `title`. Prompt display never waits for observers, so update your tracking state before awaiting async work. During session switches, pending notification delivery has a 1,000 ms limit:
+Nested or overlapping prompts emit a single start and end pair. It closes only after all nested prompts finish, and keeps the original `reason`, `kind`, and `title`. Prompt display never waits for observers, so update your tracking state before awaiting async work. During session switches, pending notification delivery has a 1,000 ms limit:
 
 ```typescript
 atomic.on("ui_prompt_start", (event) => {
@@ -574,10 +579,10 @@ While no handler has proposed entries, Atomic builds `event.context` when your h
 
 Boundary rules shared by `turn_end` and `agent_before_settle`:
 
-- Allowed draft entry types are `custom`, `custom_message`, `context_edit`, and `compaction` (`{ type: "compaction", summary, firstKeptEntryId, usage? }`, where `firstKeptEntryId` is either an existing entry ID to keep from that point onward or `null` to replace the entire pre-boundary transcript).
+- Allowed draft entry types are `custom`, `custom_message`, `context_edit`, and `compaction` (`{ type: "compaction", summary, firstKeptEntryId, usage? }`). `firstKeptEntryId` is an existing entry ID to keep from that point. Or it is `null`, to replace the full pre-boundary transcript.
 - Returning `entries` or `continue` updates only that field; omitted fields keep earlier handlers' proposals.
 - Atomic validates the combined proposal after each handler. If a handler throws, Atomic reports the error without stopping later handlers. **If the final combined `entries` fail validation, Atomic discards all proposed `entries` (including valid ones from earlier handlers) and forces `continue` to `false`.**
-- `continue: true` ensures one next model request when tool results, steering, or follow-ups don't already trigger one. Always guard `continue: true` so it can't loop indefinitely. Error and aborted outcomes stop regardless.
+- `continue: true` ensures one next model request when tool results, steering, or follow-ups do not already trigger one. Always guard `continue: true` so it cannot loop indefinitely. Error and aborted outcomes stop regardless.
 
 ### message_start / message_update / message_end {#message_start}
 
@@ -620,7 +625,7 @@ In parallel tool mode:
 
 - `tool_execution_start` fires in assistant message order while calls are checked sequentially before parallel execution begins.
 - `tool_execution_update` events can interleave across concurrent calls.
-- `tool_execution_end` fires in completion order (`durationMs` measures time spent in `execute()` with a monotonic clock, or is omitted if the tool didn't run).
+- `tool_execution_end` fires in completion order (`durationMs` measures time spent in `execute()` with a monotonic clock, or is omitted if the tool did not run).
 - Final `toolResult` message events still emit in assistant message order.
 
 The following snippet subscribes to all three tool execution hooks:
@@ -653,10 +658,10 @@ atomic.on("context", async (event) => {
 });
 ```
 
-`event.messages` excludes system messages so filtering can't drop Atomic's prompt or tool declarations. Handlers can either return `{ messages }` or mutate `event.messages` in place:
+`event.messages` excludes system messages so filtering cannot drop Atomic's prompt or tool declarations. Handlers can either return `{ messages }` or mutate `event.messages` in place:
 
 - **In-place field edits on the same element references** preserve mid-conversation system patches so prompt caching stays intact.
-- **Splicing, filtering, or replacing message elements** triggers Atomic to replay the active prompt sections and tool declarations into one leading system message ahead of your returned messages.
+- **Splicing, filtering, or replacing message elements** makes Atomic replay the active prompt sections and tool declarations into one leading system message. This message comes before your returned messages.
 
 To change prompts or tools durably, use [`before_agent_start`](#before_agent_start) or `atomic.setActiveTools()`. To edit system messages directly for one request, use [`context_with_system`](#context_with_system).
 
@@ -696,7 +701,7 @@ atomic.on("before_provider_headers", (event, ctx) => {
 
 Fires right before sending the serialized provider request body. Handlers run in load order; returning `undefined` leaves the payload unchanged, while returning any other value replaces the payload for later handlers and the request. Fires again on credential-refresh retries.
 
-Payload edits here don't update `ctx.getSystemPrompt()`. Providers using stateful continuations (OpenAI Codex WebSockets and Anthropic threads) might send only the delta since the prior request:
+Payload edits here do not update `ctx.getSystemPrompt()`. Providers using stateful continuations (OpenAI Codex WebSockets and Anthropic threads) might send only the delta since the prior request:
 
 ```typescript
 atomic.on("before_provider_request", (event) => {
@@ -732,7 +737,7 @@ atomic.on("provider_stream_event", (event) => {
 });
 ```
 
-Chunks are raw provider data, not redacted: a provider's error chunk can repeat request details such as the API key, so don't log or forward them. This event is notification-only and isn't persisted to the session; cache-warming requests don't emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
+Chunks are raw provider data, and are not redacted. The error chunk of a provider can repeat request details, such as the API key. For this reason, do not log or forward them. This event is notification-only and is not persisted to the session; cache-warming requests do not emit it. Atomic awaits handlers in stream order, so keep them fast. Custom providers using `streamSimple` emit this event only when they call `options.onProviderStreamEvent`. See [`debug-provider.ts`](https://github.com/bastani-inc/atomic/blob/main/packages/coding-agent/examples/extensions/debug-provider.ts).
 
 ## Model events
 
@@ -782,7 +787,7 @@ Tool events let extensions inspect, patch, or block tool calls before execution 
 
 Fires after `tool_execution_start` and before `execute()`. Handlers can block the call or patch arguments in place.
 
-Before `tool_call` runs, Atomic synchronizes `ctx.sessionManager` through the current assistant tool-calling message. In parallel tool mode, Atomic checks sibling calls from the same assistant message sequentially before running them concurrently, so `tool_call` might not see sibling tool results from that message. Nested `ctx.executeTool()` calls run `tool_call` too and include `event.parentToolCallId` (see [Structured results and nested tools](/extensions/authoring#structured-results-and-nested-tools)).
+Before `tool_call` runs, Atomic synchronizes `ctx.sessionManager` through the current assistant tool-calling message. In parallel tool mode, Atomic checks sibling calls from the same assistant message one after the other, before it runs them concurrently. As a result, `tool_call` can fail to see sibling tool results from that message. Nested `ctx.executeTool()` calls run `tool_call` too and include `event.parentToolCallId` (see [Structured results and nested tools](/extensions/authoring#structured-results-and-nested-tools)).
 
 Chaining and mutation follow these rules:
 
@@ -842,7 +847,7 @@ Fires after a tool finishes and before `tool_execution_end` and the final `toolR
 
 In parallel mode, `tool_result` runs in tool completion order while final `toolResult` transcript messages still emit in assistant message order.
 
-Handlers chain in extension load order, each seeing prior changes. Return partial patches for `content`, `structuredContent`, `details`, `usage`, or `isError`. Omitted fields stay unchanged, except replacing `content` without replacing `structuredContent` drops `structuredContent` so redacted data can't leak. After all handlers finish, Atomic applies `images.autoResize` to returned images.
+Handlers chain in extension load order, each seeing prior changes. Return partial patches for `content`, `structuredContent`, `details`, `usage`, or `isError`. Omitted fields stay unchanged, except replacing `content` without replacing `structuredContent` drops `structuredContent` so redacted data cannot leak. After all handlers finish, Atomic applies `images.autoResize` to returned images.
 
 Built-in result type guards exported from `@bastani/atomic` are `isBashToolResult`, `isPowerShellToolResult`, `isReadToolResult`, `isEditToolResult`, `isWriteToolResult`, `isFindToolResult`, `isSearchToolResult`, and `isLsToolResult`:
 
