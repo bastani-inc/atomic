@@ -795,7 +795,8 @@ function openReaderEarly(store: SessionStore): void {
  * resume did not use.
  */
 async function closeFailedStore(store: SessionStore, failure: unknown): Promise<void> {
-	if (readersOpenedEarly.has(store)) void closeStoreAfter(store, failure);
+	// The failure goes on to the caller; a close that fails in the background has nobody to tell.
+	if (readersOpenedEarly.has(store)) void closeStoreAfter(store, failure).catch(() => {});
 	else await closeStoreAfter(store, failure);
 }
 
