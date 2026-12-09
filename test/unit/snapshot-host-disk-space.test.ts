@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AuthStorage, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
@@ -14,10 +24,12 @@ import {
 	persistWorktreeWriteError,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
+	ensureSnapshotBase,
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
 	listSnapshots,
+	prepareSnapshotBaseInternal as prepareSnapshotBase,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	saveSnapshot,
@@ -140,6 +152,85 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 			(error) => assertNoRoomError(error, GIB),
 		);
 		assert.equal(mock.mounted.has(mountA), false);
+	});
+
+	test("init accepts a verified prepared base larger than snapshots.imageSizeBytes, while still enforcing disk room and the 1 TiB base cap", async () => {
+		const largerBytes = IMAGE_BYTES * 2;
+		const sandbox = createSnapshotSandbox("atomic-init-base-size-");
+		const mock = createMockMount();
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: largerBytes,
+			snapshots: snapshotSettings(sandbox, mock.controller, { imageSizeBytes: largerBytes }),
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(prepared.base.imageBytes, largerBytes);
+
+		const smallConfig = {
+			snapshots: snapshotSettings(sandbox, mock.controller, { imageSizeBytes: IMAGE_BYTES }),
+			agentDir: sandbox.agentDir,
+			env: {},
+		};
+
+		// Ensure ignores snapshots.imageSizeBytes and caches the verified 32 MiB base under the 16 MiB limit.
+		const ensured = await ensureSnapshotBase({ baseId: prepared.base.baseId, ...smallConfig });
+		assert.equal(ensured.base.imageBytes, largerBytes);
+
+		// Free-space guard still enforces base.imageBytes (32 MiB + 1 GiB), not snapshots.imageSizeBytes (16 MiB + 1 GiB).
+		const mountTight = sandbox.mount("tight");
+		disk.freeBytes = IMAGE_BYTES + GIB;
+		await assert.rejects(
+			initSnapshotWorktree({ cwd: mountTight, baseId: prepared.base.baseId, chain: "tight-chain", ...smallConfig }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "image-too-large" &&
+				/Not enough free disk space/u.test(error.message),
+		);
+		assert.equal(mock.mounted.has(mountTight), false);
+
+		// With disk room, init, save, restore, and fork all succeed on the larger verified base while snapshots.imageSizeBytes is 16 MiB.
+		disk.freeBytes = undefined;
+		const mountA = sandbox.mount("init-large");
+		const init = await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "large-base-chain",
+			expectBase: { baseId: prepared.base.baseId, rawSha256: prepared.base.rawSha256 },
+			...smallConfig,
+		});
+		assert.equal(init.base.imageBytes, largerBytes);
+		assert.equal(statSync(init.imagePath).size, largerBytes);
+		assert.equal(mock.mounted.has(mountA), true);
+
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xc3);
+		const saved = await saveSnapshot({ cwd: mountA, chain: "large-base-chain", ...smallConfig });
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+
+		const mountB = sandbox.mount("restore-large");
+		const restored = await restoreSnapshot({ cwd: mountB, chain: "large-base-chain", ...smallConfig });
+		assert.equal(restored.status, "restored");
+		assert.equal(statSync(restored.imagePath).size, largerBytes);
+
+		const mountFork = sandbox.mount("fork-large");
+		const forked = await forkSnapshot({
+			fromChain: "large-base-chain",
+			chain: "large-base-fork",
+			into: mountFork,
+			...smallConfig,
+		});
+		assert.equal(forked.restored?.status, "restored");
+		assert.equal(statSync(forked.restored.imagePath).size, largerBytes);
+
+		// A stored base record claiming > 1 TiB is still refused before download or mount.
+		const metaPath = join(sandbox.storeDir, "bases", `${prepared.base.baseId}.json`);
+		const rawMeta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+		writeFileSync(metaPath, JSON.stringify({ ...rawMeta, imageBytes: 2 ** 40 + 4096 }));
+		const mountHuge = sandbox.mount("huge");
+		await assert.rejects(
+			initSnapshotWorktree({ cwd: mountHuge, baseId: prepared.base.baseId, chain: "huge-chain", ...smallConfig }),
+			(error) => isSnapshotError(error) && error.code === "corrupt" && /larger than 1 TiB/u.test(error.message),
+		);
+		assert.equal(mock.mounted.has(mountHuge), false);
 	});
 });
 

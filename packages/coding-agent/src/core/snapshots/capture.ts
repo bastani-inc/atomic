@@ -2274,9 +2274,11 @@ export async function initSnapshotWorktreeInternal(
 				retryable: false,
 			});
 		}
+		// snapshots.imageSizeBytes sizes only images this machine creates: prepared bases are already capped at 1 TiB
+		// by assertValidBase and checked against local free disk space by assertImageHostRoom below, matching restore
+		// and fork.
 		const ensured = await ensureLocalBaseImage(baseStore, base, {
 			baseCacheDir: config.baseCacheDir,
-			maxImageBytes: config.imageSizeBytes,
 			onProgress: options.onProgress,
 			signal: options.signal,
 			fromBaseRecord: true,
