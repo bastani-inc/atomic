@@ -3439,7 +3439,7 @@ export async function openNodeSqliteDatabase(
 			throw new Error(`${dirname(targetFile ?? path)} was removed`);
 		}
 		if (heldDir !== undefined && !isInMemoryDatabase(path)) {
-			reservedThread = ThreadConnection.take();
+			reservedThread = ThreadConnection.acquire();
 		}
 		// A file that is not there yet, or still empty, is created with incremental auto-vacuum, so `atomic storage cleanup`
 		// can return its free space to the disk while sessions keep it open. SQLite fixes the mode once the first page is
