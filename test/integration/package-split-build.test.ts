@@ -698,3 +698,80 @@ test(
 	},
 	LAYOUT_TIMEOUT_MS,
 );
+
+test(
+	"repeated fresh splits of the same compiled package write identical bytes and Node ESM CJS interop",
+	() => {
+		const { nodeModules } = installedLayout();
+		const root = dirname(nodeModules);
+		const template = join(root, "determinism-template");
+		compiledPackage(template);
+		const linkType = process.platform === "win32" ? "junction" : "dir";
+		const digestDist = (build: string) => {
+			const distRoot = join(build, "dist");
+			return Object.fromEntries(
+				fs
+					.readdirSync(distRoot, { recursive: true })
+					.map((file) => String(file))
+					.filter((file) => fs.statSync(join(distRoot, file)).isFile())
+					.sort()
+					.map((file) => [
+						file,
+						createHash("sha256")
+							.update(fs.readFileSync(join(distRoot, file)))
+							.digest("hex"),
+					]),
+			);
+		};
+
+		let expected: Record<string, string> | undefined;
+		for (let run = 0; run < 5; run++) {
+			const build = join(root, `determinism-fresh-${run}`);
+			fs.mkdirSync(build, { recursive: true });
+			fs.copyFileSync(join(template, "package.json"), join(build, "package.json"));
+			copyTree(join(template, "scripts"), join(build, "scripts"));
+			copyTree(join(template, "in-place-update"), join(build, "in-place-update"));
+			fs.symlinkSync(join(packageDir, "src"), join(build, "src"), linkType);
+			copyTree(
+				join(template, "dist"),
+				join(build, "dist"),
+				(source) => !source.endsWith(".d.ts") && !source.endsWith(".d.ts.map"),
+			);
+			const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+			assert.equal(result.status, 0, result.stderr);
+
+			const digests = digestDist(build);
+			if (expected === undefined) expected = digests;
+			else assert.deepEqual(digests, expected, `fresh split run ${run} differed from run 0`);
+
+			// Every __toESM(require_...) call in the ESM package output must carry the Node ESM interop flag (, 1).
+			let sawUndici = false;
+			for (const rel of Object.keys(digests)) {
+				if (!rel.endsWith(".js")) continue;
+				const content = fs.readFileSync(join(build, "dist", rel), "utf8");
+				for (const match of content.matchAll(/\b__toESM\(/g)) {
+					const start = match.index!;
+					let depth = 0;
+					let end = -1;
+					for (let i = start + "__toESM".length; i < content.length; i++) {
+						if (content[i] === "(") depth++;
+						else if (content[i] === ")") {
+							depth--;
+							if (depth === 0) {
+								end = i + 1;
+								break;
+							}
+						}
+					}
+					assert.ok(end > start, `run ${run} ${rel}: unterminated __toESM call at offset ${start}`);
+					const call = content.slice(start, end);
+					if (!call.includes("require_")) continue;
+					assert.match(call, /,\s*1\)$/, `run ${run} ${rel}: missing Node ESM interop flag (, 1) in ${call}`);
+					if (call.includes("require_undici()")) sawUndici = true;
+				}
+			}
+			assert.equal(sawUndici, true, `run ${run}: expected __toESM(require_undici(), 1) in split output`);
+		}
+	},
+	3 * LAYOUT_TIMEOUT_MS,
+);

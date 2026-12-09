@@ -26,7 +26,7 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
-import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
+import { dirname, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { transform } from "esbuild";
 import { rolldown } from "rolldown";
@@ -35,6 +35,7 @@ import {
 	assignStartupGroups,
 	compatSharedFiles,
 	computePrewarmBuildStamp,
+	createSplitDistResolveId,
 	groupName,
 	PREWARM_BUILD_STAMP_MARK,
 	sharedFileName,
@@ -686,77 +687,21 @@ const bundle = await rolldown({
 					}
 				}
 			},
-			async resolveId(source, importer, extra) {
-				if (
-					source.startsWith(VIRTUAL_ENTRY_PREFIX) ||
-					source.startsWith(VIRTUAL_COMPAT_PREFIX) ||
-					source === VIRTUAL_KEEP
-				)
-					return source;
-				if (!importer) return null;
-				// Resolved as the package's own imports are, so that a module the keep entry reaches first gets the interop
-				// code it gets when another module reaches it first (`__toESM(require_x(), 1)` in this ESM package).
-				if (importer === VIRTUAL_KEEP)
-					return this.resolve(source, join(packageDir, "package.json"), { ...extra, skipSelf: true });
-				if (importer.startsWith(VIRTUAL_ENTRY_PREFIX) || importer.startsWith(VIRTUAL_COMPAT_PREFIX)) {
-					return isAbsolute(source)
-						? source
-						: this.resolve(source, join(packageDir, "package.json"), { ...extra, skipSelf: true });
-				}
-				const cleanImporter = normalizeId(importer);
-				const recordNodeModuleExternal = (specifier) => {
-					if (/(?:^|\/)node_modules\//.test(toPosix(cleanImporter))) {
-						let set = nodeModulesExternalImports.get(cleanImporter);
-						if (!set) {
-							set = new Set();
-							nodeModulesExternalImports.set(cleanImporter, set);
-						}
-						set.add(specifier);
-					}
-				};
-				if (/^\.{1,2}\//.test(source)) {
-					if (!isInDist(cleanImporter)) {
-						if (extra.kind === "dynamic-import") {
-							const resolved = await this.resolve(source, importer, { ...extra, skipSelf: true });
-							if (resolved && !resolved.external && !emittedDynamicNodeModules.has(resolved.id)) {
-								emittedDynamicNodeModules.add(resolved.id);
-								this.emitFile({ type: "chunk", id: resolved.id, preserveSignature: "allow-extension" });
-							}
-							return resolved;
-						}
-						return null;
-					}
-					const target = toPosix(relative(dist, join(dirname(cleanImporter), source)));
-					if (compiledModules.has(target) || owners.has(target)) {
-						return { id: `${DIST_PATH_MARK}${target}`, external: true };
-					}
-					// Keep dynamic `import("./...")` calls targeting a split entry pointing at that entry's own path
-					// (e.g. `cli.js` dynamically importing `utils/startup-stages.js`, `main.js`, `startup-shell.js`,
-					// `http-dispatcher.js`, etc.) so `write-startup-files.mjs`, `write-startup-stages.mjs`, and
-					// lazy-loaded entries preserve their exact dynamic import boundary.
-					if (extra.kind === "dynamic-import" && virtualEntryTargets.has(target)) {
-						return `${VIRTUAL_ENTRY_PREFIX}${target.slice(0, -3)}`;
-					}
-					const file = join(dist, target);
-					if (!existsSync(file) && existsSync(join(COMPILED_ENTRIES, target))) return file;
-					return null;
-				}
-				if (isAbsolute(source)) return null;
-				if (isBuiltin(source)) return { id: source, external: true };
-				if (INLINED_PACKAGES.includes(packageOf(source))) {
-					if (extra.kind === "dynamic-import") {
-						const resolved = await this.resolve(source, importer, { ...extra, skipSelf: true });
-						if (resolved && !resolved.external && !emittedDynamicNodeModules.has(resolved.id)) {
-							emittedDynamicNodeModules.add(resolved.id);
-							this.emitFile({ type: "chunk", id: resolved.id, preserveSignature: "allow-extension" });
-						}
-						return resolved;
-					}
-					return null;
-				}
-				recordNodeModuleExternal(source);
-				return { id: source, external: true };
-			},
+			resolveId: createSplitDistResolveId({
+				packageDir,
+				dist,
+				compiledEntriesDir: COMPILED_ENTRIES,
+				virtualEntryPrefix: VIRTUAL_ENTRY_PREFIX,
+				virtualCompatPrefix: VIRTUAL_COMPAT_PREFIX,
+				virtualKeep: VIRTUAL_KEEP,
+				distPathMark: DIST_PATH_MARK,
+				compiledModules,
+				owners,
+				virtualEntryTargets,
+				inlinedPackages: INLINED_PACKAGES,
+				emittedDynamicNodeModules,
+				nodeModulesExternalImports,
+			}),
 			async load(rawId) {
 				if (rawId.startsWith(VIRTUAL_ENTRY_PREFIX)) {
 					const entry = rawId.slice(VIRTUAL_ENTRY_PREFIX.length);
