@@ -110,6 +110,7 @@ const uiGate = "test/integration/interactive-event-loop-guard.test.ts";
 const packingIntegration = [
 	"test/integration/in-place-update-e2e.test.ts",
 	"test/integration/installed-package-node-extensions.test.ts",
+	"test/integration/package-split-build.test.ts",
 	"test/integration/package-split-build-installed.test.ts",
 	"test/integration/package-split-build-release-compat.test.ts",
 ];

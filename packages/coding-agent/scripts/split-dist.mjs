@@ -24,7 +24,19 @@
  * Source maps chain to the TypeScript sources through the compiled files' maps.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	promises as fsp,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { isBuiltin } from "node:module";
 import { dirname, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -291,6 +303,7 @@ const readIfExists = (path, encoding) => {
 		throw error;
 	}
 };
+const moduleAnalysisCache = new Map();
 const savedState = readIfExists(STATE_FILE, "utf8");
 /** @type {{ entries: Record<string, string>, gateFiles?: Record<string, string>, gatedImporters?: Record<string, string> }} */
 const state = savedState !== undefined ? JSON.parse(savedState) : { entries: {} };
@@ -319,13 +332,68 @@ const writtenBySplit = (entry) => {
 };
 /** Whether `source` is a split's output rather than compiled code: a file importing shared files, a gate or a stub. */
 const splitOutput = (source) => source.includes(`/${SHARED_DIRECTORY}/`) || source.startsWith(GATE_FILE_MARK);
-/** Puts back `dist/<path>` and its map where an earlier split removed them. */
+const createdDirs = new Set();
+const mkdirOnce = (dir) => {
+	if (createdDirs.has(dir)) return;
+	mkdirSync(dir, { recursive: true });
+	createdDirs.add(dir);
+};
+const pathKey = (path) => (process.platform === "win32" ? path.toLowerCase() : path);
+/** Puts back `dist/<path>` and its map where an earlier split removed them (copied, never hardlinked). */
 const restoreCompiled = (path) => {
 	const saved = join(COMPILED_ENTRIES, path);
 	if (existsSync(join(dist, path)) || !existsSync(saved)) return;
+	mkdirOnce(dirname(join(dist, path)));
 	for (const suffix of ["", ".map"])
-		if (existsSync(`${saved}${suffix}`)) writeFileSync(join(dist, `${path}${suffix}`), readFileSync(`${saved}${suffix}`));
+		if (existsSync(`${saved}${suffix}`)) copyFileSync(`${saved}${suffix}`, join(dist, `${path}${suffix}`));
 };
+/**
+ * Modules copied onto a separate inode strictly for the bundler's read-only pass on an incremental split (`.js` only,
+ * leaving `.map` in `COMPILED_ENTRIES` where `load()` reads it). Because `COMPILED_ENTRIES` is never hardlinked, no
+ * write in `dist/` can ever mutate the retained cache; every started copy is tracked before write and removed after
+ * all in-flight copies drain if the split fails early.
+ * @type {Map<string, string>}
+ */
+const restoredFromSaved = new Map();
+const cleanupRestoredFromSaved = () => {
+	for (const [key, path] of [...restoredFromSaved]) {
+		try {
+			rmSync(join(dist, path), { force: true });
+			restoredFromSaved.delete(key);
+		} catch {
+			// Leave failed removals tracked; nothing else can safely assume the file is gone.
+		}
+	}
+};
+process.once("exit", cleanupRestoredFromSaved);
+const restoreBundledForRolldown = async (path) => {
+	const target = join(dist, path);
+	if (existsSync(target)) return;
+	const saved = join(COMPILED_ENTRIES, path);
+	if (!existsSync(saved)) return;
+	mkdirOnce(dirname(target));
+	restoredFromSaved.set(pathKey(path), path);
+	await fsp.copyFile(saved, target);
+};
+/** Runs `fn` over `items` with bounded concurrency, draining all in-flight work before rethrowing any failure. */
+async function runPool(items, concurrency, fn) {
+	if (items.length === 0) return;
+	let next = 0;
+	let firstError;
+	const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+		while (firstError === undefined && next < items.length) {
+			const item = items[next++];
+			try {
+				await fn(item);
+			} catch (error) {
+				if (firstError === undefined) firstError = error;
+				return;
+			}
+		}
+	});
+	await Promise.all(workers);
+	if (firstError !== undefined) throw firstError;
+}
 /** Where the build state is, and why it may not describe `dist`, for the errors below. */
 const stateWhere = () =>
 	`packages/coding-agent/node_modules/.cache/atomic-split-dist${savedState === undefined ? ", which is gone, as after `npm ci`" : ""}`;
@@ -337,8 +405,12 @@ const staleSplit = (path) =>
 	new Error(
 		`split-dist: dist/${path} holds an earlier split's output, not compiled code, and the build state (${stateWhere()}) has no compiled copy of it. Splitting it again would bundle that output instead of the package's code. ${REBUILD}`,
 	);
+const compiledSourceCache = new Map();
 /** `dist/<path>` as compiled, also where an earlier split overwrote or removed it. */
 const compiledSource = (path) => {
+	const cached = compiledSourceCache.get(path);
+	if (cached !== undefined) return cached;
+	let source;
 	const entry = path.replace(/\.js$/, "");
 	if (!existsSync(join(dist, path))) {
 		const saved = join(COMPILED_ENTRIES, path);
@@ -346,16 +418,17 @@ const compiledSource = (path) => {
 			throw new Error(
 				`split-dist: dist/${path} is missing, and the build state (${stateWhere()}) has no compiled copy of it. ${REBUILD}`,
 			);
-		return readFileSync(saved, "utf8");
-	}
-	if (!writtenBySplit(entry)) {
-		const source = readFileSync(join(dist, path), "utf8");
+		source = readFileSync(saved, "utf8");
+	} else if (!writtenBySplit(entry)) {
+		source = readFileSync(join(dist, path), "utf8");
 		if (splitOutput(source)) throw staleSplit(path);
-		return source;
+	} else {
+		const saved = join(COMPILED_ENTRIES, path);
+		if (!existsSync(saved)) throw staleSplit(path);
+		source = readFileSync(saved, "utf8");
 	}
-	const saved = join(COMPILED_ENTRIES, path);
-	if (!existsSync(saved)) throw staleSplit(path);
-	return readFileSync(saved, "utf8");
+	compiledSourceCache.set(path, source);
+	return source;
 };
 
 /**
@@ -596,33 +669,120 @@ const releasedSharedStems = new Set(
 );
 
 // The bundler reads each module from its file in `dist`, as after a full compile: a module an earlier split removed,
-// which tsc did not emit again, goes back there from the copy that split kept. The bundler takes a module's package type
-// from its file, so a module it read only from the kept copy came out with other interop code than a full build gives
-// it, such as `__toESM(require_ignore())` for `__toESM(require_ignore(), 1)`.
-for (const path of bundledVisited) restoreCompiled(path);
+// which tsc did not emit again, goes back there as a separate-inode copy from the copy that split kept. The bundler
+// takes a module's package type from its file, so a module it read only from the kept copy came out with other interop
+// code than a full build gives it, such as `__toESM(require_ignore())` for `__toESM(require_ignore(), 1)`.
+const toRestoreForBundler = [...bundledVisited].filter((path) => !compiledModules.has(path) && !threadModules.has(path));
+try {
+	await runPool(toRestoreForBundler, 32, restoreBundledForRolldown);
+} catch (error) {
+	cleanupRestoredFromSaved();
+	throw error;
+}
 
+const relativeJsPath = /^\.{1,2}\/[^"'`\r\n]*\.js$/;
+/** Whether `node` (`import.meta`) is accessed strictly as the static `url` property (`.url`, `["url"]`, or ``[`url`]``). */
+const isMetaUrlMember = (node, parent) => {
+	if (parent?.type !== "MemberExpression" || parent.object !== node) return false;
+	if (!parent.computed) return parent.property?.type === "Identifier" && parent.property.name === "url";
+	if (parent.property?.type === "Literal") return parent.property.value === "url";
+	if (parent.property?.type === "TemplateLiteral" && parent.property.expressions.length === 0)
+		return parent.property.quasis[0]?.value?.cooked === "url";
+	return false;
+};
 /**
- * The names compiled module `source` declares and exports itself: not a binding it imports and exports again, nor those
- * of an `export ... from` or `export *`.
+ * Parses compiled module `source` once per invocation into its structural facts (`declaredExports`, `importMeta`,
+ * `relativeLiterals`, `computesPackagePath`) without retaining full ASTs across modules.
  */
-const declaredExports = (source) => {
-	const { body } = parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
+const analyzeModule = (path, source) => {
+	const inRun = moduleAnalysisCache.get(path);
+	if (inRun !== undefined && inRun.source === source) return inRun;
+	let program;
+	try {
+		program = parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
+	} catch (error) {
+		throw new Error(`split-dist: cannot parse dist/${path}: ${error.message}`);
+	}
 	const imported = new Set(
-		body.flatMap((node) => (node.type === "ImportDeclaration" ? node.specifiers.map(({ local }) => local.name) : [])),
+		program.body.flatMap((node) =>
+			node.type === "ImportDeclaration" ? node.specifiers.map(({ local }) => local.name) : [],
+		),
 	);
-	const names = [];
-	for (const node of body) {
+	const declared = [];
+	for (const node of program.body) {
 		if (node.type !== "ExportNamedDeclaration" || node.source) continue;
 		for (const { local, exported } of node.specifiers) {
 			if (imported.has(local.name)) continue;
-			names.push(exported.type === "Identifier" ? exported.name : String(exported.value));
+			declared.push(exported.type === "Identifier" ? exported.name : String(exported.value));
 		}
 		if (node.declaration?.type === "VariableDeclaration") {
-			for (const { id } of node.declaration.declarations) if (id.type === "Identifier") names.push(id.name);
-		} else if (node.declaration?.id) names.push(node.declaration.id.name);
+			for (const { id } of node.declaration.declarations) if (id.type === "Identifier") declared.push(id.name);
+		} else if (node.declaration?.id) declared.push(node.declaration.id.name);
 	}
-	return names;
+	let hasMetaUrl = false;
+	let hasMetaOther = false;
+	const relativeLiterals = [];
+	let computesPackagePath = false;
+	const visit = (node, parent) => {
+		if (node === null || typeof node !== "object") return;
+		if (Array.isArray(node)) {
+			for (const child of node) visit(child, parent);
+			return;
+		}
+		if (node.type === "MetaProperty" && node.meta?.name === "import" && node.property?.name === "meta") {
+			if (isMetaUrlMember(node, parent)) hasMetaUrl = true;
+			else hasMetaOther = true;
+			return;
+		}
+		if (node.type === "ImportDeclaration" || node.type === "ExportAllDeclaration") return;
+		if (node.type === "ExportNamedDeclaration") {
+			if (node.declaration) visit(node.declaration, node);
+			return;
+		}
+		if (node.type === "ImportExpression") {
+			if (node.source.type === "Literal" && typeof node.source.value === "string") {
+				if (node.options) visit(node.options, node);
+				return;
+			}
+			if (node.source.type === "TemplateLiteral") computesPackagePath = true;
+		}
+		if (
+			node.type === "NewExpression" &&
+			node.callee.type === "Identifier" &&
+			node.callee.name === "URL" &&
+			node.arguments[0]?.type === "TemplateLiteral" &&
+			(/^\.{1,2}\//.test(node.arguments[0].quasis[0]?.value?.raw ?? "") ||
+				/^\.{1,2}\//.test(node.arguments[0].quasis[0]?.value?.cooked ?? ""))
+		) {
+			computesPackagePath = true;
+		}
+		if (node.type === "Literal" && typeof node.value === "string") {
+			if (relativeJsPath.test(node.value)) relativeLiterals.push(node.value);
+			return;
+		}
+		if (node.type === "TemplateLiteral" && node.expressions.length === 0) {
+			const cooked = node.quasis[0]?.value?.cooked;
+			if (typeof cooked === "string" && relativeJsPath.test(cooked)) relativeLiterals.push(cooked);
+			return;
+		}
+		for (const key in node) {
+			if (key === "loc" || key === "start" || key === "end") continue;
+			const value = node[key];
+			if (value !== null && typeof value === "object") visit(value, node);
+		}
+	};
+	visit(program, null);
+	const entry = {
+		source,
+		declaredExports: declared,
+		importMeta: hasMetaOther ? "other" : hasMetaUrl ? "url-only" : "none",
+		relativeLiterals,
+		computesPackagePath,
+	};
+	moduleAnalysisCache.set(path, entry);
+	return entry;
 };
+
 /**
  * The names the shared files of recorded releases exported, by the bundled module of this package that declares each.
  * A shared file exports a name only while another file of the build imports it, so once this package stops using such a
@@ -641,7 +801,7 @@ const keptNames = new Map();
 		if (owners.has(path)) continue;
 		const source = compiledSource(path);
 		if (!mentionsWanted.test(source)) continue;
-		for (const name of new Set(declaredExports(source)))
+		for (const name of new Set(analyzeModule(path, source).declaredExports))
 			if (wanted.has(name)) declaring.set(name, [...(declaring.get(name) ?? []), path]);
 	}
 	for (const [name, [module, ...others]] of declaring)
@@ -755,6 +915,7 @@ const bundle = await rolldown({
 					};
 				}
 				if (!isInDist(id) || !id.endsWith(".js")) return null;
+				const relPath = toPosix(relative(dist, id));
 				const entry = compiledEntries.get(id);
 				let code;
 				let mapFile;
@@ -763,35 +924,33 @@ const bundle = await rolldown({
 					mapFile = entry.mapFile;
 				} else if (existsSync(id)) {
 					code = readFileSync(id, "utf8");
-					mapFile = `${id}.map`;
+					const restoredPath = restoredFromSaved.get(pathKey(relPath));
+					mapFile = restoredPath !== undefined ? join(COMPILED_ENTRIES, `${restoredPath}.map`) : `${id}.map`;
 				} else {
-					const saved = join(COMPILED_ENTRIES, relative(dist, id));
+					const saved = join(COMPILED_ENTRIES, relPath);
 					if (!existsSync(saved)) return null;
 					code = readFileSync(saved, "utf8");
 					mapFile = `${saved}.map`;
 				}
-				if (!code.includes("import.meta")) {
+				if (!code.includes("meta")) {
+					return { code, map: existsSync(mapFile) ? JSON.parse(readFileSync(mapFile, "utf8")) : null };
+				}
+				// AST-aware: a mention in a comment or string is not a use. Any meta property but `url` stops the build.
+				const metaKind = analyzeModule(relPath, code).importMeta;
+				if (metaKind === "other") {
+					throw new Error(`split-dist: ${relPath} uses import.meta beyond import.meta.url`);
+				}
+				if (metaKind === "none") {
 					return { code, map: existsSync(mapFile) ? JSON.parse(readFileSync(mapFile, "utf8")) : null };
 				}
 				const withMap = inlineSourceMap(code, mapFile);
-				const options = {
+				const url = relative(dist, id).split(sep).map(encodeURIComponent).join("/");
+				const transformed = await transform(withMap, {
 					loader: "js",
 					format: "esm",
 					target: "esnext",
 					sourcefile: id,
 					define: { [META_URL]: META_URL_SYMBOL },
-				};
-				// Token-aware: a mention in a comment is not a use. Any meta property but `url` stops the build.
-				const probe = (await transform(withMap, { ...options, sourcemap: false, minifyWhitespace: true })).code;
-				if (probe.includes("import.meta")) {
-					throw new Error(`split-dist: ${toPosix(relative(dist, id))} uses import.meta beyond import.meta.url`);
-				}
-				if (!probe.includes(META_URL_SYMBOL)) {
-					return { code, map: existsSync(mapFile) ? JSON.parse(readFileSync(mapFile, "utf8")) : null };
-				}
-				const url = relative(dist, id).split(sep).map(encodeURIComponent).join("/");
-				const transformed = await transform(withMap, {
-					...options,
 					sourcemap: "external",
 					banner: `const ${META_URL_SYMBOL} = new URL(${codeStringLiteral(`${DIST_PATH_MARK}${url}`)}, import.meta.url).href;`,
 				});
@@ -923,22 +1082,18 @@ const removedSet = new Set(removedModules);
 const named = new Set();
 for (const path of new Set([...bundledModules, ...compiledModules, ...threadModules])) {
 	const source = compiledSource(path);
-	const computed = /\bnew URL\(\s*`\.{1,2}\/|\bimport\(\s*`/;
-	if (!/["'`]\.{1,2}\/[^"'`\r\n]*\.js["'`]/.test(source) && !computed.test(source)) continue;
-	// Token-aware: comments and the imports the bundle follows do not count. Minifying whitespace drops every comment, a
-	// comment inside an object literal too; printing the result again puts each import on a line of its own.
-	const minified = (await transform(source, { loader: "js", format: "esm", minifyWhitespace: true, legalComments: "none" }))
-		.code;
-	const code = (await transform(minified, { loader: "js", format: "esm" })).code
-		.replace(/^(?:import|export)\b[^;]*?\bfrom\s*"[^"]+"|^import\s*"[^"]+"/gm, "")
-		.replace(/\bimport\(\s*"[^"]+"\s*\)/g, "");
-	if (computed.test(code) && !(path.replace(/\.js$/, "") in RUN_BY_PATH))
+	// A module with no `.js`, no template backtick, and no backslash escape cannot decode a `.js` literal or compute a
+	// template path under any JavaScript formatting; every other module uses the full Acorn AST analysis.
+	if (!source.includes(".js") && !source.includes("`") && !source.includes("\\")) continue;
+	const { relativeLiterals, computesPackagePath } = analyzeModule(path, source);
+	const allowComputed = path.replace(/\.js$/, "") in RUN_BY_PATH;
+	if (computesPackagePath && !allowComputed)
 		throw new Error(`split-dist: ${path} computes the path of a file of this package; list it in RUN_BY_PATH`);
-	for (const match of code.matchAll(/["'`](\.{1,2}\/[^"'`\r\n]*\.js)["'`]/g)) {
-		const target = relativeImport(path, match[1]);
+	for (const literal of relativeLiterals) {
+		const target = relativeImport(path, literal);
 		named.add(target);
 		if (removedSet.has(target))
-			throw new Error(`split-dist: ${path} names ${match[1]}, whose compiled file the split removes`);
+			throw new Error(`split-dist: ${path} names ${literal}, whose compiled file the split removes`);
 	}
 }
 
@@ -1144,20 +1299,40 @@ const ownPackages = (() => {
 })();
 /** Whether a dynamic import's specifier names a module of Atomic's own packages, or a subpath of one. */
 const isOwnPackage = (specifier) => ownPackages.has(packageOf(specifier));
-// This build's own code imports each module on demand where it has the module's code, never a gate: a fresh process
-// meets no gate, and a bundle of the split package (as the standalone binary's, in CommonJS, which cannot hold a gate's
-// top-level await) holds none. Each such import is guarded at its call site: when it fails in a process an update left
-// running, it says to restart (see `callSiteGuardSource`). That holds for the compiled files the package keeps too; the
-// compiled code of each one changed is kept in the build state, and the next split starts from it.
-const guardCallSites = (from, source) => {
+/**
+ * Linear-time, non-backtracking prefilter for `ImportExpression`: per ECMA-262, the `import` keyword cannot contain
+ * Unicode escapes and only whitespace or comments may appear between `import` and `(`. Any occurrence of `import`
+ * followed (after optional ASCII whitespace) by `(`, `/*`, `//`, or any non-ASCII code unit returns `true` so Acorn's
+ * full module parser decides.
+ */
+function mayHaveDynamicImport(source) {
+	let idx = 0;
+	const n = source.length;
+	while ((idx = source.indexOf("import", idx)) !== -1) {
+		let i = idx + 6;
+		while (i < n) {
+			const c = source.charCodeAt(i);
+			if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) {
+				i++;
+				continue;
+			}
+			if (c === 40 || c > 127) return true;
+			if (c === 47 && (source.charCodeAt(i + 1) === 42 || source.charCodeAt(i + 1) === 47)) return true;
+			break;
+		}
+		idx += 6;
+	}
+	return false;
+}
+const dynamicImportsOf = (from, source) => {
 	let program;
 	try {
 		program = parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
 	} catch (error) {
 		throw new Error(`split-dist: cannot read the imports of dist/${from}: ${error.message}`);
 	}
-	/** @type {{ start: number, end: number, text: string }[]} */
-	const edits = [];
+	/** @type {[number, number, number, string][]} */
+	const imports = [];
 	const visit = (node) => {
 		if (node === null || typeof node !== "object") return;
 		if (Array.isArray(node)) {
@@ -1165,29 +1340,48 @@ const guardCallSites = (from, source) => {
 			return;
 		}
 		if (node.type === "ImportExpression" && node.source.type === "Literal" && typeof node.source.value === "string") {
-			const specifier = node.source.value;
-			const relativeSpecifier = specifier.startsWith("./") || specifier.startsWith("../");
-			if (relativeSpecifier || isOwnPackage(specifier)) {
-				let feature = "this feature";
-				if (relativeSpecifier) {
-					const target = relativeImport(from, specifier);
-					feature = gatedFeature(target);
-					if (gated.has(target)) {
-						// The module's path (a gated module's is a file of this package, `<name>.js`) with its code's name.
-						const code = `${specifier.slice(0, -".js".length)}.code.js`;
-						edits.push({ start: node.source.start, end: node.source.end, text: codeStringLiteral(code) });
-					}
-				}
-				edits.push({
-					start: node.end,
-					end: node.end,
-					text: `.catch((error) => ${CALL_SITE_GUARD}(error, ${codeStringLiteral(feature)}))`,
-				});
-			}
+			imports.push([node.source.start, node.source.end, node.end, node.source.value]);
 		}
-		for (const [key, value] of Object.entries(node)) if (key !== "loc" && typeof value === "object") visit(value);
+		for (const key in node) {
+			if (key === "loc" || key === "start" || key === "end") continue;
+			const value = node[key];
+			if (value !== null && typeof value === "object") visit(value);
+		}
 	};
 	visit(program);
+	return imports;
+};
+// This build's own code imports each module on demand where it has the module's code, never a gate: a fresh process
+// meets no gate, and a bundle of the split package (as the standalone binary's, in CommonJS, which cannot hold a gate's
+// top-level await) holds none. Each such import is guarded at its call site: when it fails in a process an update left
+// running, it says to restart (see `callSiteGuardSource`). That holds for the compiled files the package keeps too; the
+// compiled code of each one changed is kept in the build state, and the next split starts from it.
+const guardCallSites = (from, source) => {
+	if (!mayHaveDynamicImport(source)) return source;
+	const imports = dynamicImportsOf(from, source);
+	if (imports.length === 0) return source;
+	/** @type {{ start: number, end: number, text: string }[]} */
+	const edits = [];
+	for (const [sourceStart, sourceEnd, nodeEnd, specifier] of imports) {
+		const relativeSpecifier = specifier.startsWith("./") || specifier.startsWith("../");
+		if (relativeSpecifier || isOwnPackage(specifier)) {
+			let feature = "this feature";
+			if (relativeSpecifier) {
+				const target = relativeImport(from, specifier);
+				feature = gatedFeature(target);
+				if (gated.has(target)) {
+					// The module's path (a gated module's is a file of this package, `<name>.js`) with its code's name.
+					const code = `${specifier.slice(0, -".js".length)}.code.js`;
+					edits.push({ start: sourceStart, end: sourceEnd, text: codeStringLiteral(code) });
+				}
+			}
+			edits.push({
+				start: nodeEnd,
+				end: nodeEnd,
+				text: `.catch((error) => ${CALL_SITE_GUARD}(error, ${codeStringLiteral(feature)}))`,
+			});
+		}
+	}
 	if (edits.length === 0) return source;
 	let rewritten = source;
 	for (const edit of edits.sort((a, b) => b.start - a.start))
@@ -1196,9 +1390,9 @@ const guardCallSites = (from, source) => {
 	const root = depth === 0 ? "./" : "../".repeat(depth);
 	return `${rewritten}${rewritten.endsWith("\n") ? "" : "\n"}${callSiteGuardSource({ root, probes, version: buildVersion, application: buildApplication })}`;
 };
-for (const { path: file } of outputFiles) {
+for (const { path: file, contents } of outputFiles) {
 	if (!file.endsWith(".js")) continue;
-	const source = readFileSync(file, "utf8");
+	const source = typeof contents === "string" ? contents : readFileSync(file, "utf8");
 	const rewritten = guardCallSites(toPosix(relative(dist, file)), source);
 	if (rewritten !== source) writeFileSync(file, rewritten);
 }
@@ -1293,17 +1487,23 @@ writeFileSync(
 );
 
 // Each removed file is saved first, so a later split without a fresh compile still bundles it.
-const removeCompiled = (path) => {
+const removeCompiledAsync = async (path) => {
 	const file = join(dist, path);
+	const key = pathKey(path);
+	if (restoredFromSaved.has(key)) {
+		await fsp.rm(file, { force: true });
+		restoredFromSaved.delete(key);
+		return;
+	}
 	if (!existsSync(file)) return;
 	const saved = join(COMPILED_ENTRIES, path);
-	mkdirSync(dirname(saved), { recursive: true });
+	mkdirOnce(dirname(saved));
 	for (const suffix of ["", ".map"]) {
-		if (existsSync(`${file}${suffix}`)) renameSync(`${file}${suffix}`, `${saved}${suffix}`);
-		else rmSync(`${saved}${suffix}`, { force: true });
+		if (existsSync(`${file}${suffix}`)) await fsp.rename(`${file}${suffix}`, `${saved}${suffix}`);
+		else await fsp.rm(`${saved}${suffix}`, { force: true });
 	}
 };
-for (const path of removedModules) removeCompiled(path);
+await runPool(removedModules, 32, removeCompiledAsync);
 
 // A compiled file nothing loads, that imports a removed one (a module of the standalone binary's own entry, an unused
 // module), could not load either: it goes too, and so on, so that every file the package keeps finds what it imports.
@@ -1311,24 +1511,41 @@ const written = new Set([
 	...outputFiles.map((file) => toPosix(relative(dist, file.path))),
 	...Object.keys(gateFiles),
 ]);
-const leftovers = () =>
-	readdirSync(dist, { recursive: true })
-		.map((file) => String(file).split(sep).join("/"))
-		.filter((file) => file.endsWith(".js") && !file.startsWith(`${SHARED_DIRECTORY}/`) && !file.startsWith("builtin/"))
-		.filter((file) => !written.has(file));
+const postSplitDistFiles = readdirSync(dist, { recursive: true }).map((file) => String(file).split(sep).join("/"));
+const existingDistPaths = new Set(postSplitDistFiles.map((file) => pathKey(file)));
+const remainingLeftovers = new Set(
+	postSplitDistFiles.filter(
+		(file) =>
+			file.endsWith(".js") && !file.startsWith(`${SHARED_DIRECTORY}/`) && !file.startsWith("builtin/") && !written.has(file),
+	),
+);
+const leftoverImports = new Map(
+	[...remainingLeftovers].map((path) => {
+		const { static: imports, dynamic } = importsOf(path, readFileSync(join(dist, path), "utf8"));
+		return [path, [...imports, ...dynamic]];
+	}),
+);
 const unloadable = [];
 for (let changed = true; changed; ) {
 	changed = false;
-	for (const path of leftovers()) {
-		const { static: imports, dynamic } = importsOf(path, readFileSync(join(dist, path), "utf8"));
-		if ([...imports, ...dynamic].every((target) => existsSync(join(dist, target)))) continue;
+	for (const path of [...remainingLeftovers]) {
+		const targets = leftoverImports.get(path);
+		if (
+			targets.every((target) =>
+				target.startsWith("../") ? existsSync(join(dist, target)) : existingDistPaths.has(pathKey(target)),
+			)
+		)
+			continue;
 		if (compiledModules.has(path) || threadModules.has(path) || named.has(path))
 			throw new Error(`split-dist: ${path}, which the package loads, imports a file the split removes`);
-		removeCompiled(path);
+		remainingLeftovers.delete(path);
+		existingDistPaths.delete(pathKey(path));
+		existingDistPaths.delete(pathKey(`${path}.map`));
 		unloadable.push(path);
 		changed = true;
 	}
 }
+await runPool(unloadable, 32, removeCompiledAsync);
 
 // The stubs go in last: one can stand where the compiler wrote a module this split bundles, whose compiled file it
 // removed above.

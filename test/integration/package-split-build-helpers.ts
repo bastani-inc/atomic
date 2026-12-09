@@ -19,6 +19,11 @@ export interface InstalledLayout {
 
 export interface InstalledLayoutScope {
 	readonly installedLayout: (name?: string) => InstalledLayout;
+	/**
+	 * Creates the sibling `node_modules` directory links without copying `@bastani/atomic/dist`, for tests that only
+	 * run `split-dist.mjs` in temporary build directories next to `node_modules`.
+	 */
+	readonly linkedNodeModules: (name?: string) => string;
 	readonly layoutRoot: () => string | undefined;
 	readonly cleanup: () => void;
 }
@@ -32,7 +37,8 @@ export function copyTree(source: string, target: string, keep: (path: string) =>
 	for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
 		const from = join(source, entry.name);
 		if (!keep(from)) continue;
-		if (fs.statSync(from).isDirectory()) copyTree(from, join(target, entry.name), keep);
+		const isDir = entry.isSymbolicLink() ? fs.statSync(from).isDirectory() : entry.isDirectory();
+		if (isDir) copyTree(from, join(target, entry.name), keep);
 		else fs.copyFileSync(from, join(target, entry.name));
 	}
 }
@@ -43,28 +49,35 @@ export function copyTree(source: string, target: string, keep: (path: string) =>
 export function createInstalledLayoutScope(): InstalledLayoutScope {
 	let root: string | undefined;
 
-	const installedLayout = (name = "install"): InstalledLayout => {
+	const linkedNodeModules = (name = "install"): string => {
 		root ??= fs.mkdtempSync(join(os.tmpdir(), "atomic split café #% "));
 		const nodeModules = join(root, name, "node_modules");
-		const atomic = join(nodeModules, "@bastani", "atomic");
-		if (fs.existsSync(atomic)) return { nodeModules, atomic };
+		if (fs.existsSync(nodeModules)) return nodeModules;
 		const linkType = process.platform === "win32" ? "junction" : "dir";
 		const repoNodeModules = join(repoRoot, "node_modules");
 		fs.mkdirSync(nodeModules, { recursive: true });
-		for (const entry of fs.readdirSync(repoNodeModules)) {
-			if (entry === ".bin" || entry === ".cache") continue;
-			const source = join(repoNodeModules, entry);
-			if (!fs.statSync(source).isDirectory()) continue;
-			if (entry.startsWith("@")) {
-				fs.mkdirSync(join(nodeModules, entry), { recursive: true });
+		for (const entry of fs.readdirSync(repoNodeModules, { withFileTypes: true })) {
+			if (entry.name === ".bin" || entry.name === ".cache") continue;
+			const source = join(repoNodeModules, entry.name);
+			const isDir = entry.isSymbolicLink() ? fs.statSync(source).isDirectory() : entry.isDirectory();
+			if (!isDir) continue;
+			if (entry.name.startsWith("@")) {
+				fs.mkdirSync(join(nodeModules, entry.name), { recursive: true });
 				for (const scoped of fs.readdirSync(source)) {
-					if (entry === "@bastani" && scoped === "atomic") continue;
-					fs.symlinkSync(fs.realpathSync(join(source, scoped)), join(nodeModules, entry, scoped), linkType);
+					if (entry.name === "@bastani" && scoped === "atomic") continue;
+					fs.symlinkSync(fs.realpathSync(join(source, scoped)), join(nodeModules, entry.name, scoped), linkType);
 				}
 				continue;
 			}
-			fs.symlinkSync(fs.realpathSync(source), join(nodeModules, entry), linkType);
+			fs.symlinkSync(fs.realpathSync(source), join(nodeModules, entry.name), linkType);
 		}
+		return nodeModules;
+	};
+
+	const installedLayout = (name = "install"): InstalledLayout => {
+		const nodeModules = linkedNodeModules(name);
+		const atomic = join(nodeModules, "@bastani", "atomic");
+		if (fs.existsSync(atomic)) return { nodeModules, atomic };
 		fs.mkdirSync(atomic, { recursive: true });
 		fs.copyFileSync(join(packageDir, "package.json"), join(atomic, "package.json"));
 		copyTree(dist, join(atomic, "dist"));
@@ -80,6 +93,7 @@ export function createInstalledLayoutScope(): InstalledLayoutScope {
 
 	return {
 		installedLayout,
+		linkedNodeModules,
 		layoutRoot: () => root,
 		cleanup,
 	};
@@ -111,8 +125,18 @@ export function compiledPackage(target: string): void {
 		gatedImporters: Record<string, string>;
 	};
 	// The split's own files go: its shared files and the files beside its gates (the gates are entries, below).
+	// Declaration files (.d.ts / .d.ts.map) are never read by `split-dist.mjs` or runtime probes; skipping them avoids
+	// copying thousands of unused files per temporary build on Windows.
 	const written = new Set(Object.keys(gateFiles).map((path) => join(dist, path)));
-	copyTree(dist, join(target, "dist"), (source) => !source.includes(join("dist", "_shared")) && !written.has(source));
+	copyTree(
+		dist,
+		join(target, "dist"),
+		(source) =>
+			!source.includes(join("dist", "_shared")) &&
+			!written.has(source) &&
+			!source.endsWith(".d.ts") &&
+			!source.endsWith(".d.ts.map"),
+	);
 	// The compiled files whose imports the split pointed at gated modules' code, as compiled.
 	for (const path of Object.keys(gatedImporters))
 		fs.copyFileSync(join(state, "gated-importers", path), join(target, "dist", path));
@@ -123,6 +147,6 @@ export function compiledPackage(target: string): void {
 	const saved = join(state, "compiled");
 	copyTree(saved, join(target, "dist"), (source) => {
 		const path = join(target, "dist", relative(saved, source));
-		return fs.statSync(source).isDirectory() || !fs.existsSync(path);
+		return !fs.existsSync(path) || fs.statSync(source).isDirectory();
 	});
 }

@@ -317,6 +317,7 @@ test(
 					"test/integration/installed-package-node-extensions.test.ts",
 					"test/integration/package-split-build-installed.test.ts",
 					"test/integration/package-split-build-release-compat.test.ts",
+					"test/integration/package-split-build.test.ts",
 				],
 			);
 			assert.deepEqual(sorted.slice(-packing.length), packing);
