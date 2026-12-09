@@ -289,3 +289,20 @@ export async function isUnansweredCloseFromRetiringBroker(
 	]);
 	return retiringMarker || spawnLock;
 }
+
+/**
+ * True when a Windows named-pipe `ENOENT` before `register` may come from a live broker still finishing
+ * `listen()` (libuv closes its first pipe instance on `ERROR_NO_DATA` before creating the remaining instances),
+ * rather than a dead, absent, or retiring broker.
+ *
+ * When `agentDir` is known, returns `true` only if `broker.pid` names a live, non-retiring process.
+ * When `agentDir` is `undefined` (explicit socket path), returns `true` so callers still get a short bounded retry.
+ */
+export async function mayBrokerBeStartingNamedPipe(agentDir: string | undefined): Promise<boolean> {
+	if (agentDir === undefined) return true;
+	const statAfter = await statBrokerPidAsync(getBrokerPidPath(agentDir));
+	if (statAfter.kind !== "present") return false;
+	const pidCheck = await inspectBrokerPidAsync(agentDir, statAfter);
+	if (pidCheck.status !== "alive") return false;
+	return !(await isRetiringMarkerLiveAsync(agentDir, pidCheck.pid));
+}

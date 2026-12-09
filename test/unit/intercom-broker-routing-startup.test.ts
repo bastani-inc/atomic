@@ -178,8 +178,12 @@ async function startFakeBroker(behaviour: Partial<Record<Answered, Behaviour>> =
 			"data",
 			createMessageReader(
 				(message) => {
-					if (sessionEnded) broker.afterEnd.frames += 1;
 					if (typeof message !== "object" || message === null || Array.isArray(message)) return;
+					if (message.type === "health" && typeof message.requestId === "string") {
+						writeMessage(socket, { type: "health", requestId: message.requestId, instanceId: "fake-broker" });
+						return;
+					}
+					if (sessionEnded) broker.afterEnd.frames += 1;
 					const kind: Answered | undefined =
 						message.type === "broker_status"
 							? "broker_status"

@@ -61,6 +61,7 @@ import { type IntercomHostedSessionTimeoutFields, IntercomHostedSessionTimeoutEr
 import {
 	type BrokerPidStat,
 	isUnansweredCloseFromRetiringBroker,
+	mayBrokerBeStartingNamedPipe,
 	snapshotBrokerPidBeforeRequest,
 } from "./retiring-broker-check.js";
 import { IntercomBrokerProtocolError, IntercomRoutingChangedError, IntercomRoutingUnavailableError } from "@bastani/atomic";
@@ -117,6 +118,11 @@ const RESTORING_RECIPIENT_REQUEST_TIMEOUT_MS = 5000;
 /** #3904: retries of a connection the kernel refused before it reached the broker (a full listen backlog). */
 const BROKER_BACKLOG_RETRIES = 6;
 const BROKER_BACKLOG_RETRY_BASE_MS = 25;
+/**
+ * Bounded retries for a pre-registration `ENOENT` on Windows while a non-retiring broker is starting its named pipe
+ * (between libuv closing `accept_reqs[0]` on `ERROR_NO_DATA` and allocating the remaining listening instances).
+ */
+const WINDOWS_PIPE_STARTUP_ENOENT_RETRIES = 3;
 
 /** The connect attempt was cancelled by `disconnect()` before it registered. */
 function connectAborted(): IntercomClientDisconnectedError {
@@ -141,6 +147,10 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 function isBacklogRefusal(error: Error): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
 	return code === "ECONNREFUSED" || code === "EAGAIN";
+}
+
+function isPipeMissingError(error: Error): boolean {
+	return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 /** The broker closed the connection before it answered the registration. */
@@ -730,20 +740,31 @@ export class IntercomClient extends EventEmitter {
     // its cleanup never ends up connected and registered by a retry still in flight.
     const attempt = new AbortController();
     this.connectAttempt = attempt;
+    let connectDeadlineAt: number | undefined;
     try {
       for (let retry = 0; ; retry++) {
         if (attempt.signal.aborted) throw connectAborted();
+        if (connectDeadlineAt !== undefined && performance.now() >= connectDeadlineAt) {
+          throw new IntercomBrokerTimeoutError("Connection timeout");
+        }
         const resolvedSocketPath = this.resolveBrokerSocketPath();
         const socketPath = typeof resolvedSocketPath === "string" ? resolvedSocketPath : await resolvedSocketPath;
         if (attempt.signal.aborted) throw connectAborted();
         const agentDir = this.explicitBrokerSocketPath === undefined ? this.brokerAgentDir : undefined;
         const pidBefore = await snapshotBrokerPidBeforeRequest(agentDir);
         if (attempt.signal.aborted) throw connectAborted();
+        if (connectDeadlineAt === undefined) {
+          connectDeadlineAt = performance.now() + this.connectTimeoutMs;
+        } else if (performance.now() >= connectDeadlineAt) {
+          throw new IntercomBrokerTimeoutError("Connection timeout");
+        }
         const attemptState = { registerWritten: false };
         try {
           await this.connectOnce(
             socketPath,
             attempt.signal,
+            connectDeadlineAt,
+            retry === 0,
             session,
             supervisor,
             supervisorOwnerToken,
@@ -756,20 +777,43 @@ export class IntercomClient extends EventEmitter {
         } catch (error) {
           if (attempt.signal.aborted) throw connectAborted();
           if (!(error instanceof Error)) throw error;
-          if (attemptState.registerWritten || !isBacklogRefusal(error) || retry >= BROKER_BACKLOG_RETRIES) {
-            const classified = await classifyRegistrationFailure(error, socketPath, agentDir, pidBefore);
-            if (attempt.signal.aborted) throw connectAborted();
-            if (
-              expectedRouting?.verify === true &&
-              attemptState.registerWritten &&
-              classified instanceof ConnectionClosedBeforeRegistrationError
-            ) {
-              throw new IntercomRoutingUnavailableError("unsupported", "register");
+          if (!attemptState.registerWritten && isBacklogRefusal(error) && retry < BROKER_BACKLOG_RETRIES) {
+            const remainingMs = connectDeadlineAt - performance.now();
+            if (remainingMs > 0) {
+              const backoff = BROKER_BACKLOG_RETRY_BASE_MS * 2 ** retry;
+              await abortableDelay(Math.min(remainingMs, backoff * (0.5 + Math.random() / 2)), attempt.signal);
+              continue;
             }
-            throw classified;
           }
-          const backoff = BROKER_BACKLOG_RETRY_BASE_MS * 2 ** retry;
-          await abortableDelay(backoff * (0.5 + Math.random() / 2), attempt.signal);
+          const classified = await classifyRegistrationFailure(error, socketPath, agentDir, pidBefore);
+          if (attempt.signal.aborted) throw connectAborted();
+          // A pre-write ENOENT whose follow-up liveness check finds a live, non-retiring broker answering (or on
+          // Windows, a live non-retiring broker still finishing named-pipe listen) is a transient startup gap rather
+          // than a fatal disconnect: retry with bounded backoff before giving up.
+          if (!attemptState.registerWritten && isPipeMissingError(error)) {
+            const shouldRetryTransientEnoent =
+              (classified === error && retry < BROKER_BACKLOG_RETRIES) ||
+              (process.platform === "win32" &&
+                retry < WINDOWS_PIPE_STARTUP_ENOENT_RETRIES &&
+                (await mayBrokerBeStartingNamedPipe(agentDir)));
+            if (attempt.signal.aborted) throw connectAborted();
+            if (shouldRetryTransientEnoent) {
+              const remainingMs = connectDeadlineAt - performance.now();
+              if (remainingMs > 0) {
+                const backoff = BROKER_BACKLOG_RETRY_BASE_MS * 2 ** retry;
+                await abortableDelay(Math.min(remainingMs, backoff * (0.5 + Math.random() / 2)), attempt.signal);
+                continue;
+              }
+            }
+          }
+          if (
+            expectedRouting?.verify === true &&
+            attemptState.registerWritten &&
+            classified instanceof ConnectionClosedBeforeRegistrationError
+          ) {
+            throw new IntercomRoutingUnavailableError("unsupported", "register");
+          }
+          throw classified;
         }
       }
     } finally {
@@ -780,6 +824,8 @@ export class IntercomClient extends EventEmitter {
   private connectOnce(
     socketPath: string,
     signal: AbortSignal,
+    connectDeadlineAt: number,
+    isFirstAttempt: boolean,
     session: Omit<SessionInfo, "id">,
     supervisor?: SupervisorRegistration,
     supervisorOwnerToken?: string,
@@ -791,6 +837,10 @@ export class IntercomClient extends EventEmitter {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
+    const remainingBeforeConnectMs = isFirstAttempt ? this.connectTimeoutMs : connectDeadlineAt - performance.now();
+    if (!isFirstAttempt && remainingBeforeConnectMs <= 0) {
+      return Promise.reject(new IntercomBrokerTimeoutError("Connection timeout"));
+    }
     this._messageSource = messageSource ?? readSubagentMessageSource();
     this._groups = normalizeGroups(session.groups, session.group);
     this.registrationExpectedRouting = expectedRouting;
@@ -800,8 +850,6 @@ export class IntercomClient extends EventEmitter {
     this.verifyRelease = undefined;
 
     return new Promise((resolve, reject) => {
-      const connectTimeoutMs = this.connectTimeoutMs;
-      const connectStartedAt = performance.now();
       const socket = net.connect(socketPath);
       this.socket = socket;
       this.disconnectError = null;
@@ -816,7 +864,7 @@ export class IntercomClient extends EventEmitter {
           socket.destroy();
           reject(new IntercomBrokerTimeoutError("Connection timeout"));
         }
-      }, connectTimeoutMs);
+      }, isFirstAttempt ? this.connectTimeoutMs : Math.max(1, remainingBeforeConnectMs));
       
       let connectionEstablished = false;
       
@@ -918,6 +966,11 @@ export class IntercomClient extends EventEmitter {
           onAbort();
           return;
         }
+        const remainingAtConnectMs = connectDeadlineAt - performance.now();
+        if (remainingAtConnectMs <= 0) {
+          onError(new IntercomBrokerTimeoutError("Connection timeout"));
+          return;
+        }
         try {
           const reach = this.reachSource?.();
           const registration = reach === undefined ? session : {
@@ -935,7 +988,7 @@ export class IntercomClient extends EventEmitter {
             session: registration,
             ...(reach === undefined ? {} : { reach: { home: reach.home, reachable: [...reach.reachable] } }),
             protocol: { ...BROKER_PROTOCOL },
-            connectTimeoutMs: Math.max(1, Math.round(connectTimeoutMs - Math.max(0, performance.now() - connectStartedAt))),
+            connectTimeoutMs: Math.max(1, Math.round(remainingAtConnectMs)),
             ...(registrationGroup !== undefined ? { registrationGroup } : {}),
 			returnAddress: this.returnAddress,
 			...(this.preferredSessionId === undefined ? {} : { preferredSessionId: this.preferredSessionId }),

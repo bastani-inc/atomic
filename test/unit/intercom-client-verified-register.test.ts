@@ -68,6 +68,10 @@ async function fakeBroker(onRegister: (socket: net.Socket, frame: Frame) => void
 			createMessageReader(
 				(frame) => {
 					const message = frame as Frame;
+					if (message.type === "health" && typeof message.requestId === "string") {
+						writeMessage(socket, { type: "health", requestId: message.requestId, instanceId: "fake-broker" });
+						return;
+					}
 					received.push(message);
 					if (message.type === "register" || message.type === "register_verified") onRegister(socket, message);
 				},

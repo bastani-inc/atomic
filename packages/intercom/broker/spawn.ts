@@ -4,7 +4,7 @@ import { access, appendFile, chmod, type FileHandle, lstat, mkdir, open, readFil
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
-import { isSocketAnswering } from "./socket-liveness.js";
+import { isBrokerHealthAnswering, isSocketAnswering, SOCKET_PROBE_TIMEOUT_MS } from "./socket-liveness.js";
 import {
   isProcessGroupAlive,
   isValidPositivePid,
@@ -1403,7 +1403,12 @@ async function spawnBrokerHoldingLock(
       spawned.onceExit(onExit);
       // A disposed session stops waiting at once; the broker it launched is then stopped below, so the call still never
       // returns while that broker is writing its start-up files.
-      waitForBroker(readyTimeoutMs, spawned.polledIdentity, cancelSignal).then(() => {
+      waitForBroker(
+        readyTimeoutMs,
+        spawned.polledIdentity,
+        cancelSignal,
+        usesDefaultBrokerCommand(brokerCommand, brokerArgs),
+      ).then(() => {
         cleanup();
         resolve();
       }, async (error) => {
@@ -1671,8 +1676,11 @@ async function isBrokerRunning(): Promise<boolean> {
   }
 }
 
-async function checkSocketConnectable(): Promise<boolean> {
-  return isSocketAnswering(await getBrokerSocketPathAsync());
+async function checkSocketConnectable(requireHealth = false): Promise<boolean> {
+  const socketPath = await getBrokerSocketPathAsync();
+  return requireHealth
+    ? isBrokerHealthAnswering(socketPath, SOCKET_PROBE_TIMEOUT_MS)
+    : isSocketAnswering(socketPath, SOCKET_PROBE_TIMEOUT_MS);
 }
 
 /**
@@ -2081,13 +2089,14 @@ export async function waitForBroker(
   timeoutMs = BROKER_READY_TIMEOUT_MS,
   announced?: () => AnnouncedBroker | undefined | Promise<AnnouncedBroker | undefined>,
   signal?: AbortSignal,
+  requireHealth = false,
 ): Promise<void> {
   const start = Date.now();
   let interval = BROKER_POLL_INITIAL_INTERVAL_MS;
   let watched: { readonly broker: BrokerProcess; readonly isLater: () => boolean } | undefined;
   while (Date.now() - start < timeoutMs) {
     signal?.throwIfAborted();
-    if (await checkSocketConnectable()) {
+    if (await checkSocketConnectable(requireHealth)) {
       return;
     }
     const broker = await announced?.();

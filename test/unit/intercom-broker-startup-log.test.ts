@@ -386,7 +386,10 @@ describe("a broker announces its own pid", () => {
 	/** Starts a broker from `packageDir` that finds a live broker on its socket, and waits until it has yielded. */
 	async function yieldingBroker(dir: string, announced: { path: string; token: string }, packageDir?: string) {
 		mkdirSync(pathsModule.getIntercomDirPath(dir), { recursive: true });
-		const incumbent = net.createServer((socket) => socket.on("error", () => {}));
+		const incumbent = net.createServer((socket) => {
+			socket.on("error", () => {});
+			socket.resume();
+		});
 		await new Promise<void>((resolve) =>
 			incumbent.listen(pathsModule.getBrokerSocketPath(process.platform, dir), resolve),
 		);
@@ -417,7 +420,10 @@ describe("a broker announces its own pid", () => {
 			// A live broker already owns the socket, so this one announces itself, finds it and yields without ever
 			// answering. Its announcement is taken back only once it answers, so it is there to read however late the
 			// parent looks: nothing here depends on how long the parent pauses.
-			const incumbent = net.createServer((socket) => socket.on("error", () => {}));
+			const incumbent = net.createServer((socket) => {
+				socket.on("error", () => {});
+				socket.resume();
+			});
 			await new Promise<void>((resolve) =>
 				incumbent.listen(pathsModule.getBrokerSocketPath(process.platform, dir), resolve),
 			);
@@ -731,7 +737,10 @@ describe("a broker behind a launcher that hides it", () => {
 				// The incumbent starts answering between the wait's socket check and the exit it then finds: the
 				// listen is synchronous, so the check after the exit sees it.
 				live ??= net
-					.createServer((socket) => socket.on("error", () => {}))
+					.createServer((socket) => {
+						socket.on("error", () => {});
+						socket.resume();
+					})
 					.listen(pathsModule.getBrokerSocketPath());
 				return { pid: dead.pid };
 			});

@@ -14,6 +14,7 @@ import { IntercomClient, type IntercomIdHandoff } from "../../packages/intercom/
 import { queryIntercomBroker } from "../../packages/intercom/broker/control.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
+import { isBrokerHealthAnswering } from "../../packages/intercom/broker/socket-liveness.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
 import type { Message, SessionInfo, SupervisorRegistration } from "../../packages/intercom/types.js";
 import { IntercomBrokerFixture } from "./intercom-broker-fixture.js";
@@ -187,17 +188,6 @@ function nodeSettings(
 			},
 			prefix: TWO_BROKER_STORAGE_PREFIX,
 		},
-	});
-}
-
-function socketAnswers(socketPath: string): Promise<boolean> {
-	return new Promise((resolveAnswer) => {
-		const socket = net.createConnection(socketPath);
-		socket.once("connect", () => {
-			socket.destroy();
-			resolveAnswer(true);
-		});
-		socket.once("error", () => resolveAnswer(false));
 	});
 }
 
@@ -461,7 +451,9 @@ export class TwoBrokerHarness {
 		await vi.waitFor(
 			async () => {
 				state.fixture.assertRunning();
-				if (!(await socketAnswers(this.socketPath(node)))) throw new Error(`broker ${node} is not answering yet`);
+				if (!(await isBrokerHealthAnswering(this.socketPath(node), Math.min(remainingMs(), 5_000)))) {
+					throw new Error(`broker ${node} is not answering yet`);
+				}
 			},
 			{ timeout: remainingMs(), interval: 20 },
 		);
