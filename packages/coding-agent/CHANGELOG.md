@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A resume keeps the open mark that its read of the session made until the session starts. Atomic no longer removes the mark and makes it again. One round trip checks that the mark still counts and reads the session revision, after any trim in progress. With a 50 ms round trip to a PostgreSQL store, `--session` and `--continue` are ready about 90 ms sooner ([#8083](https://github.com/bastani-inc/atomic/pull/8083)).
+- A resume on a storage adapter, such as PostgreSQL, waits for fewer round trips to the database. Atomic reads the header of the session one time, and it opens its read connection while it finds and claims the session. With a 50 ms round trip, `--session` is ready about 100 ms sooner and `--continue` about 150 ms sooner ([#8072](https://github.com/bastani-inc/atomic/pull/8072)).
+
+### Fixed
+
+- Package split builds now write identical output on repeated runs. Virtual entry facades and cached compiled modules now pass the package's `package.json` path during resolution, so CommonJS dependencies always use ESM interoperability mode ([#8110](https://github.com/bastani-inc/atomic/pull/8110)).
+- `atomic storage status` closes a database whose open finishes after the probe stops waiting for it. Before, that database stayed open until the command exited, and on Windows its file could not be moved or removed until then ([#8105](https://github.com/bastani-inc/atomic/pull/8105)).
+- Intercom readiness checks now exchange a health message instead of a bare connect and close on Windows named pipes. Intercom clients also retry a transient `ENOENT` error with bounded backoff while a Windows broker starts its named pipe ([#8107](https://github.com/bastani-inc/atomic/pull/8107)).
+
 ## [0.12.0] - 2026-12-08
 
 Atomic 0.12.0 starts interactive sessions without a wait for PostgreSQL, fixes xAI and Claude tool schemas, and removes deprecated CLI, SDK, and RPC interfaces.
