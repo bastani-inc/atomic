@@ -4,7 +4,7 @@
 
 ## [0.12.1-alpha.1] - 2026-12-09
 
-Atomic 0.12.1-alpha.1 is the prerelease for 0.12.1. It cuts database round trips on PostgreSQL resume, fixes Windows storage and Intercom startup races, and updates the documentation for clarity.
+Atomic 0.12.1-alpha.1 is the prerelease for 0.12.1. It cuts round trips on PostgreSQL resume, fixes Windows startup races, updates the bundled `impeccable` skill, and updates the documentation.
 
 This prerelease includes these updates:
 
@@ -12,6 +12,7 @@ This prerelease includes these updates:
 - **Closed late SQLite handles in `atomic storage status`.** When a database opens after the status probe stops waiting, `atomic storage status` now closes it. On Windows, the database file no longer stays locked until the command exits ([#8105](https://github.com/bastani-inc/atomic/pull/8105))
 - **Reliable Intercom startup on Windows.** Intercom readiness checks now exchange a health message instead of a bare connect and close on Windows named pipes. Intercom clients also retry a transient `ENOENT` error with bounded backoff while a Windows broker starts its named pipe ([#8107](https://github.com/bastani-inc/atomic/pull/8107))
 - **Repeatable package builds.** Package split builds now write identical output on repeated runs. Virtual entry facades and cached compiled modules pass the path of `package.json` during resolution, so CommonJS dependencies always use ESM interoperability mode ([#8110](https://github.com/bastani-inc/atomic/pull/8110))
+- **Updated the bundled `impeccable` skill to v4.13.6 (engine v0.1.40).** The other 21 bundled skills stay current; `impeccable` shortens references, explores three layout directions for added pages, and indexes `DESIGN.md` conventions. Telemetry, update checks, sign-in offers, catalog requests, and account preference sync stay off by default. Without an Impeccable sign-in, Impeccable sends no automatic requests to its own service after the first-run engine download. If you signed in to Impeccable on this machine, it can check your plan when the saved plan is missing or expired. Commands that you run, such as `font-fetch`, still download what they need ([#8114](https://github.com/bastani-inc/atomic/pull/8114))
 - **Clearer documentation.** The repository README and the guides and references across the documentation set now use shorter sentences and consistent terms ([#8062](https://github.com/bastani-inc/atomic/pull/8062), [#8101](https://github.com/bastani-inc/atomic/pull/8101))
 
 ### Changed
