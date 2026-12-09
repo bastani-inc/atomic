@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-09
+
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.6 with engine v0.1.40. The skill references are shorter, and they keep all design rules. When you add a page to a site, the skill explores three layout directions before it builds the page. The `context` command indexes components, type sizes, and build conventions from `DESIGN.md`. Telemetry, update checks, sign-in offers, catalog requests, and account preference sync stay off by default, and a value that you set yourself stays in effect. Without an Impeccable sign-in, Impeccable sends no automatic requests to its own service after the first-run engine download. If you signed in to Impeccable anywhere on this machine, it can check your plan in the background. That happens when the saved plan is missing or expired. Commands that you run, such as `font-fetch`, still download what they need, for example fonts from Google Fonts ([#8114](https://github.com/bastani-inc/atomic/pull/8114)).
+
 ## [0.12.1-alpha.1] - 2026-12-09
 
 ### Changed
