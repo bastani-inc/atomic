@@ -1061,10 +1061,10 @@ export class ThreadConnection {
 	}
 
 	/**
-	 * Takes the pre-started spare thread when available, or creates a fresh connection thread, so held-directory lock
-	 * acquisition and database preparation run on the same worker thread that opens SQLite.
+	 * Acquires the pre-started spare thread when available, or creates a fresh connection thread, so held-directory
+	 * lock acquisition and database preparation run on the same worker thread that opens SQLite.
 	 */
-	static take(): ThreadConnection {
+	static acquire(): ThreadConnection {
 		const started = spare;
 		spare = undefined;
 		if (started !== undefined && started.ended === undefined) return started;

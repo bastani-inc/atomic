@@ -77,12 +77,18 @@ afterEach(() => {
 
 const selection = (): StorageSelection => ({ kind: "adapter", module: adapterPath, options: { path: databasePath } });
 
+/** Runs `body` on a store of its own. The store does not close the database it was given, so the database closes after it. */
 async function withStore<T>(body: (store: SqlSessionStore) => Promise<T>): Promise<T> {
-	const store = await SqlSessionStore.open(await openNodeSqliteDatabase(databasePath));
+	const database = await openNodeSqliteDatabase(databasePath);
 	try {
-		return await body(store);
+		const store = await SqlSessionStore.open(database);
+		try {
+			return await body(store);
+		} finally {
+			await store.close();
+		}
 	} finally {
-		await store.close();
+		await database.close();
 	}
 }
 

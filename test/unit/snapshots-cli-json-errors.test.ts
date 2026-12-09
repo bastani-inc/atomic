@@ -37,7 +37,11 @@ function documentedCodes(): ReadonlySet<string> {
 		"the storage guide lists the storage error codes",
 	);
 	const cli = readFileSync(join(DOCS, "reference/cli.md"), "utf8");
-	for (const own of ["usage", "error"]) assert.ok(cli.includes(`\`${own}\` for`), `the CLI reference names ${own}`);
+	const jsonErrorsStart = cli.indexOf("`--json` error format");
+	assert.ok(jsonErrorsStart !== -1, "the CLI reference documents the --json error format");
+	const jsonErrorsEnd = cli.indexOf("### Host commands", jsonErrorsStart);
+	const jsonErrors = jsonErrorsEnd === -1 ? cli.slice(jsonErrorsStart) : cli.slice(jsonErrorsStart, jsonErrorsEnd);
+	for (const own of ["usage", "error"]) assert.ok(jsonErrors.includes(`\`${own}\``), `the CLI reference names ${own}`);
 	return new Set([...codes, ...storageCodes, "usage", "error"]);
 }
 
