@@ -115,11 +115,15 @@ export IMPECCABLE_SKILL_DIR IMPECCABLE_SELF
 # Atomic ships this skill inside its own release and cannot self-update, so the
 # engine's daily update check and its anonymous concept-roll ping stay off. Its
 # sign-in offers stay off too, even when another install of the engine cached
-# the account service's offer in the shared ~/.impeccable.
+# the account service's offer in the shared ~/.impeccable. The engine also skips
+# its catalog roll request (IMPECCABLE_OFFLINE) and its account preference sync
+# (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
 : "${IMPECCABLE_NO_TELEMETRY:=1}"
 : "${IMPECCABLE_NO_UPDATE_CHECK:=1}"
 : "${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
-export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER
+: "${IMPECCABLE_OFFLINE:=1}"
+: "${IMPECCABLE_NO_SWITCH_SYNC:=1}"
+export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER IMPECCABLE_OFFLINE IMPECCABLE_NO_SWITCH_SYNC
 
 if [ -n "${IMPECCABLE_BIN:-}" ] && [ -x "${IMPECCABLE_BIN}" ]; then
   exec "${IMPECCABLE_BIN}" "$@"
