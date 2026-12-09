@@ -90,7 +90,7 @@ function probeHealth(
       try {
         writeMessage(socket, { type: "health", requestId });
       } catch {
-        finish(false);
+        finish(!requireHealth && connected);
         return;
       }
       if (!requireHealth) {
@@ -108,7 +108,7 @@ function probeHealth(
     socket.on("end", onEnded);
     socket.on("close", onEnded);
     socket.on("error", onError);
-    const timeout = setTimeout(() => finish(false), timeoutMs);
+    const timeout = setTimeout(() => finish(!requireHealth && connected), timeoutMs);
     timeout.unref?.();
   });
 }

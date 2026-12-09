@@ -248,6 +248,110 @@ test("isSocketAnswering exchanges health for current brokers, degrades quickly f
 	assert.equal(await isSocketAnswering(missingPath, 1_000), false);
 });
 
+test("isSocketAnswering preserves positive occupancy once accepted even when timeout expires or health write throws synchronously, so a live Unix socket is never unlinked", async () => {
+	// 1. Live silent listener where connect is accepted just before the overall timeout fires (so the overall timer
+	// wins before LEGACY_HEALTH_FALLBACK_MS): compatibility probe must still report occupied (true)!
+	const { agentDir, socketPath } = freshAgentDir("accepted-timeout-occupancy");
+	let acceptedCount = 0;
+	const server = net.createServer((socket) => {
+		acceptedCount += 1;
+		socket.on("error", () => {});
+		socket.resume();
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, () => resolve());
+	});
+	servers.push(server);
+
+	const realConnect = net.connect;
+	const delayedConnectSpy = vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		const sock = realConnect(...args);
+		const origEmit = sock.emit.bind(sock);
+		sock.emit = ((event: string | symbol, ...emitArgs: unknown[]) => {
+			if (event === "connect") {
+				// Deliver connect after 15 ms with timeoutMs = 40 ms while fallbackGraceMs = 100 ms;
+				// performance.now() drift makes remainingMs <= 25 ms, and using a 35 ms overall timeout vs 100 ms grace
+				// guarantees the overall timeout fires before the fallback timer if timeout is not guarded by `connected`.
+				setTimeout(() => origEmit(event, ...emitArgs), 15);
+				return true;
+			}
+			return origEmit(event, ...emitArgs);
+		}) as typeof sock.emit;
+		return sock;
+	}) as typeof net.connect);
+	const origPerfNow = performance.now.bind(performance);
+	// Make performance.now() appear stationary inside onConnect so fallbackTimer schedules at full 100 ms while
+	// the overall 35 ms timeout fires first — deterministically reproducing the timer race on every OS.
+	const frozenNow = origPerfNow();
+	const perfSpy = vi.spyOn(performance, "now").mockReturnValue(frozenNow);
+	try {
+		assert.equal(
+			await isSocketAnswering(socketPath, 35),
+			true,
+			"compatibility probe must report true once connect was accepted even when overall timeout fires first",
+		);
+		// Strict health probe must still fail closed (false) on the same silent listener.
+		assert.equal(await isBrokerHealthAnswering(socketPath, 35), false);
+	} finally {
+		perfSpy.mockRestore();
+		delayedConnectSpy.mockRestore();
+	}
+	assert.ok(acceptedCount >= 1);
+
+	// 2. Synchronous write failure immediately after connect must also preserve accepted occupancy for compatibility probe.
+	const spy = vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		const sock = realConnect(...args);
+		sock.write = (() => {
+			throw new Error("simulated sync write failure after accept");
+		}) as typeof sock.write;
+		return sock;
+	}) as typeof net.connect);
+	try {
+		assert.equal(
+			await isSocketAnswering(socketPath, 500),
+			true,
+			"compatibility probe must report true when connect succeeded before a synchronous write throw",
+		);
+		assert.equal(
+			await isBrokerHealthAnswering(socketPath, 500),
+			false,
+			"strict health probe must fail closed when health write throws",
+		);
+	} finally {
+		spy.mockRestore();
+	}
+
+	// 3. On Unix, simulate broker startup occupancy check (and a real challenger broker): the live socket must never be unlinked!
+	if (process.platform !== "win32") {
+		assert.equal(existsSync(socketPath), true, "live Unix socket file must still exist");
+		assert.equal(
+			await isSocketAnswering(socketPath, 20),
+			true,
+			"short-timeout occupancy check keeps live socket intact",
+		);
+		// Start a second real broker process against this occupied directory; it must yield without unlinking socketPath.
+		const { spawn } = await import("node:child_process");
+		const { getJitiCliPath } = await import("../../packages/intercom/broker/spawn.js");
+		const extensionDir = join(import.meta.dirname, "../../packages/intercom");
+		const challenger = spawn(
+			process.execPath,
+			[getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+			{
+				env: { ...process.env, ATOMIC_CODING_AGENT_DIR: agentDir },
+				stdio: ["ignore", "ignore", "pipe"],
+			},
+		);
+		const exitCode = await new Promise<number | null>((resolve) => challenger.once("exit", (code) => resolve(code)));
+		assert.equal(exitCode, 0, "challenger broker must yield to live silent listener");
+		assert.equal(existsSync(socketPath), true, "live Unix socket must never be unlinked by challenger");
+		// Confirm the original live server still accepts a new connection on the exact same socket path.
+		const beforeProbe = acceptedCount;
+		assert.equal(await isSocketAnswering(socketPath, 20), true);
+		await vi.waitFor(() => assert.ok(acceptedCount > beforeProbe), { timeout: 2_000, interval: 10 });
+	}
+});
+
 test("mayBrokerBeStartingNamedPipe distinguishes a live starting broker from absent, dead, or retiring brokers", async () => {
 	assert.equal(await mayBrokerBeStartingNamedPipe(undefined), true);
 
