@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-09
+
+Atomic 0.12.2 fixes worktree snapshot initialization when a prepared base is larger than `snapshots.imageSizeBytes`.
+
+This release includes this fix:
+
+- **Snapshot initialization accepts larger verified bases.** `atomic snapshots init`, `atomic snapshots host init`, and `initSnapshotWorktree` now accept any verified prepared base up to 1 TiB, even when it is larger than `snapshots.imageSizeBytes`. Disk free-space checks (`imageBytes + 1 GiB`) and `--expect-base` verification still apply ([#8119](https://github.com/bastani-inc/atomic/pull/8119))
+
+### Fixed
+
+- `atomic snapshots init` and `initSnapshotWorktree` now accept any verified prepared base up to 1 TiB, even when larger than `snapshots.imageSizeBytes`. Disk free-space checks (`imageBytes + 1 GiB`) and `--expect-base` verification still apply ([#8119](https://github.com/bastani-inc/atomic/pull/8119)).
+
 ## [0.12.2-alpha.1] - 2026-12-09
 
 Atomic 0.12.2-alpha.1 is the prerelease for 0.12.2. It fixes worktree snapshot initialization when a prepared base is larger than `snapshots.imageSizeBytes`.
