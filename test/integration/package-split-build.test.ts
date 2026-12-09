@@ -246,9 +246,60 @@ test(
 		};
 		runSplitWith("export const badMeta = import.meta.dirname;", /uses import\.meta beyond import\.meta\.url/);
 		runSplitWith('export const badNamed = "./agent-session.js";', /whose compiled file the split removes/);
+		runSplitWith('export const badEscaped = "\\x2e/agent-session.js";', /whose compiled file the split removes/);
 		runSplitWith(
-			`export const badComputed = (name) => new URL(\`./\${name}.js\`, import.meta.url);`,
+			`export const badComputed = (name) => new /*c*/ URL ( \`./\${name}.js\`, import.meta.url);`,
 			/computes the path of a file of this package; list it in RUN_BY_PATH/,
+		);
+		runSplitWith(
+			`export const badDynComputed = (name) => import /*c*/ ( \`./\${name}.js\` );`,
+			/computes the path of a file of this package; list it in RUN_BY_PATH/,
+		);
+		// A failed split leaves no temporary restored bundled modules behind in dist/ and never hardlinks the cache.
+		const sampleRemoved = join("core", "agent-session.js");
+		const savedSample = join(build, "node_modules", ".cache", "atomic-split-dist", "compiled", sampleRemoved);
+		assert.equal(
+			fs.statSync(savedSample).nlink,
+			1,
+			"retained compiled cache stays on a separate inode (never hardlinked)",
+		);
+
+		const otherRemoved = join(build, "dist", "core", "compaction", "compaction.js");
+		assert.equal(
+			fs.existsSync(otherRemoved),
+			false,
+			"a failed incremental split removes temporary restored copies from dist/",
+		);
+
+		// Dynamic import edge forms (whitespace, block/line comments, escaped specifier, parenthesized literal,
+		// and an import nested in an options expression) must all receive call-site guards without bundler normalization.
+		fs.writeFileSync(module, compiled);
+		const storageEntry = join(build, "dist", "core", "storage", "index.js");
+		const storageCompiled = fs.readFileSync(storageEntry, "utf8");
+		const guardEdgeSnippet = [
+			"export async function guardEdgeProbe() {",
+			'  await import ("@bastani/atomic-ai");',
+			'  await import /* block */ ("@bastani/atomic-ai");',
+			'  await import // line\n ("@bastani/atomic-ai");',
+			'  await import("\\x40bastani/atomic-ai");',
+			'  await import(("@bastani/atomic-ai"));',
+			'  await import("@bastani/atomic-ai", { assert: await import("@bastani/atomic-tui") });',
+			"}",
+		].join("\n");
+		fs.writeFileSync(storageEntry, `${storageCompiled}\n${guardEdgeSnippet}\n`);
+		const guardedSplit = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], {
+			encoding: "utf8",
+		});
+		assert.equal(guardedSplit.status, 0, guardedSplit.stderr);
+		const rewrittenStorage = fs.readFileSync(storageEntry, "utf8");
+		const probeStart = rewrittenStorage.indexOf("export async function guardEdgeProbe");
+		assert.ok(probeStart >= 0, "found guardEdgeProbe in rewritten compiled module");
+		const probeSlice = rewrittenStorage.slice(probeStart, rewrittenStorage.indexOf("\n}", probeStart) + 2);
+		const guardCalls = [...probeSlice.matchAll(/__atomicOnDemandFailed\(/g)].length;
+		assert.equal(
+			guardCalls,
+			7,
+			`expected all 7 dynamic imports in guardEdgeProbe to be guarded, got ${guardCalls}:\n${probeSlice}`,
 		);
 	},
 	LAYOUT_TIMEOUT_MS,
