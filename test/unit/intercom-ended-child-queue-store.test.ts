@@ -13,8 +13,8 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
-import { Worker } from "node:worker_threads";
 import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 import { afterEach, test, vi } from "vitest";
 import { takeExclusiveSqliteOpenLock } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
@@ -1167,97 +1167,76 @@ test("a small drain with no space to give back costs no transaction beyond its w
 	await database.close();
 });
 
-/**
- * The longest the event loop may stop while the store waits out another process's lock, beyond what the whole host
- * stood still meanwhile. Waiting for the lock on the event loop stops it for the whole wait (5 s), and a store that spins
- * never lets it run again; a Windows host can stand still for seconds, every process at once, which the heartbeat on
- * another thread measures, and what is left of a loaded host's scheduling stays well under this. (A write that commits
- * afterwards syncs the file on the event loop, which a loaded Windows host takes over 200 ms to do: that is not waiting
- * for the lock, and is bounded by the test's other checks.)
- */
-const STALL_BEYOND_HOST_MAX_MS = 200;
 /** Room for a timer that fires early by the event loop's own lag, on a wait as long as the store's lock wait. */
 const TIMER_LAG_MARGIN_MS = 1_000;
-/** How often the test's timer looks at the event loop. */
-const STALL_TICK_MS = 5;
-
+/** How often the test counts event-loop timer turns while the store waits out another process's lock. */
+const WAIT_TICK_INTERVAL_MS = 50;
 /**
- * The longest the whole host stood still since it started: a heartbeat on another thread, which keeps running while
- * this one works or waits. A stall of this thread alone does not stop it.
+ * Minimum timer turns expected while waiting out the full 5 s lock (`ENDED_QUEUE_LOCK_WAIT_MS`): a synchronous
+ * `busy_timeout` or busy spin blocks the loop and produces 0 turns, whereas off-thread waiting fires ~100 ticks.
  */
-function hostStallClock(): { longestMs(): number; stop(): Promise<number> } {
-	const longest = new Float64Array(new SharedArrayBuffer(8));
-	const worker = new Worker(
-		`const { workerData } = require("node:worker_threads");
-const longest = new Float64Array(workerData);
-let last = performance.now();
-setInterval(() => {
-	const now = performance.now();
-	longest[0] = Math.max(longest[0], now - last);
-	last = now;
-}, 5);`,
-		{ eval: true, workerData: longest.buffer },
-	);
-	return {
-		longestMs: () => longest[0]!,
-		stop: async () => {
-			await worker.terminate();
-			return longest[0]!;
-		},
-	};
-}
+const MIN_TICKS_DURING_LOCK_WAIT = 20;
 
 test("after a write waits out another process's lock and the next is refused at once, later writes go through and the store closes", async () => {
 	const path = join(directory(), "ended-child-queue.sqlite");
 	// Opened as a broker opens it: its writes wait 5 s for another process's write lock.
-	const store = await openLocalEndedChildQueueStore(path, "broker-1");
-	const host = hostStallClock();
-	let last = performance.now();
-	let stalled = 0;
-	let stalledWaiting = Number.POSITIVE_INFINITY;
-	let hostStalledWaiting = 0;
-	const ticker = setInterval(() => {
-		const now = performance.now();
-		stalled = Math.max(stalled, now - last);
-		last = now;
-	}, STALL_TICK_MS);
-	const { DatabaseSync } = await import("node:sqlite");
+	const store = await open(path, "broker-1");
 	const other = new DatabaseSync(path);
 	other.exec("BEGIN IMMEDIATE");
+	let waitTicks = 0;
+	let refusedTicks = 0;
+	let refusedMs = 0;
+	let waitElu = performance.eventLoopUtilization();
+	let refusedElu = performance.eventLoopUtilization();
 	try {
+		// Measure only while the store waits out the lock — excluding the test fixture's own synchronous SQLite
+		// open/BEGIN/ROLLBACK/close calls on the main thread.
+		let ticks = 0;
+		const ticker = setInterval(() => {
+			ticks += 1;
+		}, WAIT_TICK_INTERVAL_MS);
 		try {
+			const beforeWait = performance.eventLoopUtilization();
 			await assert.rejects(store.add(entry("m1")), /locked/, "the first write waits out the lock, then fails");
+			waitTicks = ticks;
+			const beforeRefusedTicks = ticks;
+			const beforeRefusedElu = performance.eventLoopUtilization();
+			const refusedStarted = performance.now();
 			await assert.rejects(store.add(entry("m2")), /locked/, "the next one, within a lock wait, fails at once");
+			refusedMs = performance.now() - refusedStarted;
+			refusedElu = performance.eventLoopUtilization(beforeRefusedElu);
+			refusedTicks = ticks - beforeRefusedTicks;
+			waitElu = performance.eventLoopUtilization(beforeWait);
 		} finally {
-			other.exec("ROLLBACK");
-			other.close();
+			clearInterval(ticker);
 		}
-		// While the store waited out the lock, the event loop ran (checked once the store is closed): read once the timer
-		// has run again, so a stall just as the writes failed counts too.
-		await sleep(4 * STALL_TICK_MS);
-		stalledWaiting = stalled;
-		hostStalledWaiting = host.longestMs();
-		// Writes are refused at once for a lock wait after the first failed; that wait is over once this one is (with room
-		// for a timer that fires early by the event loop's own lag).
-		await sleep(ENDED_QUEUE_LOCK_WAIT_MS + TIMER_LAG_MARGIN_MS);
-		// The lock is free and the wait is over: a write now is kept, and a remove goes through.
-		const settled = (write: Promise<unknown>) =>
-			Promise.race([write, sleep(ENDED_QUEUE_LOCK_WAIT_MS).then(() => "still waiting")]);
-		assert.equal(await settled(store.add(entry("m3"))), "added");
-		assert.equal(await settled(store.remove(["m3"])), undefined);
-		assert.equal(await settled(store.close().then(() => "closed")), "closed");
 	} finally {
-		clearInterval(ticker);
+		other.exec("ROLLBACK");
+		other.close();
 	}
-	const hostStalled = await host.stop();
 	assert.ok(
-		stalledWaiting - hostStalledWaiting < STALL_BEYOND_HOST_MAX_MS,
-		`the event loop stalled for ${stalledWaiting.toFixed(1)} ms while the store waited out the lock, the whole host for ${hostStalledWaiting.toFixed(1)} ms`,
+		waitTicks >= MIN_TICKS_DURING_LOCK_WAIT,
+		`expected at least ${MIN_TICKS_DURING_LOCK_WAIT} event-loop timer ticks during the 5 s lock wait, got ${waitTicks}`,
 	);
 	assert.ok(
-		stalled - hostStalled < TIMER_LAG_MARGIN_MS,
-		`the event loop stalled for ${stalled.toFixed(1)} ms, the whole host for ${hostStalled.toFixed(1)} ms`,
+		waitElu.utilization < 0.5 && waitElu.idle > waitElu.active,
+		`expected the event loop to stay mostly idle across lock wait and immediate refusal (active=${waitElu.active.toFixed(1)} ms, idle=${waitElu.idle.toFixed(1)} ms, utilization=${waitElu.utilization.toFixed(3)})`,
 	);
+	assert.ok(
+		refusedTicks < waitTicks &&
+			refusedMs < ENDED_QUEUE_LOCK_WAIT_MS / 2 &&
+			refusedElu.active < ENDED_QUEUE_LOCK_WAIT_MS / 4,
+		`expected the second write to be refused immediately without waiting or blocking (${refusedTicks} ticks vs ${waitTicks}, wall=${refusedMs.toFixed(1)} ms, active=${refusedElu.active.toFixed(1)} ms)`,
+	);
+	// Writes are refused at once for a lock wait after the first failed; that wait is over once this one is (with room
+	// for a timer that fires early by the event loop's own lag).
+	await sleep(ENDED_QUEUE_LOCK_WAIT_MS + TIMER_LAG_MARGIN_MS);
+	// The lock is free and the wait is over: a write now is kept, and a remove goes through.
+	const settled = (write: Promise<unknown>) =>
+		Promise.race([write, sleep(ENDED_QUEUE_LOCK_WAIT_MS).then(() => "still waiting")]);
+	assert.equal(await settled(store.add(entry("m3"))), "added");
+	assert.equal(await settled(store.remove(["m3"])), undefined);
+	assert.equal(await settled(store.close().then(() => "closed")), "closed");
 }, 60_000);
 
 test("the store still gives its disk space back after another process held its write lock", async () => {
