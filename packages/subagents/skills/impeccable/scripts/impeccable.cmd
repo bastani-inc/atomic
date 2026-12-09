@@ -37,9 +37,14 @@ rem Atomic ships this skill inside its own release and cannot self-update, so
 rem the engine's daily update check and its anonymous concept-roll ping stay off.
 rem Its sign-in offers stay off too, even when another install of the engine
 rem cached the account service's offer in the shared .impeccable folder.
+rem The engine also skips its catalog roll request (IMPECCABLE_OFFLINE) and its
+rem background sync for a signed-in account (IMPECCABLE_NO_SWITCH_SYNC). A value
+rem the caller sets wins.
 if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
 if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
 if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
+if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
+if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
 set "arch=x64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "arch=arm64"
 
