@@ -740,11 +740,11 @@ export class IntercomClient extends EventEmitter {
     // its cleanup never ends up connected and registered by a retry still in flight.
     const attempt = new AbortController();
     this.connectAttempt = attempt;
-    const connectDeadlineAt = performance.now() + this.connectTimeoutMs;
+    let connectDeadlineAt: number | undefined;
     try {
       for (let retry = 0; ; retry++) {
         if (attempt.signal.aborted) throw connectAborted();
-        if (retry > 0 && performance.now() >= connectDeadlineAt) {
+        if (connectDeadlineAt !== undefined && performance.now() >= connectDeadlineAt) {
           throw new IntercomBrokerTimeoutError("Connection timeout");
         }
         const resolvedSocketPath = this.resolveBrokerSocketPath();
@@ -753,13 +753,18 @@ export class IntercomClient extends EventEmitter {
         const agentDir = this.explicitBrokerSocketPath === undefined ? this.brokerAgentDir : undefined;
         const pidBefore = await snapshotBrokerPidBeforeRequest(agentDir);
         if (attempt.signal.aborted) throw connectAborted();
-        if (performance.now() >= connectDeadlineAt) throw new IntercomBrokerTimeoutError("Connection timeout");
+        if (connectDeadlineAt === undefined) {
+          connectDeadlineAt = performance.now() + this.connectTimeoutMs;
+        } else if (performance.now() >= connectDeadlineAt) {
+          throw new IntercomBrokerTimeoutError("Connection timeout");
+        }
         const attemptState = { registerWritten: false };
         try {
           await this.connectOnce(
             socketPath,
             attempt.signal,
             connectDeadlineAt,
+            retry === 0,
             session,
             supervisor,
             supervisorOwnerToken,
@@ -820,6 +825,7 @@ export class IntercomClient extends EventEmitter {
     socketPath: string,
     signal: AbortSignal,
     connectDeadlineAt: number,
+    isFirstAttempt: boolean,
     session: Omit<SessionInfo, "id">,
     supervisor?: SupervisorRegistration,
     supervisorOwnerToken?: string,
@@ -831,8 +837,8 @@ export class IntercomClient extends EventEmitter {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
-    const remainingBeforeConnectMs = connectDeadlineAt - performance.now();
-    if (remainingBeforeConnectMs <= 0) {
+    const remainingBeforeConnectMs = isFirstAttempt ? this.connectTimeoutMs : connectDeadlineAt - performance.now();
+    if (!isFirstAttempt && remainingBeforeConnectMs <= 0) {
       return Promise.reject(new IntercomBrokerTimeoutError("Connection timeout"));
     }
     this._messageSource = messageSource ?? readSubagentMessageSource();
@@ -858,7 +864,7 @@ export class IntercomClient extends EventEmitter {
           socket.destroy();
           reject(new IntercomBrokerTimeoutError("Connection timeout"));
         }
-      }, Math.max(1, remainingBeforeConnectMs));
+      }, isFirstAttempt ? this.connectTimeoutMs : Math.max(1, remainingBeforeConnectMs));
       
       let connectionEstablished = false;
       
