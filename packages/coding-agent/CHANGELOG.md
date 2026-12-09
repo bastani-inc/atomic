@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `atomic snapshots init` and `initSnapshotWorktree` now accept any verified prepared base up to 1 TiB, even when larger than `snapshots.imageSizeBytes`. Disk free-space checks (`imageBytes + 1 GiB`) and `--expect-base` verification still apply ([#8119](https://github.com/bastani-inc/atomic/pull/8119)).
+
 ## [0.12.1] - 2026-12-09
 
 Atomic 0.12.1 cuts round trips on PostgreSQL resume, fixes Windows startup races, updates the bundled `impeccable` skill, and updates the documentation.
