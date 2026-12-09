@@ -334,7 +334,18 @@ async function roundTrip(
 	const started = Date.now();
 	let database: SqliteDatabase | undefined;
 	try {
-		database = await withTimeout(open(), label, timeoutMs);
+		const opening = open();
+		database = await withTimeout(opening, label, timeoutMs).catch((error: unknown) => {
+			// The probe gave up on the open, which can still finish: the database it returns then closes at once, so its file
+			// is not left open (Windows does not remove or move an open file).
+			void opening
+				.then(
+					(late) => late.close(),
+					() => undefined,
+				)
+				.catch(() => {});
+			throw error;
+		});
 		const opened = database;
 		await withTimeout(opened.get("SELECT 1 AS ok"), label, timeoutMs);
 		const elapsed = Date.now() - started;
