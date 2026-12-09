@@ -117,7 +117,8 @@ const agentDesktopSkillBodySha256 = "48079f0b3d15023318449febb77bad252f81bea7bb5
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.13.4 at 0c5e18eca2 / commit 8dd00d9389a3bdb0db967cfe24298b6a23c60c35 (engine 0.1.38)
+// skill-v4.13.6 at 1337b6b631 / commit cfbddd632568e4d04a591ed7d5aec543c71cc32e (engine 0.1.40)
+// prior skill-v4.13.4 at 0c5e18eca2 / commit 8dd00d9389a3bdb0db967cfe24298b6a23c60c35 (engine 0.1.38)
 // prior skill-v4.13.2 at bbb45d3245 / commit 179c3919db60d1b097268e241c96cd198698a929 (engine 0.1.36)
 // prior skill-v4.13.1 at e5ef4aaf7a / commit 1fa36c1d1b478d7bb3bc8ec51c9a5e94ce2e7b61 (engine 0.1.35)
 // prior skill-v4.12.1 at defb6fd273 / commit 4192acd317acc338a5e2a931eec6ba483af81698 (engine 0.1.33)
@@ -153,7 +154,6 @@ reference/distill.md
 reference/doctor.md
 reference/document.md
 reference/extract.md
-reference/foundations.md
 reference/generate.md
 reference/harden.md
 reference/hooks.md
@@ -246,7 +246,7 @@ if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 		"8f22fa81c92bb14fdf8769a0765ae04b1442a7602317535c2935c5d7c6cdc652",
 	],
 ];
-const IMPECCABLE_ENGINE_VERSION = "0.1.38";
+const IMPECCABLE_ENGINE_VERSION = "0.1.40";
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
 	"impeccable-darwin-x64",
@@ -498,7 +498,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.4\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.6\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -508,6 +508,7 @@ describe("synced upstream skill trees", () => {
 			"agents",
 			"reference/brand.md",
 			"reference/codex.md",
+			"reference/foundations.md",
 			"reference/interaction-design.md",
 			"reference/product.md",
 			"scripts/context.mjs",
@@ -533,7 +534,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.13.4 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.6 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -544,8 +545,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.13.4"],
-			["github-tree-sha", "0c5e18eca2df2f34668cd96eca5920e8bcd94b9c"],
+			["github-ref", "refs/tags/skill-v4.13.6"],
+			["github-tree-sha", "1337b6b631b4508b3073f9653049cb905ba01722"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -557,8 +558,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "a8b90354ebd0a1565aa5e013c5d5482434d224fecddba1fee66199cbbb14cc6e"],
-			[true, "681a69a2daf91ea56d0b35a539e48e7a3f0328fa66d5a6b7abcfc9dcf492b2c8"],
+			[false, "802357db71cb62d8e22dfcb35b4b393b7f3a4e81e4f418ba2eda3d1ef46a34f5"],
+			[true, "eb7059823a4fb2dc62b26874fd5b4520b4f7f7e88ca0e12be7fb3330dc953fd4"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1361,7 +1362,7 @@ describe("synced upstream skill trees", () => {
 			assert.equal(
 				sha256(launcher.replace(atomic, "")),
 				upstreamSha256,
-				`${path} differs from skill-v4.13.4's launcher by more than Atomic's opt-out block`,
+				`${path} differs from skill-v4.13.6's launcher by more than Atomic's opt-out block`,
 			);
 		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
