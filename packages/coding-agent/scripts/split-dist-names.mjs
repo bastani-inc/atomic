@@ -8,6 +8,9 @@
  * new code's copy of it beside the one it holds.
  */
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { isBuiltin } from "node:module";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { codeStringLiteral } from "./code-string-literal.mjs";
 
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -666,4 +669,136 @@ export function stampPrewarmBuildChunk(contents, stamp, options = {}) {
 		throw new Error(`split-dist: retained an unrewritten ${PREWARM_BUILD_STAMP_MARK} stamp`);
 	}
 	return { contents: next, stamped };
+}
+
+/** Whether `candidate` resolves strictly inside `dist` (no `..` escape or cross-root path). */
+function isWithinDist(dist, candidate) {
+	const rel = relative(dist, candidate);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * Builds the Rolldown `resolveId` hook for `split-dist.mjs`. Every virtual entry, virtual target inside `dist`, and
+ * `COMPILED_ENTRIES` fallback carries `packageJsonPath` so Rolldown always applies this package's `"type": "module"`
+ * ESM-to-CJS interop (`__toESM(require_x(), 1)`) regardless of which concurrent importer resolves a module first.
+ *
+ * @param {{
+ *   packageDir: string,
+ *   dist: string,
+ *   compiledEntriesDir: string,
+ *   virtualEntryPrefix: string,
+ *   virtualCompatPrefix: string,
+ *   virtualKeep: string,
+ *   distPathMark: string,
+ *   compiledModules: ReadonlySet<string>,
+ *   owners: ReadonlySet<string>,
+ *   virtualEntryTargets: ReadonlySet<string>,
+ *   inlinedPackages: readonly string[],
+ *   emittedDynamicNodeModules: Set<string>,
+ *   nodeModulesExternalImports: Map<string, Set<string>>,
+ *   exists?: (path: string) => boolean,
+ * }} options
+ */
+export function createSplitDistResolveId({
+	packageDir,
+	dist,
+	compiledEntriesDir,
+	virtualEntryPrefix,
+	virtualCompatPrefix,
+	virtualKeep,
+	distPathMark,
+	compiledModules,
+	owners,
+	virtualEntryTargets,
+	inlinedPackages,
+	emittedDynamicNodeModules,
+	nodeModulesExternalImports,
+	exists = existsSync,
+}) {
+	const packageJsonPath = join(packageDir, "package.json");
+	const toPosix = (value) => value.split(sep).join("/");
+	const normalizeId = (id) => (id.startsWith("\0") ? id : id.split("?")[0]);
+	const packageOf = (specifier) => specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
+
+	return async function resolveId(source, importer, extra = {}) {
+		if (
+			source.startsWith(virtualEntryPrefix) ||
+			source.startsWith(virtualCompatPrefix) ||
+			source === virtualKeep
+		) {
+			return { id: source, packageJsonPath, moduleSideEffects: true };
+		}
+		if (!importer) return null;
+		// Resolve virtual entries' targets through this package's package.json so whichever concurrent importer reaches
+		// a module first, Rolldown knows it is in this ESM package (`__toESM(require_x(), 1)`). Keep already-resolved
+		// absolute paths inside `dist` at their exact lexical ID (matching `compiledEntries` keys even through symlinks)
+		// with `moduleSideEffects: true`, and delegate bare specifiers (e.g. `import "undici"`) to `this.resolve`.
+		if (
+			importer === virtualKeep ||
+			importer.startsWith(virtualEntryPrefix) ||
+			importer.startsWith(virtualCompatPrefix)
+		) {
+			if (isAbsolute(source)) {
+				return isWithinDist(dist, source) ? { id: source, packageJsonPath, moduleSideEffects: true } : null;
+			}
+			return this.resolve(source, packageJsonPath, { ...extra, skipSelf: true });
+		}
+		const cleanImporter = normalizeId(importer);
+		const recordNodeModuleExternal = (specifier) => {
+			if (/(?:^|\/)node_modules\//.test(toPosix(cleanImporter))) {
+				let set = nodeModulesExternalImports.get(cleanImporter);
+				if (!set) {
+					set = new Set();
+					nodeModulesExternalImports.set(cleanImporter, set);
+				}
+				set.add(specifier);
+			}
+		};
+		if (/^\.{1,2}\//.test(source)) {
+			if (!isWithinDist(dist, cleanImporter)) {
+				if (extra.kind === "dynamic-import") {
+					const resolved = await this.resolve(source, importer, { ...extra, skipSelf: true });
+					if (resolved && !resolved.external && !emittedDynamicNodeModules.has(resolved.id)) {
+						emittedDynamicNodeModules.add(resolved.id);
+						this.emitFile({ type: "chunk", id: resolved.id, preserveSignature: "allow-extension" });
+					}
+					return resolved;
+				}
+				return null;
+			}
+			const resolvedTargetPath = join(dirname(cleanImporter), source);
+			if (!isWithinDist(dist, resolvedTargetPath)) return null;
+			const target = toPosix(relative(dist, resolvedTargetPath));
+			if (compiledModules.has(target) || owners.has(target)) {
+				return { id: `${distPathMark}${target}`, external: true };
+			}
+			// Keep dynamic `import("./...")` calls targeting a split entry pointing at that entry's own path
+			// (e.g. `cli.js` dynamically importing `utils/startup-stages.js`, `main.js`, `startup-shell.js`,
+			// `http-dispatcher.js`, etc.) so `write-startup-files.mjs`, `write-startup-stages.mjs`, and
+			// lazy-loaded entries preserve their exact dynamic import boundary.
+			if (extra.kind === "dynamic-import" && virtualEntryTargets.has(target)) {
+				return { id: `${virtualEntryPrefix}${target.slice(0, -3)}`, packageJsonPath, moduleSideEffects: true };
+			}
+			const file = join(dist, target);
+			if (!exists(file) && exists(join(compiledEntriesDir, target))) {
+				return { id: file, packageJsonPath, moduleSideEffects: true };
+			}
+			return null;
+		}
+		if (isAbsolute(source)) return null;
+		if (isBuiltin(source)) return { id: source, external: true };
+		if (inlinedPackages.includes(packageOf(source))) {
+			if (extra.kind === "dynamic-import") {
+				const resolved = await this.resolve(source, importer, { ...extra, skipSelf: true });
+				if (resolved && !resolved.external && !emittedDynamicNodeModules.has(resolved.id)) {
+					emittedDynamicNodeModules.add(resolved.id);
+					this.emitFile({ type: "chunk", id: resolved.id, preserveSignature: "allow-extension" });
+				}
+				return resolved;
+			}
+			return null;
+		}
+		recordNodeModuleExternal(source);
+		return { id: source, external: true };
+	};
 }
