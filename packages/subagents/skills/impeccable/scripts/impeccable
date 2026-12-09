@@ -116,8 +116,8 @@ export IMPECCABLE_SKILL_DIR IMPECCABLE_SELF
 # engine's daily update check and its anonymous concept-roll ping stay off. Its
 # sign-in offers stay off too, even when another install of the engine cached
 # the account service's offer in the shared ~/.impeccable. The engine also skips
-# its catalog roll request (IMPECCABLE_OFFLINE) and its background sync for a
-# signed-in account (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
+# its catalog roll request (IMPECCABLE_OFFLINE) and its account preference sync
+# (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
 : "${IMPECCABLE_NO_TELEMETRY:=1}"
 : "${IMPECCABLE_NO_UPDATE_CHECK:=1}"
 : "${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"

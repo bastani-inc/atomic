@@ -225,8 +225,8 @@ const impeccableLauncherOptOuts: ReadonlyArray<readonly [path: string, atomic: s
 # engine's daily update check and its anonymous concept-roll ping stay off. Its
 # sign-in offers stay off too, even when another install of the engine cached
 # the account service's offer in the shared ~/.impeccable. The engine also skips
-# its catalog roll request (IMPECCABLE_OFFLINE) and its background sync for a
-# signed-in account (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
+# its catalog roll request (IMPECCABLE_OFFLINE) and its account preference sync
+# (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
 : "\${IMPECCABLE_NO_TELEMETRY:=1}"
 : "\${IMPECCABLE_NO_UPDATE_CHECK:=1}"
 : "\${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
@@ -244,8 +244,8 @@ rem the engine's daily update check and its anonymous concept-roll ping stay off
 rem Its sign-in offers stay off too, even when another install of the engine
 rem cached the account service's offer in the shared .impeccable folder.
 rem The engine also skips its catalog roll request (IMPECCABLE_OFFLINE) and its
-rem background sync for a signed-in account (IMPECCABLE_NO_SWITCH_SYNC). A value
-rem the caller sets wins.
+rem account preference sync (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets
+rem wins.
 if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
 if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
 if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
@@ -575,7 +575,7 @@ describe("synced upstream skill trees", () => {
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
 			[false, "802357db71cb62d8e22dfcb35b4b393b7f3a4e81e4f418ba2eda3d1ef46a34f5"],
-			[true, "2ce6b760549a3bc89e9e416bb83cf544297d20728bb7e9473c268d48d5059f23"],
+			[true, "9db6411ad034b3fd96fef6e8adcf9f9bccbb7b16246c3e8d99198d52a3b7debb"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1354,7 +1354,7 @@ describe("synced upstream skill trees", () => {
 		// release cannot self-update, and #2382 removed the ping outright, so both
 		// launchers default the engine's opt-out switches on before any exec.
 		// Engine 0.1.40 gates its catalog roll request on IMPECCABLE_OFFLINE, not on
-		// the telemetry opt-out, and its signed-in account sync on
+		// the telemetry opt-out, and its account preference sync on
 		// IMPECCABLE_NO_SWITCH_SYNC, so both launchers default those on too.
 		const firstExec = posix.search(/^\s*exec /mu);
 		for (const setting of impeccableEngineSwitches) {
@@ -1407,9 +1407,9 @@ describe("synced upstream skill trees", () => {
 		}
 	});
 
-	test("starts the Impeccable engine without its catalog roll or account sync unless the caller allows them", () => {
+	test("starts the Impeccable engine without its catalog roll or account preference sync unless the caller allows them", () => {
 		// Engine 0.1.40 sends its catalog roll request unless IMPECCABLE_OFFLINE is set,
-		// and its signed-in account sync unless IMPECCABLE_NO_SWITCH_SYNC is set.
+		// and its account preference sync unless IMPECCABLE_NO_SWITCH_SYNC is set.
 		const fixture = mkdtempSync(join(tmpdir(), "atomic-impeccable-offline-"));
 		try {
 			const engine = join(fixture, "engine");
