@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	cpSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { after, test } from "node:test";
@@ -12,6 +23,13 @@ const roots = [];
 after(() => {
 	for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
+
+/** Canonical temp root so tests do not inherit macOS `/var -> /private/var` as an uncanonicalized root. */
+function tempRoot(prefix) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+	roots.push(root);
+	return root;
+}
 
 /** Writes `files` (path below `root` to contents) under a fresh directory. */
 function writeTree(root, files) {
@@ -28,8 +46,7 @@ function writeTree(root, files) {
  * evaluation in `globalThis.order`, each fixture package its load in `globalThis.loaded`.
  */
 function fixture() {
-	const root = mkdtempSync(join(tmpdir(), "bundle-package-dist-"));
-	roots.push(root);
+	const root = tempRoot("bundle-package-dist-");
 	writeTree(root, {
 		"node_modules/light-pkg/package.json": JSON.stringify({ name: "light-pkg", type: "module", main: "index.js" }),
 		"node_modules/light-pkg/index.js": `(globalThis.loaded ??= []).push("light-pkg");\nexport const light = 1;\n`,
@@ -569,8 +586,6 @@ test("strictExecutionOrder: false uses content-hashed chunks, isolates side effe
 	await bundlePackageDist(livePkg, { standalone: ["standalone.js"], strictExecutionOrder: true, log: () => {} });
 	const liveLegacyLazy = sharedFiles(livePkg).find((name) => name.startsWith("_lazy-"));
 	assert.ok(liveLegacyLazy);
-	const stagedNew = mkdtempSync(join(tmpdir(), "bundle-live-new-"));
-	roots.push(stagedNew);
 	const { pkg: newPkg } = fixture();
 	await bundlePackageDist(newPkg, {
 		standalone: ["standalone.js"],
@@ -598,8 +613,7 @@ test("strictExecutionOrder: false uses content-hashed chunks, isolates side effe
 
 test("strictExecutionOrder: false routes dynamic imports of inlined chunks through stable _dyn-* facades and supports compatAliases", async () => {
 	const makeInlinedFixture = (sdkVersion) => {
-		const root = mkdtempSync(join(tmpdir(), "bundle-dyn-facade-"));
-		roots.push(root);
+		const root = tempRoot("bundle-dyn-facade-");
 		writeTree(root, {
 			"node_modules/inlined-sdk/package.json": JSON.stringify({
 				name: "inlined-sdk",
@@ -674,8 +688,7 @@ test("strictExecutionOrder: false routes dynamic imports of inlined chunks throu
 
 	// In-place update compatibility check: a recorded v1 package updating to v2 passes checkRelease cleanly even though
 	// every content-hashed chunk changed.
-	const appDir = mkdtempSync(join(tmpdir(), "bundle-dyn-app-"));
-	roots.push(appDir);
+	const appDir = tempRoot("bundle-dyn-app-");
 	writeTree(appDir, {
 		"package.json": JSON.stringify({
 			name: "@bastani/atomic",
@@ -707,4 +720,395 @@ test("strictExecutionOrder: false routes dynamic imports of inlined chunks throu
 		`process.stdout.write(JSON.stringify({ initType: typeof m.init_node_helper, ns: m.node_helper_exports.helperValue }));`,
 	);
 	assert.deepEqual(legacyOut, { initType: "function", ns: "helper:0.10.6" });
+});
+
+/** Extracts every balanced `__toESM(...)` call from generated JS source. */
+function extractToEsmCalls(code) {
+	const calls = [];
+	for (const match of code.matchAll(/\b__toESM\(/g)) {
+		const start = match.index;
+		let depth = 0;
+		let end = -1;
+		for (let i = start + "__toESM".length; i < code.length; i++) {
+			if (code[i] === "(") depth++;
+			else if (code[i] === ")") {
+				depth--;
+				if (depth === 0) {
+					end = i + 1;
+					break;
+				}
+			}
+		}
+		assert.ok(end > start, `unterminated __toESM call at offset ${start}`);
+		calls.push(code.slice(start, end));
+	}
+	return calls;
+}
+
+/** SHA-256 digest of every file below `dir`, keyed by POSIX relative path. */
+function digestTree(dir) {
+	const out = {};
+	const walk = (current, prefix = "") => {
+		for (const entry of readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+			const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+			const full = join(current, entry.name);
+			if (entry.isDirectory()) walk(full, rel);
+			else out[rel] = createHash("sha256").update(readFileSync(full)).digest("hex");
+		}
+	};
+	walk(dir);
+	return out;
+}
+
+test("virtual entries preserve Node ESM CJS interop (__toESM(..., 1)) and write identical bytes across runs", async () => {
+	let firstDigests;
+	for (let run = 0; run < 5; run++) {
+		const root = tempRoot(`bundle-esm-interop-${run}-`);
+		const pkg = join(root, "pkg");
+		writeTree(root, {
+			"pkg/package.json": JSON.stringify({
+				name: "test-esm-interop",
+				type: "module",
+				main: "./dist/index.js",
+				exports: {
+					".": {
+						module: "./dist/_modules/index.js",
+						browser: "./dist/_modules/index.js",
+						import: "./dist/index.js",
+					},
+					"./other": {
+						module: "./dist/_modules/other.js",
+						browser: "./dist/_modules/other.js",
+						import: "./dist/other.js",
+					},
+				},
+			}),
+			"node_modules/cjs-esmod/package.json": JSON.stringify({ name: "cjs-esmod", main: "index.js" }),
+			"node_modules/cjs-esmod/index.js":
+				'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = "inner-default";\nexports.named = 42;\n',
+			"pkg/dist/index.js": 'import d from "cjs-esmod";\nexport const fromIndex = d;\n',
+			"pkg/dist/other.js": 'export { fromIndex } from "./index.js";\n',
+		});
+		await bundlePackageDist(pkg, { inline: ["cjs-esmod"], strictExecutionOrder: false, log: () => {} });
+		const digests = digestTree(join(pkg, "dist"));
+		if (firstDigests === undefined) firstDigests = digests;
+		else assert.deepEqual(digests, firstDigests, `run ${run} output differed from run 0`);
+
+		const jsFiles = readdirSync(join(pkg, "dist")).filter((name) => name.endsWith(".js"));
+		const interopCalls = jsFiles.flatMap((name) =>
+			extractToEsmCalls(readFileSync(join(pkg, "dist", name), "utf8")).filter((call) => call.includes("require_")),
+		);
+		assert.ok(interopCalls.length > 0, "expected at least one __toESM(require_...) call");
+		for (const call of interopCalls) {
+			assert.match(call, /,\s*1\)$/, `expected Node ESM interop flag (, 1) in: ${call}`);
+		}
+		if (run === 0) {
+			const runtime = inChild(join(pkg, "dist/index.js"), `process.stdout.write(JSON.stringify(m.fromIndex));`);
+			assert.deepEqual(runtime, { default: "inner-default", named: 42 });
+		}
+	}
+});
+
+test("staged options.dist beneath an unrelated CommonJS manifest uses the owning package's ESM manifest without clobbering dependency metadata", async () => {
+	for (const strictExecutionOrder of [false, true]) {
+		const root = tempRoot(`bundle-ext-cjs-stage-${strictExecutionOrder}-`);
+		const pkg = join(root, "owning-pkg");
+		const unrelated = join(root, "unrelated-cjs");
+		const stagedDist = join(unrelated, "stage", "dist");
+		writeTree(root, {
+			"owning-pkg/package.json": JSON.stringify({
+				name: "test-owning-esm",
+				type: "module",
+				main: "./dist/index.js",
+				exports: {
+					".": {
+						module: "./dist/_modules/index.js",
+						browser: "./dist/_modules/index.js",
+						import: "./dist/index.js",
+					},
+				},
+			}),
+			"owning-pkg/node_modules/cjs-esmod/package.json": JSON.stringify({ name: "cjs-esmod", main: "index.js" }),
+			"owning-pkg/node_modules/cjs-esmod/helper.js": 'exports.tag = "from-cjs-dep";\n',
+			"owning-pkg/node_modules/cjs-esmod/index.js":
+				'const h = require("./helper.js");\nObject.defineProperty(exports, "__esModule", { value: true });\nexports.default = "inner-default";\nexports.named = h.tag;\n',
+			"unrelated-cjs/package.json": JSON.stringify({ name: "unrelated-cjs", type: "commonjs" }),
+			"unrelated-cjs/stage/dist/helper.js": 'import d from "cjs-esmod";\nexport const fromHelper = d;\n',
+			"unrelated-cjs/stage/dist/index.js":
+				'import d from "cjs-esmod";\nimport { fromHelper } from "./helper.js";\nexport const fromIndex = d;\nexport { fromHelper };\n',
+		});
+
+		await bundlePackageDist(pkg, {
+			dist: stagedDist,
+			inline: ["cjs-esmod"],
+			strictExecutionOrder,
+			log: () => {},
+		});
+
+		const jsFiles = readdirSync(stagedDist).filter((name) => name.endsWith(".js"));
+		const interopCalls = jsFiles.flatMap((name) =>
+			extractToEsmCalls(readFileSync(join(stagedDist, name), "utf8")).filter((call) => call.includes("require_")),
+		);
+		assert.ok(interopCalls.length > 0, `strictExecutionOrder=${strictExecutionOrder}: expected __toESM calls`);
+		for (const call of interopCalls) {
+			assert.match(call, /,\s*1\)$/, `strictExecutionOrder=${strictExecutionOrder}: missing , 1 in ${call}`);
+		}
+		// Copy the staged dist into pkg/dist (where owning-pkg/package.json has type: "module") to execute it in Node.
+		cpSync(stagedDist, join(pkg, "dist"), { recursive: true });
+		const runtime = inChild(
+			join(pkg, "dist", "index.js"),
+			`process.stdout.write(JSON.stringify({ fromIndex: m.fromIndex, fromHelper: m.fromHelper }));`,
+		);
+		assert.deepEqual(runtime, {
+			fromIndex: { default: "inner-default", named: "from-cjs-dep" },
+			fromHelper: { default: "inner-default", named: "from-cjs-dep" },
+		});
+	}
+});
+
+test("attaching packageJsonPath keeps side-effect-only entries like dist/cli.js when package.json declares sideEffects", async () => {
+	const root = tempRoot("bundle-sideeffects-cli-");
+	const pkg = join(root, "pkg");
+	writeTree(root, {
+		"pkg/package.json": JSON.stringify({
+			name: "test-sideeffects-cli",
+			type: "module",
+			sideEffects: ["./dist/other.js"],
+			bin: { demo: "./dist/cli.js" },
+			exports: {
+				".": {
+					module: "./dist/_modules/index.js",
+					browser: "./dist/_modules/index.js",
+					import: "./dist/index.js",
+				},
+			},
+		}),
+		"node_modules/cjs-esmod/package.json": JSON.stringify({ name: "cjs-esmod", main: "index.js" }),
+		"node_modules/cjs-esmod/index.js":
+			'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = "inner-default";\nexports.named = 42;\n',
+		"pkg/dist/other.js": "globalThis.otherRan = true;\n",
+		"pkg/dist/index.js": 'import d from "cjs-esmod";\nexport const value = d;\n',
+		"pkg/dist/cli.js": '#!/usr/bin/env node\nimport fs from "node:fs";\nglobalThis.cliRan = typeof fs.existsSync;\n',
+	});
+
+	await bundlePackageDist(pkg, {
+		inline: ["cjs-esmod"],
+		strictExecutionOrder: false,
+		log: () => {},
+	});
+	const cliOut = inChild(join(pkg, "dist/cli.js"), `process.stdout.write(JSON.stringify(globalThis.cliRan));`);
+	assert.equal(cliOut, "function");
+	const indexOut = inChild(join(pkg, "dist/index.js"), `process.stdout.write(JSON.stringify(m.value));`);
+	assert.deepEqual(indexOut, { default: "inner-default", named: 42 });
+});
+
+test("refuses symlinked staged dist paths, symlinked dist prefixes, and symlinks inside dist", async () => {
+	const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+	const pkgManifest = JSON.stringify({
+		name: "test-symlink-guard",
+		type: "module",
+		main: "./dist/index.js",
+		exports: {
+			".": {
+				module: "./dist/_modules/index.js",
+				browser: "./dist/_modules/index.js",
+				import: "./dist/index.js",
+			},
+		},
+	});
+
+	// 1. Symlinked staging directory inside the package (`--dist=.bundle-link/dist`).
+	{
+		const root = tempRoot("bundle-guard-stage-");
+		const pkg = join(root, "pkg");
+		const realStage = join(root, "real-stage");
+		writeTree(root, {
+			"pkg/package.json": pkgManifest,
+			"real-stage/dist/index.js": "export const x = 1;\n",
+		});
+		const linkStage = join(pkg, ".bundle-link");
+		symlinkSync(realStage, linkStage, dirLinkType);
+		await assert.rejects(
+			bundlePackageDist(pkg, { dist: ".bundle-link/dist", strictExecutionOrder: false, log: () => {} }),
+			(error) => error instanceof Error && error.message.includes(".bundle-link") && /symlink/i.test(error.message),
+		);
+	}
+
+	// 1b. Symlinked ancestor whose literal directory name starts with `..` (`--dist=..link-stage/sub/dist`).
+	{
+		const root = tempRoot("bundle-guard-dotdot-name-");
+		const pkg = join(root, "pkg");
+		const realStage = join(root, "real-stage");
+		writeTree(root, {
+			"pkg/package.json": pkgManifest,
+			"real-stage/sub/dist/index.js": "export const x = 1;\n",
+		});
+		const dotDotLink = join(pkg, "..link-stage");
+		symlinkSync(realStage, dotDotLink, dirLinkType);
+		await assert.rejects(
+			bundlePackageDist(pkg, { dist: "..link-stage/sub/dist", strictExecutionOrder: false, log: () => {} }),
+			(error) => error instanceof Error && error.message.includes("..link-stage") && /symlink/i.test(error.message),
+		);
+	}
+
+	// 2. Symlinked prefix reaching `dist` (`--dist=<link>/pkg/dist`).
+	{
+		const root = tempRoot("bundle-guard-prefix-");
+		const realCheckout = join(root, "real-checkout");
+		const linkCheckout = join(root, "link-checkout");
+		const pkg = join(realCheckout, "pkg");
+		writeTree(root, {
+			"real-checkout/pkg/package.json": pkgManifest,
+			"real-checkout/pkg/dist/index.js": "export const x = 1;\n",
+		});
+		symlinkSync(realCheckout, linkCheckout, dirLinkType);
+		await assert.rejects(
+			bundlePackageDist(pkg, {
+				dist: join(linkCheckout, "pkg", "dist"),
+				strictExecutionOrder: false,
+				log: () => {},
+			}),
+			(error) => error instanceof Error && error.message.includes("link-checkout") && /symlink/i.test(error.message),
+		);
+	}
+
+	// 3. Symlinked `dist` directory itself (`pkg/dist -> real-dist`).
+	{
+		const root = tempRoot("bundle-guard-dist-");
+		const pkg = join(root, "pkg");
+		const realDist = join(root, "real-dist");
+		writeTree(root, {
+			"pkg/package.json": pkgManifest,
+			"real-dist/index.js": "export const x = 1;\n",
+		});
+		symlinkSync(realDist, join(pkg, "dist"), dirLinkType);
+		await assert.rejects(
+			bundlePackageDist(pkg, { strictExecutionOrder: false, log: () => {} }),
+			(error) => error instanceof Error && error.message.includes("dist") && /symlink/i.test(error.message),
+		);
+	}
+
+	// 4. Symlinked directory inside `dist` (`dist/linked-sub -> outside-sub`).
+	{
+		const root = tempRoot("bundle-guard-subdir-");
+		const pkg = join(root, "pkg");
+		const outside = join(root, "outside-sub");
+		writeTree(root, {
+			"pkg/package.json": pkgManifest,
+			"pkg/dist/index.js": 'export { y } from "./linked-sub/mod.js";\n',
+			"outside-sub/mod.js": "export const y = 2;\n",
+		});
+		symlinkSync(outside, join(pkg, "dist", "linked-sub"), dirLinkType);
+		await assert.rejects(
+			bundlePackageDist(pkg, { strictExecutionOrder: false, log: () => {} }),
+			(error) => error instanceof Error && error.message.includes("linked-sub") && /symlink/i.test(error.message),
+		);
+	}
+
+	// 5. Symlinked file inside `dist` (`dist/other.js -> dist/index.js`).
+	{
+		const root = tempRoot("bundle-guard-file-");
+		const pkg = join(root, "pkg");
+		writeTree(root, {
+			"pkg/package.json": pkgManifest,
+			"pkg/dist/index.js": "export const x = 1;\n",
+		});
+		let created = true;
+		try {
+			symlinkSync(join(pkg, "dist", "index.js"), join(pkg, "dist", "other.js"), "file");
+		} catch (error) {
+			if (process.platform === "win32" && /** @type {NodeJS.ErrnoException} */ (error)?.code === "EPERM") {
+				created = false;
+			} else {
+				throw error;
+			}
+		}
+		if (created) {
+			await assert.rejects(
+				bundlePackageDist(pkg, { strictExecutionOrder: false, log: () => {} }),
+				(error) => error instanceof Error && error.message.includes("other.js") && /symlink/i.test(error.message),
+			);
+		}
+	}
+});
+
+test("bundles cleanly under a plain tmpdir root and under a symlinked ancestor above the package root", async () => {
+	const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+	const pkgManifest = JSON.stringify({
+		name: "test-ancestor-symlink",
+		type: "module",
+		main: "./dist/index.js",
+		exports: {
+			".": {
+				module: "./dist/_modules/index.js",
+				browser: "./dist/_modules/index.js",
+				import: "./dist/index.js",
+			},
+		},
+	});
+
+	// 1. Plain un-canonicalized `mkdtempSync(join(tmpdir(), ...))` root (in-place and staged).
+	const plainRoot = mkdtempSync(join(tmpdir(), "bundle-plain-tmp-"));
+	roots.push(plainRoot);
+	const plainPkg = join(plainRoot, "pkg");
+	writeTree(plainRoot, {
+		"pkg/package.json": pkgManifest,
+		"node_modules/cjs-esmod/package.json": JSON.stringify({ name: "cjs-esmod", main: "index.js" }),
+		"node_modules/cjs-esmod/index.js":
+			'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = "inner-default";\nexports.named = 42;\n',
+		"pkg/dist/index.js": 'import d from "cjs-esmod";\nexport const fromIndex = d;\n',
+		"stage/dist/index.js": 'import d from "cjs-esmod";\nexport const fromIndex = d;\n',
+	});
+	await bundlePackageDist(plainPkg, { inline: ["cjs-esmod"], strictExecutionOrder: false, log: () => {} });
+	assert.deepEqual(inChild(join(plainPkg, "dist/index.js"), `process.stdout.write(JSON.stringify(m.fromIndex));`), {
+		default: "inner-default",
+		named: 42,
+	});
+	await bundlePackageDist(plainPkg, {
+		dist: join(plainRoot, "stage", "dist"),
+		inline: ["cjs-esmod"],
+		strictExecutionOrder: false,
+		log: () => {},
+	});
+	assert.deepEqual(inChild(join(plainPkg, "dist/index.js"), `process.stdout.write(JSON.stringify(m.fromIndex));`), {
+		default: "inner-default",
+		named: 42,
+	});
+
+	// 2. Package reached through a symlinked ancestor above the package root (in-place and nested stage).
+	const root = tempRoot("bundle-symlink-ancestor-");
+	const realHome = join(root, "real-home");
+	const linkHome = join(root, "link-home");
+	writeTree(root, {
+		"real-home/node_modules/cjs-esmod/package.json": JSON.stringify({ name: "cjs-esmod", main: "index.js" }),
+		"real-home/node_modules/cjs-esmod/index.js":
+			'Object.defineProperty(exports, "__esModule", { value: true });\nexports.default = "inner-default";\nexports.named = 42;\n',
+		"real-home/workspace/pkg/package.json": pkgManifest,
+		"real-home/workspace/pkg/dist/index.js": 'import d from "cjs-esmod";\nexport const fromIndex = d;\n',
+	});
+	symlinkSync(realHome, linkHome, dirLinkType);
+	const pkgViaAncestor = join(linkHome, "workspace", "pkg");
+	await bundlePackageDist(pkgViaAncestor, { inline: ["cjs-esmod"], strictExecutionOrder: false, log: () => {} });
+	const viaAncestorDigests = digestTree(join(pkgViaAncestor, "dist"));
+	assert.deepEqual(
+		inChild(join(pkgViaAncestor, "dist/index.js"), `process.stdout.write(JSON.stringify(m.fromIndex));`),
+		{ default: "inner-default", named: 42 },
+	);
+	// Second bundle through nested stage under the same symlinked ancestor must also succeed cleanly.
+	const nestedStage = join(pkgViaAncestor, ".staged", "dist");
+	mkdirSync(nestedStage, { recursive: true });
+	writeFileSync(join(nestedStage, "index.js"), 'import d from "cjs-esmod";\nexport const fromIndex = d;\n');
+	await bundlePackageDist(pkgViaAncestor, {
+		dist: ".staged/dist",
+		inline: ["cjs-esmod"],
+		strictExecutionOrder: false,
+		log: () => {},
+	});
+	assert.ok(viaAncestorDigests["index.js"]);
+	const stagedJs = readdirSync(nestedStage).filter((name) => name.endsWith(".js"));
+	const stagedCalls = stagedJs.flatMap((name) =>
+		extractToEsmCalls(readFileSync(join(nestedStage, name), "utf8")).filter((call) => call.includes("require_")),
+	);
+	assert.ok(stagedCalls.length > 0);
+	for (const call of stagedCalls) assert.match(call, /,\s*1\)$/);
 });

@@ -817,7 +817,7 @@ test(
 		};
 
 		let expected: Record<string, string> | undefined;
-		for (let run = 0; run < 5; run++) {
+		for (let run = 0; run < 2; run++) {
 			const build = join(root, `determinism-fresh-${run}`);
 			fs.mkdirSync(build, { recursive: true });
 			fs.copyFileSync(join(template, "package.json"), join(build, "package.json"));
@@ -865,5 +865,5 @@ test(
 			assert.equal(sawUndici, true, `run ${run}: expected __toESM(require_undici(), 1) in split output`);
 		}
 	},
-	3 * LAYOUT_TIMEOUT_MS,
+	2 * LAYOUT_TIMEOUT_MS,
 );

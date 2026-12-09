@@ -38,16 +38,18 @@ import {
 	existsSync,
 	fchmodSync,
 	fstatSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { codeStringLiteral } from "../packages/coding-agent/scripts/code-string-literal.mjs";
 
@@ -145,6 +147,69 @@ function compiledFiles(dist, directory = dist) {
 		} else if (entry.name.endsWith(".js") && !(directory === dist && isSharedFile(entry.name))) files.push(path);
 	}
 	return files;
+}
+
+/** Longest directory path prefix shared by two resolved paths `a` and `b` (preserving true drive/UNC roots). */
+function commonDirectoryPrefix(a, b) {
+	const rootA = parsePath(a).root;
+	const rootB = parsePath(b).root;
+	if (rootA === "" || rootA !== rootB) return "";
+	const partsA = a.slice(rootA.length).split(sep).filter(Boolean);
+	const partsB = b.slice(rootB.length).split(sep).filter(Boolean);
+	let shared = 0;
+	while (shared < partsA.length && shared < partsB.length && partsA[shared] === partsB[shared]) shared++;
+	return shared === 0 ? rootA : join(rootA, ...partsA.slice(0, shared));
+}
+
+/** @param {string} path */
+function lstatOptional(path) {
+	try {
+		return lstatSync(path);
+	} catch (error) {
+		if (/** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Refuses any symlink component strictly below `root` down to `target` (inclusive), without rejecting symlinked
+ * ancestors above `root` (such as macOS `/var -> /private/var` or a symlinked home directory).
+ */
+function assertNoSymlinkSegmentsBelow(root, target, label) {
+	const rel = relative(root, target);
+	if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
+	let current = root;
+	for (const segment of rel.split(sep)) {
+		if (!segment) continue;
+		current = join(current, segment);
+		if (lstatOptional(current)?.isSymbolicLink()) {
+			throw new Error(`bundle-package-dist: ${label} traverses symlink ${current}; pass a real directory`);
+		}
+	}
+}
+
+/**
+ * Refuses any symlink entry inside `dist`, or any entry whose real path resolves outside `realDist`.
+ * (`dist/_modules` itself is checked for symlinks; its descendants are skipped because the bundle removes and
+ * rebuilds `dist/_modules` from `sources`.)
+ */
+function assertNoSymlinksInsideDist(dist, realDist, directory = dist) {
+	for (const entry of readdirSync(directory, { withFileTypes: true })) {
+		const path = join(directory, entry.name);
+		if (entry.isSymbolicLink()) {
+			throw new Error(`bundle-package-dist: dist contains symlink ${path}; symlinks inside dist are not supported`);
+		}
+		if (entry.isDirectory()) {
+			if (!(directory === dist && entry.name === MODULES_DIRECTORY)) {
+				assertNoSymlinksInsideDist(dist, realDist, path);
+			}
+			continue;
+		}
+		const real = normalizeId(realpathSync(path));
+		if (real !== realDist && !real.startsWith(realDist + sep)) {
+			throw new Error(`bundle-package-dist: ${path} resolves outside ${dist} (${real})`);
+		}
+	}
 }
 
 /**
@@ -250,7 +315,7 @@ export function assignGroups(modules, entries, importsOf) {
  * @param {(specifier: string) => boolean} isExternal Whether a bare specifier names a package that stays external.
  * @returns {Promise<{ exports: Map<string, string[]>, imports: Map<string, { static: string[], dynamic: string[], staticExternal: string[], dynamicExternal: string[] }> }>}
  */
-async function analyzeModules(esbuild, packageDir, dist, sources, isExternal) {
+async function analyzeModules(esbuild, owningPackageDir, packageDir, dist, sources, isExternal) {
 	const result = await esbuild.build({
 		absWorkingDir: packageDir,
 		entryPoints: [...sources.keys()],
@@ -267,9 +332,22 @@ async function analyzeModules(esbuild, packageDir, dist, sources, isExternal) {
 			{
 				name: "compiled-sources",
 				setup(build) {
-					build.onResolve({ filter: /^[^./]/ }, ({ path }) =>
-						isExternal(path) ? { path, external: true } : undefined,
-					);
+					build.onResolve({ filter: /^[^./]/ }, async ({ path, importer, kind, pluginData }) => {
+						if (isExternal(path)) return { path, external: true };
+						if (
+							owningPackageDir !== packageDir &&
+							!pluginData?.fromOwning &&
+							!isAbsolute(path) &&
+							sources.has(importer)
+						) {
+							return build.resolve(path, {
+								resolveDir: owningPackageDir,
+								kind,
+								pluginData: { fromOwning: true },
+							});
+						}
+						return undefined;
+					});
 					build.onLoad({ filter: /\.js$/ }, ({ path }) => {
 						const contents = sources.get(path);
 						return contents === undefined ? undefined : { contents, loader: "js" };
@@ -323,19 +401,57 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	const esbuild = await import("esbuild");
 	const { parse: parseAst } = await import("acorn");
 	const { simple: walkAst } = await import("acorn-walk");
-	const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
-	const cacheDir = options.cacheDir ?? join(packageDir, "node_modules", ".cache", "atomic-bundle-dist");
+	// Canonicalize symlinked ancestors above the package root (such as macOS `/var -> /private/var` or a symlinked
+	// home directory) once, while refusing any symlink segment at or below the staged `dist` or inside `dist`.
+	const rawPackageDir = resolve(packageDir);
+	const owningPackageDir = realpathSync(rawPackageDir);
+	const packageJsonPath = join(owningPackageDir, "package.json");
+	const manifest = JSON.parse(readFileSync(packageJsonPath, "utf8"));
+	const cacheDir = options.cacheDir ?? join(owningPackageDir, "node_modules", ".cache", "atomic-bundle-dist");
 	const strictExecutionOrder = options.strictExecutionOrder ?? true;
 	const compatNoopExports = options.compatNoopExports ?? {};
 	const compatNamespaceExports = options.compatNamespaceExports ?? {};
 	const compatAliases = options.compatAliases ?? {};
 	if (options.dist !== undefined) {
 		// The bundle names modules by their paths from the directory holding `dist`, so it is the same wherever that is.
-		const staged = resolve(packageDir, options.dist);
-		if (basename(staged) !== "dist") throw new Error(`bundle-package-dist: ${options.dist} is not named dist`);
-		packageDir = dirname(staged);
+		const rawStaged = resolve(rawPackageDir, options.dist);
+		if (basename(rawStaged) !== "dist") throw new Error(`bundle-package-dist: ${options.dist} is not named dist`);
+		const common = commonDirectoryPrefix(rawPackageDir, rawStaged);
+		const checkRoot = common !== "" ? common : parsePath(rawStaged).root;
+		assertNoSymlinkSegmentsBelow(checkRoot, rawStaged, `staged dist ${options.dist}`);
+		if (lstatOptional(dirname(rawStaged))?.isSymbolicLink()) {
+			throw new Error(
+				`bundle-package-dist: staged dist ${options.dist} traverses symlink ${dirname(rawStaged)}; pass a real directory`,
+			);
+		}
+		if (lstatOptional(rawStaged)?.isSymbolicLink()) {
+			throw new Error(
+				`bundle-package-dist: staged dist ${options.dist} is a symlink (${rawStaged}); pass a real directory`,
+			);
+		}
+		const realStaged = realpathSync(rawStaged);
+		if (basename(realStaged) !== "dist") {
+			throw new Error(
+				`bundle-package-dist: staged dist ${options.dist} resolves to ${realStaged}, which is not named dist`,
+			);
+		}
+		packageDir = dirname(realStaged);
+	} else {
+		packageDir = owningPackageDir;
 	}
 	const dist = join(packageDir, "dist");
+	if (lstatOptional(dist)?.isSymbolicLink()) {
+		throw new Error(`bundle-package-dist: ${dist} is a symlink; pass a real dist directory`);
+	}
+	if (existsSync(dist)) {
+		const realDist = normalizeId(realpathSync(dist));
+		if (realDist !== normalizeId(dist)) {
+			throw new Error(
+				`bundle-package-dist: ${dist} resolves through a symlink to ${realDist}; pass a real dist directory`,
+			);
+		}
+		assertNoSymlinksInsideDist(dist, realDist);
+	}
 	if (manifest.exports) checkExports(manifest.exports);
 	const stateFile = join(cacheDir, "state.json");
 	const compiledDir = join(cacheDir, "compiled");
@@ -360,7 +476,7 @@ export async function bundlePackageDist(packageDir, options = {}) {
 		!isAbsolute(id) &&
 		!id.startsWith("\0") &&
 		!inline.some((name) => id === name || id.startsWith(`${name}/`));
-	const requireFromPackage = createRequire(join(packageDir, "package.json"));
+	const requireFromPackage = createRequire(packageJsonPath);
 	/** Each inlined package's directory, found from its main entry. */
 	const inlinedRoots = inline.map((name) => {
 		for (let dir = dirname(requireFromPackage.resolve(name)); dir !== dirname(dir); dir = dirname(dir)) {
@@ -416,7 +532,7 @@ export async function bundlePackageDist(packageDir, options = {}) {
 		if (map !== "") maps.set(file, map);
 	}
 
-	const analysis = await analyzeModules(esbuild, packageDir, dist, sources, isExternal);
+	const analysis = await analyzeModules(esbuild, owningPackageDir, packageDir, dist, sources, isExternal);
 	const expectedExports = analysis.exports;
 	/** A standalone module, external to the bundle, as the bundled files name it: its path below dist. */
 	const asImported = (/** @type {string} */ path) => `./${toPosix(relative(dist, path))}`;
@@ -506,9 +622,39 @@ export async function bundlePackageDist(packageDir, options = {}) {
 			{
 				name: "compiled-modules",
 				async resolveId(source, importer, extra) {
-					if (virtualToFile.has(source)) return source;
-					if (importer && virtualToFile.has(importer) && sources.has(normalizeId(source))) return source;
-					if (!importer || !source.startsWith(".")) return null;
+					if (virtualToFile.has(source)) return { id: source, packageJsonPath, moduleSideEffects: true };
+					if (!importer) {
+						if (sources.has(normalizeId(source))) {
+							return { id: source, packageJsonPath, moduleSideEffects: true };
+						}
+						return null;
+					}
+					if (virtualToFile.has(importer) && sources.has(normalizeId(source))) {
+						return { id: source, packageJsonPath, moduleSideEffects: true };
+					}
+					const cleanImporter = normalizeId(importer);
+					const importerIsOwn = sources.has(cleanImporter);
+					if (!source.startsWith(".")) {
+						// Resolve inlined bare specifiers imported by our own modules from the owning package's manifest
+						// (needed when `options.dist` is staged outside the package) without altering dependency metadata.
+						if (importerIsOwn && !isAbsolute(source) && !source.startsWith("\0") && !isExternal(source)) {
+							return this.resolve(source, packageJsonPath, { ...extra, skipSelf: true });
+						}
+						return null;
+					}
+					if (importerIsOwn && !source.includes("?") && !source.includes("#")) {
+						const target = normalizeId(resolve(dirname(cleanImporter), source));
+						if (standalone.has(target)) {
+							return { id: strictExecutionOrder ? target : asImported(target), external: true };
+						}
+						if (!strictExecutionOrder && extra.kind === "dynamic-import") {
+							const vid = fileToVirtual.get(target);
+							if (vid !== undefined) return { id: vid, packageJsonPath, moduleSideEffects: true };
+						}
+						if (sources.has(target)) {
+							return { id: target, packageJsonPath, moduleSideEffects: true };
+						}
+					}
 					const resolved = await this.resolve(source, importer, { ...extra, skipSelf: true });
 					if (!resolved) return resolved;
 					if (standalone.has(resolved.id)) {
@@ -518,7 +664,10 @@ export async function bundlePackageDist(packageDir, options = {}) {
 					// (e.g. `./api/anthropic-messages.js`) rather than bypassing the entry facade to an internal `_lazy-*` chunk.
 					if (!strictExecutionOrder && extra.kind === "dynamic-import") {
 						const vid = fileToVirtual.get(normalizeId(resolved.id));
-						if (vid !== undefined) return vid;
+						if (vid !== undefined) return { id: vid, packageJsonPath, moduleSideEffects: true };
+					}
+					if (sources.has(normalizeId(resolved.id))) {
+						return { id: resolved.id, packageJsonPath, moduleSideEffects: true };
 					}
 					return resolved;
 				},
