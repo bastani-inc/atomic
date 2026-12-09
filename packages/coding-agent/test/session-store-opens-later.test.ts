@@ -30,6 +30,8 @@ import { SESSION_NOT_SAVED_STATUS_KEY, showSessionStoreStatus } from "../src/mod
 
 interface AdapterControl {
 	opens: number;
+	/** How many databases the adapter opened have closed. */
+	closes: number;
 	failures: number;
 	release: () => void;
 	gate: Promise<void>;
@@ -37,7 +39,10 @@ interface AdapterControl {
 
 const CONTROL = Symbol.for("atomic.test.session-store-opens-later");
 
-/** An adapter whose open waits until the test releases it, and fails as many times as the test says. */
+/**
+ * An adapter whose open waits until the test releases it, and fails as many times as the test says. It counts the
+ * databases it opened that closed.
+ */
 const ADAPTER_SOURCE = `import { openNodeSqliteDatabase } from "@bastani/atomic/storage";
 const control = () => globalThis[Symbol.for("atomic.test.session-store-opens-later")];
 export default {
@@ -49,7 +54,13 @@ export default {
 			control().failures--;
 			throw new Error("connect ECONNREFUSED 10.0.0.5:5432");
 		}
-		return openNodeSqliteDatabase(String(options.path));
+		const database = await openNodeSqliteDatabase(String(options.path));
+		const close = database.close.bind(database);
+		database.close = async () => {
+			await close();
+			control().closes++;
+		};
+		return database;
 	},
 };
 `;
@@ -66,7 +77,7 @@ function newControl(failures = 0): AdapterControl {
 	const gate = new Promise<void>((resolve) => {
 		release = resolve;
 	});
-	return { opens: 0, failures, release, gate };
+	return { opens: 0, closes: 0, failures, release, gate };
 }
 
 beforeEach(() => {
@@ -103,14 +114,22 @@ async function startNewSession(args: string[] = []): Promise<SessionManager> {
 	return opened.sessionManager;
 }
 
-/** The session's entry types as the shared database holds them, read through a store of its own. */
+/**
+ * The session's entry types as the shared database holds them, read through a store of its own. The store does not
+ * close the database it was given, so the database closes after it: an open file cannot be removed on Windows.
+ */
 async function savedEntryTypes(sessionId: string): Promise<string[]> {
-	const store = await SqlSessionStore.open(await openNodeSqliteDatabase(databasePath));
+	const database = await openNodeSqliteDatabase(databasePath);
 	try {
-		const saved = await SessionManager.open(store, sessionId, undefined, { history: "full" });
-		return saved.getEntries().map((entry) => entry.type);
+		const store = await SqlSessionStore.open(database);
+		try {
+			const saved = await SessionManager.open(store, sessionId, undefined, { history: "full" });
+			return saved.getEntries().map((entry) => entry.type);
+		} finally {
+			await store.close();
+		}
 	} finally {
-		await store.close();
+		await database.close();
 	}
 }
 
@@ -672,7 +691,11 @@ describe("a project's own storage setting that takes the session while the start
 			assert.ok(moved, "the project's store took the session while the startup store was still opening");
 			assert.equal(manager.getSessionStore(), moved);
 			control.release();
-			await new Promise((resolve) => setTimeout(resolve, 50));
+			// The startup store opens and closes again in the background; its files stay open until it does.
+			for (let waited = 0; control.closes === 0; waited += 10) {
+				assert.ok(waited < 10_000, "the startup store closes once it opens");
+				await new Promise((resolve) => setTimeout(resolve, 10));
+			}
 			assert.equal(manager.getSessionStore(), moved, "the startup store never takes the session");
 		} finally {
 			await moved?.close();

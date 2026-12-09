@@ -85,14 +85,20 @@ afterEach(() => {
 
 const selection = (): StorageSelection => ({ kind: "adapter", module: adapterPath, options: { path: databasePath } });
 
+/** A saved session. The store does not close the database it was given, so the database closes after it. */
 async function savedSession(): Promise<string> {
-	const store = await SqlSessionStore.open(await openNodeSqliteDatabase(databasePath));
+	const database = await openNodeSqliteDatabase(databasePath);
 	try {
-		const session = await SessionManager.create(store, cwd);
-		await session.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-		return session.getSessionId();
+		const store = await SqlSessionStore.open(database);
+		try {
+			const session = await SessionManager.create(store, cwd);
+			await session.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+			return session.getSessionId();
+		} finally {
+			await store.close();
+		}
 	} finally {
-		await store.close();
+		await database.close();
 	}
 }
 
