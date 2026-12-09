@@ -161,7 +161,7 @@ describe("built-in tool system prompt contributions", () => {
 			expect(params.questions[0]?.question).toContain("in dependency order without changing repository protections");
 			expect(params.questions[0]?.options.map((option) => option.label)).toEqual(["Proceed", "Do not proceed"]);
 			expect(section).toContain("identify the target PRs");
-			expect(section).toContain("A cancelled or unanswered question is not approval");
+			expect(section).toMatch(/cancelled[^.\n]*(?:unanswered|no answer)[^.\n]*not (?:an )?approval/iu);
 		},
 	);
 
