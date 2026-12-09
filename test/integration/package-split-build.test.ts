@@ -794,7 +794,7 @@ test(
 test(
 	"repeated fresh splits of the same compiled package write identical bytes and Node ESM CJS interop",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const root = dirname(nodeModules);
 		const template = join(root, "determinism-template");
 		compiledPackage(template);
