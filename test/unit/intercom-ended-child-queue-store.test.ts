@@ -235,7 +235,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-	"a store whose directory is replaced on the event loop right after an open-lock hold check writes nothing into the new one",
+	"a store whose directory is replaced right after an open-lock hold check writes nothing into the new one",
 	async () => {
 		for (let round = 0; round < 3; round++) {
 			for (let triggerCall = 1; triggerCall <= 6; triggerCall++) {
@@ -262,10 +262,9 @@ test.skipIf(process.platform === "win32")(
 						calls += 1;
 						if (calls === triggerCall && !replaced) {
 							replaced = true;
-							queueMicrotask(() => {
-								renameSync(agentDir, movedDir);
-								renameSync(replacementDir, agentDir);
-							});
+							// Replace synchronously after the main-thread check passes, before the worker request runs.
+							renameSync(agentDir, movedDir);
+							renameSync(replacementDir, agentDir);
 						}
 						return ok;
 					};
@@ -298,7 +297,7 @@ test.skipIf(process.platform === "win32")(
 );
 
 test.skipIf(process.platform === "win32")(
-	"a fresh open or close whose directory is replaced on the event loop right after a hold check writes nothing into the new one",
+	"a fresh open or close whose directory is replaced right after a hold check writes nothing into the new one",
 	async () => {
 		for (let round = 0; round < 3; round++) {
 			for (let triggerCall = 1; triggerCall <= 8; triggerCall++) {
@@ -320,10 +319,9 @@ test.skipIf(process.platform === "win32")(
 						calls += 1;
 						if (calls === triggerCall && !replaced) {
 							replaced = true;
-							queueMicrotask(() => {
-								renameSync(agentDir, movedDir);
-								renameSync(replacementDir, agentDir);
-							});
+							// Replace synchronously after the main-thread check passes, before the worker request runs.
+							renameSync(agentDir, movedDir);
+							renameSync(replacementDir, agentDir);
 						}
 						return ok;
 					};
@@ -352,7 +350,7 @@ test.skipIf(process.platform === "win32")(
 			}
 		}
 
-		// Closing a store whose directory is replaced right as close starts must neither recreate the open lock file
+		// Closing a store whose directory is replaced before close starts must neither recreate the open lock file
 		// nor unlink files in the replacement directory.
 		for (let round = 0; round < 5; round++) {
 			const parent = directory();
@@ -360,24 +358,36 @@ test.skipIf(process.platform === "win32")(
 			const movedDir = join(parent, `agent-close-gone-${round}`);
 			const replacementDir = join(parent, `agent-close-next-${round}`);
 			const intercom = join(agentDir, "intercom");
+			const nextIntercom = join(replacementDir, "intercom");
 			mkdirSync(intercom, { recursive: true, mode: 0o700 });
-			mkdirSync(join(replacementDir, "intercom"), { recursive: true, mode: 0o700 });
+			mkdirSync(nextIntercom, { recursive: true, mode: 0o700 });
+			const withSentinel = round % 2 === 1;
+			if (withSentinel) writeFileSync(join(nextIntercom, "ended-child-queue.sqlite-open.lock"), "replacement-lock");
 			const path = join(intercom, "ended-child-queue.sqlite");
 			const hold = holdDirectory(intercom);
 			assert.ok(hold);
 			try {
 				const store = await openLocalEndedChildQueueStore(path, "broker-c", false, {}, hold);
-				const closing = store.close();
-				queueMicrotask(() => {
-					renameSync(agentDir, movedDir);
-					renameSync(replacementDir, agentDir);
-				});
-				await closing;
-				assert.deepEqual(
-					readdirSync(intercom),
-					[],
-					`round ${round}: close leaked no lock or holder artifacts into replacement directory`,
-				);
+				renameSync(agentDir, movedDir);
+				renameSync(replacementDir, agentDir);
+				await store.close();
+				if (withSentinel) {
+					assert.deepEqual(
+						readdirSync(intercom),
+						["ended-child-queue.sqlite-open.lock"],
+						`round ${round}: close left replacement open-lock sentinel intact`,
+					);
+					assert.equal(
+						readFileSync(join(intercom, "ended-child-queue.sqlite-open.lock"), "utf8"),
+						"replacement-lock",
+					);
+				} else {
+					assert.deepEqual(
+						readdirSync(intercom),
+						[],
+						`round ${round}: close leaked no lock or holder artifacts into replacement directory`,
+					);
+				}
 			} finally {
 				hold.release();
 			}
@@ -412,10 +422,9 @@ test.skipIf(process.platform === "win32")(
 						calls += 1;
 						if (calls === triggerCall) {
 							replaced = true;
-							queueMicrotask(() => {
-								renameSync(agentDir, movedDir);
-								renameSync(replacementDir, agentDir);
-							});
+							// Replace synchronously after the main-thread check passes, before the worker request runs.
+							renameSync(agentDir, movedDir);
+							renameSync(replacementDir, agentDir);
 						}
 					}
 					return ok;
