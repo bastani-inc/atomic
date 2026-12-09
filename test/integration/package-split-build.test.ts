@@ -245,6 +245,10 @@ test(
 			assert.match(refused.stderr, expectedError);
 		};
 		runSplitWith("export const badMeta = import.meta.dirname;", /uses import\.meta beyond import\.meta\.url/);
+		runSplitWith(
+			'export const badBracketMeta = import.meta["dirname"];',
+			/uses import\.meta beyond import\.meta\.url/,
+		);
 		runSplitWith('export const badNamed = "./agent-session.js";', /whose compiled file the split removes/);
 		runSplitWith('export const badEscaped = "\\x2e/agent-session.js";', /whose compiled file the split removes/);
 		runSplitWith(
@@ -271,12 +275,25 @@ test(
 			"a failed incremental split removes temporary restored copies from dist/",
 		);
 
-		// Dynamic import edge forms (whitespace, block/line comments, escaped specifier, parenthesized literal,
-		// and an import nested in an options expression) must all receive call-site guards without bundler normalization.
-		fs.writeFileSync(module, compiled);
+		// Bracketed `import.meta["url"]` must still be accepted, a fresh non-entry `.js` without an adjacent `.map`
+		// must not inherit a stale map from COMPILED_ENTRIES, and dynamic import edge forms (including repeated block
+		// comments after `import`) must all receive call-site guards without backtracking stalls.
+		const savedSampleMap = `${savedSample}.map`;
+		const staleSentinel = "__STALE_CACHED_MAP_SENTINEL__.ts";
+		if (fs.existsSync(savedSampleMap)) {
+			const parsedMap = JSON.parse(fs.readFileSync(savedSampleMap, "utf8")) as { sources?: string[] };
+			parsedMap.sources = [staleSentinel];
+			fs.writeFileSync(savedSampleMap, JSON.stringify(parsedMap));
+		}
+		fs.rmSync(`${module}.map`, { force: true });
+		fs.writeFileSync(
+			module,
+			compiled.replace(/^\/\/# sourceMappingURL=.*$/m, 'export const bracketMetaUrl = import.meta["url"];\n$&'),
+		);
 		const storageEntry = join(build, "dist", "core", "storage", "index.js");
 		const storageCompiled = fs.readFileSync(storageEntry, "utf8");
 		const guardEdgeSnippet = [
+			`export const commentStress = ${JSON.stringify(`import ${"/* a */ ".repeat(60)}x`)};`,
 			"export async function guardEdgeProbe() {",
 			'  await import ("@bastani/atomic-ai");',
 			'  await import /* block */ ("@bastani/atomic-ai");',
@@ -291,6 +308,14 @@ test(
 			encoding: "utf8",
 		});
 		assert.equal(guardedSplit.status, 0, guardedSplit.stderr);
+		const sharedDir = join(build, "dist", "_shared");
+		for (const mapFile of fs.readdirSync(sharedDir).filter((file) => file.endsWith(".js.map"))) {
+			assert.equal(
+				fs.readFileSync(join(sharedDir, mapFile), "utf8").includes(staleSentinel),
+				false,
+				`stale cached map leaked into ${mapFile} for freshly compiled non-entry without adjacent .map`,
+			);
+		}
 		const rewrittenStorage = fs.readFileSync(storageEntry, "utf8");
 		const probeStart = rewrittenStorage.indexOf("export async function guardEdgeProbe");
 		assert.ok(probeStart >= 0, "found guardEdgeProbe in rewritten compiled module");
