@@ -296,6 +296,8 @@ test(
 			`export const commentStress = ${JSON.stringify(`import ${"/* a */ ".repeat(60)}x`)};`,
 			"export async function guardEdgeProbe() {",
 			'  await import ("@bastani/atomic-ai");',
+			'  await\u00a0import("@bastani/atomic-ai");',
+			'  await import\u00a0("@bastani/atomic-ai");',
 			'  await import /* block */ ("@bastani/atomic-ai");',
 			'  await import // line\n ("@bastani/atomic-ai");',
 			'  await import("\\x40bastani/atomic-ai");',
@@ -323,8 +325,8 @@ test(
 		const guardCalls = [...probeSlice.matchAll(/__atomicOnDemandFailed\(/g)].length;
 		assert.equal(
 			guardCalls,
-			7,
-			`expected all 7 dynamic imports in guardEdgeProbe to be guarded, got ${guardCalls}:\n${probeSlice}`,
+			9,
+			`expected all 9 dynamic imports in guardEdgeProbe to be guarded, got ${guardCalls}:\n${probeSlice}`,
 		);
 	},
 	LAYOUT_TIMEOUT_MS,

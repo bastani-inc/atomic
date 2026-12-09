@@ -291,8 +291,6 @@ if (!existsSync(join(dist, "cli.js"))) throw new Error("split-dist: run tsc firs
  */
 const STATE_DIRECTORY = join(packageDir, "node_modules", ".cache", "atomic-split-dist");
 const STATE_FILE = join(STATE_DIRECTORY, "state.json");
-const ANALYSIS_CACHE_FILE = join(STATE_DIRECTORY, "module-analysis.json");
-const ANALYSIS_CACHE_VERSION = 1;
 /** The compiled entries, saved before the split overwrites them, and the compiled bundled modules it removed. */
 const COMPILED_ENTRIES = join(STATE_DIRECTORY, "compiled");
 const digest = (content) => createHash("sha256").update(content).digest("hex");
@@ -305,25 +303,7 @@ const readIfExists = (path, encoding) => {
 		throw error;
 	}
 };
-const readAnalysisCache = () => {
-	const raw = readIfExists(ANALYSIS_CACHE_FILE, "utf8");
-	if (raw === undefined) return { modules: new Map(), chunks: new Map() };
-	try {
-		const parsed = JSON.parse(raw);
-		if (parsed?.version !== ANALYSIS_CACHE_VERSION || typeof parsed !== "object" || parsed === null)
-			return { modules: new Map(), chunks: new Map() };
-		const modules =
-			typeof parsed.modules === "object" && parsed.modules !== null ? new Map(Object.entries(parsed.modules)) : new Map();
-		const chunks =
-			typeof parsed.chunks === "object" && parsed.chunks !== null ? new Map(Object.entries(parsed.chunks)) : new Map();
-		return { modules, chunks };
-	} catch {
-		return { modules: new Map(), chunks: new Map() };
-	}
-};
-const { modules: savedModuleAnalysis, chunks: savedChunkAnalysis } = readAnalysisCache();
-const nextModuleAnalysis = new Map();
-const nextChunkAnalysis = new Map();
+const moduleAnalysisCache = new Map();
 const savedState = readIfExists(STATE_FILE, "utf8");
 /** @type {{ entries: Record<string, string>, gateFiles?: Record<string, string>, gatedImporters?: Record<string, string> }} */
 const state = savedState !== undefined ? JSON.parse(savedState) : { entries: {} };
@@ -710,30 +690,13 @@ const isMetaUrlMember = (node, parent) => {
 		return parent.property.quasis[0]?.value?.cooked === "url";
 	return false;
 };
-const isValidModuleAnalysis = (entry, hash) =>
-	entry !== undefined &&
-	entry !== null &&
-	entry.hash === hash &&
-	Array.isArray(entry.declaredExports) &&
-	entry.declaredExports.every((name) => typeof name === "string") &&
-	(entry.importMeta === "none" || entry.importMeta === "url-only" || entry.importMeta === "other") &&
-	Array.isArray(entry.relativeLiterals) &&
-	entry.relativeLiterals.every((lit) => typeof lit === "string") &&
-	typeof entry.computesPackagePath === "boolean";
 /**
- * Parses compiled module `source` once into its pure structural facts (`declaredExports`, `importMeta`,
- * `relativeLiterals`, `computesPackagePath`), reusing the content-hash-keyed cache across unchanged splits.
+ * Parses compiled module `source` once per invocation into its structural facts (`declaredExports`, `importMeta`,
+ * `relativeLiterals`, `computesPackagePath`) without retaining full ASTs across modules.
  */
 const analyzeModule = (path, source) => {
-	const inRun = nextModuleAnalysis.get(path);
-	if (inRun !== undefined && inRun._source === source) return inRun;
-	const hash = digest(source);
-	const cached = savedModuleAnalysis.get(path);
-	if (isValidModuleAnalysis(cached, hash)) {
-		const entry = { ...cached, _source: source };
-		nextModuleAnalysis.set(path, entry);
-		return entry;
-	}
+	const inRun = moduleAnalysisCache.get(path);
+	if (inRun !== undefined && inRun.source === source) return inRun;
 	let program;
 	try {
 		program = parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
@@ -810,14 +773,13 @@ const analyzeModule = (path, source) => {
 	};
 	visit(program, null);
 	const entry = {
-		hash,
+		source,
 		declaredExports: declared,
 		importMeta: hasMetaOther ? "other" : hasMetaUrl ? "url-only" : "none",
 		relativeLiterals,
 		computesPackagePath,
-		_source: source,
 	};
-	nextModuleAnalysis.set(path, entry);
+	moduleAnalysisCache.set(path, entry);
 	return entry;
 };
 
@@ -1121,7 +1083,7 @@ const named = new Set();
 for (const path of new Set([...bundledModules, ...compiledModules, ...threadModules])) {
 	const source = compiledSource(path);
 	// A module with no `.js`, no template backtick, and no backslash escape cannot decode a `.js` literal or compute a
-	// template path under any JavaScript formatting; every other module uses the full Acorn AST analysis (cached by hash).
+	// template path under any JavaScript formatting; every other module uses the full Acorn AST analysis.
 	if (!source.includes(".js") && !source.includes("`") && !source.includes("\\")) continue;
 	const { relativeLiterals, computesPackagePath } = analyzeModule(path, source);
 	const allowComputed = path.replace(/\.js$/, "") in RUN_BY_PATH;
@@ -1337,70 +1299,32 @@ const ownPackages = (() => {
 })();
 /** Whether a dynamic import's specifier names a module of Atomic's own packages, or a subpath of one. */
 const isOwnPackage = (specifier) => ownPackages.has(packageOf(specifier));
-const isIdentChar = (c) =>
-	(c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c > 127;
 /**
  * Linear-time, non-backtracking prefilter for `ImportExpression`: per ECMA-262, the `import` keyword cannot contain
  * Unicode escapes and only whitespace or comments may appear between `import` and `(`. Any occurrence of `import`
- * followed (after optional whitespace) by `(`, `/*`, or `//` returns `true` so the full Acorn AST walker runs.
+ * followed (after optional ASCII whitespace) by `(`, `/*`, `//`, or any non-ASCII code unit returns `true` so Acorn's
+ * full module parser decides.
  */
 function mayHaveDynamicImport(source) {
 	let idx = 0;
 	const n = source.length;
 	while ((idx = source.indexOf("import", idx)) !== -1) {
-		if (idx === 0 || !isIdentChar(source.charCodeAt(idx - 1))) {
-			let i = idx + 6;
-			while (i < n) {
-				const c = source.charCodeAt(i);
-				if (
-					c === 32 ||
-					c === 9 ||
-					c === 10 ||
-					c === 13 ||
-					c === 11 ||
-					c === 12 ||
-					c === 0xfeff ||
-					c === 0x00a0 ||
-					c === 0x2028 ||
-					c === 0x2029 ||
-					(c > 127 && /\s/.test(source[i]))
-				) {
-					i++;
-					continue;
-				}
-				if (c === 40) return true;
-				if (c === 47 && (source.charCodeAt(i + 1) === 42 || source.charCodeAt(i + 1) === 47)) return true;
-				break;
+		let i = idx + 6;
+		while (i < n) {
+			const c = source.charCodeAt(i);
+			if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12) {
+				i++;
+				continue;
 			}
+			if (c === 40 || c > 127) return true;
+			if (c === 47 && (source.charCodeAt(i + 1) === 42 || source.charCodeAt(i + 1) === 47)) return true;
+			break;
 		}
 		idx += 6;
 	}
 	return false;
 }
-const isValidChunkImports = (list, maxLen) =>
-	Array.isArray(list) &&
-	list.every(
-		(item) =>
-			Array.isArray(item) &&
-			item.length === 4 &&
-			Number.isInteger(item[0]) &&
-			Number.isInteger(item[1]) &&
-			Number.isInteger(item[2]) &&
-			item[0] >= 0 &&
-			item[0] <= item[1] &&
-			item[1] <= item[2] &&
-			item[2] <= maxLen &&
-			typeof item[3] === "string",
-	);
 const dynamicImportsOf = (from, source) => {
-	const hash = digest(source);
-	const inRun = nextChunkAnalysis.get(hash);
-	if (inRun !== undefined) return inRun;
-	const cached = savedChunkAnalysis.get(hash);
-	if (isValidChunkImports(cached, source.length)) {
-		nextChunkAnalysis.set(hash, cached);
-		return cached;
-	}
 	let program;
 	try {
 		program = parse(source, { ecmaVersion: "latest", sourceType: "module", allowHashBang: true });
@@ -1425,7 +1349,6 @@ const dynamicImportsOf = (from, source) => {
 		}
 	};
 	visit(program);
-	nextChunkAnalysis.set(hash, imports);
 	return imports;
 };
 // This build's own code imports each module on demand where it has the module's code, never a gate: a fresh process
@@ -1653,29 +1576,6 @@ writeFileSync(
 		gatedImporters,
 	}),
 );
-{
-	const analysisTmp = `${ANALYSIS_CACHE_FILE}.${process.pid}.tmp`;
-	try {
-		writeFileSync(
-			analysisTmp,
-			JSON.stringify({
-				version: ANALYSIS_CACHE_VERSION,
-				modules: Object.fromEntries(
-					[...nextModuleAnalysis].map(
-						([path, { hash, declaredExports: declared, importMeta, relativeLiterals, computesPackagePath }]) => [
-							path,
-							{ hash, declaredExports: declared, importMeta, relativeLiterals, computesPackagePath },
-						],
-					),
-				),
-				chunks: Object.fromEntries(nextChunkAnalysis),
-			}),
-		);
-		renameSync(analysisTmp, ANALYSIS_CACHE_FILE);
-	} catch {
-		rmSync(analysisTmp, { force: true });
-	}
-}
 
 const chunkOutputs = generated.output.filter((item) => item.type === "chunk");
 console.log(
