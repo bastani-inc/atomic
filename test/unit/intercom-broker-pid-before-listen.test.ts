@@ -128,7 +128,10 @@ function spawnBroker(scenario: Scenario, { holdPidFileWrite }: { holdPidFileWrit
 
 function listenOnBrokerSocket(scenario: Scenario): Promise<net.Server> {
 	makeDirectorySync(getIntercomDirPath(scenario.fixture.agentDir), { recursive: true });
-	const server = net.createServer((socket) => socket.on("error", () => {}));
+	const server = net.createServer((socket) => {
+		socket.on("error", () => {});
+		socket.resume();
+	});
 	scenario.servers.push(server);
 	return new Promise((resolve, reject) => {
 		server.once("error", reject);

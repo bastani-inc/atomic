@@ -678,12 +678,11 @@ async function waitForBrokerOrTakeOver(
   extensionDir: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const requireHealth = usesDefaultBrokerCommand(brokerCommand, brokerArgs);
   const start = Date.now();
   let interval = BROKER_POLL_INITIAL_INTERVAL_MS;
   while (Date.now() - start < readyTimeoutMs) {
     signal?.throwIfAborted();
-    if (await checkSocketConnectable(requireHealth)) return;
+    if (await checkSocketConnectable()) return;
     const lockOwner = await acquireSpawnLockAsync();
     if (lockOwner !== undefined) {
       await spawnBrokerHoldingLock(lockOwner, brokerCommand, brokerArgs, readyTimeoutMs, extensionDir, true, signal);
@@ -1318,12 +1317,7 @@ async function spawnBrokerHoldingLock(
     // Reset before spawning: on Windows an older broker launcher's `cmd.exe` redirect may still hold broker.log
     // briefly after exiting, so wait up to BROKER_LOG_RELEASE_WAIT_MS before concluding a broker is still starting.
     if (!(await resetBrokerLogOnceReleased())) {
-      await waitForBroker(
-        readyTimeoutMs,
-        undefined,
-        cancelSignal,
-        usesDefaultBrokerCommand(brokerCommand, brokerArgs),
-      );
+      await waitForBroker(readyTimeoutMs, undefined, cancelSignal);
       return;
     }
     // The last point before the broker exists; from here it is waited for, never abandoned while it starts.

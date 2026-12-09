@@ -252,7 +252,11 @@ function registration(name: string) {
 
 function listenOnBrokerSocket(onConnection: () => void = () => {}): Promise<net.Server> {
 	makeDirectorySync(intercomDir, { recursive: true });
-	const server = net.createServer(onConnection);
+	const server = net.createServer((socket) => {
+		socket.on("error", () => {});
+		socket.resume();
+		onConnection();
+	});
 	return new Promise((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(socketPath, () => resolve(server));

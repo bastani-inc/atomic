@@ -744,17 +744,22 @@ export class IntercomClient extends EventEmitter {
     try {
       for (let retry = 0; ; retry++) {
         if (attempt.signal.aborted) throw connectAborted();
+        if (retry > 0 && performance.now() >= connectDeadlineAt) {
+          throw new IntercomBrokerTimeoutError("Connection timeout");
+        }
         const resolvedSocketPath = this.resolveBrokerSocketPath();
         const socketPath = typeof resolvedSocketPath === "string" ? resolvedSocketPath : await resolvedSocketPath;
         if (attempt.signal.aborted) throw connectAborted();
         const agentDir = this.explicitBrokerSocketPath === undefined ? this.brokerAgentDir : undefined;
         const pidBefore = await snapshotBrokerPidBeforeRequest(agentDir);
         if (attempt.signal.aborted) throw connectAborted();
+        if (performance.now() >= connectDeadlineAt) throw new IntercomBrokerTimeoutError("Connection timeout");
         const attemptState = { registerWritten: false };
         try {
           await this.connectOnce(
             socketPath,
             attempt.signal,
+            connectDeadlineAt,
             session,
             supervisor,
             supervisorOwnerToken,
@@ -814,6 +819,7 @@ export class IntercomClient extends EventEmitter {
   private connectOnce(
     socketPath: string,
     signal: AbortSignal,
+    connectDeadlineAt: number,
     session: Omit<SessionInfo, "id">,
     supervisor?: SupervisorRegistration,
     supervisorOwnerToken?: string,
@@ -825,6 +831,10 @@ export class IntercomClient extends EventEmitter {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
+    const remainingBeforeConnectMs = connectDeadlineAt - performance.now();
+    if (remainingBeforeConnectMs <= 0) {
+      return Promise.reject(new IntercomBrokerTimeoutError("Connection timeout"));
+    }
     this._messageSource = messageSource ?? readSubagentMessageSource();
     this._groups = normalizeGroups(session.groups, session.group);
     this.registrationExpectedRouting = expectedRouting;
@@ -834,8 +844,6 @@ export class IntercomClient extends EventEmitter {
     this.verifyRelease = undefined;
 
     return new Promise((resolve, reject) => {
-      const connectTimeoutMs = this.connectTimeoutMs;
-      const connectStartedAt = performance.now();
       const socket = net.connect(socketPath);
       this.socket = socket;
       this.disconnectError = null;
@@ -850,7 +858,7 @@ export class IntercomClient extends EventEmitter {
           socket.destroy();
           reject(new IntercomBrokerTimeoutError("Connection timeout"));
         }
-      }, connectTimeoutMs);
+      }, Math.max(1, remainingBeforeConnectMs));
       
       let connectionEstablished = false;
       
@@ -952,6 +960,11 @@ export class IntercomClient extends EventEmitter {
           onAbort();
           return;
         }
+        const remainingAtConnectMs = connectDeadlineAt - performance.now();
+        if (remainingAtConnectMs <= 0) {
+          onError(new IntercomBrokerTimeoutError("Connection timeout"));
+          return;
+        }
         try {
           const reach = this.reachSource?.();
           const registration = reach === undefined ? session : {
@@ -969,7 +982,7 @@ export class IntercomClient extends EventEmitter {
             session: registration,
             ...(reach === undefined ? {} : { reach: { home: reach.home, reachable: [...reach.reachable] } }),
             protocol: { ...BROKER_PROTOCOL },
-            connectTimeoutMs: Math.max(1, Math.round(connectTimeoutMs - Math.max(0, performance.now() - connectStartedAt))),
+            connectTimeoutMs: Math.max(1, Math.round(remainingAtConnectMs)),
             ...(registrationGroup !== undefined ? { registrationGroup } : {}),
 			returnAddress: this.returnAddress,
 			...(this.preferredSessionId === undefined ? {} : { preferredSessionId: this.preferredSessionId }),

@@ -21,6 +21,7 @@ import { isBrokerHealthAnswering, isSocketAnswering } from "../../packages/inter
 import { processStart } from "../../packages/intercom/broker/stale-lock-file.js";
 import {
 	IntercomBrokerRetiringError,
+	IntercomBrokerTimeoutError,
 	IntercomClientDisconnectedError,
 } from "../../packages/intercom/recoverable-disconnect.js";
 
@@ -187,17 +188,61 @@ test("isBrokerHealthAnswering fails closed on silent, mismatched, premature-clos
 	}
 });
 
-test("isSocketAnswering answers for bare listeners without wedging server.close() and fails fast when absent", async () => {
-	const { socketPath: barePath } = freshAgentDir("compat-bare");
-	const bare = net.createServer((socket) => {
+test("isSocketAnswering exchanges health for current brokers, degrades quickly for pre-0.9.42 or silent listeners, and fails fast when absent", async () => {
+	const { socketPath: currentPath } = freshAgentDir("compat-current");
+	const { stats } = await startRegisteringBroker(currentPath);
+	const currentStart = performance.now();
+	assert.equal(await isSocketAnswering(currentPath, 1_000), true);
+	assert.equal(stats.healths, 1, "isSocketAnswering must exchange a health frame with current brokers");
+	assert.ok(performance.now() - currentStart < 500);
+
+	// Pre-0.9.42 broker rejects unknown `health` before `register` by destroying the socket immediately after reading it.
+	const { socketPath: legacyPath } = freshAgentDir("compat-legacy");
+	let legacySawHealth = false;
+	const legacy = net.createServer((socket) => {
 		socket.on("error", () => {});
+		socket.on(
+			"data",
+			createMessageReader(
+				(frame) => {
+					if ((frame as { type?: string }).type === "health") legacySawHealth = true;
+					socket.destroy();
+				},
+				() => socket.destroy(),
+			),
+		);
+	});
+	await new Promise<void>((resolve, reject) => {
+		legacy.once("error", reject);
+		legacy.listen(legacyPath, () => resolve());
+	});
+	servers.push(legacy);
+	const legacyStart = performance.now();
+	assert.equal(await isSocketAnswering(legacyPath, 1_000), true);
+	assert.equal(legacySawHealth, true);
+	assert.ok(performance.now() - legacyStart < 500, "legacy broker must not wait out the full 1000 ms timeout");
+
+	// Silent bare listener accepts without replying: stays open across the bounded fallback grace (< 1000 ms).
+	const { socketPath: barePath } = freshAgentDir("compat-bare");
+	let bareClosedEarly = false;
+	const bare = net.createServer((socket) => {
+		const acceptedAt = performance.now();
+		socket.on("error", () => {});
+		socket.resume();
+		socket.once("close", () => {
+			if (performance.now() - acceptedAt < 50) bareClosedEarly = true;
+		});
 	});
 	await new Promise<void>((resolve, reject) => {
 		bare.once("error", reject);
 		bare.listen(barePath, () => resolve());
 	});
 	servers.push(bare);
+	const bareStart = performance.now();
 	assert.equal(await isSocketAnswering(barePath, 1_000), true);
+	const bareElapsed = performance.now() - bareStart;
+	assert.equal(bareClosedEarly, false, "must keep client handle open across the bounded fallback grace");
+	assert.ok(bareElapsed < 500, `silent listener must degrade in bounded grace, not full timeout (${bareElapsed} ms)`);
 
 	const { socketPath: missingPath } = freshAgentDir("compat-missing");
 	assert.equal(await isSocketAnswering(missingPath, 1_000), false);
@@ -267,23 +312,25 @@ test("IntercomClient.connect never retries ENOENT once the register frame was wr
 	const { socketPath } = freshAgentDir("post-write-enoent");
 	const { stats } = await startRegisteringBroker(socketPath);
 	const realConnect = net.connect;
-	let clientConnects = 0;
+	let callIndex = 0;
 	vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		callIndex += 1;
 		const socket = realConnect(...args);
-		const origWrite = socket.write.bind(socket);
-		let hooked = false;
-		socket.write = ((...writeArgs: Parameters<typeof socket.write>) => {
-			if (!hooked) {
-				hooked = true;
-				clientConnects += 1;
-				const res = origWrite(...writeArgs);
-				queueMicrotask(() =>
-					socket.emit("error", Object.assign(new Error("simulated post-write ENOENT"), { code: "ENOENT" })),
-				);
-				return res;
-			}
-			return origWrite(...writeArgs);
-		}) as typeof socket.write;
+		if (callIndex === 1) {
+			const origWrite = socket.write.bind(socket);
+			let hooked = false;
+			socket.write = ((...writeArgs: Parameters<typeof socket.write>) => {
+				if (!hooked) {
+					hooked = true;
+					const res = origWrite(...writeArgs);
+					queueMicrotask(() =>
+						socket.emit("error", Object.assign(new Error("simulated post-write ENOENT"), { code: "ENOENT" })),
+					);
+					return res;
+				}
+				return origWrite(...writeArgs);
+			}) as typeof socket.write;
+		}
 		return socket;
 	}) as typeof net.connect);
 
@@ -294,7 +341,7 @@ test("IntercomClient.connect never retries ENOENT once the register frame was wr
 	client.on("error", () => {});
 	try {
 		await assert.rejects(client.connect(SESSION), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
-		assert.equal(clientConnects, 1, "must not retry after register has already been written");
+		assert.equal(callIndex, 2, "only the initial connect attempt plus one follow-up liveness check (no retry)");
 		assert.ok(stats.registers <= 1, "at most one register frame reaches the broker");
 	} finally {
 		await client.disconnect().catch(() => {});
@@ -353,6 +400,199 @@ test("IntercomClient.connect stops retrying persistent ENOENT after the bounded 
 	client.on("error", () => {});
 	await assert.rejects(client.connect(SESSION), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
 	assert.equal(attempts, 7, "1 initial attempt + 6 bounded retries");
+});
+
+test("IntercomClient.connect never writes register after connectTimeoutMs expires during a transient ENOENT retry", async () => {
+	const { socketPath } = freshAgentDir("deadline-expired-enoent");
+	const { stats } = await startRegisteringBroker(socketPath);
+	const realConnect = net.connect;
+	let callIndex = 0;
+	// First connectOnce fails with ENOENT after 30 ms while connectTimeoutMs is 25 ms; isSocketAnswering still answers.
+	vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		callIndex += 1;
+		if (callIndex === 1) {
+			const fake = syntheticEnoentSocket(socketPath);
+			return fake;
+		}
+		if (callIndex === 2) {
+			// Slow down isSocketAnswering slightly past the 20 ms budget so the deadline is already exhausted before retry.
+			const sock = realConnect(...args);
+			const origEmit = sock.emit.bind(sock);
+			sock.emit = ((event: string | symbol, ...emitArgs: unknown[]) => {
+				if (event === "connect") {
+					setTimeout(() => origEmit(event, ...emitArgs), 35);
+					return true;
+				}
+				return origEmit(event, ...emitArgs);
+			}) as typeof sock.emit;
+			return sock;
+		}
+		return realConnect(...args);
+	}) as typeof net.connect);
+
+	const client = new IntercomClient("deadline-expired-session", {
+		brokerSocketPath: socketPath,
+		connectTimeoutMs: 20,
+	});
+	client.on("error", () => {});
+	try {
+		await assert.rejects(
+			client.connect(SESSION),
+			(error: unknown) =>
+				error instanceof IntercomBrokerTimeoutError || (error as NodeJS.ErrnoException)?.code === "ENOENT",
+		);
+		await new Promise((resolve) => setTimeout(resolve, 60));
+		assert.equal(stats.registers, 0, "must never write register after connectTimeoutMs has expired");
+	} finally {
+		await client.disconnect().catch(() => {});
+	}
+});
+
+test("IntercomClient.connect passes only the remaining connectTimeoutMs budget to the broker after a transient ENOENT retry", async () => {
+	const { socketPath } = freshAgentDir("remaining-budget-enoent");
+	let observedRegisterTimeoutMs: number | undefined;
+	const server = net.createServer((socket) => {
+		socket.on("error", () => {});
+		socket.on(
+			"data",
+			createMessageReader(
+				(frame) => {
+					const msg = frame as { type?: string; connectTimeoutMs?: number };
+					if (msg.type === "register" || msg.type === "register_verified") {
+						observedRegisterTimeoutMs = msg.connectTimeoutMs;
+						writeMessage(socket, { type: "registered", sessionId: "budget-checked" });
+					}
+				},
+				() => socket.destroy(),
+			),
+		);
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, () => resolve());
+	});
+	servers.push(server);
+
+	const realConnect = net.connect;
+	let callIndex = 0;
+	// First connectOnce fails with ENOENT, second connect (isSocketAnswering) takes 60 ms, then retry connects.
+	vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		callIndex += 1;
+		if (callIndex === 1) return syntheticEnoentSocket(socketPath);
+		if (callIndex === 2) {
+			const sock = realConnect(...args);
+			const origEmit = sock.emit.bind(sock);
+			sock.emit = ((event: string | symbol, ...emitArgs: unknown[]) => {
+				if (event === "connect") {
+					setTimeout(() => origEmit(event, ...emitArgs), 60);
+					return true;
+				}
+				return origEmit(event, ...emitArgs);
+			}) as typeof sock.emit;
+			return sock;
+		}
+		return realConnect(...args);
+	}) as typeof net.connect);
+
+	const client = new IntercomClient("remaining-budget-session", {
+		brokerSocketPath: socketPath,
+		connectTimeoutMs: 2_000,
+	});
+	client.on("error", () => {});
+	try {
+		await client.connect(SESSION);
+		assert.equal(client.sessionId, "budget-checked");
+		assert.ok(
+			observedRegisterTimeoutMs !== undefined && observedRegisterTimeoutMs <= 1_960,
+			`expected remaining budget (< 1960 ms) after retry delay, got ${observedRegisterTimeoutMs}`,
+		);
+	} finally {
+		await client.disconnect().catch(() => {});
+	}
+});
+
+test("IntercomClient.connect refuses to write register if connectTimeoutMs expires right before the retry connects", async () => {
+	const { socketPath } = freshAgentDir("onconnect-expired-enoent");
+	const { stats } = await startRegisteringBroker(socketPath);
+	const realConnect = net.connect;
+	let callIndex = 0;
+	vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		callIndex += 1;
+		if (callIndex === 1) return syntheticEnoentSocket(socketPath);
+		if (callIndex === 3) {
+			// Delay the retry socket's connect event past the remaining connectTimeoutMs budget.
+			const sock = realConnect(...args);
+			const origEmit = sock.emit.bind(sock);
+			sock.emit = ((event: string | symbol, ...emitArgs: unknown[]) => {
+				if (event === "connect") {
+					setTimeout(() => origEmit(event, ...emitArgs), 120);
+					return true;
+				}
+				return origEmit(event, ...emitArgs);
+			}) as typeof sock.emit;
+			return sock;
+		}
+		return realConnect(...args);
+	}) as typeof net.connect);
+
+	const client = new IntercomClient("onconnect-expired-session", {
+		brokerSocketPath: socketPath,
+		connectTimeoutMs: 60,
+	});
+	client.on("error", () => {});
+	try {
+		await assert.rejects(client.connect(SESSION), (error: unknown) => error instanceof IntercomBrokerTimeoutError);
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.equal(stats.registers, 0, "must never write register once connectTimeoutMs expired before connect");
+	} finally {
+		await client.disconnect().catch(() => {});
+	}
+});
+
+test("isBrokerHealthAnswering destroys its client socket immediately after a valid reply even if the peer keeps its side open", async () => {
+	const { socketPath } = freshAgentDir("health-destroy-on-reply");
+	const accepted: net.Socket[] = [];
+	const server = net.createServer({ allowHalfOpen: true }, (socket) => {
+		accepted.push(socket);
+		socket.on("error", () => {});
+		socket.on(
+			"data",
+			createMessageReader(
+				(frame) => {
+					const msg = frame as { type?: string; requestId?: string };
+					if (msg.type === "health" && typeof msg.requestId === "string") {
+						// Intentionally keep the server side open (never call socket.end()).
+						writeMessage(socket, { type: "health", requestId: msg.requestId, instanceId: "half-open-peer" });
+					}
+				},
+				() => socket.destroy(),
+			),
+		);
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, () => resolve());
+	});
+	servers.push(server);
+
+	let probeSocket: net.Socket | undefined;
+	const realConnect = net.connect;
+	vi.spyOn(net, "connect").mockImplementation(((...args: Parameters<typeof net.connect>) => {
+		probeSocket = realConnect(...args);
+		return probeSocket;
+	}) as typeof net.connect);
+
+	try {
+		const ok = await isBrokerHealthAnswering(socketPath, 1_000);
+		assert.equal(ok, true);
+		assert.equal(
+			probeSocket?.destroyed,
+			true,
+			"client probe socket must be destroyed immediately after valid health reply",
+		);
+	} finally {
+		for (const sock of accepted) sock.destroy();
+	}
 });
 
 test("concurrent health probe right after server.listen followed by IntercomClient.connect never hits ENOENT", async () => {

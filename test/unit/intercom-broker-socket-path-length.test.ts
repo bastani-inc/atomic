@@ -540,7 +540,10 @@ function withDirectories<T>(directories: ProcessDirectories, fn: () => T): T {
 }
 
 function listen(socketPath: string): Promise<net.Server> {
-	const server = net.createServer((socket) => socket.on("error", () => {}));
+	const server = net.createServer((socket) => {
+		socket.on("error", () => {});
+		socket.resume();
+	});
 	return new Promise((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(socketPath, () => resolve(server));
