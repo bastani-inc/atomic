@@ -4,7 +4,7 @@ import { access, appendFile, chmod, type FileHandle, lstat, mkdir, open, readFil
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
-import { isSocketAnswering } from "./socket-liveness.js";
+import { isBrokerHealthAnswering, isSocketAnswering, SOCKET_PROBE_TIMEOUT_MS } from "./socket-liveness.js";
 import {
   isProcessGroupAlive,
   isValidPositivePid,
@@ -678,11 +678,12 @@ async function waitForBrokerOrTakeOver(
   extensionDir: string,
   signal?: AbortSignal,
 ): Promise<void> {
+  const requireHealth = usesDefaultBrokerCommand(brokerCommand, brokerArgs);
   const start = Date.now();
   let interval = BROKER_POLL_INITIAL_INTERVAL_MS;
   while (Date.now() - start < readyTimeoutMs) {
     signal?.throwIfAborted();
-    if (await checkSocketConnectable()) return;
+    if (await checkSocketConnectable(requireHealth)) return;
     const lockOwner = await acquireSpawnLockAsync();
     if (lockOwner !== undefined) {
       await spawnBrokerHoldingLock(lockOwner, brokerCommand, brokerArgs, readyTimeoutMs, extensionDir, true, signal);
@@ -1317,7 +1318,12 @@ async function spawnBrokerHoldingLock(
     // Reset before spawning: on Windows an older broker launcher's `cmd.exe` redirect may still hold broker.log
     // briefly after exiting, so wait up to BROKER_LOG_RELEASE_WAIT_MS before concluding a broker is still starting.
     if (!(await resetBrokerLogOnceReleased())) {
-      await waitForBroker(readyTimeoutMs, undefined, cancelSignal);
+      await waitForBroker(
+        readyTimeoutMs,
+        undefined,
+        cancelSignal,
+        usesDefaultBrokerCommand(brokerCommand, brokerArgs),
+      );
       return;
     }
     // The last point before the broker exists; from here it is waited for, never abandoned while it starts.
@@ -1403,7 +1409,12 @@ async function spawnBrokerHoldingLock(
       spawned.onceExit(onExit);
       // A disposed session stops waiting at once; the broker it launched is then stopped below, so the call still never
       // returns while that broker is writing its start-up files.
-      waitForBroker(readyTimeoutMs, spawned.polledIdentity, cancelSignal).then(() => {
+      waitForBroker(
+        readyTimeoutMs,
+        spawned.polledIdentity,
+        cancelSignal,
+        usesDefaultBrokerCommand(brokerCommand, brokerArgs),
+      ).then(() => {
         cleanup();
         resolve();
       }, async (error) => {
@@ -1671,8 +1682,11 @@ async function isBrokerRunning(): Promise<boolean> {
   }
 }
 
-async function checkSocketConnectable(): Promise<boolean> {
-  return isSocketAnswering(await getBrokerSocketPathAsync());
+async function checkSocketConnectable(requireHealth = false): Promise<boolean> {
+  const socketPath = await getBrokerSocketPathAsync();
+  return requireHealth
+    ? isBrokerHealthAnswering(socketPath, SOCKET_PROBE_TIMEOUT_MS)
+    : isSocketAnswering(socketPath, SOCKET_PROBE_TIMEOUT_MS);
 }
 
 /**
@@ -2081,13 +2095,14 @@ export async function waitForBroker(
   timeoutMs = BROKER_READY_TIMEOUT_MS,
   announced?: () => AnnouncedBroker | undefined | Promise<AnnouncedBroker | undefined>,
   signal?: AbortSignal,
+  requireHealth = false,
 ): Promise<void> {
   const start = Date.now();
   let interval = BROKER_POLL_INITIAL_INTERVAL_MS;
   let watched: { readonly broker: BrokerProcess; readonly isLater: () => boolean } | undefined;
   while (Date.now() - start < timeoutMs) {
     signal?.throwIfAborted();
-    if (await checkSocketConnectable()) {
+    if (await checkSocketConnectable(requireHealth)) {
       return;
     }
     const broker = await announced?.();

@@ -61,6 +61,7 @@ import { type IntercomHostedSessionTimeoutFields, IntercomHostedSessionTimeoutEr
 import {
 	type BrokerPidStat,
 	isUnansweredCloseFromRetiringBroker,
+	mayBrokerBeStartingNamedPipe,
 	snapshotBrokerPidBeforeRequest,
 } from "./retiring-broker-check.js";
 import { IntercomBrokerProtocolError, IntercomRoutingChangedError, IntercomRoutingUnavailableError } from "@bastani/atomic";
@@ -117,6 +118,11 @@ const RESTORING_RECIPIENT_REQUEST_TIMEOUT_MS = 5000;
 /** #3904: retries of a connection the kernel refused before it reached the broker (a full listen backlog). */
 const BROKER_BACKLOG_RETRIES = 6;
 const BROKER_BACKLOG_RETRY_BASE_MS = 25;
+/**
+ * Bounded retries for a pre-registration `ENOENT` on Windows while a non-retiring broker is starting its named pipe
+ * (between libuv closing `accept_reqs[0]` on `ERROR_NO_DATA` and allocating the remaining listening instances).
+ */
+const WINDOWS_PIPE_STARTUP_ENOENT_RETRIES = 3;
 
 /** The connect attempt was cancelled by `disconnect()` before it registered. */
 function connectAborted(): IntercomClientDisconnectedError {
@@ -141,6 +147,10 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
 function isBacklogRefusal(error: Error): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
 	return code === "ECONNREFUSED" || code === "EAGAIN";
+}
+
+function isPipeMissingError(error: Error): boolean {
+	return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
 /** The broker closed the connection before it answered the registration. */
@@ -730,6 +740,7 @@ export class IntercomClient extends EventEmitter {
     // its cleanup never ends up connected and registered by a retry still in flight.
     const attempt = new AbortController();
     this.connectAttempt = attempt;
+    const connectDeadlineAt = performance.now() + this.connectTimeoutMs;
     try {
       for (let retry = 0; ; retry++) {
         if (attempt.signal.aborted) throw connectAborted();
@@ -756,20 +767,43 @@ export class IntercomClient extends EventEmitter {
         } catch (error) {
           if (attempt.signal.aborted) throw connectAborted();
           if (!(error instanceof Error)) throw error;
-          if (attemptState.registerWritten || !isBacklogRefusal(error) || retry >= BROKER_BACKLOG_RETRIES) {
-            const classified = await classifyRegistrationFailure(error, socketPath, agentDir, pidBefore);
-            if (attempt.signal.aborted) throw connectAborted();
-            if (
-              expectedRouting?.verify === true &&
-              attemptState.registerWritten &&
-              classified instanceof ConnectionClosedBeforeRegistrationError
-            ) {
-              throw new IntercomRoutingUnavailableError("unsupported", "register");
+          if (!attemptState.registerWritten && isBacklogRefusal(error) && retry < BROKER_BACKLOG_RETRIES) {
+            const remainingMs = connectDeadlineAt - performance.now();
+            if (remainingMs > 0) {
+              const backoff = BROKER_BACKLOG_RETRY_BASE_MS * 2 ** retry;
+              await abortableDelay(Math.min(remainingMs, backoff * (0.5 + Math.random() / 2)), attempt.signal);
+              continue;
             }
-            throw classified;
           }
-          const backoff = BROKER_BACKLOG_RETRY_BASE_MS * 2 ** retry;
-          await abortableDelay(backoff * (0.5 + Math.random() / 2), attempt.signal);
+          const classified = await classifyRegistrationFailure(error, socketPath, agentDir, pidBefore);
+          if (attempt.signal.aborted) throw connectAborted();
+          // A pre-write ENOENT whose follow-up liveness check finds a live, non-retiring broker answering (or on
+          // Windows, a live non-retiring broker still finishing named-pipe listen) is a transient startup gap rather
+          // than a fatal disconnect: retry with bounded backoff before giving up.
+          if (!attemptState.registerWritten && isPipeMissingError(error)) {
+            const shouldRetryTransientEnoent =
+              (classified === error && retry < BROKER_BACKLOG_RETRIES) ||
+              (process.platform === "win32" &&
+                retry < WINDOWS_PIPE_STARTUP_ENOENT_RETRIES &&
+                (await mayBrokerBeStartingNamedPipe(agentDir)));
+            if (attempt.signal.aborted) throw connectAborted();
+            if (shouldRetryTransientEnoent) {
+              const remainingMs = connectDeadlineAt - performance.now();
+              if (remainingMs > 0) {
+                const backoff = BROKER_BACKLOG_RETRY_BASE_MS * 2 ** retry;
+                await abortableDelay(Math.min(remainingMs, backoff * (0.5 + Math.random() / 2)), attempt.signal);
+                continue;
+              }
+            }
+          }
+          if (
+            expectedRouting?.verify === true &&
+            attemptState.registerWritten &&
+            classified instanceof ConnectionClosedBeforeRegistrationError
+          ) {
+            throw new IntercomRoutingUnavailableError("unsupported", "register");
+          }
+          throw classified;
         }
       }
     } finally {
