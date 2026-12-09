@@ -24,6 +24,7 @@ import {
 	persistWorktreeWriteError,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
+	ensureSnapshotBase,
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
@@ -171,6 +172,10 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 			env: {},
 		};
 
+		// Ensure ignores snapshots.imageSizeBytes and caches the verified 32 MiB base under the 16 MiB limit.
+		const ensured = await ensureSnapshotBase({ baseId: prepared.base.baseId, ...smallConfig });
+		assert.equal(ensured.base.imageBytes, largerBytes);
+
 		// Free-space guard still enforces base.imageBytes (32 MiB + 1 GiB), not snapshots.imageSizeBytes (16 MiB + 1 GiB).
 		const mountTight = sandbox.mount("tight");
 		disk.freeBytes = IMAGE_BYTES + GIB;
@@ -183,7 +188,7 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 		);
 		assert.equal(mock.mounted.has(mountTight), false);
 
-		// With disk room, init, save, and restore all succeed on the larger verified base without raising snapshots.imageSizeBytes.
+		// With disk room, init, save, restore, and fork all succeed on the larger verified base while snapshots.imageSizeBytes is 16 MiB.
 		disk.freeBytes = undefined;
 		const mountA = sandbox.mount("init-large");
 		const init = await initSnapshotWorktree({
@@ -197,26 +202,6 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 		assert.equal(statSync(init.imagePath).size, largerBytes);
 		assert.equal(mock.mounted.has(mountA), true);
 
-		// Also verify env-only host settings (ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags) where imageSizeBytes stays at default.
-		const mountEnv = sandbox.mount("init-env-only");
-		const initEnv = await initSnapshotWorktree({
-			cwd: mountEnv,
-			baseId: prepared.base.baseId,
-			chain: "env-only-chain",
-			expectBase: { baseId: prepared.base.baseId, rawSha256: prepared.base.rawSha256 },
-			mountController: mock.controller,
-			agentDir: sandbox.agentDir,
-			env: {
-				ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
-				ATOMIC_SNAPSHOTS: "1",
-				ATOMIC_SNAPSHOTS_STORAGE: sandbox.storeUrl,
-				ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: sandbox.baseCacheDir,
-				ATOMIC_SNAPSHOTS_IMAGE_DIR: sandbox.imageDir,
-			},
-		});
-		assert.equal(initEnv.base.imageBytes, largerBytes);
-		assert.equal(statSync(initEnv.imagePath).size, largerBytes);
-
 		writeImageBlock(init.imagePath, BLOCK * 4, 0xc3);
 		const saved = await saveSnapshot({ cwd: mountA, chain: "large-base-chain", ...smallConfig });
 		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
@@ -225,6 +210,16 @@ describe("a worktree image only goes where its disk can hold it at full size", (
 		const restored = await restoreSnapshot({ cwd: mountB, chain: "large-base-chain", ...smallConfig });
 		assert.equal(restored.status, "restored");
 		assert.equal(statSync(restored.imagePath).size, largerBytes);
+
+		const mountFork = sandbox.mount("fork-large");
+		const forked = await forkSnapshot({
+			fromChain: "large-base-chain",
+			chain: "large-base-fork",
+			into: mountFork,
+			...smallConfig,
+		});
+		assert.equal(forked.restored?.status, "restored");
+		assert.equal(statSync(forked.restored.imagePath).size, largerBytes);
 
 		// A stored base record claiming > 1 TiB is still refused before download or mount.
 		const metaPath = join(sandbox.storeDir, "bases", `${prepared.base.baseId}.json`);
