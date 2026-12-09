@@ -11,7 +11,7 @@ import { afterAll, test } from "vitest";
 import { compiledPackage, createInstalledLayoutScope, LAYOUT_TIMEOUT_MS } from "./package-split-build-helpers.js";
 
 const layoutScope = createInstalledLayoutScope();
-const { installedLayout } = layoutScope;
+const { linkedNodeModules } = layoutScope;
 
 afterAll(() => {
 	layoutScope.cleanup();
@@ -20,7 +20,7 @@ afterAll(() => {
 test(
 	"a module the compiled package imported lazily still has a file at its path, for a process of an earlier version",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "lazy-paths");
 		compiledPackage(build);
 		const compiledDist = join(build, "dist");
@@ -44,7 +44,7 @@ test(
 test(
 	"a module an earlier release imported on demand keeps its file, also once the package only bundles it",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "released-lazy-paths");
 		compiledPackage(build);
 		const split = () => spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
@@ -79,7 +79,7 @@ test(
 test(
 	"a path an earlier release imported a module's code at stays, also when this build does not gate its module",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "released-impl-paths");
 		compiledPackage(build);
 		const split = () => spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
@@ -176,7 +176,7 @@ process.stdout.write(JSON.stringify({ same: alias.AgentSession === current.Agent
 test(
 	"a shared file an earlier release imported on demand stays, holding this build's code of its module",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "released-shared-paths");
 		compiledPackage(build);
 		const shared = join(build, "dist", "_shared");

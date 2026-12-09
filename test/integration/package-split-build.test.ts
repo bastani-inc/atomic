@@ -35,7 +35,7 @@ const RUN_BY_PATH = [
 ];
 
 const layoutScope = createInstalledLayoutScope();
-const { installedLayout } = layoutScope;
+const { linkedNodeModules } = layoutScope;
 
 afterAll(() => {
 	layoutScope.cleanup();
@@ -160,7 +160,7 @@ test(
 test(
 	"a split after a fresh compile bundles the compiled code, not the copy an earlier split saved",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "recompiled");
 		compiledPackage(build);
 		const split = () => {
@@ -202,7 +202,7 @@ test(
 test(
 	"a split build whose build state is gone, as after a fresh npm ci, is refused with the file, the reason and the command that rebuilds it",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "state-gone");
 		compiledPackage(build);
 		const split = () => spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
@@ -223,19 +223,33 @@ test(
 test(
 	"a module that mentions import.meta only in a comment inside an object literal splits",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "comment-meta");
 		compiledPackage(build);
 		const module = join(build, "dist", "core", "agent-session.js");
 		const compiled = fs.readFileSync(module, "utf8");
 		const commented = compiled.replace(
 			/^\/\/# sourceMappingURL=.*$/m,
-			"export const splitCommentProbe = {\n\t// reads import.meta.dirname nowhere\n\tvalue: 1,\n};\n$&",
+			'export const splitCommentProbe = {\n\t// reads import.meta.dirname and "./agent-session.js" nowhere\n\tvalue: 1,\n};\n$&',
 		);
 		assert.notEqual(commented, compiled);
 		fs.writeFileSync(module, commented);
 		const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
 		assert.equal(result.status, 0, result.stderr);
+
+		// Non-url import.meta, string references to removed bundled modules, and computed package URLs are still refused.
+		const runSplitWith = (snippet: string, expectedError: RegExp) => {
+			fs.writeFileSync(module, compiled.replace(/^\/\/# sourceMappingURL=.*$/m, `${snippet}\n$&`));
+			const refused = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+			assert.notEqual(refused.status, 0, `expected refusal for: ${snippet}`);
+			assert.match(refused.stderr, expectedError);
+		};
+		runSplitWith("export const badMeta = import.meta.dirname;", /uses import\.meta beyond import\.meta\.url/);
+		runSplitWith('export const badNamed = "./agent-session.js";', /whose compiled file the split removes/);
+		runSplitWith(
+			`export const badComputed = (name) => new URL(\`./\${name}.js\`, import.meta.url);`,
+			/computes the path of a file of this package; list it in RUN_BY_PATH/,
+		);
 	},
 	LAYOUT_TIMEOUT_MS,
 );
@@ -243,7 +257,7 @@ test(
 test(
 	"a split over files an earlier build left gates and stubs what a split of a clean dist does",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "stale-leftovers");
 		compiledPackage(build);
 		const distDir = join(build, "dist");
@@ -291,7 +305,7 @@ test(
 test(
 	"a module an earlier release imports on demand counts as kept only while its source is, whatever an earlier build left in dist",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "source-gone");
 		compiledPackage(build);
 		// A checkout of a commit without the module: its source is gone, and the file tsc compiled from it before stays.
@@ -317,7 +331,7 @@ test(
 test(
 	"a split over an earlier split leaves only the shared files it writes",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "shared-leftovers");
 		compiledPackage(build);
 		const split = () => spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
@@ -338,7 +352,7 @@ test(
 test(
 	"a split over an earlier split, after one module was compiled again, writes what a split of a fresh compile writes",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const split = (build: string) => {
 			const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
 			assert.equal(result.status, 0, result.stderr);
@@ -389,7 +403,7 @@ test(
 test(
 	"a shared file an earlier release imports on demand still exports a name after this package's last use of it goes",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "unused-name");
 		compiledPackage(build);
 		// A module of the CLI's startup file, which 0.10.4 imported on demand, gains an export nothing imports: a name
@@ -448,7 +462,7 @@ test(
 test(
 	"keeping the names of earlier releases' shared files exported changes no file while each name still has a user",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		/** Splits `build`, giving each file of its dist by its digest, but for those earlier releases import on demand. */
 		const split = (build: string, recorded: Set<string>) => {
 			const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
@@ -527,7 +541,7 @@ function retire(build: string, paths: string[]): void {
 test(
 	"a release that imports a retired module on demand meets a gate there that tells it to restart, unless it guards its own imports",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const build = join(dirname(nodeModules), "retired-modules");
 		compiledPackage(build);
 		// The gate names the application of the release that is running, which it reads from that release's files.
@@ -639,7 +653,7 @@ test(
 test(
 	"the split stops when an earlier release imports a module on demand that this package neither has nor retired",
 	() => {
-		const { nodeModules } = installedLayout();
+		const nodeModules = linkedNodeModules();
 		const split = (name: string, path: string) => {
 			const build = join(dirname(nodeModules), name);
 			compiledPackage(build);
