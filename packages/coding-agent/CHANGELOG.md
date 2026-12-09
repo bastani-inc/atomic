@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.12.1-alpha.1] - 2026-12-09
+
+Atomic 0.12.1-alpha.1 is the prerelease for 0.12.1. It cuts database round trips on PostgreSQL resume, fixes Windows storage and Intercom startup races, and updates the documentation for clarity.
+
+This prerelease includes these updates:
+
+- **Fewer round trips on session resume.** When you resume a session on a storage adapter, such as PostgreSQL, Atomic reads the header once and opens its read connection early. At a 50 ms round trip, that cuts about 100 ms from `--session` and about 150 ms from `--continue`. Atomic also keeps the open mark until the session starts and checks the mark and reads the revision in one round trip. That cuts about 90 ms more from `--session` and `--continue` at a 50 ms round trip ([#8072](https://github.com/bastani-inc/atomic/pull/8072), [#8083](https://github.com/bastani-inc/atomic/pull/8083))
+- **Closed late SQLite handles in `atomic storage status`.** When a database opens after the status probe stops waiting, `atomic storage status` now closes it. On Windows, the database file no longer stays locked until the command exits ([#8105](https://github.com/bastani-inc/atomic/pull/8105))
+- **Reliable Intercom startup on Windows.** Intercom readiness checks now exchange a health message instead of a bare connect and close on Windows named pipes. Intercom clients also retry a transient `ENOENT` error with bounded backoff while a Windows broker starts its named pipe ([#8107](https://github.com/bastani-inc/atomic/pull/8107))
+- **Repeatable package builds.** Package split builds now write identical output on repeated runs. Virtual entry facades and cached compiled modules pass the path of `package.json` during resolution, so CommonJS dependencies always use ESM interoperability mode ([#8110](https://github.com/bastani-inc/atomic/pull/8110))
+- **Clearer documentation.** The repository README and the guides and references across the documentation set now use shorter sentences and consistent terms ([#8062](https://github.com/bastani-inc/atomic/pull/8062), [#8101](https://github.com/bastani-inc/atomic/pull/8101))
+
 ### Changed
 
 - A resume keeps the open mark that its read of the session made until the session starts. Atomic no longer removes the mark and makes it again. One round trip checks that the mark still counts and reads the session revision, after any trim in progress. With a 50 ms round trip to a PostgreSQL store, `--session` and `--continue` are ready about 90 ms sooner ([#8083](https://github.com/bastani-inc/atomic/pull/8083)).
