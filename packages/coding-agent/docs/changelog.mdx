@@ -10,11 +10,11 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="December 9, 2026" description="0.12.1-alpha.1">
+<Update label="December 9, 2026" description="0.12.1">
 
-Atomic 0.12.1-alpha.1 is the prerelease for 0.12.1. It cuts round trips on PostgreSQL resume, fixes Windows startup races, updates the bundled `impeccable` skill, and updates the documentation.
+Atomic 0.12.1 cuts round trips on PostgreSQL resume, fixes Windows startup races, updates the bundled `impeccable` skill, and updates the documentation.
 
-This prerelease includes these updates:
+This release includes these updates:
 
 - **Fewer round trips on session resume.** When you resume a session on a storage adapter, such as PostgreSQL, Atomic reads the header once and opens its read connection early. At a 50 ms round trip, that cuts about 100 ms from `--session` and about 150 ms from `--continue`. Atomic also keeps the open mark until the session starts and checks the mark and reads the revision in one round trip. That cuts about 90 ms more from `--session` and `--continue` at a 50 ms round trip ([#8072](https://github.com/bastani-inc/atomic/pull/8072), [#8083](https://github.com/bastani-inc/atomic/pull/8083))
 - **Closed late SQLite handles in `atomic storage status`.** When a database opens after the status probe stops waiting, `atomic storage status` now closes it. On Windows, the database file no longer stays locked until the command exits ([#8105](https://github.com/bastani-inc/atomic/pull/8105))
