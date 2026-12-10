@@ -114,7 +114,15 @@ function requestedWakes(taken: RestoringReservationTakeWakeResult): Array<Record
 }
 
 /** The wake columns, in the order a table from an older broker gets them. */
-const WAKE_COLUMNS = ["wake", "wake_requested", "wake_generation", "wake_depth", "wake_chain_until", "wake_due_at"];
+const WAKE_COLUMNS = [
+	"wake",
+	"wake_requested",
+	"wake_generation",
+	"wake_depth",
+	"wake_chain_until",
+	"wake_due_at",
+	"wake_sent",
+];
 
 describe("SQL reservation store wake schema (#4326)", () => {
 	test("a new table has the wake columns and both partial indexes (#4326)", async () => {

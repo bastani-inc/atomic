@@ -1,4 +1,8 @@
-import { ENDED_CHILD_QUEUE_BYTES_MAX, ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX } from "./ended-child-wakes.js";
+import {
+	ENDED_CHILD_OWNER_AWAY_MAX_MS,
+	ENDED_CHILD_QUEUE_BYTES_MAX,
+	ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX,
+} from "./ended-child-wakes.js";
 import { EndedChildQueueDeadlineError, EndedChildQueueFullError, EndedChildQueuePreWriteError } from "./ended-child-wakes.js";
 import { normalizeReservationTarget } from "./released-children.js";
 
@@ -13,12 +17,20 @@ const MEBIBYTE = 1024 * 1024;
 const mebibytes = (bytes: number): string => `${Math.ceil(bytes / MEBIBYTE)} MiB`;
 
 /**
- * Why a message the sender's broker kept for a released child another broker's owner reserved is not delivered after
- * that broker restarted: the child it was kept for no longer waits for it there (it came back, or its owner gave it up,
- * meanwhile), or is not the session that has its name now.
+ * Why a message the sender's broker queued for a released child another broker's owner reserved is not delivered: the
+ * reservation it waited on ended without that child registering under that owner (the owner gave the child up, or
+ * another session or owner took its place), as also after that broker restarted.
  */
 export function notHeldAgainReason(childName: string): string {
-	return `Intercom restarted before this message reached subagent ${JSON.stringify(childName)}, and the subagent it was kept for no longer waits for it. The message was not delivered.`;
+	return `Subagent ${JSON.stringify(childName)} this message was queued for no longer waits for it: the session that launched it gave it up, or another session took its place. The message was not delivered.`;
+}
+
+/**
+ * Why a message queued for a released child is not delivered: its owner's broker has not renewed the child's
+ * reservation for as long as an owner may be away.
+ */
+export function ownerAwayReason(childName: string): string {
+	return `Subagent ${JSON.stringify(childName)} did not come back for this message: the session that launched it has not been back for ${Math.round(ENDED_CHILD_OWNER_AWAY_MAX_MS / 86_400_000)} days. The message was not delivered; send it again if it is still needed.`;
 }
 
 /** Why a message for a released child cannot be kept, in the words of its refusal. */

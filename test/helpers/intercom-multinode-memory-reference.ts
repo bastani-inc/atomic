@@ -527,6 +527,8 @@ interface ReservationRecord {
 	wakeChain?: { readonly depth: number; readonly until: number };
 	/** When the wake the owner's broker deferred is due (`Date.now()`). */
 	wakeDueAt?: number;
+	/** The wake generation whose wake the owner's broker wrote to its owner. */
+	wakeSentGeneration?: number;
 	fencingToken: number;
 	gone?: string;
 	renewedAt: number;
@@ -556,6 +558,7 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 			? { wakeDueInMs: record.wakeDueAt - Date.now() }
 			: {}),
 		...(record.wakeDueAt !== undefined ? { wakeDeferred: true as const } : {}),
+		...(record.wakeSentGeneration === record.wakeGeneration ? { wakeSent: true as const } : {}),
 		fencingToken: record.fencingToken,
 		...(record.gone === undefined ? {} : { gone: record.gone }),
 	});
@@ -605,6 +608,7 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 				if (record.ownerSessionId !== request.ownerSessionId) {
 					record.ownerSessionId = request.ownerSessionId;
 					record.fencingToken = shared.nextToken++;
+					delete record.wakeSentGeneration;
 				}
 			} else {
 				record = {
@@ -644,6 +648,7 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 				record.wakeRequested = false;
 				delete record.wakeChain;
 				delete record.wakeDueAt;
+				delete record.wakeSentGeneration;
 			}
 			record.ownerBrokerId = request.ownerBrokerId;
 			record.group = request.group;
@@ -707,6 +712,19 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 			)
 				return { status: "stale" };
 			delete record.wakeDueAt;
+			return { status: "deferred" };
+		},
+		async wakeSent(reservationKey, epoch) {
+			if (reservationKey.length === 0) return invalid("empty-reservation-key");
+			const record = shared.records.get(reservationKey);
+			if (
+				record === undefined ||
+				record.end !== undefined ||
+				record.fencingToken !== epoch.fencingToken ||
+				record.wakeGeneration !== epoch.wakeGeneration
+			)
+				return { status: "stale" };
+			record.wakeSentGeneration = record.wakeGeneration;
 			return { status: "deferred" };
 		},
 		async deferWake(reservationKey, epoch, deferMs) {

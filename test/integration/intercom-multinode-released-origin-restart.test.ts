@@ -144,10 +144,12 @@ async function overTheRate(): Promise<Scenario> {
 	// Each wake releases the child, sends it one message, and lets it come back for it.
 	for (let round = 0; round < 2; round++) {
 		await reserve(owner, child);
-		const sent = sender.client.send(child.name, { text: `within the rate ${round}`, wakeEndedRecipient: true });
+		// Its wake goes out, and its sender is answered `queued`: it reaches the child once the child is back.
+		const sent = await sender.client.send(child.name, { text: `within the rate ${round}`, wakeEndedRecipient: true });
+		assert.equal(sent.queued, true, sent.reason);
 		await vi.waitFor(() => assert.equal(wakes.length, round + 1), WAIT);
 		const back = await comeBack(owner, child);
-		assert.equal((await sent).delivered, true);
+		await vi.waitFor(() => assert.ok(back.received.some(({ message }) => message.id === sent.id)), WAIT);
 		await harness.disconnect(back);
 		await vi.waitFor(
 			async () =>
@@ -244,7 +246,7 @@ test(
 				.filter(({ message }) => message.replyError !== undefined && queued.includes(message.replyTo ?? ""))
 				.map(({ message }) => ({ id: message.replyTo, reason: message.replyError }))
 				.sort((left, right) => queued.indexOf(left.id ?? "") - queued.indexOf(right.id ?? ""));
-		const reason = `Intercom restarted before this message reached subagent ${JSON.stringify(child.name)}, and the subagent it was kept for no longer waits for it. The message was not delivered.`;
+		const reason = `Subagent ${JSON.stringify(child.name)} this message was queued for no longer waits for it: the session that launched it gave it up, or another session took its place. The message was not delivered.`;
 		await vi.waitFor(
 			() =>
 				assert.deepEqual(
