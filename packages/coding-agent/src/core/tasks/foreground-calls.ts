@@ -1,33 +1,30 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { YieldReason } from "./contracts.ts";
 
-/** The tool call, by its session and call id, whose script a nested call runs for, while that nested call runs. */
-const nestedCallParents = new AsyncLocalStorage<string>();
-/** The tool calls of scripts that move to the background on a message, while they run: they, not their calls, move. */
-const movableScripts = new Set<string>();
-/** Per movable script, the tasks the calls it awaits have waited on: the notice of one is a result the script awaits. */
-const scriptAwaitedTasks = new Map<string, Set<string>>();
+/**
+ * The script call whose nested call runs now, by the script call's own signal: one per invocation, so that two calls
+ * with the same call id, in one session or two, never meet.
+ */
+const nestedCallParents = new AsyncLocalStorage<AbortSignal>();
+/** The script calls that move to the background on a message, while they run: they, not their calls, move. */
+const movableScripts = new WeakSet<AbortSignal>();
+/** Per movable script call, the tasks the calls it awaits have waited on: the notice of one is a result it awaits. */
+const scriptAwaitedTasks = new WeakMap<AbortSignal, Set<string>>();
 
-/** One tool call's key: its session and call id, so that the same call id in two sessions never meets. */
-function callKey(sessionId: string, toolCallId: string): string {
-	return `${sessionId}\0${toolCallId}`;
-}
-
-/** Runs `call`, a nested call that the tool call `parentId` of the session `sessionId` makes. */
-export function runNestedCall<T>(sessionId: string, parentId: string, call: () => T): T {
-	return nestedCallParents.run(callKey(sessionId, parentId), call);
+/** Runs `call`, a nested call that the tool call whose own signal is `parentCall` makes. */
+export function runNestedCall<T>(parentCall: AbortSignal | undefined, call: () => T): T {
+	return parentCall === undefined ? call() : nestedCallParents.run(parentCall, call);
 }
 
 /**
- * Marks the tool call `scriptCallId` of the session `sessionId` as a script that moves to the background on a message;
- * returns what unmarks it.
+ * Marks the tool call whose own signal is `scriptCall` as a script that moves to the background on a message; returns
+ * what unmarks it.
  */
-export function holdMovableScript(sessionId: string, scriptCallId: string): () => void {
-	const key = callKey(sessionId, scriptCallId);
-	movableScripts.add(key);
+export function holdMovableScript(scriptCall: AbortSignal): () => void {
+	movableScripts.add(scriptCall);
 	return () => {
-		movableScripts.delete(key);
-		scriptAwaitedTasks.delete(key);
+		movableScripts.delete(scriptCall);
+		scriptAwaitedTasks.delete(scriptCall);
 	};
 }
 
@@ -46,9 +43,9 @@ export function noteScriptAwaitedTask(taskId: string): void {
 	tasks.add(taskId);
 }
 
-/** Whether a call the script `scriptCallId` of the session `sessionId` awaits has waited on the task `taskId`. */
-export function scriptAwaitsTask(sessionId: string, scriptCallId: string, taskId: string): boolean {
-	return scriptAwaitedTasks.get(callKey(sessionId, scriptCallId))?.has(taskId) === true;
+/** Whether a call the script call whose own signal is `scriptCall` awaits has waited on the task `taskId`. */
+export function scriptAwaitsTask(scriptCall: AbortSignal, taskId: string): boolean {
+	return scriptAwaitedTasks.get(scriptCall)?.has(taskId) === true;
 }
 
 interface Watcher {

@@ -46,7 +46,7 @@ import {
 	holdMovableScript,
 	scriptAwaitsTask,
 } from "../../core/tasks/foreground-calls.ts";
-import { holdSchedulerPlace } from "../../core/tools/tool-concurrency.ts";
+import { keepCallsOwnUntil } from "../../core/tools/tool-concurrency.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.js";
@@ -784,16 +784,16 @@ export async function executeCodemode(
 ): Promise<AgentToolResult<CodemodeToolDetails>> {
 	const notify = codemodeNotices(options);
 	const calls = sessionForegroundCalls(ctx);
-	if (notify === undefined || calls === undefined) return runCodemode(id, input, signal, update, ctx, options);
+	if (notify === undefined || calls === undefined || signal === undefined)
+		return runCodemode(id, input, signal, update, ctx, options);
 	// The calls the script awaits run as its own: a message moves the script, never them, nor does the notice of a task
-	// one of them waits on.
-	const sessionId = ctx?.sessionManager.getSessionId() ?? "";
-	const releaseScript = holdMovableScript(sessionId, id);
+	// one of them waits on. The call's own signal names this run alone, also when a later call reuses its id.
+	const releaseScript = holdMovableScript(signal);
 	const started = performance.now();
 	const script = new AbortController();
-	const stopWithCall = () => script.abort(signal?.reason);
-	if (signal?.aborted) stopWithCall();
-	else signal?.addEventListener("abort", stopWithCall, { once: true });
+	const stopWithCall = () => script.abort(signal.reason);
+	if (signal.aborted) stopWithCall();
+	else signal.addEventListener("abort", stopWithCall, { once: true });
 	let attached = true;
 	const run = runCodemode(
 		id,
@@ -805,7 +805,7 @@ export async function executeCodemode(
 		ctx,
 		options,
 	).finally(releaseScript);
-	const release = foregroundRelease(calls, (taskId) => scriptAwaitsTask(sessionId, id, taskId));
+	const release = foregroundRelease(calls, (taskId) => scriptAwaitsTask(signal, taskId));
 	let first:
 		| { readonly kind: "settled"; readonly result: AgentToolResult<CodemodeToolDetails> }
 		| { kind: "released" };
@@ -816,18 +816,15 @@ export async function executeCodemode(
 		]);
 	} finally {
 		release.stop();
-		signal?.removeEventListener("abort", stopWithCall);
+		signal.removeEventListener("abort", stopWithCall);
 	}
 	if (first.kind === "settled") return first.result;
 	attached = false;
-	// The script keeps the call's place among the session's calls until it ends: a later call waits for it as for an
-	// exclusive call, and the calls the script makes are still the call's own.
-	holdSchedulerPlace(run);
+	// The calls the script makes stay the call's own, in its nested order; later calls of the session do not wait for it.
+	keepCallsOwnUntil(run);
 	// The calls the script still makes run on after this call returns, until the script ends.
-	if (signal !== undefined) {
-		const releaseLifetime = holdToolCallLifetime(signal);
-		void run.then(releaseLifetime, releaseLifetime);
-	}
+	const releaseLifetime = holdToolCallLifetime(signal);
+	void run.then(releaseLifetime, releaseLifetime);
 	const session = ctx?.getCurrentSessionSignal?.() ?? ctx?.sessionSignal;
 	const stopWithSession = () => script.abort(session?.reason);
 	if (session?.aborted) stopWithSession();

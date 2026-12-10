@@ -5,7 +5,9 @@ import {
 	ForegroundCalls,
 	holdMovableScript,
 	insideScriptAwaitedCall,
+	noteScriptAwaitedTask,
 	runNestedCall,
+	scriptAwaitsTask,
 } from "../src/core/tasks/foreground-calls.js";
 import { type HistoryTaskCompletionMessage, HistoryTaskRegistry } from "../src/core/tools/history-tasks.js";
 
@@ -129,19 +131,25 @@ test("a script's hold on its call's lifetime belongs to that call alone", () => 
 	assert.equal(heldToolCallLifetime(script.signal), undefined);
 });
 
-test("only the calls a movable script awaits in its own session run as the script's", () => {
-	const release = holdMovableScript("session-a", "call-1");
+test("two runs of a script with the same call id each keep their own awaited calls and tasks", () => {
+	const first = new AbortController().signal;
+	const second = new AbortController().signal;
+	const releaseFirst = holdMovableScript(first);
+	const releaseSecond = holdMovableScript(second);
 	try {
-		assert.equal(runNestedCall("session-a", "call-1", insideScriptAwaitedCall), true);
-		assert.equal(
-			runNestedCall("session-b", "call-1", insideScriptAwaitedCall),
-			false,
-			"the same call id in another session is not the script's",
-		);
-		assert.equal(runNestedCall("session-a", "call-2", insideScriptAwaitedCall), false);
+		runNestedCall(first, () => noteScriptAwaitedTask("task-of-first"));
+		runNestedCall(second, () => noteScriptAwaitedTask("task-of-second"));
+		assert.equal(scriptAwaitsTask(first, "task-of-first"), true);
+		assert.equal(scriptAwaitsTask(first, "task-of-second"), false, "a task the other run awaits is not this run's");
+		releaseFirst();
+		assert.equal(runNestedCall(first, insideScriptAwaitedCall), false, "the hold ends with its own run");
+		assert.equal(runNestedCall(second, insideScriptAwaitedCall), true, "the other run still awaits its calls");
+		assert.equal(scriptAwaitsTask(second, "task-of-second"), true);
+		assert.equal(runNestedCall(new AbortController().signal, insideScriptAwaitedCall), false);
 		assert.equal(insideScriptAwaitedCall(), false);
 	} finally {
-		release();
+		releaseFirst();
+		releaseSecond();
 	}
-	assert.equal(runNestedCall("session-a", "call-1", insideScriptAwaitedCall), false, "the hold ends with the script");
+	assert.equal(runNestedCall(second, insideScriptAwaitedCall), false);
 });

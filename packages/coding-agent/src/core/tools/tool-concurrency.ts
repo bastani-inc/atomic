@@ -24,21 +24,21 @@ export function resolveToolConcurrency<TArgs>(
 	}
 }
 
-/** The place a scheduled call holds while it runs, and the work it keeps the place for after it returns. */
+/** The work a scheduled call left running when it returned, whose calls are still the call's own. */
 interface SchedulerPlace {
-	readonly holds: Promise<void>[];
+	readonly work: Promise<void>[];
 }
 
 /** The place of the call that runs now, in whichever scheduler gave it. */
 const currentPlace = asyncScope<SchedulerPlace>();
 
 /**
- * Keeps the place of the call that runs now until `work` settles, also after the call returns: later calls wait for it
- * as they wait for the call, and the calls the work makes are still the call's own. A call that runs unscheduled keeps
- * no place.
+ * Keeps the calls that `work` makes the own calls of the call that runs now, also after that call returns, until `work`
+ * settles: they keep using its nested order. Later calls do not wait for the work, as they do not wait for a command
+ * that went on in the background. A call that runs unscheduled keeps nothing.
  */
-export function holdSchedulerPlace(work: Promise<unknown>): void {
-	currentPlace.getStore()?.holds.push(
+export function keepCallsOwnUntil(work: Promise<unknown>): void {
+	currentPlace.getStore()?.work.push(
 		work.then(
 			() => undefined,
 			() => undefined,
@@ -78,7 +78,7 @@ export class ToolExecutionScheduler {
 				: this.#lastExclusive
 					? [this.#lastExclusive]
 					: [];
-		const place: SchedulerPlace = { holds: [] };
+		const place: SchedulerPlace = { work: [] };
 		const execute = () => {
 			const scope = { mode, active: true };
 			return this.#scope.run(scope, () =>
@@ -86,9 +86,9 @@ export class ToolExecutionScheduler {
 					try {
 						return await run();
 					} finally {
-						if (place.holds.length === 0) scope.active = false;
+						if (place.work.length === 0) scope.active = false;
 						else
-							void Promise.all(place.holds).then(() => {
+							void Promise.all(place.work).then(() => {
 								scope.active = false;
 							});
 					}
@@ -96,13 +96,10 @@ export class ToolExecutionScheduler {
 			);
 		};
 		const task = blockers.length === 0 ? invoke(execute) : Promise.all(blockers).then(execute);
-		const settled = task
-			.then(
-				() => undefined,
-				() => undefined,
-			)
-			.then(() => Promise.all(place.holds))
-			.then(() => undefined);
+		const settled = task.then(
+			() => undefined,
+			() => undefined,
+		);
 		if (mode === "exclusive") {
 			this.#lastExclusive = settled;
 			this.#sharedSinceExclusive.clear();

@@ -296,3 +296,144 @@ return "script went on: " + JSON.stringify(run) + " then " + JSON.stringify(late
 		harness.cleanup();
 	}
 });
+
+test("a later call of the same message runs at once after a codemode script moves to the background, and the script's result arrives once", async () => {
+	const harness = await createHarness({
+		settings: {},
+		extensionFactories: [createCodemodeExtension()],
+		initialActiveToolNames: ["codemode", shell],
+	});
+	const { session } = harness;
+	const host = session.getAgentTaskHost();
+	const long = shellGate(shell, exitSeven);
+	const code = `return "script: " + JSON.stringify(await tools.${shell}({ command: ${JSON.stringify(long.command)}, wait: { budgetMs: ${LONG_BUDGET_MS} }, timeout: 60 }));`;
+	const quick = shell === "powershell" ? "Write-Output 'later call ran'" : "printf 'later call ran'";
+	harness.setResponses([
+		fauxAssistantMessage([fauxToolCall("codemode", { code }), fauxToolCall(shell, { command: quick })], {
+			stopReason: "toolUse",
+		}),
+		fauxAssistantMessage("Read the message"),
+		fauxAssistantMessage("Read the notice"),
+		fauxAssistantMessage("Read the notice"),
+	]);
+	const turn = session.prompt("Run the script and the command");
+	const scriptNotices = () =>
+		modelMessages(session).filter((message) => getMessageText(message).includes("Background codemode script"));
+	try {
+		await vi.waitFor(
+			() =>
+				assert.ok(host.taskRecords().some((task) => task.kind === "command" && task.execution.kind === "running")),
+			{ timeout: PROMPT_YIELD_MS },
+		);
+		await session.steer("Change direction now");
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					modelMessages(session).some((message) => getMessageText(message).includes("later call ran")),
+					"the later command ran while the script still runs",
+				),
+			{ timeout: PROMPT_YIELD_MS },
+		);
+		assert.equal(scriptNotices().length, 0, "the script still runs");
+		long.open();
+		await vi.waitFor(() => assert.equal(scriptNotices().length, 1, JSON.stringify(scriptNotices())), {
+			timeout: PROMPT_YIELD_MS,
+		});
+		assert.match(getMessageText(scriptNotices()[0]), /script: [\s\S]*finished/);
+		await settled(turn, PROMPT_YIELD_MS);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(scriptNotices().length, 1, "the script's result arrives once");
+	} finally {
+		session.pauseQueuedMessages();
+		long.open();
+		await turn.catch(() => {});
+		await session.closeSessionTasks();
+		harness.cleanup();
+	}
+});
+
+test("two codemode scripts with the same call id each move on their own and keep the calls they await", async () => {
+	const harness = await createHarness({
+		settings: {},
+		extensionFactories: [createCodemodeExtension()],
+		initialActiveToolNames: ["codemode", shell],
+	});
+	const { session } = harness;
+	const host = session.getAgentTaskHost();
+	const [first, second, third] = [
+		shellGate(shell, exitSeven),
+		shellGate(shell, exitSeven),
+		shellGate(shell, exitSeven),
+	];
+	const awaited = (gate: { command: string }) =>
+		`await tools.${shell}({ command: ${JSON.stringify(gate.command)}, wait: { budgetMs: ${LONG_BUDGET_MS} }, timeout: 60 })`;
+	const callId = "reused-call-id";
+	harness.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("codemode", { code: `return "first: " + JSON.stringify(${awaited(first)});` }, { id: callId }),
+			{
+				stopReason: "toolUse",
+			},
+		),
+		fauxAssistantMessage(
+			fauxToolCall(
+				"codemode",
+				{
+					code: `const a = ${awaited(second)};\nconst b = ${awaited(third)};\nreturn "second: " + JSON.stringify(a) + " then " + JSON.stringify(b);`,
+				},
+				{ id: callId },
+			),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Read the message"),
+		fauxAssistantMessage("Read the notice"),
+		fauxAssistantMessage("Read the notice"),
+		fauxAssistantMessage("Read the notice"),
+	]);
+	const running = () =>
+		host.taskRecords().filter((task) => task.kind === "command" && task.execution.kind === "running").length;
+	const moved = () =>
+		session.messages.filter(
+			(message) =>
+				message.role === "toolResult" &&
+				message.toolName === "codemode" &&
+				/continues in the background as codemode-\d+/.test(getMessageText(message)),
+		).length;
+	const scriptNotices = () =>
+		modelMessages(session).filter((message) => getMessageText(message).includes("Background codemode script"));
+	const turn = session.prompt("Run the scripts");
+	try {
+		await vi.waitFor(() => assert.equal(running(), 1), { timeout: PROMPT_YIELD_MS });
+		await session.steer("Change direction now");
+		await vi.waitFor(() => assert.equal(moved(), 1), { timeout: PROMPT_YIELD_MS });
+		await vi.waitFor(() => assert.equal(running(), 2, "the second script awaits its first command"), {
+			timeout: PROMPT_YIELD_MS,
+		});
+		// The first script ends; its notice moves the second script, whose calls stay its own.
+		first.open();
+		await vi.waitFor(() => assert.equal(moved(), 2), { timeout: PROMPT_YIELD_MS });
+		second.open();
+		await vi.waitFor(() => assert.equal(running(), 1, "the second script awaits its next command"), {
+			timeout: PROMPT_YIELD_MS,
+		});
+		await session.steer("Another message");
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		third.open();
+		await vi.waitFor(() => assert.equal(scriptNotices().length, 2, JSON.stringify(scriptNotices())), {
+			timeout: PROMPT_YIELD_MS,
+		});
+		const texts = scriptNotices().map(getMessageText);
+		assert.ok(texts.some((text) => /first: [\s\S]*finished/.test(text)));
+		assert.ok(
+			texts.some((text) => /second: [\s\S]*finished[\s\S]* then [\s\S]*finished/.test(text)),
+			`the second script got both of its commands' own output: ${JSON.stringify(texts)}`,
+		);
+		await settled(turn, PROMPT_YIELD_MS);
+	} finally {
+		session.pauseQueuedMessages();
+		for (const gate of [first, second, third]) gate.open();
+		await turn.catch(() => {});
+		await session.closeSessionTasks();
+		harness.cleanup();
+	}
+});

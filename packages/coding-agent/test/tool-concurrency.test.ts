@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { describe, expect, test, vi } from "vitest";
 import {
-	holdSchedulerPlace,
+	keepCallsOwnUntil,
 	resolveToolConcurrency,
 	scheduleToolExecution,
 	ToolExecutionScheduler,
@@ -257,29 +257,34 @@ describe("session tool batches", () => {
 	});
 });
 
-test("an exclusive call that keeps its place for work it left running holds later calls until that work ends", async () => {
+test("work an exclusive call left running after it returned holds no later call, and its own calls run as the call's", async () => {
 	const scheduler = new ToolExecutionScheduler();
 	const work = Promise.withResolvers<void>();
+	const later = Promise.withResolvers<void>();
 	const order: string[] = [];
+	let workDone: Promise<void> | undefined;
 	const first = await scheduler.schedule("exclusive", async () => {
-		holdSchedulerPlace(
-			work.promise.then(async () => {
-				// The work's own calls still run in the call's place, not behind it.
-				await scheduler.schedule("exclusive", async () => {
-					order.push("work's own call");
-				});
-				order.push("work ended");
-			}),
-		);
+		workDone = work.promise.then(async () => {
+			// The work's own call runs as the call's, not behind the later exclusive call that still runs.
+			await scheduler.schedule("exclusive", async () => {
+				order.push("work's own call");
+			});
+			order.push("work ended");
+		});
+		keepCallsOwnUntil(workDone);
 		return "returned early";
 	});
 	assert.equal(first, "returned early");
-	const later = scheduler.schedule("shared", async () => {
-		order.push("later call");
+	const laterCall = scheduler.schedule("exclusive", async () => {
+		order.push("later call started");
+		await later.promise;
+		order.push("later call ended");
 	});
-	await new Promise((resolve) => setTimeout(resolve, 20));
-	assert.deepEqual(order, [], "a later call waits for the work the exclusive call left running");
+	await vi.waitFor(() => assert.deepEqual(order, ["later call started"]), { timeout: 2_000 });
 	work.resolve();
-	await later;
-	assert.deepEqual(order, ["work's own call", "work ended", "later call"]);
+	await workDone;
+	assert.deepEqual(order, ["later call started", "work's own call", "work ended"]);
+	later.resolve();
+	await laterCall;
+	assert.deepEqual(order, ["later call started", "work's own call", "work ended", "later call ended"]);
 });
