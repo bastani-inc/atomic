@@ -3875,7 +3875,9 @@ export class MultiNodeRouter {
 			const current = await this.activeReservation(request.reservationKey);
 			if (current?.wake !== true || current.ownerSessionId !== request.ownerSessionId || !sameEpoch(current, request))
 				continue;
-			this.deliverWakeRequest(request);
+			// The wake went out for a generation whose wake was deferred: its deferral is over, whichever request sent it.
+			if (this.deliverWakeRequest(request) === "sent" && current.wakeDeferred === true)
+				await this.endDeferral(request.reservationKey, current);
 		}
 	}
 
@@ -3977,7 +3979,12 @@ export class MultiNodeRouter {
 		const current = await this.activeReservation(key);
 		if (current?.wake !== true || current.ownerSessionId !== request.ownerSessionId) return;
 		const mirror = this.mirrored.get(key);
-		if (mirror === undefined || mirror.woken === true || mirror.lease.fencingToken !== current.fencingToken) return;
+		if (mirror === undefined || mirror.lease.fencingToken !== current.fencingToken) return;
+		// Another request sent the wake meanwhile: the deferral is over all the same.
+		if (mirror.woken === true) {
+			if (sameEpoch(deferred.epoch, current)) await this.endDeferral(key, deferred.epoch);
+			return;
+		}
 		if (this.deferredWakes.has(key)) return;
 		if (!sameEpoch(deferred.epoch, current)) {
 			await this.wakeWaitingChild(key);

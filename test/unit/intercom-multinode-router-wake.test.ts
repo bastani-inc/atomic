@@ -267,6 +267,8 @@ async function startNode(
 		readonly firstTakeGate?: Promise<void>;
 		/** While `left` is above 0, ending a deferral fails, as on a transient database error, and counts down. */
 		readonly wakeWentOutFailures?: { left: number };
+		/** The next read of a reservation waits for `next` once it is set, and clears it, as one slow read would. */
+		readonly slowRead?: { next?: Promise<void> };
 		/** Writes to these sockets fail, as to a connection that just closed. */
 		readonly unwritable?: ReadonlySet<net.Socket>;
 		/** While `lost` is set, the hints other brokers send this one never reach it. */
@@ -343,6 +345,14 @@ async function startNode(
 		},
 		reservations: {
 			...inner.reservations,
+			read: async (key) => {
+				const slow = options.slowRead?.next;
+				if (slow !== undefined) {
+					options.slowRead!.next = undefined;
+					await slow;
+				}
+				return inner.reservations.read(key);
+			},
 			requestWake: async (key, claim) => {
 				spied.requestWakeCalls.push(key);
 				if (options.requestWakeStatus !== undefined) return { status: options.requestWakeStatus };
@@ -649,6 +659,7 @@ describe("router reservation wake (#4326)", () => {
 				readonly afterDeferWake?: () => void;
 				readonly unwritable?: ReadonlySet<net.Socket>;
 				readonly wakeWentOutFailures?: { left: number };
+				readonly slowRead?: { next?: Promise<void> };
 			} = {},
 			hints: { lost: boolean } = { lost: false },
 		) {
@@ -676,7 +687,7 @@ describe("router reservation wake (#4326)", () => {
 			const key = releasedReservationKey("child");
 			reserve(ownerNode, key, owner, true);
 			await flush();
-			return { ownerNode, origin, owner, sender, key };
+			return { ownerNode, origin, owner, sender, key, shared };
 		}
 
 		test("a send over the child's wake rate is answered queued at once where it was sent, and held past 20 s until the deferred wake", async () => {
@@ -820,6 +831,51 @@ describe("router reservation wake (#4326)", () => {
 			assert.ok(read.status === "active" && read.reservation.wakeDeferred === undefined);
 			await passSeconds(25);
 			assert.equal(origin.failedHeld.length, 1, "the send fails once the usual hold after the deferral runs out");
+		});
+
+		test("a deferred wake that another request for the same generation sent while its own read was slow still ends the deferral", async () => {
+			vi.useFakeTimers({
+				toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+			});
+			const slowRead: { next?: Promise<void> } = {};
+			const { ownerNode, origin, owner, sender, key, shared } = await overTheRate(undefined, { slowRead });
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			await passSeconds(58);
+			const before = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(before.status === "active" && before.reservation.wakeDeferred === true);
+			// The due timer's own read of the reservation is slow.
+			let finishRead: () => void = () => {};
+			slowRead.next = new Promise<void>((resolve) => {
+				finishRead = resolve;
+			});
+			await passSeconds(3);
+			// Meanwhile a request for the same wake generation is taken and sent, as at an outcome poll.
+			const { fencingToken, wakeGeneration } = before.reservation;
+			assert.equal(
+				(
+					await ownerNode.state.reservations.requestWake(reservationKeyFor(key), {
+						fencingToken,
+						wakeGeneration,
+						messageId: randomUUID(),
+					})
+				).status,
+				"requested",
+			);
+			await (await shared.connectBus()).publish({
+				brokerId: ownerNode.router.brokerId,
+				reason: "outcome",
+				version: 0,
+			});
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 3, "the other request sent the wake");
+			finishRead();
+			await flush();
+			await flush();
+			const after = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(after.status === "active" && after.reservation.wakeDeferred === undefined, "the deferral is over");
 		});
 
 		test("a deferral whose end could not be written is ended at a later outcome poll", async () => {
