@@ -401,6 +401,11 @@ test("two codemode scripts with the same call id each move on their own and keep
 		).length;
 	const scriptNotices = () =>
 		modelMessages(session).filter((message) => getMessageText(message).includes("Background codemode script"));
+	const nestedIds: string[] = [];
+	const unsubscribe = session.subscribe((event) => {
+		if (event.type === "tool_execution_start" && "parentToolCallId" in event && event.parentToolCallId === callId)
+			nestedIds.push(event.toolCallId);
+	});
 	const turn = session.prompt("Run the scripts");
 	try {
 		await vi.waitFor(() => assert.equal(running(), 1), { timeout: PROMPT_YIELD_MS });
@@ -429,7 +434,16 @@ test("two codemode scripts with the same call id each move on their own and keep
 			`the second script got both of its commands' own output: ${JSON.stringify(texts)}`,
 		);
 		await settled(turn, PROMPT_YIELD_MS);
+		assert.equal(nestedIds.length, 3, JSON.stringify(nestedIds));
+		assert.equal(new Set(nestedIds).size, 3, `each nested call has its own id: ${JSON.stringify(nestedIds)}`);
+		const records = session.messages.flatMap((message) =>
+			message.role === "toolResult" && message.toolName === "codemode"
+				? [(message.nestedCalls?.calls ?? []).map((call) => call.id)]
+				: [],
+		);
+		assert.deepEqual(records, [[nestedIds[0]], [nestedIds[1]]], "each result records the calls its own script made");
 	} finally {
+		unsubscribe();
 		session.pauseQueuedMessages();
 		for (const gate of [first, second, third]) gate.open();
 		await turn.catch(() => {});

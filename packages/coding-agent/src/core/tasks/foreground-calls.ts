@@ -13,7 +13,12 @@ const scriptAwaitedTasks = new WeakMap<AbortSignal, Set<string>>();
 
 /** Runs `call`, a nested call that the tool call whose own signal is `parentCall` makes. */
 export function runNestedCall<T>(parentCall: AbortSignal | undefined, call: () => T): T {
-	return parentCall === undefined ? call() : nestedCallParents.run(parentCall, call);
+	return parentCall === undefined ? nestedCallParents.exit(call) : nestedCallParents.run(parentCall, call);
+}
+
+/** The own signal of the tool call whose nested call runs now. */
+export function nestedCallParent(): AbortSignal | undefined {
+	return nestedCallParents.getStore();
 }
 
 /**

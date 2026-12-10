@@ -3,7 +3,9 @@ import { type ToolCall, validateToolArguments } from "@bastani/atomic-ai";
 import type { ToolResultMessage } from "@bastani/atomic-ai/compat";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import type { ExecuteToolOptions } from "./extensions/context-types.ts";
+import { heldToolCallLifetime } from "./extensions/tool-call-lifetime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.js";
+import { nestedCallParent } from "./tasks/foreground-calls.ts";
 import { combineUsage } from "./usage-totals.ts";
 
 const runners = new WeakMap<AgentSession, NestedToolCallRunner>();
@@ -101,7 +103,14 @@ export function executeNestedToolCall(
 		});
 		runners.set(session, runner);
 	}
-	return runner.execute(callerId, name, args, options);
+	const parent = nestedCallParent();
+	return runner.execute(
+		callerId,
+		name,
+		args,
+		options,
+		parent === undefined ? undefined : { signal: parent, returned: heldToolCallLifetime(parent) !== undefined },
+	);
 }
 
 export function recordNestedToolCalls(session: AgentSession, message: ToolResultMessage): void {
