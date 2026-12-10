@@ -4,6 +4,8 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+## [0.12.3-alpha.2] - 2026-12-10
+
 ### Changed
 
 - A busy interactive main session reads an incoming message at its next step, as a busy session without a UI does. It no longer holds the message until it goes idle or for 30 seconds ([#8126](https://github.com/bastani-inc/atomic/pull/8126)).

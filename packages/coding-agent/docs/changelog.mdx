@@ -10,6 +10,20 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="December 10, 2026" description="0.12.3-alpha.2">
+
+Atomic 0.12.3-alpha.2 moves a tool call that waits to the background when a message arrives. It also lets subagents and shell commands start without a wait for others to end, limits wakes of released subagents, and fixes Bedrock proxy requests.
+
+It includes these updates:
+
+- **Messages no longer wait behind a tool call.** A tool call that waits moves to the background at once when a message for the session arrives. That message can come from you, from Intercom, or from a task heartbeat or task notice. This applies to `bash` and `powershell` commands, `wait` actions, `history://` reads and searches, `subagent` waits and resumes, Intercom `send` and `ask`, and `codemode` scripts. The work continues, and its result arrives one time. The footer line about late task notices is gone ([#8126](https://github.com/bastani-inc/atomic/pull/8126))
+- **Subagents of one call do not wait for each other.** Without `parallel.runningCapacity`, every subagent starts its turn at once, also when more than 1,000 subagents run ([#8132](https://github.com/bastani-inc/atomic/pull/8132))
+- **Shell commands start while servers run.** A shell command holds its slot only while it starts: until its first output, or 10 seconds without output. Dev servers and watchers that never end no longer stop a queued command ([#8136](https://github.com/bastani-inc/atomic/pull/8136))
+- **Amazon Bedrock requests through a proxy.** On Node.js 24.24.0 and 26.15.0, Bedrock requests through a proxy no longer fail at random with `socket hang up (ECONNRESET)`. An aborted request also closes the proxy connection that it started to open ([#8133](https://github.com/bastani-inc/atomic/pull/8133))
+- **Bounded wakes for released subagents.** Intercom messages from other sessions wake a released subagent at most 2 times each minute and 6 times each 10 minutes, as for a finished subagent. A `send` or `ask` over the limit returns at once as queued, and the message arrives in order at the next allowed wake. A chain of subagents that wake each other stops at depth 4 ([#8128](https://github.com/bastani-inc/atomic/pull/8128))
+
+</Update>
+
 <Update label="December 10, 2026" description="0.12.3-alpha.1">
 
 Atomic 0.12.3-alpha.1 adds Google's Nano Banana image models and starts queued subagents in batches.
