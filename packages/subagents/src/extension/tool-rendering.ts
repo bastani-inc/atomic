@@ -36,6 +36,7 @@ import {
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
 import type { TaskResult, WaitOutcome } from "../../../coding-agent/src/core/tasks/contracts.js";
+import { movedLaunchState, onMovedLaunchEnd } from "../runs/foreground/moved-launch.js";
 import { currentChildWorktreeNote } from "../runs/foreground/run-worktrees.js";
 import {
 	clearSubagentChildTranscriptCache,
@@ -52,7 +53,7 @@ import {
 	SUBAGENT_CHILD_GONE_STATUS,
 	SUBAGENT_CHILD_RELEASED_STATUS,
 } from "../runs/foreground/subagent-child-records.js";
-import { getBurstDisplay } from "../runs/foreground/subagent-executor-burst-display.js";
+import { type BurstDisplaySnapshot, getBurstDisplay } from "../runs/foreground/subagent-executor-burst-display.js";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor-types.js";
 import { subagentTaskResultLabel } from "../runs/foreground/task-execution.js";
 import { retainedTaskOutput } from "../runs/foreground/task-output-retention.js";
@@ -1449,6 +1450,56 @@ export function renderSubagentToolCall(args: SubagentParamsLike, theme: Theme, c
 	});
 }
 
+/**
+ * The card of a launch that a message moved to the background under the key `key`: preparing while it prepares, then
+ * the card of its own result, whose subagents it shows as they run. A reopened transcript, whose launch this process
+ * does not keep, says where its outcome is.
+ */
+function renderMovedLaunch(
+	key: string,
+	options: { expanded: boolean; isPartial: boolean },
+	theme: Theme,
+	context: RenderContext,
+): Component {
+	const request = renderRequests.get(context.state) ?? (context.args as SubagentParamsLike | undefined);
+	const labels = expandParallelTasksBounded(request).items;
+	let ended: Component | undefined;
+	let stopRedraw: (() => void) | undefined;
+	return {
+		invalidate() {
+			ended?.invalidate();
+		},
+		render(width) {
+			const launch = movedLaunchState(key);
+			if (launch?.kind === "ended") {
+				stopRedraw?.();
+				// Its own result, never a burst that another call with the same call id shows.
+				ended ??= renderResultBody(launch.result, undefined, options, theme, context);
+				return ended.render(width);
+			}
+			// Once the launch ends, the card draws again with its result.
+			if (launch?.kind === "preparing") stopRedraw ??= onMovedLaunchEnd(key, () => context.invalidate());
+			const line =
+				launch === undefined
+					? "Went on in the background · a later message gives its outcome"
+					: "Preparing · continues in the background";
+			const blocks = (
+				labels.length > 0 ? labels : [{ agent: request?.agent ?? "agent", task: request?.task ?? "" }]
+			).map(
+				(label) =>
+					new ToolBlock({
+						status: launch === undefined ? "info" : "running",
+						title: "Agent",
+						args: formatAgentBlockArgs(label.agent, label.task),
+						details: new OneLine(theme.fg("muted", line)),
+						outputPad: context.outputPad,
+					}),
+			);
+			return (blocks.length === 1 ? blocks[0]! : new ToolBlockGroup(blocks)).render(width);
+		},
+	};
+}
+
 export function renderSubagentToolResult(
 	result: AgentToolResult<Details>,
 	options: { expanded: boolean; isPartial: boolean },
@@ -1460,9 +1511,21 @@ export function renderSubagentToolResult(
 		clearSubagentChildTranscriptCache(context.state);
 		expandedSectionCaches.delete(context.state);
 	}
+	if (result.details?.movedLaunch !== undefined)
+		return renderMovedLaunch(result.details.movedLaunch, options, theme, context);
 	const burst = getBurstDisplay(context.toolCallId);
 	if (burst && !burst.owner) return new ToolBlockGroup([]);
-	result = burst?.result ?? result;
+	return renderResultBody(burst?.result ?? result, burst, options, theme, context);
+}
+
+/** The card of `result`, as the call shows it; `burst` is the launch burst that the call owns, if any. */
+function renderResultBody(
+	result: AgentToolResult<Details>,
+	burst: BurstDisplaySnapshot | undefined,
+	options: { expanded: boolean; isPartial: boolean },
+	theme: Theme,
+	context: RenderContext,
+): Component {
 	const request = renderRequests.get(context.state) ?? (context.args as SubagentParamsLike | undefined);
 	if (result.details?.taskError) {
 		if (request?.action || result.details?.mode === "management") {
@@ -1741,5 +1804,5 @@ export function renderSubagentToolResult(
 		!result.details?.progress?.length
 	)
 		return new Text(theme.fg("error", `✗ ${displayText(text.text)}`), 0, 0);
-	return renderLiveSubagentResult(burst?.result ?? result, options, theme, context);
+	return renderLiveSubagentResult(result, options, theme, context);
 }

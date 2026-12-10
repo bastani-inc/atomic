@@ -92,9 +92,8 @@ These calls move to the background:
 - `subagent({ action: "resume", id })` while the subagent starts again. The resume continues, and the result of the subagent arrives as a completion notice. If the subagent cannot start, a message tells you why.
 - An Intercom `send` that waits for delivery. The send keeps its place in the order of your sends, and a message gives its outcome.
 - An Intercom `ask` that waits for delivery or for its reply. The ask stays pending, and the reply arrives later as a message.
+- A `subagent` launch while it prepares its subagents, for example while it creates a worktree. The launch continues, and a message gives its task IDs or tells you why it failed.
 - A `codemode` script, with the calls that it awaits. The calls continue for the script, and the result of the script arrives later as a completion notice. Later tool calls do not wait for the script.
-
-A `subagent` launch is not in this list: it returns at admission and never waits for other subagents.
 
 The work continues, and its result arrives one time: in the call, or later as a notice. If a message already waits for the next step when one of these calls starts, the call moves to the background at once. A follow-up message waits for the end of the run, so it moves only a call that is already waiting.
 

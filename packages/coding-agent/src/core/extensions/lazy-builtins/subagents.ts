@@ -41,6 +41,7 @@ const SUBAGENT_LATE_TOOL_RESULT_TYPE = "subagent-late-tool-result";
 const SUBAGENT_RESUME_NOTE_TYPE = "subagent-resume-note";
 const SUBAGENT_CONTROL_MESSAGE_TYPE = "subagent_control_notice";
 const SUBAGENT_ATTEMPT_NOTICE_TYPE = "subagent-attempt";
+const SUBAGENT_LAUNCH_OUTCOME_TYPE = "subagent_launch_outcome";
 const SUBAGENT_CHILD_RECORD_TYPE = "subagent-child";
 
 const SUBAGENT_MESSAGE_TYPES: ReadonlySet<string> = new Set([
@@ -50,6 +51,7 @@ const SUBAGENT_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 	SUBAGENT_RESUME_NOTE_TYPE,
 	SUBAGENT_CONTROL_MESSAGE_TYPE,
 	SUBAGENT_ATTEMPT_NOTICE_TYPE,
+	SUBAGENT_LAUNCH_OUTCOME_TYPE,
 ]);
 
 const INTERCOM_CONNECTED_EVENT = "intercom:connected";
@@ -686,6 +688,7 @@ export const subagentsLazyBuiltinSpec: LazyBuiltinSpec = {
 			SUBAGENT_RESUME_NOTE_TYPE,
 			SUBAGENT_CONTROL_MESSAGE_TYPE,
 			SUBAGENT_ATTEMPT_NOTICE_TYPE,
+			SUBAGENT_LAUNCH_OUTCOME_TYPE,
 		] as const) {
 			atomic.registerMessageRenderer(customType, (message, options, theme) => {
 				const loaded = controller.active?.captured.messageRenderers.get(customType);
