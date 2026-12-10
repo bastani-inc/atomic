@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Intercom messages from other sessions wake a released subagent at most 2 times each minute and 6 times each 10 minutes. These are the same limits as for a finished subagent. A `send` or `ask` over the limit returns at once as queued, and the message arrives in order at the next allowed wake. Atomic does not refuse it. A chain of subagents waking each other stops at depth 4 ([#8128](https://github.com/bastani-inc/atomic/pull/8128)).
+- Shell command slots bound how many commands start at once, not how many run. A command holds its slot only while it starts: until its first output, or 10 seconds without output. Dev servers and watchers that never end no longer keep a queued command from starting, and a queued command always starts ([#8136](https://github.com/bastani-inc/atomic/pull/8136)).
+- A message for a session no longer waits behind a tool call that waits. When you send a message, or an Intercom message, a task heartbeat, or a task notice arrives, the call moves to the background at once. This applies to `bash` and `powershell` commands, `{ action: "wait" }`, `history://` reads and searches, and `subagent` waits and resumes. It also applies to an Intercom `send` that waits for delivery, an `ask` that waits for delivery or for its reply, and `codemode` scripts. The model reads the message at its next step. The work continues, and its result arrives one time ([#8126](https://github.com/bastani-inc/atomic/pull/8126)).
+- A `codemode` script in the background continues with the calls that it awaits. Its result arrives as a completion notice. Later tool calls do not wait for it, and its `store()` writes persist when it ends ([#8126](https://github.com/bastani-inc/atomic/pull/8126)).
+
+### Fixed
+
+- On Node.js 24.24.0 and 26.15.0, Amazon Bedrock requests through a proxy no longer fail at random with `socket hang up (ECONNRESET)` when Atomic is busy ([#8133](https://github.com/bastani-inc/atomic/pull/8133)).
+
+### Removed
+
+- The footer line about late task notices, for example `2 notices for this session have waited over 60 s; oldest: this session, 240 s`, is gone. SDK and RPC hosts still get `delivery_overdue` and `delivery_recovered` events ([#8126](https://github.com/bastani-inc/atomic/pull/8126)).
+
 ## [0.12.3-alpha.1] - 2026-12-10
 
 Atomic 0.12.3-alpha.1 adds Google's Nano Banana image models and starts queued subagents in batches.
