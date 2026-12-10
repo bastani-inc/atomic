@@ -1,6 +1,7 @@
+import type { ClientRequest } from "node:http";
 import type { Agent as HttpsAgent } from "node:https";
 import { connect as connectNet, isIP, isIPv6, Socket } from "node:net";
-import { connect as connectTls } from "node:tls";
+import { connect as connectTls, type TLSSocket } from "node:tls";
 import {
 	BedrockRuntimeClient,
 	type BedrockRuntimeClientConfig,
@@ -725,12 +726,63 @@ function withServerName<T extends { host?: string | null; servername?: string }>
 		: options;
 }
 
+/** A connection closed before the request was sent, as Node.js reports it, so it reads as a reset connection. */
+function connectionHungUp(): Error {
+	return Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+}
+
+/**
+ * Destroys `socket` when `request` is destroyed, until the returned function is called. Node.js destroys only the socket
+ * a request already has, and these agents set up a connection before they hand it over, so an aborted or timed-out
+ * request must close that connection itself.
+ */
+function destroyWithRequest(request: ClientRequest, socket: Socket): () => void {
+	const destroy = request.destroy;
+	request.destroy = function (this: ClientRequest, error?: Error) {
+		socket.destroy(error ?? connectionHungUp());
+		return destroy.call(this, error);
+	};
+	if (request.destroyed) socket.destroy(connectionHungUp());
+	return () => {
+		request.destroy = destroy;
+	};
+}
+
+/**
+ * `socket` once its TLS handshake is done. Node.js 24.24.0 and 26.15.0 fail a request with "socket hang up" when the
+ * socket it gets already holds unread bytes, and on a busy event loop the server's handshake reply is such bytes until
+ * the handshake reads it. A handshake that fails rejects with its error, and the socket is destroyed, as it is when
+ * `request` is destroyed first.
+ */
+function handshakeDone(request: ClientRequest, socket: TLSSocket): Promise<TLSSocket> {
+	const stopDestroying = destroyWithRequest(request, socket);
+	return new Promise((resolve, reject) => {
+		const onSecure = () => {
+			stopDestroying();
+			socket.removeListener("error", onError);
+			socket.removeListener("close", onClose);
+			resolve(socket);
+		};
+		// Stays after a failure: Node.js can report an error after the close.
+		const onError = (error: Error) => {
+			stopDestroying();
+			socket.removeListener("secureConnect", onSecure);
+			socket.destroy();
+			reject(error);
+		};
+		const onClose = () => onError(connectionHungUp());
+		socket.once("secureConnect", onSecure);
+		socket.on("error", onError);
+		socket.once("close", onClose);
+	});
+}
+
 /**
  * The agent for an HTTPS endpoint through the proxy. It opens the tunnel as https-proxy-agent does, except that a failed
  * connection to the proxy rejects the request and never goes unhandled, and its end before the proxy answered is
  * reported as a reset connection. What that connection fails with before the tunnel opens is recorded as the proxy's: a
- * certificate the proxy shows is then named as the proxy's, not the endpoint's. The endpoint's own TLS session runs over
- * the tunnel after `connect` returns, so its failures are never recorded.
+ * certificate the proxy shows is then named as the proxy's, not the endpoint's. The endpoint's own TLS handshake then
+ * runs over the tunnel before `connect` returns, and its failures are never recorded.
  */
 class ProxyHopHttpsAgent extends HttpsProxyAgent<string> {
 	override async connect(...[request, options]: Parameters<HttpsProxyAgent<string>["connect"]>): Promise<Socket> {
@@ -747,6 +799,7 @@ class ProxyHopHttpsAgent extends HttpsProxyAgent<string> {
 		headers.Host = `${host}:${options.port}`;
 		if (!headers["Proxy-Connection"]) headers["Proxy-Connection"] = this.keepAlive ? "Keep-Alive" : "close";
 		const answer = readTunnelAnswer(socket);
+		const stopDestroying = destroyWithRequest(request, socket);
 		const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`);
 		socket.write(`CONNECT ${host}:${options.port} HTTP/1.1\r\n${lines.join("")}\r\n`);
 		let response: TunnelAnswer;
@@ -755,6 +808,8 @@ class ProxyHopHttpsAgent extends HttpsProxyAgent<string> {
 		} catch (error) {
 			recordProxyConnectionFailure(error, proxy);
 			throw error;
+		} finally {
+			stopDestroying();
 		}
 		request.emit("proxyConnect", response.connect);
 		this.emit("proxyConnect", response.connect, request);
@@ -764,7 +819,7 @@ class ProxyHopHttpsAgent extends HttpsProxyAgent<string> {
 			request.once("socket", (tunnel: Socket) => setImmediate(() => tunnel.resume()));
 			if (!options.secureEndpoint) return socket;
 			const { host: _host, path: _path, port: _port, ...endpoint } = withServerName(options);
-			return connectTls({ ...endpoint, socket });
+			return handshakeDone(request, connectTls({ ...endpoint, socket }));
 		}
 		// The proxy's own answer is handed to the HTTP client as the response, on a socket that sends the request nowhere.
 		socket.destroy();
@@ -780,8 +835,9 @@ class ProxyHopHttpsAgent extends HttpsProxyAgent<string> {
 
 /**
  * The agent for a plain HTTP endpoint through the proxy, which carries the request on its connection to the proxy: every
- * failure of that connection is the proxy's, including an https proxy's certificate, refused after `connect` returns.
- * Sets `servername` for a non-IP https proxy host so SNI-routed proxies select the right certificate on Node.js too.
+ * failure of that connection is the proxy's, including an https proxy's certificate. An https proxy's TLS handshake is
+ * done before `connect` returns. Sets `servername` for a non-IP https proxy host so SNI-routed proxies select the right
+ * certificate on Node.js too.
  */
 class ProxyHopHttpAgent extends HttpProxyAgent<string> {
 	constructor(...args: ConstructorParameters<typeof HttpProxyAgent<string>>) {
@@ -793,6 +849,7 @@ class ProxyHopHttpAgent extends HttpProxyAgent<string> {
 		let socket: Socket;
 		try {
 			socket = await super.connect(...args);
+			if (this.proxy.protocol === "https:") await handshakeDone(args[0], socket as TLSSocket);
 		} catch (error) {
 			recordProxyConnectionFailure(error, this.proxy);
 			throw error;

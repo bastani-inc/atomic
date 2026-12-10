@@ -3,7 +3,12 @@ import { execFile } from "node:child_process";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { type ClientRequest, createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
+import {
+	connect as connectNet,
+	createServer as createNetServer,
+	type Server as NetServer,
+	type Socket,
+} from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -961,4 +966,235 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 		},
 		NODE_CA_CHILD_TIMEOUT_MS,
 	);
+});
+
+/**
+ * Blocks the event loop for a moment as each TLS client socket starts its handshake, so the server's handshake reply is
+ * already waiting in the socket when the request receives it, as on a loaded machine. Node.js 24.24.0 and 26.15.0 fail
+ * a request whose socket has unread bytes at that point with "socket hang up" (nodejs/node#68144).
+ */
+const SLOW_HANDSHAKE_SOURCE = `import tls from "node:tls";
+import { syncBuiltinESMExports } from "node:module";
+const block = () => { const until = Date.now() + 100; while (Date.now() < until); };
+const connect = tls.connect;
+tls.connect = function (...args) {
+	const socket = connect.apply(this, args);
+	if (socket.connecting) socket.once("connect", block);
+	else block();
+	return socket;
+};
+syncBuiltinESMExports();`;
+
+describe("Amazon Bedrock through a proxy on a busy event loop", () => {
+	it(
+		"gets the answer when a TLS handshake reply arrives before the request has its socket, on Node.js and Bun",
+		async () => {
+			const ca = createTestCertificate({ subject: "Bedrock Busy Loop CA", ca: true, keyUsage: ["keyCertSign"] });
+			const localhost = createTestCertificate({
+				subject: "localhost",
+				issuer: ca,
+				keyUsage: ["digitalSignature"],
+				extendedKeyUsage: ["serverAuth"],
+				altNames: ["localhost"],
+			});
+			const caDir = mkdtempSync(join(tmpdir(), "atomic-bedrock-busy-ca-"));
+			tempDirs.push(caDir);
+			const caPath = join(caDir, "ca.pem");
+			writeFileSync(caPath, ca.cert);
+
+			const streamBody = bedrockEventStream("busy-ok");
+			const answer = (socket: Socket) => {
+				socket.on("error", () => {});
+				let received = Buffer.alloc(0);
+				socket.on("data", (chunk: Buffer) => {
+					received = Buffer.concat([received, chunk]);
+					const headerEnd = received.indexOf("\r\n\r\n");
+					if (headerEnd === -1) return;
+					const length = Number(
+						received
+							.subarray(0, headerEnd)
+							.toString("latin1")
+							.match(/\r\ncontent-length:\s*(\d+)/i)?.[1] ?? 0,
+					);
+					if (received.length < headerEnd + 4 + length) return;
+					socket.end(
+						Buffer.concat([
+							Buffer.from(
+								`HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: ${streamBody.length}\r\nConnection: close\r\n\r\n`,
+								"latin1",
+							),
+							streamBody,
+						]),
+					);
+				});
+			};
+
+			// A plain-HTTP endpoint through an https:// proxy: the proxy itself answers the request.
+			const httpsProxy = createTlsServer({ cert: localhost.cert, key: localhost.key }, answer);
+			httpsProxy.on("tlsClientError", () => {});
+			const httpsProxyPort = await listen(httpsProxy);
+
+			// An https:// endpoint through an http:// proxy's CONNECT tunnel.
+			const endpoint = createTlsServer({ cert: localhost.cert, key: localhost.key }, answer);
+			endpoint.on("tlsClientError", () => {});
+			const endpointPort = await listen(endpoint);
+			const tunnelProxy = createNetServer((client: Socket) => {
+				client.on("error", () => {});
+				client.once("data", () => {
+					const upstream = connectNet(endpointPort, "127.0.0.1", () => {
+						client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+						client.pipe(upstream).pipe(client);
+					});
+					upstream.on("error", () => {});
+					upstream.on("close", () => client.destroy());
+					client.on("close", () => upstream.destroy());
+				});
+			});
+			const tunnelProxyPort = await listen(tunnelProxy);
+
+			const cases = [
+				{ name: "plainEndpoint", baseUrl: "http://127.0.0.1:9", proxyUrl: `https://localhost:${httpsProxyPort}` },
+				{
+					name: "tunnel",
+					baseUrl: `https://localhost:${endpointPort}`,
+					proxyUrl: `http://127.0.0.1:${tunnelProxyPort}`,
+				},
+			];
+			const source = [
+				`const { stream } = await import(${JSON.stringify(new URL("../src/api/bedrock-converse-stream.ts", import.meta.url).href)});`,
+				`const { getModel } = await import(${JSON.stringify(new URL("../src/compat.ts", import.meta.url).href)});`,
+				`const model = getModel("amazon-bedrock", "us.anthropic.claude-haiku-4-5-20251001-v1:0");`,
+				`const results = {};`,
+				`for (const { name, baseUrl, proxyUrl } of ${JSON.stringify(cases)}) {`,
+				`	const env = { AWS_BEDROCK_SKIP_AUTH: "1", AWS_REGION: "us-east-1", HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: "none.invalid" };`,
+				`	const message = await stream({ ...model, baseUrl }, { messages: [{ role: "user", content: "hello", timestamp: 1 }] }, { cacheRetention: "none", maxRetries: 0, env }).result();`,
+				`	results[name] = { stopReason: message.stopReason, errorMessage: message.errorMessage, text: message.content.filter((b) => b.type === "text").map((b) => b.text).join("") };`,
+				`}`,
+				`console.log(JSON.stringify(results));`,
+			].join("\n");
+
+			const run = (command: string, args: string[], timeout: number) =>
+				new Promise<unknown>((resolve, reject) => {
+					execFile(
+						command,
+						[...args, "--eval", source],
+						{
+							cwd: new URL("..", import.meta.url),
+							env: { ...process.env, NODE_EXTRA_CA_CERTS: caPath },
+							timeout,
+							encoding: "utf8",
+						},
+						(error, stdout, stderr) =>
+							error ? reject(new Error(`${error.message}\n${stderr}`)) : resolve(JSON.parse(stdout)),
+					);
+				});
+			const answered = {
+				plainEndpoint: { stopReason: "stop", text: "busy-ok" },
+				tunnel: { stopReason: "stop", text: "busy-ok" },
+			};
+
+			assert.deepEqual(
+				await run(
+					process.execPath,
+					[
+						"--import",
+						`data:text/javascript,${encodeURIComponent(RESOLVE_TS_SOURCES)}`,
+						"--import",
+						`data:text/javascript,${encodeURIComponent(SLOW_HANDSHAKE_SOURCE)}`,
+						"--input-type=module",
+					],
+					NODE_CA_CHILD_TIMEOUT_MS,
+				),
+				answered,
+			);
+			assert.deepEqual(await run("bun", [], BUN_CHILD_TIMEOUT_MS), answered);
+		},
+		NODE_CA_CHILD_TIMEOUT_MS + BUN_CHILD_TIMEOUT_MS,
+	);
+});
+
+/** How long a stalled proxy connection may stay open after its request is aborted, under load. */
+const CLOSE_AFTER_ABORT_MS = 10_000;
+
+describe("Amazon Bedrock through a proxy that stops answering", () => {
+	it("closes the connection being set up when the request is aborted", async () => {
+		const stalls = [
+			{
+				name: "https:// proxy that never finishes its TLS handshake",
+				baseUrl: "http://127.0.0.1:9",
+				proxy: "https://localhost",
+				stall: (socket: Socket, stalled: () => void) => socket.once("data", stalled),
+			},
+			{
+				name: "tunnel whose endpoint never finishes its TLS handshake",
+				baseUrl: "https://localhost:9",
+				proxy: "http://127.0.0.1",
+				stall: (socket: Socket, stalled: () => void) =>
+					socket.once("data", () => {
+						socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+						socket.once("data", stalled);
+					}),
+			},
+			{
+				name: "http:// proxy that never answers CONNECT",
+				baseUrl: "https://localhost:9",
+				proxy: "http://127.0.0.1",
+				stall: (socket: Socket, stalled: () => void) => socket.once("data", stalled),
+			},
+		];
+		for (const { name, baseUrl, proxy, stall } of stalls) {
+			let proxySocket: Socket | undefined;
+			let stalled!: () => void;
+			const reached = new Promise<void>((resolve) => {
+				stalled = resolve;
+			});
+			const server = createNetServer((socket: Socket) => {
+				proxySocket = socket;
+				socket.on("error", () => {});
+				stall(socket, stalled);
+			});
+			const proxyUrl = `${proxy}:${await listen(server)}`;
+			const controller = new AbortController();
+			const turn = streamBedrock(
+				{
+					...(getFixtureModel(
+						"amazon-bedrock",
+						"us.anthropic.claude-haiku-4-5-20251001-v1:0",
+					) as Model<"bedrock-converse-stream">),
+					baseUrl,
+				},
+				context,
+				{
+					cacheRetention: "none",
+					maxRetries: 0,
+					signal: controller.signal,
+					env: {
+						AWS_BEDROCK_SKIP_AUTH: "1",
+						AWS_REGION: "us-east-1",
+						HTTPS_PROXY: proxyUrl,
+						HTTP_PROXY: proxyUrl,
+						NO_PROXY: "none.invalid",
+					},
+				},
+			).result();
+			await reached;
+			const socket = proxySocket;
+			assert.ok(socket);
+			const closed = new Promise<boolean>((resolve) => {
+				const timer = setTimeout(() => resolve(false), CLOSE_AFTER_ABORT_MS);
+				socket.once("close", () => {
+					clearTimeout(timer);
+					resolve(true);
+				});
+			});
+			controller.abort();
+			const message = await turn;
+			try {
+				assert.equal(message.stopReason, "aborted", `${name}: ${message.errorMessage}`);
+				assert.equal(await closed, true, `${name}: the connection stayed open after the abort`);
+			} finally {
+				socket.destroy();
+			}
+		}
+	});
 });
