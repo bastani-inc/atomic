@@ -1809,6 +1809,54 @@ export function registerRestoringReservationStoreConformance(
 	);
 
 	check(
+		"keeps the chain of the send that asked for a wake, and a deferral only for the wake generation it was made for",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			const { lease } = await reserve(b, { wake: true });
+			const { wakeGeneration } = expectStatus(await a.read(RESERVATION_KEY), "active").reservation;
+			const epoch = { fencingToken: lease.fencingToken, wakeGeneration };
+			const claim = { ...epoch, messageId: "chained-send", chain: { depth: 3, remainingMs: 60_000 } };
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY, claim), { status: "requested" });
+			const taken = expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests;
+			assert.equal(taken.length, 1);
+			assert.equal(taken[0]?.chain?.depth, 3);
+			assert.ok((taken[0]?.chain?.remainingMs ?? 0) > 50_000 && (taken[0]?.chain?.remainingMs ?? 0) <= 60_000);
+			// A wake asked for again, as after a broker restart, keeps the chain of the send that asked first.
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
+			assert.equal(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests[0]?.chain?.depth, 3);
+
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs, undefined);
+			assert.deepEqual(await b.deferWake?.(RESERVATION_KEY, epoch, 30_000), { status: "deferred" });
+			const due = expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs ?? 0;
+			assert.ok(due > 20_000 && due <= 30_000, `due in ${due} ms`);
+			assert.deepEqual(
+				await b.deferWake?.(RESERVATION_KEY, { ...epoch, wakeGeneration: wakeGeneration + 1 }, 30_000),
+				{ status: "stale" },
+			);
+			assert.deepEqual(
+				await b.deferWake?.(RESERVATION_KEY, { ...epoch, fencingToken: lease.fencingToken + 1 }, 30_000),
+				{ status: "stale" },
+			);
+			assert.deepEqual(await b.deferWake?.(reservationKeyFor("capability-unknown"), epoch, 30_000), {
+				status: "stale",
+			});
+			assert.deepEqual(await b.deferWake?.("", epoch, 30_000), {
+				status: "invalid",
+				reason: "empty-reservation-key",
+			});
+
+			// Parked and made wakeable again: a new wake generation, with neither the deferral nor the chain of the last one.
+			await reserve(b, { wake: false });
+			await reserve(b, { wake: true });
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs, undefined);
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
+			assert.deepEqual(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests, [
+				{ reservationKey: RESERVATION_KEY, ownerSessionId: "supervisor-session", childName: " Worker " },
+			]);
+		},
+	);
+
+	check(
 		"keeps a released child's key with its live owner: another owner's reserve is not-owner and changes nothing (#4326)",
 		async (connect) => {
 			const [a, b, c] = [await connect(), await connect(), await connect()];

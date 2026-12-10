@@ -13,6 +13,7 @@ import type {
 	LeaseStaleResult,
 	RestoringReservation,
 	RestoringReservationConsumeResult,
+	RestoringReservationDeferWakeResult,
 	RestoringReservationEnd,
 	RestoringReservationLease,
 	RestoringReservationLookupResult,
@@ -24,6 +25,7 @@ import type {
 	RestoringReservationReserveResult,
 	RestoringReservationStore,
 	RestoringReservationTakeWakeResult,
+	RestoringReservationWakeChain,
 	StateStoreInvalidReason,
 } from "./multinode-state-store.js";
 import { reservationAdmitsSender } from "./group-membership.js";
@@ -50,6 +52,7 @@ type ReservationRow = SqliteRow & {
 	dormant: number;
 	wake: number;
 	wake_generation: number;
+	wake_due_in_ms: number | bigint;
 	fencing_token: number;
 	reservation_order: number;
 	gone_json: string | null;
@@ -64,6 +67,8 @@ type WakeRequestRow = SqliteRow & {
 	owner_session_id: string;
 	child_name_json: string;
 	reservation_order: number | bigint;
+	wake_depth: number | bigint;
+	chain_remaining_ms: number | bigint;
 };
 
 type RenewedReservationRow = SqliteRow & {
@@ -101,9 +106,27 @@ function reservationOf(row: ReservationRow): RestoringReservation {
 		dormant: row.dormant === 1,
 		wake: row.wake === 1,
 		wakeGeneration: row.wake_generation,
+		...(Number(row.wake_due_in_ms) > 0 ? { wakeDueInMs: Number(row.wake_due_in_ms) } : {}),
 		fencingToken: row.fencing_token,
 		...(row.gone_json === null ? {} : { gone: JSON.parse(row.gone_json) as string }),
 	};
+}
+
+/** The chain a wake request carries: none for one that starts no chain, or whose chain no longer counts. */
+function wakeChainOf(row: WakeRequestRow): RestoringReservationWakeChain | undefined {
+	const depth = Number(row.wake_depth);
+	const remainingMs = Number(row.chain_remaining_ms);
+	return depth > 1 && remainingMs > 0 ? { depth, remainingMs } : undefined;
+}
+
+/** A chain to keep for a wake generation: a positive safe depth, and a non-negative safe remaining time. */
+function validChain(chain: RestoringReservationWakeChain): boolean {
+	return (
+		Number.isSafeInteger(chain.depth) &&
+		chain.depth > 0 &&
+		Number.isSafeInteger(chain.remainingMs) &&
+		chain.remainingMs >= 0
+	);
 }
 
 function endOf(endJson: string): RestoringReservationEnd {
@@ -216,6 +239,11 @@ async function openRestoringReservationStoreInCatalog({
 		wake: wakeColumn,
 		wake_requested: wakeColumn,
 		wake_generation: wakeColumn,
+		// Added for the wake bounds of released children: the chain of the send that asked for the wake generation's wake,
+		// and when the wake the owner's broker deferred is due, both by the database's clock.
+		wake_depth: wakeColumn,
+		wake_chain_until: wakeColumn,
+		wake_due_at: wakeColumn,
 	});
 	// In a serial transaction, so brokers opening a new store at once take turns creating them (#5054).
 	await ensureBrokerSchema(database, prefix, "restoring-reservation-indexes", (tx) =>
@@ -252,7 +280,8 @@ async function openRestoringReservationStoreInCatalog({
 	const columns = `reservation_key, owner_session_id, owner_broker_id, child_name AS child_name_json, child_target,
 		targets_json, "group" AS reservation_group, dormant, wake, wake_generation, fencing_token, "order" AS reservation_order,
 		gone AS gone_json, end_json,
-		${greatest("0", `${nowMs} - renewed_at`)} AS age_ms`;
+		${greatest("0", `${nowMs} - renewed_at`)} AS age_ms,
+		${greatest("0", `wake_due_at - ${nowMs}`)} AS wake_due_in_ms`;
 	const readRow = (executor: SqliteExecutor, reservationKey: string) =>
 		executor.get<ReservationRow>(`SELECT ${columns} FROM ${table} WHERE reservation_key = ?`, reservationKey);
 	const activeRows = (executor: SqliteExecutor) =>
@@ -345,6 +374,9 @@ async function openRestoringReservationStoreInCatalog({
 					await tx.run(
 						`UPDATE ${table} SET owner_session_id = ?, owner_broker_id = ?, "group" = ?, dormant = ?, wake = ?,
 						 wake_generation = ?, wake_requested = CASE WHEN ? = 1 THEN 0 ELSE wake_requested END,
+						 wake_depth = CASE WHEN ? = 1 THEN 0 ELSE wake_depth END,
+						 wake_chain_until = CASE WHEN ? = 1 THEN 0 ELSE wake_chain_until END,
+						 wake_due_at = CASE WHEN ? = 1 THEN 0 ELSE wake_due_at END,
 						 fencing_token = ?, targets_json = ?, renewed_at = ${nowMs} WHERE reservation_key = ?`,
 						request.ownerSessionId,
 						request.ownerBrokerId,
@@ -352,6 +384,9 @@ async function openRestoringReservationStoreInCatalog({
 						request.dormant ? 1 : 0,
 						request.wake ? 1 : 0,
 						newWakeGeneration ? existing.wake_generation + 1 : existing.wake_generation,
+						newWakeGeneration ? 1 : 0,
+						newWakeGeneration ? 1 : 0,
+						newWakeGeneration ? 1 : 0,
 						newWakeGeneration ? 1 : 0,
 						fencingToken,
 						JSON.stringify(
@@ -378,15 +413,17 @@ async function openRestoringReservationStoreInCatalog({
 						// An ended row under the same key is replaced whole: the columns this insert leaves out start from their defaults.
 						`INSERT INTO ${table}(reservation_key, "order", owner_session_id, owner_broker_id,
 						 child_name, child_target, targets_json, "group", dormant, wake, fencing_token, gone, renewed_at,
-						 end_json, ended_at, wake_requested, wake_generation)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ${nowMs}, NULL, NULL, 0, 0)
+						 end_json, ended_at, wake_requested, wake_generation, wake_depth, wake_chain_until, wake_due_at)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ${nowMs}, NULL, NULL, 0, 0, 0, 0, 0)
 						 ON CONFLICT(reservation_key) DO UPDATE SET "order" = excluded."order",
 						 owner_session_id = excluded.owner_session_id, owner_broker_id = excluded.owner_broker_id,
 						 child_name = excluded.child_name, child_target = excluded.child_target,
 						 targets_json = excluded.targets_json, "group" = excluded."group", dormant = excluded.dormant,
 						 wake = excluded.wake, fencing_token = excluded.fencing_token, gone = excluded.gone,
 						 renewed_at = excluded.renewed_at, end_json = excluded.end_json, ended_at = excluded.ended_at,
-						 wake_requested = excluded.wake_requested, wake_generation = excluded.wake_generation`,
+						 wake_requested = excluded.wake_requested, wake_generation = excluded.wake_generation,
+						 wake_depth = excluded.wake_depth, wake_chain_until = excluded.wake_chain_until,
+						 wake_due_at = excluded.wake_due_at`,
 						request.reservationKey,
 						order,
 						request.ownerSessionId,
@@ -425,6 +462,7 @@ async function openRestoringReservationStoreInCatalog({
 		},
 		async requestWake(reservationKey, claim): Promise<RestoringReservationRequestWakeResult> {
 			if (reservationKey.length === 0) return invalid("empty-reservation-key");
+			const chain = claim?.chain !== undefined && validChain(claim.chain) ? claim.chain : undefined;
 			return database.transaction(async (tx) => {
 				if (claim !== undefined) {
 					const { changes } = await tx.run(
@@ -440,12 +478,36 @@ async function openRestoringReservationStoreInCatalog({
 					);
 					if (changes === 0) return { status: "not-wakeable" };
 				}
-				const { changes } = await tx.run(
-					`UPDATE ${table} SET wake_requested = 1
-					 WHERE reservation_key = ? AND end_json IS NULL AND gone IS NULL AND wake = 1`,
-					reservationKey,
-				);
+				const { changes } =
+					chain === undefined
+						? await tx.run(
+								`UPDATE ${table} SET wake_requested = 1
+								 WHERE reservation_key = ? AND end_json IS NULL AND gone IS NULL AND wake = 1`,
+								reservationKey,
+							)
+						: await tx.run(
+								`UPDATE ${table} SET wake_requested = 1, wake_depth = ?, wake_chain_until = ${nowMs} + ?
+								 WHERE reservation_key = ? AND end_json IS NULL AND gone IS NULL AND wake = 1`,
+								chain.depth,
+								chain.remainingMs,
+								reservationKey,
+							);
 				return { status: changes > 0 ? "requested" : "not-wakeable" };
+			}, serial);
+		},
+		async deferWake(reservationKey, epoch, deferMs): Promise<RestoringReservationDeferWakeResult> {
+			if (reservationKey.length === 0) return invalid("empty-reservation-key");
+			const delay = Number.isFinite(deferMs) ? Math.min(Math.max(0, Math.ceil(deferMs)), Number.MAX_SAFE_INTEGER) : 0;
+			return database.transaction(async (tx) => {
+				const { changes } = await tx.run(
+					`UPDATE ${table} SET wake_due_at = ${nowMs} + ?
+					 WHERE reservation_key = ? AND fencing_token = ? AND wake_generation = ? AND end_json IS NULL AND wake = 1`,
+					delay,
+					reservationKey,
+					epoch.fencingToken,
+					epoch.wakeGeneration,
+				);
+				return { status: changes > 0 ? "deferred" : "stale" };
 			}, serial);
 		},
 		async takeWakeRequests(ownerBrokerId): Promise<RestoringReservationTakeWakeResult> {
@@ -453,7 +515,8 @@ async function openRestoringReservationStoreInCatalog({
 			const take: SqliteStatement = {
 				sql: `UPDATE ${table} SET wake_requested = 0
 					WHERE owner_broker_id = ? AND wake_requested = 1 AND end_json IS NULL
-					RETURNING reservation_key, owner_session_id, child_name AS child_name_json, "order" AS reservation_order`,
+					RETURNING reservation_key, owner_session_id, child_name AS child_name_json, "order" AS reservation_order,
+					wake_depth, ${greatest("0", `wake_chain_until - ${nowMs}`)} AS chain_remaining_ms`,
 				params: [ownerBrokerId],
 			};
 			return database.transaction(async (tx) => {
@@ -461,11 +524,15 @@ async function openRestoringReservationStoreInCatalog({
 				rows.sort((a, b) => (a.reservation_order < b.reservation_order ? -1 : a.reservation_order > b.reservation_order ? 1 : 0));
 				return {
 					status: "taken",
-					requests: rows.map((row) => ({
-						reservationKey: row.reservation_key,
-						ownerSessionId: row.owner_session_id,
-						childName: JSON.parse(row.child_name_json) as string,
-					})),
+					requests: rows.map((row) => {
+						const chain = wakeChainOf(row);
+						return {
+							reservationKey: row.reservation_key,
+							ownerSessionId: row.owner_session_id,
+							childName: JSON.parse(row.child_name_json) as string,
+							...(chain === undefined ? {} : { chain }),
+						};
+					}),
 				};
 			}, { ...serial, leading: [take] });
 		},

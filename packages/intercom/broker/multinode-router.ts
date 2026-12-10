@@ -1,3 +1,4 @@
+import type { WakeChainEvidence } from "./ended-child-wakes.js";
 import { OFFLINE_SESSION_TARGET } from "./held-reply-targets.js";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -69,6 +70,9 @@ import {
 	type RestoringReservationLease,
 	type RestoringReservationReadResult,
 	type RestoringReservationRenewResult,
+	type RestoringReservationWakeChain,
+	type RestoringReservationWakeEpoch,
+	type RestoringReservationWakeRequest,
 	type ReplyRoute,
 	type ReplyRouteClaimRequest,
 	reservationKeyFor,
@@ -108,6 +112,9 @@ import {
 import { isReleasedReservationKey, releasedReservationKey } from "./released-children.js";
 import { type IntercomReleasedReplyError, serializeIntercomReleasedReplyError } from "./released-reply-errors.js";
 import {
+	type HeldSend,
+	notWokenReason,
+	type ReleasedWakeBudget,
 	RESTORING_RECIPIENT_HOLD_MS,
 	restoringRecipientRetryReason,
 	unrestoredReasonCode,
@@ -457,6 +464,19 @@ export interface MultiNodeHost {
 		reason?: "lost" | "reclaimed",
 		handoff?: { readonly sessionId: string; readonly handoff: string },
 	): void;
+	/**
+	 * The wake bounds of this broker's owners' children: a wake that sends from other brokers ask for goes out within
+	 * them, as a wake for a send held here does.
+	 */
+	readonly releasedWakeBudget?: ReleasedWakeBudget;
+	/**
+	 * A send held here for a released child whose wake the child's owner's broker deferred: answer its sender `queued`
+	 * now, with how long it is held. From then on it is a message queued for a wake, routed with `dispatchHeld` and
+	 * failed with `failHeld`, which tell its sender even after it reconnected.
+	 */
+	answerDeferred?(held: HeldSend, timeoutMs: number): void;
+	dispatchHeld?(held: HeldSend): void;
+	failHeld?(held: HeldSend, childName: string, reason: string): void;
 }
 
 export interface MultiNodeRouterOptions {
@@ -634,7 +654,7 @@ interface SendProgress {
 
 /** What a check of the holds does with the sends held for one reservation. */
 type HoldDecision =
-	| { readonly kind: "keep" }
+	| { readonly kind: "keep"; readonly wakeDueInMs?: number }
 	| { readonly kind: "refuse"; readonly reason: string }
 	| { readonly kind: "dispatch" };
 
@@ -651,7 +671,12 @@ interface TrackedHold {
 	readonly attemptId?: string;
 	readonly clientMessage: SendClientMessage;
 	readonly reasonCode: DeliveryFailureReasonCode;
-	readonly timer: ReturnType<typeof setTimeout>;
+	timer: ReturnType<typeof setTimeout>;
+	/** When, by `performance.now()`, the hold ends unless a check of the holds hands the send on first. */
+	expiresAt: number;
+	readonly senderReturnAddress?: string;
+	/** Its sender was answered `queued` because the child's wake was deferred: it no longer waits for the send. */
+	answered?: HeldSend;
 }
 
 /**
@@ -978,6 +1003,14 @@ interface ConsumedReservation {
 	readonly insertedBy?: number;
 }
 
+/** A wake the wake bounds deferred on the owner's broker, for the reservation mirrored with `fencingToken` then. */
+interface DeferredWake {
+	readonly timer: ReturnType<typeof setTimeout>;
+	readonly fencingToken: number | undefined;
+	/** The wake generation its due time was written for, once it was. */
+	epoch?: RestoringReservationWakeEpoch;
+}
+
 interface MirroredReservation {
 	lease: RestoringReservationLease;
 	readonly capability?: string;
@@ -1295,6 +1328,8 @@ export class MultiNodeRouter {
 	 */
 	private readonly handOffs = new Map<string, HandOff>();
 	private readonly mirrored = new Map<string, MirroredReservation>();
+	/** Wakes the wake bounds deferred, by reservation key. */
+	private readonly deferredWakes = new Map<string, DeferredWake>();
 	/** Reservations with a backup-poll wake check queued or running: one each while the store stalls, not a backlog. */
 	private readonly pendingWakeChecks = new Set<string>();
 	/** #5352: reservations made here whose shared write has not landed, by reservation key. */
@@ -3289,7 +3324,8 @@ export class MultiNodeRouter {
 				session.hostedBy === undefined ? waiter.socket === session.socket : waiter.senderSessionId === session.info.id;
 			if (sentBySession) this.dropWaiter(waiter);
 		}
-		const holds = [...this.holds.values()].filter((hold) => hold.senderId === session.info.id);
+		// One answered `queued` was accepted, and stays held for the child.
+		const holds = [...this.holds.values()].filter((hold) => hold.senderId === session.info.id && hold.answered === undefined);
 		for (const hold of holds) {
 			clearTimeout(hold.timer);
 			this.holds.delete(hold.messageId);
@@ -3743,30 +3779,132 @@ export class MultiNodeRouter {
 		return undefined;
 	}
 
-	/** Ask the broker that owns a released child's reservation to wake it; this broker when it is the owner. */
-	private async requestWake(reservation: RestoringReservation, messageId: string): Promise<void> {
+	/**
+	 * Ask the broker that owns a released child's reservation to wake it; this broker when it is the owner. `chain` is the
+	 * wake chain of the registered sender of the send that asks, which that broker's bounds apply.
+	 */
+	private async requestWake(reservation: RestoringReservation, messageId: string, chain?: WakeChainEvidence): Promise<void> {
 		const { reservationKey, ownerBrokerId, fencingToken, wakeGeneration } = reservation;
-		const requested = await this.state.reservations.requestWake(reservationKey, { fencingToken, wakeGeneration, messageId });
+		const stamped = chain === undefined ? undefined : this.sharedChain(chain);
+		const requested = await this.state.reservations.requestWake(reservationKey, {
+			fencingToken,
+			wakeGeneration,
+			messageId,
+			...(stamped === undefined ? {} : { chain: stamped }),
+		});
 		if (requested.status !== "requested") return;
 		if (ownerBrokerId === this.brokerId) await this.deliverWakeRequests();
 		else await this.bus.publish({ brokerId: ownerBrokerId, reason: "outcome", version: 0 });
+	}
+
+	/** `chain` as other brokers read it: none for a send that starts no chain. */
+	private sharedChain(chain: WakeChainEvidence): RestoringReservationWakeChain | undefined {
+		const remainingMs = this.host.releasedWakeBudget?.chainRemainingMs(chain) ?? 0;
+		return chain.depth > 1 && remainingMs > 0 ? { depth: chain.depth, remainingMs } : undefined;
 	}
 
 	/** Tell the owners connected here that a send started holding for a released child they reserved (#4326). */
 	private async deliverWakeRequests(): Promise<void> {
 		const taken = await this.state.reservations.takeWakeRequests(this.brokerId);
 		if (taken.status !== "taken") return;
-		for (const request of taken.requests) {
-			const owner = this.host.sessions.get(request.ownerSessionId);
-			if (owner === undefined) continue;
-			const mirror = this.mirrored.get(request.reservationKey);
-			this.host.write(owner.socket, {
-				type: "restoring_recipient_wake",
-				childName: request.childName,
-				...(mirror?.capability === undefined ? {} : { capability: mirror.capability }),
-			});
-			if (mirror !== undefined) mirror.woken = true;
+		for (const request of taken.requests) this.deliverWakeRequest(request);
+	}
+
+	/**
+	 * Tell the owner to wake its released child, within the wake bounds its broker keeps for the child, with the chain the
+	 * broker that admitted the asking send stamped. Over the rate, the wake goes out when the bounds allow it, and
+	 * meanwhile the brokers holding sends for the child learn when it is due (a replayed request waits for that one);
+	 * past the chain depth, it does not go out.
+	 */
+	private deliverWakeRequest(request: RestoringReservationWakeRequest): void {
+		if (this.closed) return;
+		const owner = this.host.sessions.get(request.ownerSessionId);
+		if (owner === undefined) return;
+		const budget = this.host.releasedWakeBudget;
+		if (budget !== undefined) {
+			// A wake already deferred for this reservation is the one this request waits for; one deferred for an earlier
+			// reservation of the child gives way.
+			const pending = this.deferredWakes.get(request.reservationKey);
+			if (pending !== undefined) {
+				if (pending.fencingToken === this.mirrored.get(request.reservationKey)?.lease.fencingToken) return;
+				clearTimeout(pending.timer);
+				this.deferredWakes.delete(request.reservationKey);
+			}
+			const chain = request.chain === undefined ? undefined : budget.chainFrom(request.chain.depth, request.chain.remainingMs);
+			const verdict = budget.check(request.ownerSessionId, request.childName, chain);
+			if (!verdict.ok) return;
+			if (verdict.deferMs !== undefined && verdict.deferMs > 0) {
+				this.deferWakeRequest(request, verdict.deferMs);
+				return;
+			}
+			budget.commit(request.ownerSessionId, request.childName, verdict.depth);
 		}
+		const mirror = this.mirrored.get(request.reservationKey);
+		this.host.write(owner.socket, {
+			type: "restoring_recipient_wake",
+			childName: request.childName,
+			...(mirror?.capability === undefined ? {} : { capability: mirror.capability }),
+		});
+		if (mirror !== undefined) mirror.woken = true;
+	}
+
+	/**
+	 * The wake bounds deferred `request` by `deferMs`: it is asked again then (see `redeliverDeferredWake`), and the due
+	 * time is written to the reservation, for this wake generation, for the brokers holding sends for the child.
+	 */
+	private deferWakeRequest(request: RestoringReservationWakeRequest, deferMs: number): void {
+		const key = request.reservationKey;
+		const mirror = this.mirrored.get(key);
+		const deferred: DeferredWake = {
+			timer: setTimeout(
+				() => {
+					if (this.deferredWakes.get(key) !== deferred) return;
+					this.deferredWakes.delete(key);
+					void this.guard(this.redeliverDeferredWake(request, deferred));
+				},
+				Math.min(Math.ceil(deferMs), 2 ** 31 - 1),
+			),
+			fencingToken: mirror?.lease.fencingToken,
+		};
+		deferred.timer.unref?.();
+		this.deferredWakes.set(key, deferred);
+		void this.guard(this.publishDeferredWake(key, deferred, deferMs));
+	}
+
+	/** Write when the deferred wake is due to its reservation, for this wake generation, and tell the holding brokers. */
+	private async publishDeferredWake(key: string, deferred: DeferredWake, deferMs: number): Promise<void> {
+		const current = await this.activeReservation(key);
+		if (current === undefined || this.deferredWakes.get(key) !== deferred) return;
+		if (deferred.fencingToken !== undefined && deferred.fencingToken !== current.fencingToken) return;
+		deferred.epoch = { fencingToken: current.fencingToken, wakeGeneration: current.wakeGeneration };
+		const written = await this.state.reservations.deferWake?.(key, deferred.epoch, deferMs);
+		if (written?.status !== "deferred") return;
+		const held = await this.state.heldSends.list(key);
+		if (held.status !== "listed") return;
+		for (const origin of new Set(held.sends.map((send) => send.originBrokerId))) {
+			if (origin === this.brokerId) void this.guard(this.checkHolds());
+			else await this.bus.publish({ brokerId: origin, reason: "outcome", version: 0 });
+		}
+	}
+
+	/**
+	 * A deferred wake is due. It goes out only while its child's reservation stands, owned here as when it was deferred,
+	 * and the child was not woken meanwhile. For a later release or wake generation of the child than the one it was
+	 * deferred for, the child is woken only for sends that wait for it now, so a timer of an earlier release never wakes
+	 * a later one for nothing.
+	 */
+	private async redeliverDeferredWake(request: RestoringReservationWakeRequest, deferred: DeferredWake): Promise<void> {
+		const key = request.reservationKey;
+		if (this.closed) return;
+		const current = await this.activeReservation(key);
+		if (current?.wake !== true || current.ownerSessionId !== request.ownerSessionId) return;
+		const mirror = this.mirrored.get(key);
+		if (mirror === undefined || mirror.woken === true || mirror.lease.fencingToken !== current.fencingToken) return;
+		if (this.deferredWakes.has(key)) return;
+		const epoch = deferred.epoch;
+		if (epoch?.fencingToken === current.fencingToken && epoch.wakeGeneration === current.wakeGeneration)
+			this.deliverWakeRequest(request);
+		else await this.wakeWaitingChild(key);
 	}
 
 	/** The owner released the reservation; `gone` is the formatted gone refusal kept as a marker. */
@@ -6445,7 +6583,9 @@ export class MultiNodeRouter {
 			if (!reservation.wake) return;
 			const aliases = reservation.targets.filter((target) => target !== reservation.childTarget);
 			const messageId = await this.sendsWaitFor(reservation.reservationKey, aliases, reservation.group);
-			if (messageId !== undefined) await this.requestWake(reservation, messageId);
+			const sender = this.host.sessions.get(waiter.senderSessionId);
+			const chain = sender === undefined ? undefined : this.host.releasedWakeBudget?.chainOfSender(sender);
+			if (messageId !== undefined) await this.requestWake(reservation, messageId, chain);
 			return;
 		}
 	}
@@ -6568,7 +6708,8 @@ export class MultiNodeRouter {
 		// send's own row asked for (#4326).
 		if (listed.status === "listed" && listed.sends.length === 0) {
 			const current = await this.activeReservation(earlierHold.reservationKey);
-			if (current?.wake === true) await this.requestWake(current, request.message.id);
+			if (current?.wake === true)
+				await this.requestWake(current, request.message.id, this.host.releasedWakeBudget?.chainOfSender(request.from));
 		}
 		void this.guard(this.checkHolds());
 		return true;
@@ -6600,20 +6741,25 @@ export class MultiNodeRouter {
 		return false;
 	}
 
-	/** Keeps a held send until a check of the holds hands it on or it expires, and tells its sender it is held. */
+	/**
+	 * Keeps a held send until a check of the holds hands it on or it expires, and tells its sender it is held: at once
+	 * `queued`, when the wake it waits for was deferred (`wakeDueInMs`), so the sender does not wait for that wake.
+	 */
 	private trackHold(
 		request: RemoteSendRequest,
 		ticket: SendOrderTicket,
 		reservationKey: string,
 		childName: string,
 		reasonCode: DeliveryFailureReasonCode,
+		wakeDueInMs?: number,
 	): void {
 		const { message } = request;
 		const previous = this.holds.get(message.id);
 		if (previous !== undefined) clearTimeout(previous.timer);
 		const timer = setTimeout(() => void this.expireHold(message.id), RESTORING_RECIPIENT_HOLD_MS);
 		timer.unref?.();
-		this.holds.set(message.id, {
+		const returnAddress = request.from.registrationReturnAddress;
+		const hold: TrackedHold = {
 			messageId: message.id,
 			reservationKey,
 			childName,
@@ -6625,7 +6771,15 @@ export class MultiNodeRouter {
 			clientMessage: request.clientMessage,
 			reasonCode,
 			timer,
-		});
+			expiresAt: performance.now() + RESTORING_RECIPIENT_HOLD_MS,
+			...(returnAddress === undefined ? {} : { senderReturnAddress: returnAddress }),
+		};
+		this.holds.set(message.id, hold);
+		if (wakeDueInMs !== undefined && wakeDueInMs > 0 && this.answerDeferredHold(hold, wakeDueInMs)) {
+			const answered = this.sendProgress.get(request.clientMessage);
+			if (answered !== undefined) this.stopProgress(answered);
+			return;
+		}
 		// Stop routing progress reporting before writing the 20 s hold so no 8 s routing hold can shrink it during `requestWake`.
 		const progress = this.sendProgress.get(request.clientMessage);
 		if (progress !== undefined) {
@@ -6691,15 +6845,25 @@ export class MultiNodeRouter {
 			reservation.wake || count > 0 ? reservation : await this.activeReservation(reservation.reservationKey);
 		if (!reservation.wake && count === 0) this.markRoutingProgress(request);
 		const wake = current?.wake === true;
+		// This send asks for the child's wake: one from a chain of wakes too long wakes nobody, and is refused with why.
+		const chain = wake && count === 0 ? this.host.releasedWakeBudget?.chainOfSender(from) : undefined;
+		const verdict =
+			chain === undefined ? undefined : this.host.releasedWakeBudget?.check(reservation.ownerSessionId, reservation.childName, chain);
+		if (verdict?.ok === false) {
+			await this.state.heldSends.drop(message.id);
+			this.fail(request, notWokenReason(reservation.childName, verdict.why));
+			return true;
+		}
 		this.trackHold(
 			request,
 			ticket,
 			reservation.reservationKey,
 			reservation.childName,
 			wake ? unrestoredReasonCode(reservation.reservationKey, true) : reasonCode,
+			current?.wakeDueInMs,
 		);
 		if (current?.wake === true && count === 0) {
-			await this.requestWake(current, message.id);
+			await this.requestWake(current, message.id, chain);
 		}
 		return true;
 	}
@@ -6720,7 +6884,46 @@ export class MultiNodeRouter {
 		} catch (error) {
 			this.report(error);
 		}
-		this.writeHoldFailure(hold, restoringRecipientRetryReason(hold.childName), hold.reasonCode);
+		this.failHold(hold, restoringRecipientRetryReason(hold.childName), hold.reasonCode);
+	}
+
+	/**
+	 * The wake `hold` waits for was deferred by the child's owner's broker, and is due in `wakeDueInMs`: the send is held
+	 * past it, and its sender is answered `queued` now, once, so it does not wait for that wake. False when this broker's
+	 * host cannot answer a send before it is delivered: the hold stays as it was.
+	 */
+	private answerDeferredHold(hold: TrackedHold, wakeDueInMs: number): boolean {
+		const answer = this.host.answerDeferred;
+		if (answer === undefined) return false;
+		const timeoutMs = Math.ceil(wakeDueInMs) + RESTORING_RECIPIENT_HOLD_MS;
+		const until = performance.now() + timeoutMs;
+		if (until > hold.expiresAt) {
+			clearTimeout(hold.timer);
+			hold.timer = setTimeout(() => {
+				if (this.holds.get(hold.messageId) === hold) void this.expireHold(hold.messageId);
+			}, Math.min(timeoutMs, 2 ** 31 - 1));
+			hold.timer.unref?.();
+			hold.expiresAt = until;
+		}
+		if (hold.answered === undefined) {
+			hold.answered = {
+				socket: hold.socket,
+				senderId: hold.senderId,
+				messageId: hold.messageId,
+				...(hold.attemptId === undefined ? {} : { attemptId: hold.attemptId }),
+				...(hold.senderReturnAddress === undefined ? {} : { senderReturnAddress: hold.senderReturnAddress }),
+				clientMessage: hold.clientMessage as HeldSend["clientMessage"],
+			};
+			answer(hold.answered, timeoutMs);
+		}
+		return true;
+	}
+
+	/** Tell the sender of `hold` that it was not delivered: as a message, once it was answered `queued`. */
+	private failHold(hold: TrackedHold, reason: string, reasonCode?: DeliveryFailureReasonCode): void {
+		if (hold.answered !== undefined && this.host.failHeld !== undefined)
+			this.host.failHeld(hold.answered, hold.childName, reason);
+		else this.writeHoldFailure(hold, reason, reasonCode);
 	}
 
 	private writeHoldFailure(hold: TrackedHold, reason: string, reasonCode?: DeliveryFailureReasonCode): void {
@@ -6751,7 +6954,11 @@ export class MultiNodeRouter {
 				const reads = new Map<string, RestoringReservationReadResult>();
 				for (const hold of [...this.holds.values()]) {
 					const decision = await this.holdDecision(hold.reservationKey, reads);
-					if (decision.kind === "keep" || this.holds.get(hold.messageId) !== hold) continue;
+					if (this.holds.get(hold.messageId) !== hold) continue;
+					if (decision.kind === "keep") {
+						if (decision.wakeDueInMs !== undefined) this.answerDeferredHold(hold, decision.wakeDueInMs);
+						continue;
+					}
 					this.holds.delete(hold.messageId);
 					clearTimeout(hold.timer);
 					// Until it is routed again, a later send from its sender waits behind it, also while its row is removed.
@@ -6763,11 +6970,15 @@ export class MultiNodeRouter {
 						// its message id, so a copy that went out some other way is not delivered twice.
 						if ((await this.state.heldSends.drop(hold.messageId)).status === "invalid") continue;
 						if (decision.kind === "refuse") {
-							this.writeHoldFailure(hold, decision.reason);
+							this.failHold(hold, decision.reason);
 							continue;
 						}
+						// One answered `queued` was accepted: it is routed as its sender sent it, also after that sender left.
 						const sender = this.host.sessions.get(hold.senderId);
-						if (sender?.socket === hold.socket) {
+						if (hold.answered !== undefined && this.host.dispatchHeld !== undefined) {
+							this.handedOn.add(hold.clientMessage);
+							this.host.dispatchHeld(hold.answered);
+						} else if (sender?.socket === hold.socket) {
 							this.handedOn.add(hold.clientMessage);
 							this.host.dispatch(hold.socket, hold.clientMessage, hold.senderId);
 						}
@@ -6800,8 +7011,11 @@ export class MultiNodeRouter {
 				read = await this.state.reservations.read(key);
 				reads.set(key, read);
 			}
-			if (read.status === "active")
-				return read.reservation.gone === undefined ? { kind: "keep" } : { kind: "refuse", reason: read.reservation.gone };
+			if (read.status === "active") {
+				if (read.reservation.gone !== undefined) return { kind: "refuse", reason: read.reservation.gone };
+				const { wakeDueInMs } = read.reservation;
+				return wakeDueInMs === undefined ? { kind: "keep" } : { kind: "keep", wakeDueInMs };
+			}
 			if (read.status === "ended" && read.end.outcome === "superseded") {
 				key = read.end.by;
 				continue;
@@ -7861,6 +8075,8 @@ export class MultiNodeRouter {
 		for (const waiter of [...this.waiters.values()]) this.dropWaiter(waiter);
 		this.unsettledOutboxPairs.clear();
 		for (const hold of this.holds.values()) clearTimeout(hold.timer);
+		for (const deferred of this.deferredWakes.values()) clearTimeout(deferred.timer);
+		this.deferredWakes.clear();
 		this.holds.clear();
 		await Promise.all([...this.serials.values()]);
 		try {

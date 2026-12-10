@@ -21,6 +21,7 @@ export interface SendResultLike {
   queued?: boolean;
   target?: string;
   position?: number;
+  timeoutMs?: number;
 }
 
 export interface PendingSendAttempt {

@@ -100,12 +100,15 @@ function failingAlter(
 	};
 }
 
+/** The wake columns, in the order a table from an older broker gets them. */
+const WAKE_COLUMNS = ["wake", "wake_requested", "wake_generation", "wake_depth", "wake_chain_until", "wake_due_at"];
+
 describe("SQL reservation store wake schema (#4326)", () => {
 	test("a new table has the wake columns and both partial indexes (#4326)", async () => {
 		const database = await openDatabase();
 		await openSqlRestoringReservationStore({ database, prefix: "" });
 		const columns = await columnsOf(database);
-		for (const name of ["wake", "wake_requested", "wake_generation"]) {
+		for (const name of WAKE_COLUMNS) {
 			const column = columns.find((existing) => existing.name === name);
 			assert.deepEqual(column && { type: column.type, notnull: column.notnull, dflt: column.dflt_value }, {
 				type: "INTEGER",
@@ -130,7 +133,7 @@ describe("SQL reservation store wake schema (#4326)", () => {
 		const store = await openSqlRestoringReservationStore({ database, prefix: "" });
 		assert.deepEqual(
 			(await columnsOf(database)).map((column) => column.name).filter((name) => name.startsWith("wake")),
-			["wake", "wake_requested", "wake_generation"],
+			WAKE_COLUMNS,
 		);
 		assert.deepEqual(
 			await database.get(`SELECT wake, wake_requested FROM ${TABLE} WHERE reservation_key = 'legacy'`),
@@ -170,11 +173,10 @@ describe("SQL reservation store wake schema (#4326)", () => {
 			}),
 			prefix: "",
 		});
-		assert.deepEqual(alters, [
-			`ALTER TABLE ${TABLE} ADD COLUMN wake INTEGER NOT NULL DEFAULT 0`,
-			`ALTER TABLE ${TABLE} ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0`,
-			`ALTER TABLE ${TABLE} ADD COLUMN wake_generation INTEGER NOT NULL DEFAULT 0`,
-		]);
+		assert.deepEqual(
+			alters,
+			WAKE_COLUMNS.map((name) => `ALTER TABLE ${TABLE} ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`),
+		);
 	});
 
 	test("a column another broker added meanwhile is not an error, however the driver words it (#4326)", async () => {
@@ -188,8 +190,8 @@ describe("SQL reservation store wake schema (#4326)", () => {
 			await openSqlRestoringReservationStore({ database, prefix: "" });
 			const wrapped = failingAlter(database, wording, true);
 			await openSqlRestoringReservationStore({ database: wrapped.database, prefix: "" });
-			// The three columns go in the open's single batched transaction; duplicate-column errors are ignored per column (#6709).
-			assert.equal(wrapped.alters.length, 3);
+			// The columns go in the open's single batched transaction; duplicate-column errors are ignored per column (#6709).
+			assert.equal(wrapped.alters.length, WAKE_COLUMNS.length);
 		}
 	});
 

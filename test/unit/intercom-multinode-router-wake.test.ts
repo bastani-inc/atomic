@@ -7,6 +7,8 @@ import { SessionManager } from "../../packages/coding-agent/src/core/session-man
 import { AwayAsks } from "../../packages/intercom/broker/away-asks.js";
 import { BROKER_CONNECT_TIMEOUT_MS } from "../../packages/intercom/broker/client.js";
 import { UNAUTHORIZED_REPLY_REASON } from "../../packages/intercom/broker/delivery-failure-reason.js";
+import { departureKey } from "../../packages/intercom/broker/departed-children.js";
+import { ENDED_CHILD_WAKE_CHAIN_MAX, EndedChildWakeBudget } from "../../packages/intercom/broker/ended-child-wakes.js";
 import {
 	LOCAL_RETRY_LOOKUP_BOUND_MS,
 	MULTI_NODE_OUTCOME_POLL_INTERVAL_MS,
@@ -43,7 +45,9 @@ import { PendingQuestionIndex } from "../../packages/intercom/broker/pending-que
 import { REGISTRATION_CONNECT_HEADROOM_MS } from "../../packages/intercom/broker/registration-bounds.js";
 import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
 import {
+	notWokenReason,
 	RESTORING_RECIPIENT_HOLD_MS,
+	type ReleasedWakeBudget,
 	restoringRecipientRetryReason,
 } from "../../packages/intercom/broker/restoring-recipients.js";
 import {
@@ -146,6 +150,29 @@ interface Node {
 	readonly handoffs: { readonly sessionId: string; readonly handoff: string }[];
 	/** This broker's own ask routes. */
 	readonly pendingQuestions: PendingQuestionIndex;
+	/** Held sends this broker answered `queued` because their wake was deferred, with how long each is held. */
+	readonly answered: Array<{ readonly messageId: string; readonly timeoutMs: number }>;
+	/** Answered held sends this broker failed, with why. */
+	readonly failedHeld: Array<{ readonly messageId: string; readonly reason: string }>;
+}
+
+/** The wake bounds a broker keeps, as the broker's own counts them, over `budget`. */
+function releasedWakeBudget(budget: EndedChildWakeBudget): ReleasedWakeBudget {
+	return {
+		captureChain: (senderKey) => budget.captureChain(senderKey),
+		check: (owner, child, chain) => budget.check(departureKey(owner, child), chain),
+		commit: (owner, child, depth) => budget.commit(departureKey(owner, child), depth),
+		awoke: (owner, child, depth) => budget.awoke(departureKey(owner, child), depth),
+		moved: (from, to, child) => budget.moveKey(departureKey(from, child), departureKey(to, child)),
+		chainOfSender: (sender) =>
+			budget.captureChain(
+				sender.supervisorId !== undefined && sender.registrationName !== undefined
+					? departureKey(sender.supervisorId, sender.registrationName)
+					: undefined,
+			),
+		chainRemainingMs: (chain) => budget.remainingMs(chain),
+		chainFrom: (depth, remainingMs) => budget.chainFrom(depth, remainingMs),
+	};
 }
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -228,6 +255,10 @@ async function startNode(
 		readonly wrap?: (state: IntercomBrokerStateStore) => IntercomBrokerStateStore;
 		/** This broker's local accepted deliveries, as its delivery-record cache answers for them. */
 		readonly deliveredMessages?: MultiNodeRouterOptions["host"]["deliveredMessages"];
+		/** The wake bounds the broker keeps for its owners' released children. */
+		readonly releasedWakeBudget?: MultiNodeRouterOptions["host"]["releasedWakeBudget"];
+		/** The broker answers a held send `queued` when its wake is deferred, as the broker does. */
+		readonly answersDeferred?: boolean;
 		/** #5607: the broker's host and process, as its membership records them. */
 		readonly process?: Pick<
 			MultiNodeRouterOptions,
@@ -330,6 +361,8 @@ async function startNode(
 	const fenced: BrokerConnectedSession[] = [];
 	const handoffs: { readonly sessionId: string; readonly handoff: string }[] = [];
 	const pendingQuestions = new PendingQuestionIndex();
+	const answered: Node["answered"] = [];
+	const failedHeld: Node["failedHeld"] = [];
 	const router: MultiNodeRouter = await MultiNodeRouter.start({
 		...options.process,
 		state,
@@ -374,6 +407,14 @@ async function startNode(
 			},
 			revokeReleasedReservation: () => {},
 			holdsReservation: () => true,
+			...(options.releasedWakeBudget === undefined ? {} : { releasedWakeBudget: options.releasedWakeBudget }),
+			...(options.answersDeferred === true
+				? {
+						answerDeferred: (held, timeoutMs) => answered.push({ messageId: held.messageId, timeoutMs }),
+						dispatchHeld: (held) => dispatched.push(held.messageId),
+						failHeld: (held, _childName, reason) => failedHeld.push({ messageId: held.messageId, reason }),
+					}
+				: {}),
 			// #5607: as the broker does: the session leaves here, as if its connection dropped.
 			fence: (session, _reason, handoff) => {
 				fenced.push(session);
@@ -385,7 +426,19 @@ async function startNode(
 	});
 	cleanups.push(() => router.close());
 	await flush();
-	return { router, sessions, state, published, spied, dispatched, fenced, handoffs, pendingQuestions };
+	return {
+		router,
+		sessions,
+		state,
+		published,
+		spied,
+		dispatched,
+		fenced,
+		handoffs,
+		pendingQuestions,
+		answered,
+		failedHeld,
+	};
 }
 
 function reserve(
@@ -503,6 +556,183 @@ describe("router reservation wake (#4326)", () => {
 		await flush();
 		assert.equal(wakeFramesOf(owner).length, 1, "already wakeable: no second wake");
 		assert.equal(node.spied.requestWakeCalls.length, 1);
+	});
+
+	test("wakes that held sends ask for keep to the wake bounds on the owner's broker, and a deferred one goes out later", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+		try {
+			const budget = new EndedChildWakeBudget();
+			const node = await startNode(await cluster(), { releasedWakeBudget: releasedWakeBudget(budget) });
+			const owner = session("owner");
+			const sender = session("sender");
+			node.sessions.set(owner.info.id, owner);
+			// Three releases of the same child, each with a send held for it, within one minute.
+			let capability = "";
+			for (let round = 0; round < 3; round++) {
+				capability = `${randomUUID()}.capability`;
+				await seedHeldSend(node, reservationKeyFor(capability), sender);
+				reserve(node, capability, owner, true);
+				await flush();
+			}
+			assert.equal(wakeFramesOf(owner).length, 2, "the third wake waits for the rate");
+			// Reserving the child again replays its wake from the shared state; the replay waits for the same turn.
+			reserve(node, capability, owner, true);
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 2, "a replayed wake does not get around the bounds");
+			vi.advanceTimersByTime(60_000);
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 3, "the deferred wake goes out once");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	describe("wakes asked for by sends on other brokers", () => {
+		const FAKED: Parameters<typeof vi.useFakeTimers>[0] = {
+			toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+		};
+
+		/** An owner's broker that used up its child's minute of wakes, and a broker holding sends from another session. */
+		async function overTheRate(originBudget = new EndedChildWakeBudget()) {
+			const shared = await cluster();
+			const ownerNode = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+			});
+			const origin = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(originBudget),
+				answersDeferred: true,
+			});
+			const owner = session("owner");
+			const sender = { ...session("sender"), supervisorId: "sender-owner" };
+			ownerNode.sessions.set(owner.info.id, owner);
+			origin.sessions.set(sender.info.id, sender);
+			for (let round = 0; round < 2; round++) {
+				const capability = `${randomUUID()}.capability`;
+				await seedHeldSend(ownerNode, reservationKeyFor(capability), sender);
+				reserve(ownerNode, capability, owner, true);
+				await flush();
+			}
+			assert.equal(wakeFramesOf(owner).length, 2);
+			const key = releasedReservationKey("child");
+			reserve(ownerNode, key, owner, true);
+			await flush();
+			return { ownerNode, origin, owner, sender, key };
+		}
+
+		test("a send over the child's wake rate is answered queued at once where it was sent, and held past 20 s until the deferred wake", async () => {
+			vi.useFakeTimers(FAKED);
+			const { origin, owner, sender } = await overTheRate();
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 2, "no wake over the rate");
+			assert.deepEqual(
+				origin.answered.map((answer) => answer.messageId),
+				[id],
+			);
+			assert.ok((origin.answered[0]?.timeoutMs ?? 0) > RESTORING_RECIPIENT_HOLD_MS, "held past the deferred wake");
+			vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 5_000);
+			await flush();
+			assert.deepEqual(origin.failedHeld, []);
+			assert.equal(
+				framesOf(sender).filter((frame) => frame.type === "delivery_failed").length,
+				0,
+				"the hold does not expire before the wake",
+			);
+			vi.advanceTimersByTime(60_000 - (RESTORING_RECIPIENT_HOLD_MS + 5_000));
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 3, "the deferred wake goes out");
+			assert.deepEqual(origin.failedHeld, []);
+		});
+
+		test("a later send to the child while its wake is deferred is answered queued at once, and a sender that leaves keeps it held", async () => {
+			vi.useFakeTimers(FAKED);
+			const { origin, sender } = await overTheRate();
+			const first = remoteSend(sender, "child", true);
+			origin.router.routeSend(first.request);
+			await flush();
+			await flush();
+			const second = remoteSend(sender, "child", true);
+			origin.router.routeSend(second.request);
+			await flush();
+			assert.deepEqual(
+				origin.answered.map((answer) => answer.messageId),
+				[first.id, second.id],
+			);
+			origin.router.sessionLeft(sender, undefined, false);
+			origin.sessions.delete(sender.info.id);
+			await flush();
+			const held = await origin.state.heldSends.list(releasedReservationKey("child"));
+			assert.ok(held.status === "listed");
+			vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 5_000);
+			await flush();
+			assert.deepEqual(origin.failedHeld, [], "both stay held for the child after their sender left");
+		});
+
+		test(`a send from a chain of ${ENDED_CHILD_WAKE_CHAIN_MAX + 1} wakes asking another broker to wake a released child is refused there with the reason`, async () => {
+			const originBudget = new EndedChildWakeBudget();
+			originBudget.awoke(departureKey("sender-owner", "sender"), ENDED_CHILD_WAKE_CHAIN_MAX);
+			const { origin, owner, sender } = await overTheRate(originBudget);
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			const failed = framesOf(sender).find((frame) => frame.type === "delivery_failed" && frame.messageId === id);
+			const reason = failed !== undefined && "reason" in failed ? String(failed.reason) : "";
+			assert.ok(
+				reason.startsWith(notWokenReason("child", "the message came from a chain of 4 subagents").slice(0, -40)),
+				reason,
+			);
+			assert.match(reason, /the message came from a chain of 4 subagents each woken by the one before/);
+			assert.equal(wakeFramesOf(owner).length, 2);
+			const held = await origin.state.heldSends.list(releasedReservationKey("child"));
+			assert.deepEqual(held.status === "listed" ? held.sends : undefined, [], "nothing stays held for it");
+		});
+
+		test(`the owner's broker does not wake a child for a wake request stamped ${ENDED_CHILD_WAKE_CHAIN_MAX + 1} wakes down a chain`, async () => {
+			vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+			const node = await startNode(await cluster(), {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+			});
+			const owner = session("owner");
+			node.sessions.set(owner.info.id, owner);
+			const key = releasedReservationKey("child");
+			reserve(node, key, owner, true);
+			await flush();
+			const read = await node.state.reservations.read(key);
+			assert.ok(read.status === "active");
+			const { fencingToken, wakeGeneration } = read.reservation;
+			const claim = {
+				fencingToken,
+				wakeGeneration,
+				messageId: randomUUID(),
+				chain: { depth: ENDED_CHILD_WAKE_CHAIN_MAX + 1, remainingMs: 60_000 },
+			};
+			assert.equal((await node.state.reservations.requestWake(key, claim)).status, "requested");
+			await vi.advanceTimersByTimeAsync(MULTI_NODE_OUTCOME_POLL_INTERVAL_MS);
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 0, "past the chain limit, nobody is woken");
+		});
+
+		test("a deferred wake whose reservation ended before it was due does not wake a later release of the child", async () => {
+			vi.useFakeTimers(FAKED);
+			const { ownerNode, origin, owner, sender, key } = await overTheRate();
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			assert.equal(origin.answered.length, 1, "the wake was deferred");
+			// The owner gives the release up, and releases the child again with nothing waiting for it.
+			ownerNode.router.restoringReleased(key, owner.info.id);
+			await flush();
+			reserve(ownerNode, key, owner, true);
+			await flush();
+			vi.advanceTimersByTime(60_000);
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 2, "the earlier release's timer wakes nobody");
+		});
 	});
 
 	test("a released child's wake frame carries no capability (#4326)", async () => {

@@ -502,6 +502,10 @@ interface ReservationRecord {
 	wakeGeneration: number;
 	wakeRequested: boolean;
 	wakeClaims: Set<string>;
+	/** The chain of the send that asked for this wake generation's wake, until when it counts (`Date.now()`). */
+	wakeChain?: { readonly depth: number; readonly until: number };
+	/** When the wake the owner's broker deferred is due (`Date.now()`). */
+	wakeDueAt?: number;
 	fencingToken: number;
 	gone?: string;
 	renewedAt: number;
@@ -527,6 +531,9 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 		dormant: record.dormant,
 		wake: record.wake,
 		wakeGeneration: record.wakeGeneration,
+		...(record.wakeDueAt !== undefined && record.wakeDueAt > Date.now()
+			? { wakeDueInMs: record.wakeDueAt - Date.now() }
+			: {}),
 		fencingToken: record.fencingToken,
 		...(record.gone === undefined ? {} : { gone: record.gone }),
 	});
@@ -613,6 +620,8 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 				record.wakeGeneration++;
 				record.wakeClaims.clear();
 				record.wakeRequested = false;
+				delete record.wakeChain;
+				delete record.wakeDueAt;
 			}
 			record.ownerBrokerId = request.ownerBrokerId;
 			record.group = request.group;
@@ -658,9 +667,25 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 				)
 					return { status: "not-wakeable" };
 				record.wakeClaims.add(key);
+				if (claim.chain !== undefined)
+					record.wakeChain = { depth: claim.chain.depth, until: Date.now() + claim.chain.remainingMs };
 			}
 			record.wakeRequested = true;
 			return { status: "requested" };
+		},
+		async deferWake(reservationKey, epoch, deferMs) {
+			if (reservationKey.length === 0) return invalid("empty-reservation-key");
+			const record = shared.records.get(reservationKey);
+			if (
+				record === undefined ||
+				record.end !== undefined ||
+				!record.wake ||
+				record.fencingToken !== epoch.fencingToken ||
+				record.wakeGeneration !== epoch.wakeGeneration
+			)
+				return { status: "stale" };
+			record.wakeDueAt = Date.now() + Math.max(0, Math.ceil(deferMs));
+			return { status: "deferred" };
 		},
 		async takeWakeRequests(ownerBrokerId) {
 			if (ownerBrokerId.length === 0) return invalid("empty-broker-id");
@@ -668,11 +693,17 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 			for (const record of requests) record.wakeRequested = false;
 			return {
 				status: "taken",
-				requests: requests.map((record) => ({
-					reservationKey: record.reservationKey,
-					ownerSessionId: record.ownerSessionId,
-					childName: record.childName,
-				})),
+				requests: requests.map((record) => {
+					const remainingMs = (record.wakeChain?.until ?? 0) - Date.now();
+					return {
+						reservationKey: record.reservationKey,
+						ownerSessionId: record.ownerSessionId,
+						childName: record.childName,
+						...(record.wakeChain !== undefined && record.wakeChain.depth > 1 && remainingMs > 0
+							? { chain: { depth: record.wakeChain.depth, remainingMs } }
+							: {}),
+					};
+				}),
 			};
 		},
 		async renew(lease) {

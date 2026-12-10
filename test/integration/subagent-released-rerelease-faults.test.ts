@@ -48,6 +48,11 @@ const OWNER_PROCESS_READY_MS = 60_000;
 const SETTLE_MS = 30_000;
 /** A crashed broker's presence lease for the child must be stale before a send stops routing to that broker. */
 const PRESENCE_GONE_MS = BROKER_LEASE_STALE_AFTER_MS + SETTLE_MS;
+/**
+ * Five message wakes within a few minutes are more than the 2 a minute a released child is woken for: the last three
+ * may each wait for the wake bounds, a minute at most, within the hold its send was answered with.
+ */
+const DEFERRED_WAKES_ALLOWANCE_MS = 3 * (60_000 + 20_000);
 /** Two owner processes start, the child is released, the broker restarts once, and the child is woken five times. */
 const FAULTS_TEST_TIMEOUT_MS =
 	OWNER_START_ALLOWANCE_MS +
@@ -55,7 +60,8 @@ const FAULTS_TEST_TIMEOUT_MS =
 	OWNER_PROCESS_READY_MS +
 	BROKER_START_ALLOWANCE_MS +
 	6 * SETTLE_MS +
-	PRESENCE_GONE_MS;
+	PRESENCE_GONE_MS +
+	DEFERRED_WAKES_ALLOWANCE_MS;
 
 let harness: TwoBrokerHarness;
 const owners: OwnerProcess[] = [];
@@ -276,7 +282,12 @@ test(
 			const result = await sender.client.send(childName, { text: label, messageId: randomUUID() });
 			assert.ok(result.delivered === true || result.queued === true, JSON.stringify(result));
 			sent.push(result.id);
-			await owner.when(() => owner.runs.length > runs, SETTLE_MS, `${label} never woke the child`);
+			// One over the child's wake rate is answered at once, and wakes the child when the bounds allow, within its hold.
+			await owner.when(
+				() => owner.runs.length > runs,
+				SETTLE_MS + (result.timeoutMs ?? 0),
+				`${label} never woke the child`,
+			);
 			return result.id;
 		};
 		const settled = (owner: OwnerProcess, id: string, label: string) =>

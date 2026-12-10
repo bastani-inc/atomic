@@ -21,16 +21,23 @@ const KEY = releasedReservationKey(CHILD);
 
 let expired: string[];
 let wakes: RestoringRecipientWake[];
+let answered: Array<{ readonly messageId: string; readonly timeoutMs: number }>;
 let budget: EndedChildWakeBudget;
 
 function newRecipients(): RestoringRecipients {
 	return new RestoringRecipients((held, reason) => expired.push(`${held.messageId}: ${reason}`), undefined, {
 		budget: {
+			captureChain: (senderKey) => budget.captureChain(senderKey),
 			check: (owner, child, chain) => budget.check(departureKey(owner, child), chain),
 			commit: (owner, child, depth) => budget.commit(departureKey(owner, child), depth),
 			awoke: (owner, child, depth) => budget.awoke(departureKey(owner, child), depth),
+			moved: (from, to, child) => budget.moveKey(departureKey(from, child), departureKey(to, child)),
+			chainOfSender: () => budget.captureChain(undefined),
+			chainRemainingMs: (chain) => budget.remainingMs(chain),
+			chainFrom: (depth, remainingMs) => budget.chainFrom(depth, remainingMs),
 		},
 		wake: (wake) => wakes.push(wake),
+		deferred: (held, timeoutMs) => answered.push({ messageId: held.messageId, timeoutMs }),
 	});
 }
 
@@ -42,8 +49,9 @@ function send(messageId: string, senderId = "peer"): HeldSend {
 	return { socket: {} as net.Socket, senderId, messageId, clientMessage: { type: "send", to: CHILD } };
 }
 
-function release(recipients: RestoringRecipients): void {
-	recipients.reserve(KEY, OWNER, CHILD, "default", [], { dormant: true, wake: true });
+function release(recipients: RestoringRecipients, owner = OWNER, wake = true): void {
+	const woken = recipients.reserve(KEY, owner, CHILD, "default", [], { dormant: true, wake });
+	if (woken !== undefined) wakes.push(woken);
 }
 
 /** A send to the child; a wake it starts at once goes to the owner, as the broker sends it. */
@@ -54,17 +62,27 @@ function admit(recipients: RestoringRecipients, messageId: string, chain?: strin
 }
 
 /** The child comes back for the wake and takes what was held for it. */
-function register(recipients: RestoringRecipients): string[] {
+function register(recipients: RestoringRecipients, owner = OWNER): string[] {
 	return recipients
-		.consume(undefined, { childName: CHILD, groups: new Set(["default"]), authorizedBy: OWNER })
+		.consume(undefined, { childName: CHILD, groups: new Set(["default"]), authorizedBy: owner })
 		.map((held) => held.messageId);
+}
+
+/** Use up the minute's two wakes of the child. */
+function useUpTheMinute(recipients: RestoringRecipients): void {
+	for (let round = 0; round < 2; round++) {
+		release(recipients);
+		admit(recipients, `early-${round}`);
+		register(recipients);
+	}
 }
 
 beforeEach(() => {
 	vi.useFakeTimers();
 	expired = [];
 	wakes = [];
-	budget = new EndedChildWakeBudget(() => Date.now());
+	answered = [];
+	budget = new EndedChildWakeBudget();
 });
 
 afterEach(() => {
@@ -97,6 +115,9 @@ describe("wakes of released children share the wake bounds of ended children", (
 		assert.equal(fourth.kind, "held");
 		assert.ok(third.kind === "held" && third.wake === undefined);
 		assert.ok(third.kind === "held" && third.timeoutMs > 20_000, "the hold covers the deferral");
+		// Neither sender waits for the deferred wake: each is answered at once.
+		assert.ok(third.kind === "held" && third.deferred === true);
+		assert.ok(fourth.kind === "held" && fourth.deferred === true);
 		assert.equal(wakes.length, 2);
 
 		// The wake goes out once the rate allows it, before any held send expires.
@@ -157,5 +178,107 @@ describe("wakes of released children share the wake bounds of ended children", (
 		assert.equal(wakes.length, 1);
 		assert.deepEqual(register(recipients), ["m0"]);
 		assert.equal(budget.captureChain(departureKey(OWNER, CHILD)).depth, 4);
+	});
+
+	test("a wake deferred after sends were already held extends their holds and answers their senders at once", () => {
+		const recipients = newRecipients();
+		useUpTheMinute(recipients);
+		// The child is parked: sends are held without asking anyone to wake it.
+		release(recipients, OWNER, false);
+		admit(recipients, "m0");
+		admit(recipients, "m1");
+		assert.equal(wakes.length, 2);
+		// Made wakeable while over the rate: the wake is deferred, and both held sends now wait for it.
+		release(recipients);
+		assert.equal(wakes.length, 2);
+		assert.deepEqual(
+			answered.map((entry) => entry.messageId),
+			["m0", "m1"],
+		);
+		assert.ok(answered.every((entry) => entry.timeoutMs > 20_000));
+		vi.advanceTimersByTime(60_000);
+		assert.equal(wakes.length, 3);
+		assert.deepEqual(register(recipients), ["m0", "m1"]);
+		assert.deepEqual(expired, []);
+	});
+
+	test("a deferred wake keeps the chain its send was admitted with, whatever its sender does later", () => {
+		const recipients = newRecipients();
+		const senderKey = departureKey("other-owner", "peer-child");
+		useUpTheMinute(recipients);
+		release(recipients);
+		admit(recipients, "m0", senderKey);
+		// The sender is woken far down a chain after its send was admitted: the deferred wake still goes out.
+		budget.awoke(senderKey, ENDED_CHILD_WAKE_CHAIN_MAX + 2);
+		vi.advanceTimersByTime(60_000);
+		assert.equal(wakes.length, 3);
+		assert.deepEqual(register(recipients), ["m0"]);
+		assert.deepEqual(expired, []);
+	});
+
+	test("a wall clock that jumps does not shorten a hold that waits for a deferred wake", () => {
+		const recipients = newRecipients();
+		useUpTheMinute(recipients);
+		release(recipients);
+		admit(recipients, "m0");
+		vi.setSystemTime(Date.now() + 61_000);
+		admit(recipients, "m1");
+		vi.advanceTimersByTime(60_000);
+		assert.equal(wakes.length, 3);
+		assert.deepEqual(register(recipients), ["m0", "m1"]);
+		assert.deepEqual(expired, []);
+	});
+
+	test("an owner that comes back under a new session id keeps what was counted for its child", () => {
+		const recipients = newRecipients();
+		useUpTheMinute(recipients);
+		release(recipients);
+		admit(recipients, "m0");
+		// The owner's connection closes, and it comes back under a new session id for the child it kept.
+		recipients.dropOwner(OWNER, "host-1");
+		recipients.adoptOrphans("owner-2", "host-1");
+		release(recipients, "owner-2");
+		assert.equal(wakes.length, 2, "the minute's wakes are still used up");
+		vi.advanceTimersByTime(60_000);
+		assert.equal(wakes.length, 3);
+		assert.deepEqual(register(recipients, "owner-2"), ["m0"]);
+	});
+
+	test("a sender answered at once for a deferred wake may go: its message still reaches the child, in order", () => {
+		const recipients = newRecipients();
+		useUpTheMinute(recipients);
+		release(recipients);
+		admit(recipients, "m0");
+		admit(recipients, "m1");
+		// The sender's connection closes after it was answered; what it sent was accepted, so it is still delivered.
+		recipients.dropSender("peer");
+		assert.equal(recipients.heldSendCount, 2);
+		vi.advanceTimersByTime(60_000);
+		assert.equal(wakes.length, 3);
+		assert.deepEqual(register(recipients), ["m0", "m1"]);
+		assert.deepEqual(expired, []);
+	});
+
+	test("a send within the rate is not answered before its delivery", () => {
+		const recipients = newRecipients();
+		release(recipients);
+		const admitted = admit(recipients, "m0");
+		assert.ok(admitted.kind === "held" && admitted.deferred === undefined);
+		recipients.dropSender("peer");
+		assert.equal(recipients.heldSendCount, 0, "a sender that left drops what waited for it");
+	});
+
+	test(`an answer to the child's own ask from a session ${ENDED_CHILD_WAKE_CHAIN_MAX + 1} wakes down a chain wakes nobody; one within it wakes the child`, () => {
+		const recipients = newRecipients();
+		const replierKey = departureKey("other-owner", "replier");
+		budget.awoke(replierKey, ENDED_CHILD_WAKE_CHAIN_MAX);
+		release(recipients);
+		assert.equal(recipients.wakeForAnswer(OWNER, CHILD, budget.captureChain(replierKey)), undefined);
+		assert.equal(wakes.length, 0, "past the chain limit, the answer waits for the child's next wake");
+		budget.awoke(replierKey, 1);
+		assert.deepEqual(recipients.wakeForAnswer(OWNER, CHILD, budget.captureChain(replierKey)), {
+			ownerSessionId: OWNER,
+			childName: CHILD,
+		});
 	});
 });
