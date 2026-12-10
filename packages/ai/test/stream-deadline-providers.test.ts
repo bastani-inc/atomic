@@ -278,6 +278,13 @@ const STALL_CASES: Record<KnownApi, StallCase> = {
 		model: (baseUrl) => testModel("google-vertex", "google-vertex", `${baseUrl}/v1`),
 		options: () => ({ apiKey: "test-key" }),
 	},
+	"google-interactions": {
+		contentType: SSE,
+		firstEvent:
+			'event: step.start\ndata: {"event_type":"step.start","index":0,"step":{"type":"model_output","content":[]}}\n\n',
+		model: (baseUrl) => testModel("google-interactions", "google-ai-ultra", `${baseUrl}/v1beta`),
+		options: () => ({ headers: { Authorization: "Bearer test-token" } }),
+	},
 	"mistral-conversations": {
 		contentType: SSE,
 		firstEvent:

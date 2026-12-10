@@ -60,6 +60,25 @@ describe("provider retry classification", () => {
 		).toBe(true);
 	});
 
+	it("does not retry a Google AI Ultra plan allowance or a model outside the plan", () => {
+		for (const errorMessage of [
+			"429 You've reached your monthly Google AI Ultra allowance in third-party apps. Learn more: https://ai.dev/connect",
+			"429 Resource has been exhausted (e.g. check quota). Monthly Google AI Ultra allowance reached. Use a Gemini API key until then. Learn more: https://ai.dev/connect",
+			"429 Quota exceeded: rate limit exceeded. gemini-4-carbon is not available on the Google AI Ultra plan. Choose another model.",
+		]) {
+			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+		}
+		// A per-minute 429 on the plan stays retryable.
+		expect(
+			isRetryableAssistantError(
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "429 Resource has been exhausted (e.g. check quota).",
+				}),
+			),
+		).toBe(true);
+	});
+
 	it("matches Bun fetch socket drop wording", () => {
 		expect(
 			isRetryableAssistantError(

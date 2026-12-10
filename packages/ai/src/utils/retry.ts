@@ -14,6 +14,15 @@ function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
 }
 
+const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
+	// Google AI Ultra plan: the monthly allowance shared by all plan models, and a model the plan does not
+	// include (a 429 with a limit of zero). The first is Google's own allowance text; the others are hints
+	// api/google-interactions-errors.ts adds to Google's text, which may read "429 ... rate limit exceeded".
+	"reached (?:your monthly|today's) .*?(?:allowance|limit)",
+	"Monthly Google AI Ultra allowance reached",
+	"is not available on the Google AI Ultra plan",
+]);
+
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// Generic provider load, HTTP status, and server-side transient failures.
 	"overloaded",
@@ -302,6 +311,12 @@ export function isRetryableAssistantError(message: RetryFailure): boolean {
 	if (copilotError !== undefined) return copilotError.retryable;
 	if (isStreamDeadlineFailure(message)) return true;
 	const errorMessage = message.errorMessage;
-	if (!errorMessage || isProviderQuotaExhaustionText(errorMessage)) return false;
+	if (
+		!errorMessage ||
+		isProviderQuotaExhaustionText(errorMessage) ||
+		NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)
+	) {
+		return false;
+	}
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

@@ -14,6 +14,7 @@ export function collectOAuthProviderMetadata(
 			const providerOAuth = provider.auth.oauth;
 			const extensionOAuth = extensions.get(provider.id)?.oauth;
 			const loginLabel = extensionOAuth?.loginLabel ?? providerOAuth?.loginLabel;
+			const signedInLabel = extensionOAuth ? undefined : providerOAuth?.signedInLabel;
 			const usesCallbackServer =
 				extensionOAuth?.usesCallbackServer ??
 				providerOAuth?.usesCallbackServer ??
@@ -22,6 +23,7 @@ export function collectOAuthProviderMetadata(
 				id: provider.id,
 				name: provider.name ?? provider.id,
 				...(loginLabel ? { loginLabel } : {}),
+				...(signedInLabel ? { signedInLabel } : {}),
 				...(usesCallbackServer !== undefined ? { usesCallbackServer } : {}),
 				...(extensionOAuth ? {} : { isSubscription: providerOAuth?.isSubscription === true }),
 			};

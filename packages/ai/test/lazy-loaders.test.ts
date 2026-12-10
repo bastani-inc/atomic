@@ -144,6 +144,7 @@ describe("lazy OAuth flow loading", () => {
 			openaiCodex: usePlaceholder,
 			openaiChatGPT: usePlaceholder,
 			githubCopilot: usePlaceholder,
+			googleAiUltra: usePlaceholder,
 			openrouter: usePlaceholder,
 			kimiCoding: usePlaceholder,
 			meta: usePlaceholder,
@@ -178,6 +179,9 @@ describe("lazy OAuth flow loading", () => {
 		for (const [id, loadFlow, flow] of flows) {
 			assert.equal(await loadFlow(), flow, `${id} loads its flow module's export`);
 		}
+		const googleAiUltra = await load.loadGoogleAiUltraOAuth({ clientId: "client", clientSecret: "secret" });
+		assert.notEqual(googleAiUltra, placeholder);
+		assert.equal(googleAiUltra.name, "Google AI Ultra plan");
 	});
 
 	it("lazyOAuth clears a rejected load promise so a later attempt retries and caches success", async () => {

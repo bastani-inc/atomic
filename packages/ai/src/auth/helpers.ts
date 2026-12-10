@@ -59,6 +59,7 @@ export function lazyOAuth(input: {
 	name: string;
 	isSubscription?: boolean;
 	loginLabel?: string;
+	signedInLabel?: string;
 	usesCallbackServer?: boolean;
 	needsRefresh?: (credential: OAuthCredential) => boolean;
 	load: () => Promise<OAuthAuth>;
@@ -68,6 +69,7 @@ export function lazyOAuth(input: {
 		name: input.name,
 		isSubscription: input.isSubscription,
 		loginLabel: input.loginLabel,
+		signedInLabel: input.signedInLabel,
 		usesCallbackServer: input.usesCallbackServer,
 		...(input.needsRefresh ? { needsRefresh: input.needsRefresh } : {}),
 		login: async (interaction, options) => (await loaded()).login(interaction, options),

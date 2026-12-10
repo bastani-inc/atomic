@@ -2018,6 +2018,26 @@ Pass an optional fourth `LoginOptions` argument (`{ getDeviceId?, agentName? }`)
 
 The `@bastani/atomic-ai/oauth` entry point exports only compatibility type declarations; drive OAuth flows through `models.login()` and `CredentialStore`.
 
+### Google AI Ultra plan
+
+The Google AI Ultra plan provider (`google-ai-ultra`) is not in `builtinProviders()`. Google approves the OAuth client of each app separately, and one app cannot use the client of another app. Thus `@bastani/atomic-ai` contains no client.
+
+To use the plan in your app, do these steps:
+
+1. Register a `Desktop app` OAuth client in your Google Cloud project.
+2. Get approval from Google for the plan. See Google's guide at https://ai.dev/connect.
+3. Add the provider with your client:
+
+   ```typescript
+   import { googleAiUltraProvider } from "@bastani/atomic-ai/providers/google-ai-ultra";
+
+   models.setProvider(googleAiUltraProvider({ clientId: "<your client id>", clientSecret: "<your client secret>" }));
+   ```
+
+4. Set the identity of your app. Google identifies apps by their `User-Agent` (`<app>/<version>`). See [Set client identity and attribution](#set-client-identity-and-attribution).
+
+The sign-in uses a loopback redirect with PKCE and DPoP. Google binds the refresh token to a key that the sign-in creates on the machine. The credential keeps that key.
+
 ### Sign in with the `atomic-ai` CLI
 
 `@bastani/atomic-ai` includes the `atomic-ai` binary, with `pi-ai` kept as a legacy alias. It signs in to built-in OAuth providers, and writes credentials to `auth.json` in the current directory with mode `0600`:

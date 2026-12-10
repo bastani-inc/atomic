@@ -37,7 +37,11 @@ InteractiveModeBase.prototype.completeProviderAuthentication = async function (
 		await this.session.modelRuntime.refresh();
 	}
 
-	const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
+	const signedInLabel = this.session.modelRuntime
+		?.getOAuthProviderMetadata()
+		.find(({ id }) => id === providerId)?.signedInLabel;
+	const actionLabel =
+		authType === "oauth" ? (signedInLabel ?? `Logged in to ${providerName}`) : `Saved API key for ${providerName}`;
 
 	let selectedModel: Model<Api> | undefined;
 	let selectionError: string | undefined;

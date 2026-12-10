@@ -35,6 +35,7 @@ import type {
 	ModelServiceTierId,
 	OpenAICompletionsCompat,
 	OpenAIResponsesCompat,
+	ThinkingLevelMap,
 } from "../src/types.ts";
 import {
 	createModelDataManifest,
@@ -499,6 +500,41 @@ const GOOGLE_CLASSIFIER_MODELS: ClassifierModel<"google-decisions">[] = [
 	},
 ];
 
+// Google AI Ultra plan models, served by the Interactions API on the user's plan quota. The plan has no model list
+// endpoint, so Google's partner docs require this fixed list. Usage is covered by the plan: no cost. Thinking levels
+// per the partner docs: Neon and Hydrogen low..xhigh, Carbon low..high, Flash-Lite minimal..high.
+const GEMINI_4_XHIGH_THINKING: ThinkingLevelMap = {
+	off: null,
+	minimal: null,
+	low: "low",
+	medium: "medium",
+	high: "high",
+	xhigh: "xhigh",
+	max: null,
+};
+const GEMINI_4_THINKING: ThinkingLevelMap = { ...GEMINI_4_XHIGH_THINKING, xhigh: null };
+const GEMINI_FLASH_LITE_THINKING: ThinkingLevelMap = { ...GEMINI_4_THINKING, minimal: "minimal" };
+const GOOGLE_AI_ULTRA_MODELS: Model<"google-interactions">[] = [
+	{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", thinkingLevelMap: GEMINI_4_XHIGH_THINKING },
+	{ id: "gemini-4-neon", name: "Gemini 4 Neon", thinkingLevelMap: GEMINI_4_XHIGH_THINKING },
+	{ id: "gemini-4-carbon", name: "Gemini 4 Carbon", thinkingLevelMap: GEMINI_4_THINKING },
+	{ id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", thinkingLevelMap: GEMINI_FLASH_LITE_THINKING },
+].map(
+	({ id, name, thinkingLevelMap }): Model<"google-interactions"> => ({
+		id,
+		name,
+		api: "google-interactions",
+		provider: "google-ai-ultra",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		reasoning: true,
+		thinkingLevelMap,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1048576,
+		maxTokens: 65536,
+	}),
+);
+
 // OpenAI Images API models, served by the openai-images provider. Standard-tier
 // prices from https://developers.openai.com/api/docs/pricing: `input` and `cacheRead`
 // are the text input rates and `output` is the image output rate. ModelCost has no
@@ -570,7 +606,12 @@ async function generateModels() {
 	const aiGatewayCatalog = await fetchAiGatewayModels();
 
 	// Combine chat models (models.dev has priority where sources overlap).
-	const allModels = finalizeChatModels([...modelsDevModels, ...openRouterCatalog.chat, ...aiGatewayCatalog.chat]);
+	const allModels = finalizeChatModels([
+		...modelsDevModels,
+		...openRouterCatalog.chat,
+		...aiGatewayCatalog.chat,
+		...GOOGLE_AI_ULTRA_MODELS,
+	]);
 
 	// Keep chat and image catalogs separate so one upstream ID can expose both
 	// operations with different API implementations.

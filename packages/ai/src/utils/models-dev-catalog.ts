@@ -1270,7 +1270,11 @@ export function applyImageInputMetadata(model: AnyModel): void {
 					? { maxRequestBytes: 512 * 1024 * 1024, images: { maxPerRequest: 1500 } }
 					: model.provider === "google"
 						? { maxRequestBytes: 20 * 1024 * 1024, images: { maxPerRequest: 3600 } }
-						: undefined;
+						: model.provider === "google-ai-ultra"
+							? // The Interactions API takes inline data up to 100 MB per request.
+								// https://ai.google.dev/gemini-api/docs/interactions/file-input-methods
+								{ maxRequestBytes: 100 * 1024 * 1024, images: { maxPerRequest: 3600 } }
+							: undefined;
 	const configuredImages = model.inputLimits?.images;
 	model.inputLimits = {
 		...providerLimits,

@@ -11,6 +11,7 @@ export interface OAuthProviderMetadata {
 	id: string;
 	name: string;
 	loginLabel?: string;
+	signedInLabel?: string;
 	usesCallbackServer?: boolean;
 	isSubscription?: boolean;
 }
