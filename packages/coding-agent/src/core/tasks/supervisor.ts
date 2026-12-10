@@ -556,10 +556,12 @@ export const COMMAND_START_HOLD_MS = COMMAND_FOREGROUND_BUDGET_MS;
 /**
  * How long a command of the owner `state` holds its slot once let go to run, when it shows no output first: as long
  * as a foreground wait for a command of its host takes to yield, or {@link COMMAND_START_HOLD_MS} for a host whose
- * waits never yield (`until-settled`).
+ * waits never yield (`until-settled`) or whose wait is no finite, non-negative number.
  */
 function commandStartHoldMs(state: OwnerState): number {
-	return automaticWaitBudgetMs(state.host.binding.tasks?.wait, true) ?? COMMAND_START_HOLD_MS;
+	const waitMs = automaticWaitBudgetMs(state.host.binding.tasks?.wait, true);
+	// A wait that is not a number of milliseconds (NaN, Infinity, negative) would never end the hold: the default does.
+	return waitMs !== undefined && Number.isFinite(waitMs) && waitMs >= 0 ? waitMs : COMMAND_START_HOLD_MS;
 }
 
 /**

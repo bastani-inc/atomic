@@ -173,6 +173,27 @@ test.runIf(posix)(
 	},
 );
 
+test.runIf(posix).each([Number.NaN, Number.POSITIVE_INFINITY, -1])(
+	"a host whose command wait is %s holds a silent starting command's slot for the default hold, and a queued command starts",
+	async (waitMs) => {
+		const run = harness({ maxShellCommands: 1 }, undefined, waitMs);
+		try {
+			const silent = await run.launch("silent");
+			const queued = await run.launch("queued");
+			assert.ok(await until(() => run.ran("silent")));
+			assert.ok(
+				await until(() => run.ran("queued"), COMMAND_START_HOLD_MS + 5_000),
+				"the queued command starts once the default start hold ran out",
+			);
+			await run.stop(silent);
+			await run.stop(queued);
+		} finally {
+			await run.close();
+		}
+	},
+	COMMAND_START_HOLD_MS + 20_000,
+);
+
 test.runIf(posix)(
 	"a command whose output cannot be read gives its slot back once its start hold runs out, and a queued command starts",
 	async () => {
