@@ -1136,10 +1136,10 @@ The limits of each built-in model are in [Gemini image options](/models#gemini-i
 | `reason` | When it fires |
 | --- | --- |
 | `unsupported-by-model` | An option that the model does not accept: `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, or `safetyIdentifier`. Also `n` other than `1`, a format other than PNG, JPEG, or SVG, and an image role. Also a resolution, aspect ratio, `background`, or `complexity` value that the model does not support. |
-| `conflicts-with-option` | `background: "transparent"` with `outputFormat: "jpeg"`. |
+| `conflicts-with-option` | `background: "transparent"` with an `outputFormat` other than `"png"`. |
 | `out-of-range` | A `size` that is not `"auto"` and is not in Google's size table. |
 
-A response that has no image fails, also when its status is 200. A completed interaction with only text returns `ImageGenerationUserError`. A response in an unexpected shape returns `ImageGenerationApiError`. Errors name only the HTTP status and Google's known codes, and never repeat Google's message.
+A response that has no image fails, also when its status is 200. An SVG request fails when no SVG comes back. A completed interaction with only text returns `ImageGenerationUserError`. A response in an unexpected shape returns `ImageGenerationApiError`. Errors name only the HTTP status and Google's known codes, and never repeat Google's message.
 
 ## Classification
 

@@ -202,13 +202,13 @@ function checkOptions(model: ImageModel<ImageApi>, options: GoogleImagesOptions)
 			"Use gemini-nano-banana-3, gemini-nano-banana-2.1, gemini-3.1-flash-image or gemini-3.1-flash-lite-image.",
 		);
 	}
-	if (options.background === "transparent" && format === "jpeg") {
+	if (options.background === "transparent" && format !== undefined && format !== "png") {
 		fail(
 			model,
 			"background",
 			"conflicts-with-option",
 			"transparent backgrounds require png output",
-			'Set outputFormat to "png", or remove the transparent background.',
+			'Set outputFormat to "png" or remove it, or remove the transparent background.',
 			"outputFormat",
 		);
 	}

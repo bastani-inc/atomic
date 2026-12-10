@@ -276,8 +276,14 @@ function readInteraction(body: unknown, svgRequested: boolean): ImagesOutputCont
 		);
 	}
 	const output = readSteps(body.steps, svgRequested);
-	if (!output.some((block) => block.type === "image")) {
-		const detail = summary(200, { dailyQuota: false }, "interaction completed without an image");
+	const missing = svgRequested
+		? !output.some((block) => block.type === "image" && block.mimeType === SVG_MIME_TYPE)
+		: !output.some((block) => block.type === "image");
+	if (missing) {
+		const problem = svgRequested
+			? "interaction completed without an SVG image"
+			: "interaction completed without an image";
+		const detail = summary(200, { dailyQuota: false }, problem);
 		throw new UnusableResponse(new ImageGenerationUserError({ detail, status: 200, cause: new Error(detail) }));
 	}
 	return output;

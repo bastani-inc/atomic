@@ -179,6 +179,13 @@ describe("Google image models", () => {
 			{ background: "transparent", outputFormat: "jpeg" },
 			"conflicts-with-option",
 		],
+		[
+			"background",
+			"gemini-nano-banana-3",
+			prompt,
+			{ background: "transparent", outputFormat: "svg" },
+			"conflicts-with-option",
+		],
 		["input", "gemini-nano-banana-3", maskedEdit, {}, "unsupported-by-model"],
 		["background", "gemini-nano-banana-2.1", prompt, { background: "opaque" }, "unsupported-by-model"],
 		["size", "gemini-nano-banana-2.1", prompt, { size: "8192x8192" }, "unsupported-by-model"],
@@ -344,6 +351,31 @@ describe("Google image models", () => {
 		const result = await generate("gemini-nano-banana-3", prompt, { outputFormat: "png" });
 
 		assert.deepEqual(result.output, [{ type: "image", mimeType: "image/png", data: PNG }]);
+	});
+
+	it("reports an SVG request that returned only the PNG preview as a failure", async () => {
+		reply = () => interaction([{ type: "image", mime_type: "image/png", data: PNG }]);
+		const result = await generate("gemini-nano-banana-3", prompt, { outputFormat: "svg" });
+
+		assert.equal(result.stopReason, "error");
+		assert.deepEqual(result.output, []);
+		assert.equal(
+			result.errorMessage,
+			"Image generation request failed (user-error): HTTP 200, interaction completed without an SVG image",
+		);
+	});
+
+	it("sends no further request when the call is aborted during a retry wait", async () => {
+		const controller = new AbortController();
+		reply = () => {
+			setTimeout(() => controller.abort(), 50);
+			return Response.json({ error: { status: "UNAVAILABLE" } }, { status: 503, headers: { "retry-after": "2" } });
+		};
+		const result = await generate("gemini-nano-banana-3", prompt, { maxRetries: 2, signal: controller.signal });
+
+		assert.equal(requests.length, 1);
+		assert.equal(result.stopReason, "aborted");
+		assert.deepEqual(result.output, []);
 	});
 
 	it.each([

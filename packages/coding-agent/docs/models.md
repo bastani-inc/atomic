@@ -403,7 +403,7 @@ The following table shows the other options and limits of each model:
 
 - `background` is `"transparent"`, `"opaque"`, or `"auto"`. `"transparent"` needs `outputFormat: "png"`, or no `outputFormat`.
 - `complexity` sets how long the model thinks before it draws.
-- `outputFormat: "svg"` returns a layered SVG and a PNG preview.
+- `outputFormat: "svg"` returns a layered SVG and a PNG preview. If no SVG comes back, the request fails.
 
 Atomic refuses an option that a model does not accept before it sends the request. The error is `invalid-option`, and `error.fields.field` names the option.
 
