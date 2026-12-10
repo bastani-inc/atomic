@@ -41,6 +41,7 @@ import {
 	SUBAGENT_LATE_TOOL_RESULT_TYPE,
 } from "../runs/foreground/late-tool-result-notice.js";
 import { bindModelWaitYield } from "../runs/foreground/model-wait-yield.js";
+import { launchUntilMessage } from "../runs/foreground/moved-launch.js";
 import registerSubagentNotify, { type SubagentNotifyDetails } from "../runs/foreground/notify.js";
 import { bindTaskOwnerIdentity } from "../runs/foreground/released-child-resume.js";
 import { bindReleasedChildWakes } from "../runs/foreground/released-child-wakes.js";
@@ -417,6 +418,17 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 						throw new Error("Launching a subagent from a script requires a session task host.");
 					return executorForContext(ctx).execute(id, args, executionSignal, onUpdate, ctx);
 				}
+				// A message for this session moves a launch to the background while it prepares its children. Without a
+				// task host a launch runs its children itself and has no background form.
+				if (!args.action && ctx.getAgentTaskHost !== undefined)
+					return launchUntilMessage(
+						atomic,
+						ctx,
+						executionSignal,
+						onUpdate,
+						(args.tasks?.length ?? 0) > 0 ? "parallel" : "single",
+						(launchSignal, update) => executeSubagentCollapsed(id, args, launchSignal, update, ctx),
+					);
 				return executeSubagentCollapsed(id, args, executionSignal, onUpdate, ctx);
 			},
 			renderCall(args, theme, context) {

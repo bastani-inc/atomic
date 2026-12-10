@@ -546,6 +546,108 @@ test("the model's own wait on an earlier task of a resumed child reports that at
 	}
 });
 
+test("a message for the session moves a launch to the background, and its task IDs arrive once as a message", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+		assert.ok(subagent);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const launched = await subagent.execute("moved-launch", {
+			agent: "worker",
+			task: "moved launch",
+			context: "fresh",
+			progress: false,
+		});
+		h.session.agent.clearSteeringQueue();
+		assert.notEqual(launched.isError, true, getMessageText(launched));
+		assert.match(getMessageText(launched), /the subagent launch goes on in the background/);
+		const outcomes = () =>
+			h.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "subagent_launch_outcome");
+		await vi.waitFor(() => assert.equal(outcomes().length, 1, "the launch's outcome arrives"), { timeout: 10_000 });
+		const [outcome] = outcomes();
+		assert.ok(outcome?.type === "custom_message");
+		assert.match(String(outcome.content), /task-\S+/, "it names the task the child runs as");
+		release.resolve();
+		const notices = () =>
+			h.sessionManager
+				.getEntries()
+				.filter(
+					(entry) =>
+						entry.type === "custom_message" &&
+						entry.customType === "task-completion" &&
+						String(entry.content).includes("completed: moved launch"),
+				);
+		await vi.waitFor(() => assert.equal(notices().length, 1, "the child runs and reports once"), {
+			timeout: 10_000,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(outcomes().length, 1, "the outcome arrives once");
+		assert.equal(notices().length, 1);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
+
+test("a launch that a message moved and that fails reports why, once", async () => {
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+		assert.ok(subagent);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const launched = await subagent.execute("moved-failed-launch", {
+			agent: "no-such-agent",
+			task: "never runs",
+			context: "fresh",
+			progress: false,
+		});
+		h.session.agent.clearSteeringQueue();
+		assert.match(getMessageText(launched), /the subagent launch goes on in the background/);
+		const outcomes = () =>
+			h.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "subagent_launch_outcome");
+		await vi.waitFor(() => assert.equal(outcomes().length, 1, "the failure is reported"), { timeout: 10_000 });
+		const [outcome] = outcomes();
+		assert.ok(outcome?.type === "custom_message");
+		assert.match(String(outcome.content), /no-such-agent/);
+		assert.deepEqual(outcome.details, { error: true });
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(outcomes().length, 1, "the failure is reported once");
+	} finally {
+		await h.cleanup();
+	}
+});
+
 test("a resume that a message moved and that cannot start its child reports why, once", async () => {
 	release = Promise.withResolvers<void>();
 	const workDir = await mkdtemp(join(tmpdir(), "moved-resume-cwd-"));
