@@ -2,15 +2,16 @@ import { readFile } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 
 /**
- * The shell commands one Atomic process runs at once, its sessions' and subagents' shells together. A launch over the
- * limit is not refused: it waits in its session's queue and starts by itself when a slot frees. Slots go round-robin
- * across the sessions that wait (a subagent is its own session), first come first served within a session, and no
- * session holds more than its share at once, so commands that never end (dev servers, watchers) cannot starve others.
+ * The shell commands one Atomic process starts at once, its sessions' and subagents' shells together. A command holds a
+ * slot only while it starts, so commands that never end (dev servers, watchers) hold none while they run. A launch over
+ * the limit is not refused: it waits in its session's queue and starts by itself when a slot frees. Slots go
+ * round-robin across the sessions that wait (a subagent is its own session), first come first served within a session,
+ * and no session holds more than its share at once.
  */
 export interface CommandSlotLimits {
-	/** Shell commands the process runs at once. */
+	/** Shell commands the process starts at once. */
 	readonly total: number;
-	/** Shell commands one session runs at once; never more than {@link total}. */
+	/** Shell commands one session starts at once; never more than {@link total}. */
 	readonly perSession: number;
 	/** Where {@link total} came from: a session's `tasks.maxShellCommands` setting, or this machine's size. */
 	readonly totalSource: "setting" | "machine";
@@ -122,7 +123,7 @@ export function resolveCommandSlotLimits(
 export interface QueuedPlace {
 	/** Launches of the same session ahead of it. */
 	readonly ahead: number;
-	/** Slots held now, by every session. */
+	/** Slots held now, by every session: commands starting. */
 	readonly running: number;
 	readonly limits: CommandSlotLimits;
 }
@@ -130,7 +131,7 @@ export interface QueuedPlace {
 /**
  * Slots for shell commands: a pure scheduler with no clock and no I/O. Each item is one launch. {@link enqueue}
  * returns the items that got a slot, in the order they got it; the caller starts them. A slot is held until the caller
- * {@link release}s it.
+ * {@link release}s it: once its command has started, or ended without starting.
  */
 export class CommandSlotQueue<T> {
 	readonly #limits: () => CommandSlotLimits;
@@ -187,7 +188,7 @@ export class CommandSlotQueue<T> {
 		return true;
 	}
 
-	/** One of the session's slots is free again: the launch holding it ended or failed. Hands out free slots. */
+	/** One of the session's slots is free again: the launch holding it started, ended or failed. Hands out free slots. */
 	release(session: string): T[] {
 		const held = this.#held.get(session) ?? 0;
 		if (held <= 0) throw new Error(`No command slot is held by session ${session}`);

@@ -352,11 +352,11 @@ describe("queued command reasons", () => {
 	test("a command waiting for the total limit names how many run and the setting that changes it", () => {
 		assert.equal(
 			queuedReason(place(320, 3, 0, machine)),
-			"320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself when one ends; kill stops it before it starts.",
+			"320 shell commands are starting, the most Atomic starts at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself as soon as one of them has started; kill stops it before it starts.",
 		);
 		assert.equal(
 			queuedReason(place(1, 1, 2, { ...set, total: 1, perSession: 1 })),
-			"1 shell command is running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends, after 2 earlier commands of this session; kill stops it before it starts.",
+			"1 shell command is starting, the most Atomic starts at once (set by tasks.maxShellCommands). It starts by itself as soon as one of them has started, after 2 earlier commands of this session; kill stops it before it starts.",
 		);
 	});
 
@@ -394,11 +394,11 @@ describe("queued command reasons", () => {
 	test("a command waiting for its session's share names how many the session runs and the setting that changes it", () => {
 		assert.equal(
 			queuedReason(place(2, 2, 1, set)),
-			"this session already runs 2 shell commands, the most one session runs at once (set by tasks.maxShellCommandsPerSession). It starts by itself when one ends, after 1 earlier command of this session; kill stops it before it starts.",
+			"this session is already starting 2 shell commands, the most one session starts at once (set by tasks.maxShellCommandsPerSession). It starts by itself as soon as one of them has started, after 1 earlier command of this session; kill stops it before it starts.",
 		);
 		assert.equal(
 			queuedReason(place(1, 1, 0, { ...machine, total: 2, perSession: 1 })),
-			"this session already runs 1 shell command, the most one session runs at once (half of the 2 Atomic runs; tasks.maxShellCommandsPerSession changes it). It starts by itself when one ends; kill stops it before it starts.",
+			"this session is already starting 1 shell command, the most one session starts at once (half of the 2 Atomic starts; tasks.maxShellCommandsPerSession changes it). It starts by itself as soon as one of them has started; kill stops it before it starts.",
 		);
 	});
 });

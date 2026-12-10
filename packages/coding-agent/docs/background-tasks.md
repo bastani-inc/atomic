@@ -124,21 +124,23 @@ To start a dev server, file watcher, or tunnel without waiting, pass `wait: { ki
 
 ### Shell command slots
 
-Atomic runs a limited number of shell commands at once, counting every session's and every subagent's shells together. A command you launch while all slots are taken waits in a queue and starts by itself when a running command ends. Atomic never stops a running command to make room, and commands that are stopping do not hold a slot.
+Atomic starts a limited number of shell commands at once, counting every session's and every subagent's shells together. A command holds its slot only while it starts: until its first output, or for 10 seconds when it prints nothing. Then it gives its slot back and runs on, so dev servers and watchers that never end hold no slot.
+
+A command you launch while all slots are taken waits in a queue and starts by itself as soon as one of the starting commands has started. It never waits for a running command to end, and Atomic never stops a running command to make room.
 
 A queued command works like any other shell task:
 
-- It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself when one ends; kill stops it before it starts.`
+- It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are starting, the most Atomic starts at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself as soon as one of them has started; kill stops it before it starts.`
 - `bash({ action: "wait", id })` waits for it to start and finish, and `kill({ id })` removes it from the queue without running it.
 - Its `timeout` counts from when it starts, not from when you launched it, and so does the run time its completion notice shows. A command stopped before it starts never ran, so its notice shows no run time.
-- `/tasks` marks it **queued**. Its detail says **Waiting for a command slot**. In **Why it waits**, it names the limit that holds the command and the source of that limit. It also says that the command starts automatically when one ends. The limit is one of these values:
-  - The number of shell commands that Atomic runs at the same time (`tasks.maxShellCommands`). When it is unset, Atomic calculates it for this machine.
+- `/tasks` marks it **queued**. Its detail says **Waiting for a command slot**. In **Why it waits**, it names the limit that holds the command and the source of that limit. It also says that the command starts automatically as soon as one of the starting commands has started. The limit is one of these values:
+  - The number of shell commands that Atomic starts at the same time (`tasks.maxShellCommands`). When it is unset, Atomic calculates it for this machine.
   - The share of this session (`tasks.maxShellCommandsPerSession`). When it is unset, it is half of the total.
 
 Slots are shared fairly:
 
-- **Limit.** By default Atomic runs four commands per CPU, at least 32, within the system's open-file and process limits. To set the limit yourself, set [`tasks.maxShellCommands`](/settings#tasks).
-- **Share for each session.** By default, one session or one subagent runs a maximum of half of the limit at the same time. As a result, dev servers and watchers that never end cannot hold all slots. To change the share, set [`tasks.maxShellCommandsPerSession`](/settings#tasks).
+- **Limit.** By default Atomic starts four commands per CPU at once, at least 32, within the system's open-file and process limits. To set the limit yourself, set [`tasks.maxShellCommands`](/settings#tasks).
+- **Share for each session.** By default, one session or one subagent starts a maximum of half of the limit at the same time. As a result, one session's burst of launches cannot hold all slots. To change the share, set [`tasks.maxShellCommandsPerSession`](/settings#tasks).
 - **Order.** Freed slots go to waiting sessions in turn, and each session's commands start in the order it launched them.
 - **Queue size.** A session queues at most 1,024 commands. A launch past that fails with a message that says how to free room.
 
@@ -297,7 +299,7 @@ The following table lists common background task errors and how to fix them:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `kill stops only bash and PowerShell commands and history:// reads or searches; TASK_ID is a subagent. Stop it with subagent({ action: "quit", id: "TASK_ID" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "TASK_ID" })` or `subagent({ action: "pause", id: "TASK_ID" })` instead. |
-| A shell command says `Command is queued (task ...)` and does not start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To start it sooner, stop a shell you no longer need with `kill` or `/tasks`. A raised setting applies after `/reload` or a restart. `/reload` keeps running shells, but it stops this session's queued ones before they start, so run those again. |
+| A shell command says `Command is queued (task ...)` and does not start | Atomic is already starting as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent is already starting its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself as soon as one of them has started, within about 10 seconds. A raised setting applies after `/reload` or a restart. `/reload` keeps running shells, but it stops this session's queued ones before they start, so run those again. |
 | `1024 commands from this session are already waiting for a free command slot` | This session queued 1,024 shell commands, the most one session queues. | Stop commands you no longer need with `kill` or `/tasks`, then run the command again. |
 | Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | The footer says a notice has waited over 60 s | The session or subagent the notice is for is not taking messages yet. For example, it is waiting on a tool call's result, it is paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |

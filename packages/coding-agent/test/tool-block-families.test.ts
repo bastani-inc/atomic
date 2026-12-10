@@ -1053,7 +1053,7 @@ test("background shell hints point to /tasks, where shells are managed, and requ
 
 test("a launch that waits for a command slot says so instead of running in background (#7111)", () => {
 	const receipt =
-		"Command is queued (task task-2): 2 shell commands are running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.";
+		"Command is queued (task task-2): 2 shell commands are starting, the most Atomic starts at once (set by tasks.maxShellCommands). It starts by itself as soon as one of them has started; kill stops it before it starts.";
 	const text = plain(
 		renderFamily({
 			toolName: "bash",
@@ -1090,7 +1090,7 @@ test("a wait on a command still waiting for a command slot reads as queued, with
 				content: [
 					{
 						type: "text",
-						text: "(no output)\n\nTask task-4 is queued: 2 shell commands are running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.",
+						text: "(no output)\n\nTask task-4 is queued: 2 shell commands are starting, the most Atomic starts at once (set by tasks.maxShellCommands). It starts by itself as soon as one of them has started; kill stops it before it starts.",
 					},
 				],
 				details: {
@@ -1128,7 +1128,7 @@ test("a background launch hides only its receipt, not output that looks like one
 				content: [
 					{
 						type: "text",
-						text: `${lookalikes.map((line) => `\n\n${line}`).join("")}\n\nCommand is queued (task task-2): 2 shell commands are running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.`,
+						text: `${lookalikes.map((line) => `\n\n${line}`).join("")}\n\nCommand is queued (task task-2): 2 shell commands are starting, the most Atomic starts at once (set by tasks.maxShellCommands). It starts by itself as soon as one of them has started; kill stops it before it starts.`,
 					},
 				],
 				details: {

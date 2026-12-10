@@ -333,7 +333,8 @@ type CommandLaunch = {
 /**
  * A command launch's claim on a shell-command slot, from its launch until its command ends. A claim that got no slot
  * at launch waits in its session's queue with its command admitted but not started (`deferred`); the slot it gets
- * later starts it.
+ * later starts it. A claim holds its slot only while its command starts (see `endCommandStart`), so commands that run
+ * for good (dev servers, watchers) never keep a queued command from starting.
  */
 type SlotClaim = {
 	readonly state: OwnerState;
@@ -360,6 +361,8 @@ type SlotClaim = {
 	started: boolean;
 	/** The owner's session reloaded before this command started: it never starts (see `retireUnstartedCommands`). */
 	retired: boolean;
+	/** Its command has started (first output, or its start hold ran out) and gave its slot back while it runs on. */
+	startEnded: boolean;
 	/** It has no terminal, so its input ends as it starts (see `#endInput`). */
 	readonly pipe: boolean;
 	task?: TaskLease;
@@ -461,18 +464,36 @@ function grantCommandSlots(claims: readonly SlotClaim[], launching?: SlotClaim):
 
 /**
  * The claim's command ended, its launch failed, or it was cancelled while waiting: it leaves its queue, or gives its
- * slot to the next launch that waits. Ending a claim twice changes nothing.
+ * slot to the next launch that waits unless it gave it back when it started. Ending a claim twice changes nothing.
  */
 function endCommandClaim(claim: SlotClaim): void {
 	if (claim.phase === "ended") return;
-	const slotted = claim.phase === "slotted";
+	const holding = claim.phase === "slotted" && !claim.startEnded;
 	if (claim.phase === "waiting") environment.commandSlots.cancel(claim);
 	claim.phase = "ended";
 	claim.launch = undefined;
 	claim.task = undefined;
 	if (claim.state.slotClaims.get(claim.operation) === claim) claim.state.slotClaims.delete(claim.operation);
-	if (slotted) grantCommandSlots(environment.commandSlots.release(claim.session));
+	if (holding) grantCommandSlots(environment.commandSlots.release(claim.session));
 }
+
+/**
+ * The claim's command has started: it gives its slot to the next launch that waits, and runs on without one. Slots
+ * bound how many commands start at once, the costly part, never how many run, so a queued command always starts.
+ */
+function endCommandStart(claim: SlotClaim): void {
+	if (claim.phase !== "slotted" || claim.startEnded) return;
+	claim.startEnded = true;
+	grantCommandSlots(environment.commandSlots.release(claim.session));
+}
+
+/** How often a starting command is looked at for its first output. */
+const COMMAND_START_POLL_MS = 25;
+/**
+ * The longest a command holds its slot once it was let go to run, when it shows no output first: as long as a
+ * foreground wait for a command takes to yield by default.
+ */
+export const COMMAND_START_HOLD_MS = COMMAND_FOREGROUND_BUDGET_MS;
 
 /**
  * Hands out the slots the limits in force leave free. A launch and a command's end do so already; this covers the
@@ -1903,6 +1924,8 @@ export class TaskSupervisor {
 				}
 				start.task = started.value;
 				if (claim.phase !== "ended") claim.task = started.value;
+				if (claim.phase === "slotted" && !claim.deferred && claim.started)
+					this.#watchCommandStart(claim, started.value);
 				if (claim.retired && claim.phase !== "ended" && !claim.released)
 					void this.#cancelRetired(claim, started.value);
 				else if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
@@ -1934,6 +1957,7 @@ export class TaskSupervisor {
 			released: false,
 			started: false,
 			retired: false,
+			startEnded: false,
 			pipe: intent.terminal.kind === "pipe",
 			start: () => {
 				this.#startQueuedCommand(claim).catch(() => endCommandClaim(claim));
@@ -1965,6 +1989,7 @@ export class TaskSupervisor {
 				return;
 			started = true;
 			claim.started = true;
+			this.#watchCommandStart(claim, task);
 			if (claim.pipe) this.#endInput(taskState.native);
 			// Its run, not its wait in the queue, is what its notice times.
 			if (!state.closing.signal.aborted) state.launches.launchedAt.set(claim.operation, Date.now());
@@ -1987,6 +2012,22 @@ export class TaskSupervisor {
 				endCommandClaim(claim);
 			}
 		}
+	}
+	/**
+	 * Gives the claim's slot back once its command has started: at its first output, or `COMMAND_START_HOLD_MS` after it
+	 * was let go to run when it shows none (a silent command, or one that waits for input), whichever comes first. One
+	 * that ends sooner gives it back as it ends.
+	 */
+	#watchCommandStart(claim: SlotClaim, task: TaskLease): void {
+		const holdEndsAt = performance.now() + COMMAND_START_HOLD_MS;
+		void (async () => {
+			while (claim.phase === "slotted" && !claim.startEnded && performance.now() < holdEndsAt) {
+				const page = await this.readTaskOutput(task, { start: "0", maximumBytes: 1 }).catch(() => undefined);
+				if (page === undefined || !page.ok || page.value.chunks.length > 0) break;
+				await new Promise((resolve) => setTimeout(resolve, COMMAND_START_POLL_MS));
+			}
+			endCommandStart(claim);
+		})();
 	}
 	/**
 	 * A command without a terminal reads the end of its input as it starts, as from /dev/null: nothing types into it, and a

@@ -108,9 +108,9 @@ export function waitStatus(observation: WaitOutcome, hasOutput: boolean, queued?
 export interface CommandQueuedPlace {
 	/** Commands of the same session ahead of it. */
 	readonly ahead: number;
-	/** Shell commands running now, across the process. */
+	/** Shell commands starting now, across the process: each holds a slot only while it starts. */
 	readonly running: number;
-	/** Shell commands this session runs now. */
+	/** Shell commands this session is starting now. */
 	readonly sessionRunning: number;
 	readonly limits: {
 		readonly total: number;
@@ -125,19 +125,19 @@ export function queuedReason(place: CommandQueuedPlace): string {
 	const { limits } = place;
 	const full =
 		place.running >= limits.total
-			? `${place.running} shell command${place.running === 1 ? " is" : "s are"} running, the most Atomic runs at once (${
+			? `${place.running} shell command${place.running === 1 ? " is" : "s are"} starting, the most Atomic starts at once (${
 					limits.totalSource === "setting"
 						? "set by tasks.maxShellCommands"
 						: "sized for this machine; tasks.maxShellCommands changes it"
 				})`
-			: `this session already runs ${place.sessionRunning} shell command${place.sessionRunning === 1 ? "" : "s"}, the most one session runs at once (${
+			: `this session is already starting ${place.sessionRunning} shell command${place.sessionRunning === 1 ? "" : "s"}, the most one session starts at once (${
 					limits.perSessionSource === "setting"
 						? "set by tasks.maxShellCommandsPerSession"
-						: `half of the ${limits.total} Atomic runs; tasks.maxShellCommandsPerSession changes it`
+						: `half of the ${limits.total} Atomic starts; tasks.maxShellCommandsPerSession changes it`
 				})`;
 	const earlier =
 		place.ahead === 0 ? "" : `, after ${place.ahead} earlier command${place.ahead === 1 ? "" : "s"} of this session`;
-	return `${full}. It starts by itself when one ends${earlier}; kill stops it before it starts.`;
+	return `${full}. It starts by itself as soon as one of them has started${earlier}; kill stops it before it starts.`;
 }
 
 function waitSentence(observation: WaitOutcome, queued: CommandQueuedPlace | undefined): string {
