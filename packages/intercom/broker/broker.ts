@@ -126,6 +126,7 @@ import {
 	isReleasedReservationKey,
 	isRestoringRecipientAlias,
 	isValidChildName,
+	normalizeReservationTarget,
 	type ParsedReleasedChild,
 	RELEASED_CHILD_FRAME_MAX,
 	releasedReservationKey,
@@ -163,7 +164,9 @@ import {
 	markQueuedForWake,
 	PAUSED_LIVE_RECIPIENT_TARGET,
 	sendWakesEndedRecipient,
+	setWakeChain,
 	type WakeChainEvidence,
+	wakeChainOf,
 } from "./ended-child-wakes.js";
 import { type IntercomRecipientGoneError, serializeIntercomRecipientGoneError } from "./recipient-gone-errors.js";
 import { NotHostedSessionError, serializeIntercomHostedSessionError } from "./hosted-session-errors.js";
@@ -2049,6 +2052,7 @@ class IntercomBroker {
             this.wakeReleasedChildForReply(currentId!, child.childName);
           else if (child.wake && this.pendingQuestions.hasHeldForReleasedAsker(child.childName, currentId!))
             this.wakeReleasedChildForReply(currentId!, child.childName, "unknown");
+          this.adoptRestoredReleased(currentId!, child.childName);
           this.dispatchHeldSends(this.departedChildren.supersede(currentId!, child.childName));
         }
         // #5352: acknowledged once senders on other brokers can find the reservations (bounded by the router).
@@ -2971,14 +2975,111 @@ class IntercomBroker {
     // Accepted: it is delivered as its sender sent it, also once that sender left.
     detachSend(held.clientMessage);
     markQueuedForWake(held, "wake");
-    writeMessageIfOpen(held.socket, {
-      type: "queued",
-      messageId: held.messageId,
-      ...(held.attemptId === undefined ? {} : { attemptId: held.attemptId }),
-      target: RELEASED_RECIPIENT_TARGET,
-      position: 1,
-      timeoutMs,
+    const attempt = held.attemptId === undefined ? {} : { attemptId: held.attemptId };
+    const queued = () =>
+      writeMessageIfOpen(held.socket, {
+        type: "queued",
+        messageId: held.messageId,
+        ...attempt,
+        target: RELEASED_RECIPIENT_TARGET,
+        position: 1,
+        timeoutMs,
+      });
+    const kept = this.keepReleasedSend(held);
+    if (kept === undefined) {
+      queued();
+      return;
+    }
+    // Durable wake queue: answered once the message is kept; an outcome that came first is its answer instead.
+    const answerEarly = (early: NonNullable<ReturnType<DurableEndedQueue["takeEarly"]>>) =>
+      writeMessageIfOpen(
+        held.socket,
+        early.kind === "delivered"
+          ? { type: "delivered", messageId: held.messageId, ...attempt }
+          : { type: "delivery_failed", messageId: held.messageId, ...attempt, reason: early.reason },
+      );
+    void kept.then(
+      () => {
+        const early = this.endedQueue.takeEarly(held.messageId);
+        if (early === undefined) queued();
+        else answerEarly(early);
+      },
+      (error: unknown) => {
+        const early = this.endedQueue.takeEarly(held.messageId);
+        if (this.restoringRecipients.drop(held)) {
+          const why = error instanceof Error ? error.message : String(error);
+          writeMessageIfOpen(held.socket, {
+            type: "delivery_failed",
+            messageId: held.messageId,
+            ...attempt,
+            reason:
+              error instanceof EndedChildQueueFullError && error.reason !== undefined
+                ? error.reason
+                : `Intercom could not keep this message for ${held.clientMessage.to.trim()} until it is woken (${why}); it was not queued. Send it again.`,
+          });
+        } else if (early !== undefined) answerEarly(early);
+      },
+    );
+  }
+
+  /**
+   * Durable wake queue: keep a send answered `queued` for a released child with the messages kept for subagents that
+   * ended, so a broker restart loses none. Resolves once it is kept; undefined while only memory keeps the queue, or
+   * when the reservation it waits on is another broker's.
+   */
+  private keepReleasedSend(held: HeldSend): Promise<unknown> | undefined {
+    const child = this.restoringRecipients.releasedChildOf(held);
+    if (child === undefined) return undefined;
+    const chain = this.restoringRecipients.chainOf(held);
+    if (chain !== undefined) setWakeChain(held, chain);
+    const written = this.endedQueue.journal.queued(held, {
+      ownerSessionId: child.ownerSessionId,
+      ...(this.sessions.get(child.ownerSessionId)?.registrationReturnAddress === undefined
+        ? {}
+        : { ownerHost: this.sessions.get(child.ownerSessionId)?.registrationReturnAddress as string }),
+      childKey: normalizeReservationTarget(child.childName),
+      child: {
+        childName: child.childName,
+        group: child.group,
+        aliases: child.aliases,
+        outcome: "stopped",
+        messages: "wake",
+        released: true,
+      },
     });
+    // A row kept already, as for a message taken up again after a restart, is this one.
+    return written?.then((result) => {
+      if (result !== "added" && result !== "duplicate") throw new Error("it could not be kept");
+    });
+  }
+
+  /**
+   * Durable wake queue: the released child `childName`, which `ownerSessionId` reserves now, takes over the messages a
+   * restarted broker kept for it: its reservation holds them first, in the order they were sent. Without a reservation
+   * that can take them, they wait where they are.
+   */
+  private adoptRestoredReleased(ownerSessionId: string, childName: string): void {
+    const sends = this.departedChildren.takeRestoredReleased(ownerSessionId, childName);
+    if (sends.length === 0) return;
+    const adopted = this.restoringRecipients.adoptQueued(
+      childName,
+      ownerSessionId,
+      sends.map((held) => {
+        const chain = wakeChainOf(held);
+        return chain === undefined ? { held } : { held, chain };
+      }),
+    );
+    if (adopted === undefined) {
+      this.failQueuedForWake(
+        sends.map((held) => ({
+          held,
+          childName,
+          reason: notResumedReason(childName, "the session that launched it no longer keeps it for messages"),
+        })),
+      );
+      return;
+    }
+    if (adopted.wake !== undefined) this.wakeRestoringRecipientOwner(adopted.wake);
   }
 
   /**
@@ -3342,6 +3443,10 @@ class IntercomBroker {
       return undefined;
     };
     for (const wake of this.departedChildren.restore(queues, liveOwner)) this.wakeEndedChildOwner(wake);
+    // A released child its owner reserved again before its messages were loaded takes them over now.
+    for (const { ownerSessionId, childName } of this.departedChildren.restoredReleased())
+      if (this.restoringRecipients.releasedOwner(childName) === ownerSessionId)
+        this.adoptRestoredReleased(ownerSessionId, childName);
     for (const session of [...this.sessions.values()]) {
       // A sender connected already is told what failed while it was away.
       for (const failure of this.endedQueue.takeFailures(session.registrationReturnAddress, session.info.id))

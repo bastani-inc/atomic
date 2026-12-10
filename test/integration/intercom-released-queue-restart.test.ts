@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import { afterAll, afterEach, test, vi } from "vitest";
+import { EndedQueueMemory } from "../../packages/intercom/broker/client.js";
+import { RELEASED_RECIPIENT_TARGET } from "../../packages/intercom/broker/restoring-recipients.js";
+import { sleep } from "../helpers/runtime.js";
+import {
+	again,
+	type Client,
+	cleanupEndedQueueRestartFixtures,
+	connect,
+	Host,
+	owner,
+	resume,
+	SETTLE_MS,
+	type Session,
+	untilGone,
+	WAIT,
+} from "./intercom-ended-child-queue-restart-helpers.js";
+
+/**
+ * Messages a broker answered `queued` for a released subagent, because its wake was over the wake rate, survive the
+ * broker being killed: the next broker takes them up again, and the subagent gets each once, in the order they were sent,
+ * when it comes back for its owner's next wake.
+ */
+
+/** Real broker processes, killed and started again, plus a wake the rate defers by up to a minute. */
+const RESTART_TEST_TIMEOUT_MS = 240_000;
+/** The third wake in a minute waits for the first to be a minute old, also after a restart: the bounds are kept. */
+const DEFERRED_WAKE_WAIT_MS = 90_000;
+
+afterEach(cleanupEndedQueueRestartFixtures);
+afterAll(cleanupEndedQueueRestartFixtures);
+
+function recordReleasedWakes(client: Client): string[] {
+	const wakes: string[] = [];
+	client.on("restoring_recipient_wake", (notice: { readonly childName: string }) => wakes.push(notice.childName));
+	return wakes;
+}
+
+/** The owner acknowledges the wake and its released child registers again under its authorization. */
+async function comeBack(host: Host, ownerSession: Session, childName: string): Promise<Session> {
+	await ownerSession.client.acknowledgeReleasedChildWake(childName);
+	return resume(host, ownerSession, childName);
+}
+
+/** The released child is woken twice for messages, which uses up the wakes one minute allows. */
+async function useUpTheMinute(host: Host, ownerSession: Session, sender: Session, childName: string): Promise<void> {
+	const wakes = recordReleasedWakes(ownerSession.client);
+	for (let round = 0; round < 2; round++) {
+		await ownerSession.client.reserveReleasedChildren([{ childName, wake: true }]);
+		const sent = sender.client.send(childName, { text: `within the rate ${round}`, wakeEndedRecipient: true });
+		await vi.waitFor(() => assert.equal(wakes.length, round + 1), WAIT);
+		const child = await comeBack(host, ownerSession, childName);
+		assert.equal((await sent).delivered, true);
+		const childId = child.client.sessionId;
+		await child.client.disconnect();
+		await untilGone(ownerSession.client, childId);
+	}
+}
+
+test(
+	"messages queued for a released subagent over its wake rate survive a broker restart and reach it once, in order",
+	async () => {
+		const host = new Host();
+		await host.start();
+		const ownerBefore = await owner(host, "released-restart");
+		const memory = new EndedQueueMemory();
+		const senderBefore = await connect(host, "released-restart-sender", { memory });
+		const childName = "subagent-restart-1";
+		await useUpTheMinute(host, ownerBefore, senderBefore, childName);
+
+		await ownerBefore.client.reserveReleasedChildren([{ childName, wake: true }]);
+		const queued: string[] = [];
+		for (const text of ["over the rate 1", "over the rate 2", "over the rate 3"]) {
+			const result = await senderBefore.client.send(childName, { text, wakeEndedRecipient: true });
+			assert.deepEqual(
+				{ queued: result.queued, target: result.target },
+				{ queued: true, target: RELEASED_RECIPIENT_TARGET },
+				result.reason,
+			);
+			queued.push(result.id);
+		}
+
+		await host.kill();
+		await host.start();
+		const ownerAfter = await owner(host, "released-restart", ownerBefore);
+		const wakes = recordReleasedWakes(ownerAfter.client);
+		const senderAfter = await again(host, "released-restart-sender", senderBefore, { memory });
+		await ownerAfter.client.reserveReleasedChildren([{ childName, wake: true }]);
+		await vi.waitFor(() => assert.deepEqual(wakes, [childName]), { timeout: DEFERRED_WAKE_WAIT_MS, interval: 100 });
+
+		const child = await comeBack(host, ownerAfter, childName);
+		const ids = () => child.received.map(({ message }) => message.id);
+		await vi.waitFor(() => assert.deepEqual(ids(), queued), WAIT);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(ids(), queued, "each arrives once, in the order it was sent");
+		assert.deepEqual(senderAfter.lost, [], "the next broker kept the messages, so none is reported lost");
+		assert.deepEqual(
+			senderAfter.received.filter(({ message }) => message.replyError !== undefined),
+			[],
+			"no message failed",
+		);
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);

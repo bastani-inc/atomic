@@ -39,6 +39,11 @@ export interface EndedQueueChild {
 	readonly childId?: string;
 	readonly outcome: string;
 	readonly messages: "wake" | "hold";
+	/**
+	 * The child is released, not ended: its messages were answered `queued` while its wake was over the wake rate. Its
+	 * owner's next reservation of it takes them over. Written in `child_json`, so an older broker reads it as ended.
+	 */
+	readonly released?: true;
 }
 
 /** The wake the broker had asked the owner for when the row was last written. */

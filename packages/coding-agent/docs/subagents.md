@@ -338,7 +338,7 @@ The operation continues to run. The subagent releases its session resources, and
 - **Inspecting, waking, or holding.** Opening a released subagent shows its saved transcript without waking it. Press `Alt+W` (or click `· alt+w opens it`) to inspect its newest waited shell in `/tasks`. Sending a message in its view or calling `resume` wakes it immediately. Pressing `x` twice or calling `pause` or `quit` disables auto-wake and holds arriving results until you `resume`.
   - An Intercom `send` or `ask` from another session also wakes it, within the same limits as for a finished subagent. These limits are 2 wakes each minute and 6 each 10 minutes.
   - A message over the limit is not refused. The `send` or `ask` returns at once as queued, and the message arrives in order at the next allowed wake. Wake chains stop at depth 4.
-  - The broker keeps such a message in memory only, so a broker restart loses it. See [Released subagents](/intercom/reference#released-subagents) in the Intercom reference.
+  - The broker of the launching session keeps such a message across a broker restart, as it keeps messages for a finished subagent. See [Released subagents](/intercom/reference#released-subagents) in the Intercom reference.
 - **Late results and crash recovery.**
   - Something different can wake the subagent first. Then the waited call returns as still running. Its late result arrives as a notice card in the chat of the subagent. An unanswered question instead returns `This question is still waiting for its answer (pending ask ID ASK_ID). Do not ask it again: the answer arrives later as a message.`
   - Atomic saves queued messages before the wake, so that crashes do not lose them.

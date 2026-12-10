@@ -883,6 +883,7 @@ export class DurableEndedQueue {
 					...(row.child.childId === undefined ? {} : { childId: row.child.childId }),
 					outcome: row.child.outcome as SubagentEndedOutcome,
 					messages: row.child.messages as EndedChildMessages,
+					...(row.child.released === true ? { released: true as const } : {}),
 					sends,
 					...(row.wake === undefined ? (queue?.wake === undefined ? {} : { wake: queue.wake }) : { wake: row.wake }),
 					...((queue?.awaySince ?? row.ownerAwaySince) === undefined
