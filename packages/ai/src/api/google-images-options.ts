@@ -31,6 +31,8 @@ const SIZE_TABLE: Readonly<Record<string, readonly [string, string, string, stri
 	"21:9": ["1493x640", "3061x1312", "6122x2624", "12244x5248"],
 };
 
+const EXTENDED_RATIOS = new Set(["1:4", "4:1", "1:8", "8:1"]);
+
 /** Each `size` a request can name, and the aspect ratio and tier it asks Google for. */
 export const GOOGLE_IMAGES_SIZES: ReadonlyMap<string, { aspectRatio: string; tier: GoogleImagesTier }> = new Map(
 	Object.entries(SIZE_TABLE).flatMap(([aspectRatio, sizes]) =>
@@ -61,6 +63,48 @@ export interface GoogleImagesOptions extends ImagesOptions {
 }
 
 type ThinkingLevel = "minimal" | "medium" | "high";
+
+/** What one built-in model accepts, from Google's image generation guide and pricing page (read 2026-12-10). */
+interface GoogleImageModelLimits {
+	tiers: readonly GoogleImagesTier[];
+	/** `1:4`, `4:1`, `1:8` and `8:1`. */
+	extendedRatios: boolean;
+	background: boolean;
+	thinkingLevels: readonly ThinkingLevel[];
+}
+
+const ALL_LEVELS = ["minimal", "medium", "high"] as const satisfies readonly ThinkingLevel[];
+const FLASH_LEVELS = ["minimal", "high"] as const satisfies readonly ThinkingLevel[];
+
+/** Limits of the built-in models. A model registered under another id is checked by its capabilities only. */
+export const GOOGLE_IMAGE_MODEL_LIMITS: Readonly<Record<string, GoogleImageModelLimits>> = {
+	"gemini-nano-banana-3": {
+		tiers: ["1K", "2K", "4K", "8K"],
+		extendedRatios: true,
+		background: true,
+		thinkingLevels: ALL_LEVELS,
+	},
+	"gemini-nano-banana-2.1": {
+		tiers: ["1K", "2K", "4K"],
+		extendedRatios: true,
+		background: false,
+		thinkingLevels: ALL_LEVELS,
+	},
+	"gemini-3.1-flash-image": {
+		tiers: ["1K", "2K", "4K"],
+		extendedRatios: true,
+		background: false,
+		thinkingLevels: FLASH_LEVELS,
+	},
+	"gemini-3.1-flash-lite-image": {
+		tiers: ["1K", "2K", "4K"],
+		extendedRatios: false,
+		background: false,
+		thinkingLevels: FLASH_LEVELS,
+	},
+	"gemini-3-pro-image": { tiers: ["1K", "2K", "4K"], extendedRatios: false, background: false, thinkingLevels: [] },
+	"gemini-2.5-flash-image": { tiers: ["1K"], extendedRatios: false, background: false, thinkingLevels: [] },
+};
 
 const THINKING_LEVELS: Readonly<Record<NonNullable<GoogleImagesOptions["complexity"]>, ThinkingLevel>> = {
 	low: "minimal",
@@ -175,6 +219,50 @@ function checkOptions(model: ImageModel<ImageApi>, options: GoogleImagesOptions)
 			"out-of-range",
 			`size must be "auto" or a size from Google's size table`,
 			'Set size to "auto" or a listed size, for example "1024x1024" (1:1), "1344x756" (16:9) or "2048x2048" (1:1, 2K).',
+		);
+	}
+	checkModelLimits(model, options);
+}
+
+function checkModelLimits(model: ImageModel<ImageApi>, options: GoogleImagesOptions): void {
+	const limits = GOOGLE_IMAGE_MODEL_LIMITS[model.id];
+	if (!limits) return;
+	const size = options.size === undefined ? undefined : GOOGLE_IMAGES_SIZES.get(options.size);
+	if (size && !limits.tiers.includes(size.tier)) {
+		fail(
+			model,
+			"size",
+			"unsupported-by-model",
+			`${model.id} does not support ${size.tier} output`,
+			`Choose a ${limits.tiers.join(", ")} size from Google's size table.`,
+		);
+	}
+	if (size && EXTENDED_RATIOS.has(size.aspectRatio) && !limits.extendedRatios) {
+		fail(
+			model,
+			"size",
+			"unsupported-by-model",
+			`${model.id} does not support the ${size.aspectRatio} aspect ratio`,
+			"Choose a size with another aspect ratio, or use gemini-nano-banana-3, gemini-nano-banana-2.1 or gemini-3.1-flash-image.",
+		);
+	}
+	if (options.background !== undefined && !limits.background) {
+		fail(
+			model,
+			"background",
+			"unsupported-by-model",
+			`${model.id} does not support background`,
+			"Remove background, or use gemini-nano-banana-3.",
+		);
+	}
+	const level = options.complexity === undefined ? undefined : THINKING_LEVELS[options.complexity];
+	if (level !== undefined && limits.thinkingLevels.length > 0 && !limits.thinkingLevels.includes(level)) {
+		fail(
+			model,
+			"complexity",
+			"unsupported-by-model",
+			`${model.id} does not support complexity "${options.complexity}"`,
+			'Set complexity to "low" or "high".',
 		);
 	}
 }

@@ -154,7 +154,10 @@ Keep the following persistence rules and size limits in mind:
 `models` accesses the model catalog and calls classifier and image models (models other than chat LLMs) with the session's credentials:
 
 - **Classifiers:** Answer typed questions about JSON state (and images when supported). Examples include [TypeSafe Jev](/providers#typesafe-jev), [Gemini Decision 1](/providers#gemini-decisions), [OpenAI GPT-6 Luna](/models#use-classifier-models), and [local `llama.cpp` models](/llama-cpp).
-- **Image models:** Generate or edit images. Examples include OpenRouter (`provider: "openrouter"`, IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`, reusing your OpenRouter credential) OpenAI (`provider: "openai-images"`, such as `gpt-image-2.6-flare`, reusing your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time)), and Google's Nano Banana models (`provider: "google-images"`, such as `gemini-nano-banana-3`, reusing your Gemini API key).
+- **Image models:** Generate or edit images. These providers are built in:
+  - OpenRouter (`provider: "openrouter"`), with IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`. They use your OpenRouter credential.
+  - OpenAI (`provider: "openai-images"`), with IDs such as `gpt-image-2.6-flare`. They use your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time).
+  - Google's Nano Banana models (`provider: "google-images"`), with IDs such as `gemini-nano-banana-3`. They use your Gemini API key.
 
 Chat models appear in the catalog (with active service-tier pricing) but cannot be called from scripts. Neither classifiers nor image models appear in `/model`.
 
@@ -416,16 +419,20 @@ The following table lists validation constraints for OpenAI image options:
 
 #### Gemini image options and constraints
 
-The `google-images` models take text and image blocks in order. The model edits the first image and uses the rest as references. They don't support image roles. Each request returns one image, sometimes with text. Atomic checks these options before it sends a request:
+The `google-images` models take text and image blocks in order. The model edits the first image and uses the other images as references. These models do not support image roles. Each request returns one image, and sometimes text. A request that returns no image fails.
+
+Before it sends a request, Atomic checks these options:
 
 | Option | Constraints |
 | --- | --- |
-| `size` | `"auto"`, or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), such as `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and resolution, and the model decides the exact pixels. |
-| `outputFormat` | `"png"` or `"jpeg"`. `"svg"` needs `gemini-nano-banana-3`, and returns a layered SVG and a PNG preview. |
-| `background` | `"transparent"` needs `"png"` or no `outputFormat`. Google supports `background` on `gemini-nano-banana-3`. |
-| `complexity` | How long the model thinks before it draws. `"low"`, `"medium"`, or `"high"`. Not supported on `gemini-3-pro-image` or `gemini-2.5-flash-image`. |
-| `n` | `1` or omitted. |
+| `size` | `"auto"`, or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), such as `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and the resolution. Each model supports only some resolutions and aspect ratios. |
+| `outputFormat` | `"png"` or `"jpeg"`. `"svg"` is for `gemini-nano-banana-3` only, and returns a layered SVG and a PNG preview. |
+| `background` | For `gemini-nano-banana-3` only. `"transparent"` needs `outputFormat: "png"`, or no `outputFormat`. |
+| `complexity` | How long the model thinks before it draws. Each model supports different values. |
+| `n` | `1`, or omit it. |
 | `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, `safetyIdentifier` | Not supported. |
+
+For the resolutions, aspect ratios, and `complexity` values of each model, see [Gemini image options](/models#gemini-image-options).
 
 Large outputs, such as 4K and 8K, can take several minutes. Allow at least `timeout_ms: 300000`.
 

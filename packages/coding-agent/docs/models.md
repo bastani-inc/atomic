@@ -337,18 +337,13 @@ Atomic includes three built-in image providers:
     - `complexity`: `"low"`, `"medium"`, or `"high"` on GPT Image 2.6.
     - `safetyIdentifier`: a maximum of 128 characters.
   - **SVG and animated GIF (GPT Image 2.6):** `outputFormat: "svg"` needs `n: 1`, or no `n`. If your account needs `svg.model`, keep `svg` unset. Then Atomic automatically retries with `gpt-6.1-sol`. To use a specific authoring model, give `svg: { model, reasoning }`. `outputFormat: "gif"` accepts `frameCount` (`2`–`16`, default `9`) and `frameDurationMs` (`20`–`2000`, default `200`, rounded to 10 ms).
-- **Gemini Images (`google-images`):** Google's Nano Banana models, through the Gemini API.
-  - **Models:** `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image`, and `gemini-2.5-flash-image`.
-  - **Authentication:** No separate `/login` entry. Reuses your Gemini API key: a key saved with `/login google`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
-  - **Editing:** Give text and image blocks in `input`, in order. The model edits the first image and uses the rest as references; Google documents up to 14. Image roles (`markup`, `mask`) are not supported.
-  - **Options:** Each model returns one image per request, sometimes with text. These options are supported:
-    - `size`: `"auto"` or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), for example `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and resolution; the model decides the exact pixels.
-    - `outputFormat`: `"png"` or `"jpeg"`, and `"svg"` on `gemini-nano-banana-3`, which returns a layered SVG and a PNG preview.
-    - `background`: `"transparent"` (needs `"png"`), `"opaque"`, or `"auto"`, on `gemini-nano-banana-3`.
-    - `complexity`: how long the model thinks before it draws: `"low"`, `"medium"`, or `"high"`. Supported on `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`. The two 3.1 models take `"low"` or `"high"`.
-    - `n`: `1` only.
-  - Atomic refuses `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, and `safetyIdentifier` before it sends the request. Google doesn't store the requests.
-  - A blocked prompt or image returns a moderation error, and Atomic doesn't retry it.
+- **Gemini Images (`google-images`):** Generate and edit images with Google's Nano Banana models through the Gemini API.
+  - **Authentication:** No separate `/login` entry. Atomic uses your Gemini API key in this order: the key that you saved with `/login google`, `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
+  - **Editing:** Give text and image blocks in `input`, in order. The model edits the first image and uses the other images as references. Google documents a maximum of 14 images. Image roles (`markup` and `mask`) are not supported.
+  - **Output:** Each request returns one image, and sometimes text. If a request returns no image, Atomic reports an error.
+  - **Options:** The options and limits differ by model. See [Gemini image options](#gemini-image-options).
+  - **Refused options:** Atomic refuses an option before it sends the request if the model does not accept it. It also refuses `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, and `safetyIdentifier`.
+  - **Privacy and errors:** Atomic asks Google not to store the requests. A blocked prompt or image returns a moderation error, and Atomic does not retry it.
 - **OpenRouter (`openrouter`):**
   - Reuses your OpenRouter credential (`/login openrouter` or `OPENROUTER_API_KEY`).
   - Exposes multi-vendor image models through OpenRouter's image generation API—such as `google/gemini-2.5-flash-image`, `google/gemini-3-pro-image`, `black-forest-labs/flux.2-pro`, `black-forest-labs/flux-3-image`, `openai/gpt-image-2.6-flare`, and `recraft/recraft-v4-pro-vector`. OpenRouter image models ignore OpenAI-specific `ImagesOptions`.
@@ -386,6 +381,31 @@ return {
 ```
 
 To register a custom image provider or API, see [Build custom providers](/custom-provider).
+
+### Gemini image options {#gemini-image-options}
+
+All `google-images` models accept these options:
+
+- `size`: `"auto"`, or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), for example `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and the resolution. The model chooses the exact pixels.
+- `outputFormat`: `"png"` or `"jpeg"`.
+- `n`: `1`, or omit it.
+
+The following table shows the other options and limits of each model:
+
+| Model | Resolutions | 1:4, 4:1, 1:8, and 8:1 sizes | `background` | `complexity` | `outputFormat: "svg"` |
+| --- | --- | --- | --- | --- | --- |
+| `gemini-nano-banana-3` | 1K, 2K, 4K, 8K | Yes | Yes | `"low"`, `"medium"`, `"high"` | Yes |
+| `gemini-nano-banana-2.1` | 1K, 2K, 4K | Yes | No | `"low"`, `"medium"`, `"high"` | No |
+| `gemini-3.1-flash-image` | 1K, 2K, 4K | Yes | No | `"low"`, `"high"` | No |
+| `gemini-3.1-flash-lite-image` | 1K, 2K, 4K | No | No | `"low"`, `"high"` | No |
+| `gemini-3-pro-image` | 1K, 2K, 4K | No | No | No | No |
+| `gemini-2.5-flash-image` | 1K | No | No | No | No |
+
+- `background` is `"transparent"`, `"opaque"`, or `"auto"`. `"transparent"` needs `outputFormat: "png"`, or no `outputFormat`.
+- `complexity` sets how long the model thinks before it draws.
+- `outputFormat: "svg"` returns a layered SVG and a PNG preview.
+
+Atomic refuses an option that a model does not accept before it sends the request. The error is `invalid-option`, and `error.fields.field` names the option.
 
 ## Fallbacks and credentials {#fallbacks-and-credentials}
 

@@ -6,6 +6,7 @@ import {
 	ImageGenerationRateLimitError,
 	ImageGenerationServerError,
 	ImageGenerationTimeoutError,
+	ImageGenerationUserError,
 	ImageModerationBlockedError,
 	type ImageModerationStage,
 } from "../image-generation-error.ts";
@@ -19,10 +20,9 @@ import type {
 	ImagesOutputContent,
 	Usage,
 } from "../types.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
-import { isRecord, postClassifierRequest } from "./classifier-shared.ts";
-import { buildGoogleImagesRequest, type GoogleImagesOptions } from "./google-images-options.ts";
+import { isRecord, postClassifierRequest, ResponseTooLargeError } from "./classifier-shared.ts";
+import { buildGoogleImagesRequest, GOOGLE_IMAGES_SIZES, type GoogleImagesOptions } from "./google-images-options.ts";
 
 export type { GoogleImagesOptions, GoogleImagesOutputFormat } from "./google-images-options.ts";
 
@@ -30,6 +30,13 @@ const LABEL = "Gemini image generation";
 /** The Interactions API revision the request and response shapes follow. */
 const API_REVISION = "2026-05-20";
 const DEFAULT_REQUEST_TIMEOUT_MS = 600_000;
+/**
+ * Response limits by requested tier. Layer decomposition returns up to six full-canvas PNGs, and one 8K RGBA PNG alone
+ * can pass 100 MB as base64, so only an 8K request gets the larger limit.
+ */
+export const GOOGLE_IMAGES_MAX_RESPONSE_BYTES = { default: 128 * 1024 * 1024, "8K": 256 * 1024 * 1024 } as const;
+/** An error body only needs its code, status and details. */
+export const GOOGLE_IMAGES_MAX_ERROR_RESPONSE_BYTES = 64 * 1024;
 
 /** Error codes the Interactions API uses for a request or response a safety filter blocked. */
 const BLOCK_CODES = new Set([
@@ -42,18 +49,48 @@ const BLOCK_CODES = new Set([
 ]);
 /** Of {@link BLOCK_CODES}, the ones documented as blocking the input. */
 const INPUT_BLOCK_CODES = new Set(["jailbreak", "prohibited_content", "blocklist"]);
+/** `ErrorInfo` reasons that a typed error may name. */
+const KNOWN_REASONS = new Set(["API_KEY_INVALID", "API_KEY_EXPIRED", "SERVICE_DISABLED", "BILLING_DISABLED"]);
+/** The canonical RPC statuses of Google APIs. */
+const RPC_STATUSES = new Set([
+	"CANCELLED",
+	"UNKNOWN",
+	"INVALID_ARGUMENT",
+	"DEADLINE_EXCEEDED",
+	"NOT_FOUND",
+	"ALREADY_EXISTS",
+	"PERMISSION_DENIED",
+	"RESOURCE_EXHAUSTED",
+	"FAILED_PRECONDITION",
+	"ABORTED",
+	"OUT_OF_RANGE",
+	"UNIMPLEMENTED",
+	"INTERNAL",
+	"UNAVAILABLE",
+	"DATA_LOSS",
+	"UNAUTHENTICATED",
+]);
+const INTERACTION_STATUSES = new Set([
+	"completed",
+	"failed",
+	"cancelled",
+	"incomplete",
+	"in_progress",
+	"requires_action",
+	"requires_continuation",
+]);
+const RASTER_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const SVG_MIME_TYPE = "image/svg+xml";
+const RESPONSE_ID = /^[A-Za-z0-9_-]{1,256}$/;
 
-/** Provider codes and statuses are short identifiers. Anything else may quote the prompt and is left out. */
-const SAFE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9_./:-]{0,127}$/;
-
-function safeToken(value: unknown): string | undefined {
-	return typeof value === "string" && SAFE_TOKEN.test(value) ? value : undefined;
+function known(value: unknown, allowed: ReadonlySet<string>): string | undefined {
+	return typeof value === "string" && allowed.has(value) ? value : undefined;
 }
 
 interface GoogleFailure {
-	/** The string `error.code` of an Interactions failure, or the `ErrorInfo` reason of a Google RPC failure. */
+	/** A known Interactions `error.code` or `ErrorInfo` reason. */
 	apiCode?: string;
-	/** The RPC status of a Google failure, for example `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED`. */
+	/** A canonical RPC status, for example `INVALID_ARGUMENT` or `RESOURCE_EXHAUSTED`. */
 	apiType?: string;
 	dailyQuota: boolean;
 }
@@ -61,13 +98,13 @@ interface GoogleFailure {
 function readFailure(error: unknown): GoogleFailure {
 	const failure: GoogleFailure = { dailyQuota: false };
 	if (!isRecord(error)) return failure;
-	if (typeof error.code === "string") failure.apiCode = safeToken(error.code);
-	failure.apiType = safeToken(error.status);
+	failure.apiCode = known(error.code, BLOCK_CODES);
+	failure.apiType = known(error.status, RPC_STATUSES);
 	if (!Array.isArray(error.details)) return failure;
 	for (const detail of error.details) {
 		if (!isRecord(detail)) continue;
 		if (detail["@type"] === "type.googleapis.com/google.rpc.ErrorInfo") {
-			failure.apiCode ??= safeToken(detail.reason);
+			failure.apiCode ??= known(detail.reason, KNOWN_REASONS);
 		}
 		if (
 			detail["@type"] === "type.googleapis.com/google.rpc.QuotaFailure" &&
@@ -99,30 +136,28 @@ function httpFailure(error: unknown): HttpFailure | undefined {
 	);
 }
 
+/** The API sends an error object, or a list holding one, as the live Gemini API does for a refused key. */
 function failureOfBody(body: string): GoogleFailure {
 	try {
-		const payload: unknown = JSON.parse(body);
+		const parsed: unknown = JSON.parse(body);
+		const payload = Array.isArray(parsed) ? parsed[0] : parsed;
 		return readFailure(isRecord(payload) ? payload.error : undefined);
 	} catch {
 		return { dailyQuota: false };
 	}
 }
 
-function summary(status: number | undefined, failure: GoogleFailure, interactionStatus?: string): string {
+function summary(status: number | undefined, failure: GoogleFailure, problem?: string): string {
 	return [
 		status === undefined ? "no HTTP response" : `HTTP ${status}`,
-		...(interactionStatus ? [`interaction ${interactionStatus}`] : []),
+		...(problem ? [problem] : []),
 		...(failure.apiType ? [`status ${failure.apiType}`] : []),
 		...(failure.apiCode ? [`code ${failure.apiCode}`] : []),
 	].join(", ");
 }
 
-function typedFailure(
-	status: number | undefined,
-	failure: GoogleFailure,
-	interactionStatus?: string,
-): ImageGenerationError {
-	const detail = summary(status, failure, interactionStatus);
+function typedFailure(status: number | undefined, failure: GoogleFailure, problem?: string): ImageGenerationError {
+	const detail = summary(status, failure, problem);
 	const cause = new Error(detail);
 	const init = { detail, status, apiCode: failure.apiCode, apiType: failure.apiType, cause };
 	if (failure.apiCode !== undefined && BLOCK_CODES.has(failure.apiCode)) {
@@ -135,29 +170,37 @@ function typedFailure(
 	return new ImageGenerationApiError({ ...init, retryable: status === undefined || status === 408 || status === 409 });
 }
 
-/** Translate a failed request into the typed image-generation family, by status and identifiers, never by message. */
-function classify(error: unknown, timeoutMs: number, startedAt: number): ImageGenerationError | undefined {
-	const known = findImageGenerationError(error);
-	if (known) return known;
+/** Translate a failed request into the typed image-generation family, by status and known identifiers only. */
+function classify(error: unknown, timeoutMs: number, startedAt: number): ImageGenerationError {
+	const found = findImageGenerationError(error);
+	if (found) return found;
 	if (error instanceof Error && error.name === "TimeoutError") {
 		const cause = new Error("no HTTP response, the request timed out");
 		cause.name = "TimeoutError";
 		return new ImageGenerationTimeoutError({ timeoutMs, elapsedMs: Date.now() - startedAt, cause });
 	}
+	if (error instanceof ResponseTooLargeError) {
+		return new ImageGenerationApiError({
+			detail: summary(error.status, { dailyQuota: false }, `response over ${error.limitBytes} bytes`),
+			status: error.status,
+			retryable: false,
+		});
+	}
 	const http = httpFailure(error);
-	if (!http) return undefined;
-	return typedFailure(http.status, failureOfBody(http.body));
+	if (http?.status !== undefined && http.status >= 300 && http.status < 400) {
+		return typedFailure(http.status, { dailyQuota: false }, "redirect refused");
+	}
+	if (http) return typedFailure(http.status, failureOfBody(http.body));
+	return typedFailure(undefined, { dailyQuota: false });
 }
 
-/** A completed interaction that still failed, as the API reports it in the body of a successful response. */
-class InteractionFailure extends Error {
-	readonly interactionStatus: string;
-	readonly failure: GoogleFailure;
+/** A response with a 2xx status that still carries no image, as the request's typed failure. */
+class UnusableResponse extends Error {
+	readonly typed: ImageGenerationError;
 
-	constructor(interactionStatus: string, failure: GoogleFailure) {
-		super(`${LABEL} ended with status ${interactionStatus}${failure.apiCode ? ` (${failure.apiCode})` : ""}`);
-		this.interactionStatus = interactionStatus;
-		this.failure = failure;
+	constructor(typed: ImageGenerationError) {
+		super(typed.message);
+		this.typed = typed;
 	}
 }
 
@@ -184,40 +227,65 @@ function parseUsage(value: unknown, model: ImageModel<ImageApi>): Usage | undefi
 	return usage;
 }
 
-function outputContent(item: unknown): ImagesOutputContent | undefined {
+function outputContent(item: unknown, svgRequested: boolean): ImagesOutputContent | undefined {
 	if (!isRecord(item)) return undefined;
 	if (item.type === "text" && typeof item.text === "string" && item.text.length > 0) {
 		return { type: "text", text: item.text };
 	}
-	if (item.type === "image" && typeof item.data === "string" && item.data.length > 0) {
-		return {
-			type: "image",
-			mimeType: typeof item.mime_type === "string" ? item.mime_type : "image/png",
-			data: item.data,
-		};
+	if (item.type !== "image" || typeof item.data !== "string" || item.data.length === 0) return undefined;
+	const mimeType = item.mime_type;
+	if (typeof mimeType !== "string") return undefined;
+	if (RASTER_MIME_TYPES.has(mimeType) || (svgRequested && mimeType === SVG_MIME_TYPE)) {
+		return { type: "image", mimeType, data: item.data };
 	}
 	return undefined;
 }
 
-/** The output blocks of the `model_output` steps in order. Thought steps and their draft images are left out. */
-function readSteps(steps: unknown): ImagesOutputContent[] {
-	if (!Array.isArray(steps)) return [];
+/**
+ * The output blocks of the `model_output` steps in order. Thought steps, their draft images, images of a type the
+ * request did not ask for, and unknown blocks are left out.
+ */
+function readSteps(steps: unknown, svgRequested: boolean): ImagesOutputContent[] {
+	if (!Array.isArray(steps)) {
+		throw new UnusableResponse(typedFailure(200, { dailyQuota: false }, "response without steps"));
+	}
 	const output: ImagesOutputContent[] = [];
 	for (const step of steps) {
 		if (!isRecord(step) || step.type !== "model_output") continue;
-		if (step.error !== undefined) throw new InteractionFailure("failed", readFailure(step.error));
+		if (step.error !== undefined) {
+			throw new UnusableResponse(typedFailure(200, readFailure(step.error), "model output failed"));
+		}
 		if (!Array.isArray(step.content)) continue;
 		for (const item of step.content) {
-			const block = outputContent(item);
+			const block = outputContent(item, svgRequested);
 			if (block) output.push(block);
 		}
 	}
 	return output;
 }
 
+function readInteraction(body: unknown, svgRequested: boolean): ImagesOutputContent[] {
+	if (!isRecord(body)) {
+		throw new UnusableResponse(typedFailure(200, { dailyQuota: false }, "response that is not an object"));
+	}
+	if (body.status !== "completed") {
+		const status = known(body.status, INTERACTION_STATUSES);
+		const errors = Array.isArray(body.errors) ? body.errors : [];
+		throw new UnusableResponse(
+			typedFailure(200, readFailure(errors[0]), status ? `interaction ${status}` : "interaction without a status"),
+		);
+	}
+	const output = readSteps(body.steps, svgRequested);
+	if (!output.some((block) => block.type === "image")) {
+		const detail = summary(200, { dailyQuota: false }, "interaction completed without an image");
+		throw new UnusableResponse(new ImageGenerationUserError({ detail, status: 200, cause: new Error(detail) }));
+	}
+	return output;
+}
+
 /**
  * Image generation and editing with Google's Gemini image models over the Interactions API. The request is not
- * stored on Google's side (`store: false`).
+ * stored on Google's side (`store: false`). Results and errors carry only local text and known identifiers.
  */
 export const generateImages: ImagesFunction<GoogleImagesOptions> = async (
 	model: ImageModel<ImageApi>,
@@ -234,8 +302,11 @@ export const generateImages: ImagesFunction<GoogleImagesOptions> = async (
 	};
 	const timeoutMs = options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
 	const startedAt = Date.now();
+	if (!options?.apiKey) {
+		return { ...output, stopReason: "error", errorMessage: `No API key for provider: ${model.provider}` };
+	}
 	try {
-		const params = buildGoogleImagesRequest(model, context, options ?? {});
+		const params = buildGoogleImagesRequest(model, context, options);
 		const body = await postClassifierRequest(
 			LABEL,
 			new URL("interactions", `${model.baseUrl.replace(/\/+$/u, "")}/`),
@@ -245,36 +316,34 @@ export const generateImages: ImagesFunction<GoogleImagesOptions> = async (
 			{
 				apiKeyHeader: "x-goog-api-key",
 				headers: { "Api-Revision": API_REVISION },
+				maxResponseBytes:
+					GOOGLE_IMAGES_SIZES.get(options.size ?? "")?.tier === "8K"
+						? GOOGLE_IMAGES_MAX_RESPONSE_BYTES["8K"]
+						: GOOGLE_IMAGES_MAX_RESPONSE_BYTES.default,
+				maxErrorResponseBytes: GOOGLE_IMAGES_MAX_ERROR_RESPONSE_BYTES,
 				noRetry: (error) => {
 					const http = httpFailure(error);
 					return http !== undefined && failureOfBody(http.body).dailyQuota;
 				},
 			},
 		);
-		if (!isRecord(body)) throw new Error(`${LABEL} returned an unexpected response`);
-		const id = safeToken(body.id);
-		if (id) output.responseId = id;
-		const usage = parseUsage(body.usage, model);
+		const usage = isRecord(body) ? parseUsage(body.usage, model) : undefined;
 		if (usage) output.usage = usage;
-		if (typeof body.status === "string" && body.status !== "completed") {
-			const errors = Array.isArray(body.errors) ? body.errors : [];
-			throw new InteractionFailure(safeToken(body.status) ?? "failed", readFailure(errors[0]));
-		}
-		output.output = readSteps(body.steps);
+		output.output = readInteraction(body, options.outputFormat === "svg");
+		if (isRecord(body) && typeof body.id === "string" && RESPONSE_ID.test(body.id)) output.responseId = body.id;
 		return output;
 	} catch (error) {
-		const aborted = options?.signal?.aborted === true || error instanceof RetryDeadlineError;
-		output.stopReason = aborted ? "aborted" : "error";
-		if (error instanceof InteractionFailure) {
-			output.errorMessage = error.message;
-			output.error = typedFailure(200, error.failure, error.interactionStatus).toData();
+		output.output = [];
+		const aborted = options.signal?.aborted === true || error instanceof RetryDeadlineError;
+		if (aborted) {
+			output.stopReason = "aborted";
+			output.errorMessage = `${LABEL} was aborted`;
 			return output;
 		}
-		output.errorMessage = formatProviderError(normalizeProviderError(error), `${LABEL} error`);
-		if (!aborted) {
-			const typed = classify(error, timeoutMs, startedAt);
-			if (typed) output.error = typed.toData();
-		}
+		const typed = error instanceof UnusableResponse ? error.typed : classify(error, timeoutMs, startedAt);
+		output.stopReason = "error";
+		output.errorMessage = typed.message;
+		output.error = typed.toData();
 		return output;
 	}
 };

@@ -369,6 +369,7 @@ The following table shows the environment variable and the `auth.json` key of ea
 | GitHub Copilot | `COPILOT_GITHUB_TOKEN` | `github-copilot` |
 | Google Decisions | Reuses `google` API key, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` | *(uses `google`)* |
 | Google Gemini | `GEMINI_API_KEY` | `google` |
+| Gemini Images | Reuses `google` API key, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` | *(uses `google`)* |
 | Google Vertex AI | `GOOGLE_CLOUD_API_KEY` (or Application Default Credentials (ADC) / service account) | `google-vertex` |
 | Groq | `GROQ_API_KEY` | `groq` |
 | Hugging Face | `HF_TOKEN` | `huggingface` |
@@ -724,13 +725,13 @@ When fallback is allowed, structured decisions try the next applicable candidate
 
 ### Gemini Images {#gemini-images}
 
-`google-images` gives Google's Nano Banana image models, such as `gemini-nano-banana-3` and `gemini-3-pro-image`, through the [Gemini API](https://ai.google.dev/gemini-api/docs/image-generation). Call them from [codemode](/codemode#gemini-image-options-and-constraints) or an extension. They never show in `/model`.
+`google-images` generates and edits images with Google's Nano Banana models, such as `gemini-nano-banana-3` and `gemini-3-pro-image`. It uses the [Gemini API](https://ai.google.dev/gemini-api/docs/image-generation). Call these models from [codemode](/codemode#gemini-image-options-and-constraints) or from an extension. They never show in `/model`.
 
-- **Key:** They use your Gemini API key, in this order: the key saved with `/login google`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`. There is no `/login google-images` entry, and a Vertex credential doesn't work.
-- **Privacy:** Atomic asks Google not to store the requests.
-- **Errors:** A blocked prompt or image returns a `moderation-blocked` error, and an exhausted daily quota returns `quota-exceeded`. Atomic doesn't retry either one.
+- **Key:** Atomic uses your Gemini API key in this order: the key that you saved with `/login google`, `GEMINI_API_KEY`, then `GOOGLE_API_KEY`. There is no `/login google-images` entry. A Vertex AI credential does not work.
+- **Privacy:** Atomic asks Google not to store the requests. Atomic does not follow a redirect, so your key goes only to the configured endpoint.
+- **Errors:** A blocked prompt or image returns a `moderation-blocked` error. A used-up daily quota returns `quota-exceeded`. Atomic does not retry either error.
 
-For the models and options, see [Use image models](/models#use-image-models).
+For the models and their options, see [Use image models](/models#use-image-models).
 
 ### TypeSafe Jev {#typesafe-jev}
 

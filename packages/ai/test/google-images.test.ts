@@ -26,7 +26,8 @@ const server = createServer(async (request, response) => {
 	requests.push({ path: request.url, headers: request.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
 	const result = reply(requests.length);
 	response.writeHead(result.status, Object.fromEntries(result.headers));
-	response.end(await result.text());
+	if (result.body) for await (const chunk of result.body) response.write(chunk);
+	response.end();
 });
 
 function interaction(content: unknown[], usage: Record<string, number> = {}): Response {
@@ -179,6 +180,14 @@ describe("Google image models", () => {
 			"conflicts-with-option",
 		],
 		["input", "gemini-nano-banana-3", maskedEdit, {}, "unsupported-by-model"],
+		["background", "gemini-nano-banana-2.1", prompt, { background: "opaque" }, "unsupported-by-model"],
+		["size", "gemini-nano-banana-2.1", prompt, { size: "8192x8192" }, "unsupported-by-model"],
+		["size", "gemini-3-pro-image", prompt, { size: "512x2048" }, "unsupported-by-model"],
+		["size", "gemini-2.5-flash-image", prompt, { size: "2048x2048" }, "unsupported-by-model"],
+		["complexity", "gemini-3.1-flash-image", prompt, { complexity: "medium" }, "unsupported-by-model"],
+		["complexity", "gemini-3.1-flash-lite-image", prompt, { complexity: "medium" }, "unsupported-by-model"],
+		["background", "gemini-2.5-flash-image", prompt, { background: "transparent" }, "unsupported-by-model"],
+		["size", "gemini-2.5-flash-image", prompt, { size: "4096x1024" }, "unsupported-by-model"],
 	] as const)(
 		"refuses %s before sending when Google can't take it (%s)",
 		async (field, modelId, context, options, reason) => {
@@ -202,10 +211,181 @@ describe("Google image models", () => {
 
 		assert.equal(requests.length, 1);
 		assert.equal(result.stopReason, "error");
+		assert.deepEqual(result.output, []);
+		assert.equal(
+			result.errorMessage,
+			"Image generation request failed (moderation-blocked): HTTP 400, code prohibited_content",
+		);
 		assert.equal(result.error?.name, "ImageModerationBlockedError");
 		assert.equal(result.error?.fields.moderationStage, "input");
 		assert.deepEqual(result.error?.fields.categories, ["prohibited_content"]);
-		assert.doesNotMatch(JSON.stringify(result.error), /compass/);
+		assert.doesNotMatch(JSON.stringify(result), /compass/);
+	});
+
+	it("reads an error wrapped in a list, as the live API sends a refused key", async () => {
+		reply = () =>
+			Response.json(
+				[
+					{
+						error: {
+							code: 400,
+							status: "INVALID_ARGUMENT",
+							details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "API_KEY_INVALID" }],
+						},
+					},
+				],
+				{ status: 400 },
+			);
+		const result = await generate("gemini-nano-banana-3");
+
+		assert.equal(
+			result.errorMessage,
+			"Image generation request failed (api-error): HTTP 400, status INVALID_ARGUMENT, code API_KEY_INVALID",
+		);
+	});
+
+	it("does not retry a daily quota failure wrapped in a list", async () => {
+		reply = () =>
+			Response.json(
+				[
+					{
+						error: {
+							code: 429,
+							status: "RESOURCE_EXHAUSTED",
+							details: [
+								{
+									"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+									violations: [{ quotaId: "GenerateRequestsPerDayPerProjectPerModel" }],
+								},
+							],
+						},
+					},
+				],
+				{ status: 429 },
+			);
+		const result = await generate("gemini-nano-banana-3", prompt, { maxRetries: 2 });
+
+		assert.equal(requests.length, 1);
+		assert.equal(result.error?.name, "ImageGenerationQuotaError");
+	});
+
+	it("names only known Google codes and statuses, never the provider's text", async () => {
+		reply = () =>
+			Response.json(
+				{
+					error: {
+						code: "a_brass_compass",
+						status: "a_brass_compass",
+						message: "a brass compass",
+						details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "a_brass_compass" }],
+					},
+				},
+				{ status: 400 },
+			);
+		const result = await generate("gemini-nano-banana-3");
+
+		assert.equal(result.errorMessage, "Image generation request failed (api-error): HTTP 400");
+		assert.equal(result.error?.fields.apiCode, undefined);
+		assert.equal(result.error?.fields.apiType, undefined);
+		assert.doesNotMatch(JSON.stringify(result), /compass/);
+	});
+
+	it("refuses an oversized error body without reading it whole or retrying", async () => {
+		reply = () =>
+			new Response(
+				new ReadableStream({
+					start: (controller) => {
+						controller.enqueue(new Uint8Array(70_000));
+						controller.close();
+					},
+				}),
+				{ status: 503 },
+			);
+		const result = await generate("gemini-nano-banana-3", prompt, { maxRetries: 2 });
+
+		assert.equal(requests.length, 1);
+		assert.equal(result.stopReason, "error");
+		assert.equal(
+			result.errorMessage,
+			"Image generation request failed (api-error): HTTP 503, response over 65536 bytes",
+		);
+		assert.equal(result.error?.retryable, false);
+	});
+
+	it("refuses a redirect instead of sending the key to another origin", async () => {
+		const elsewhere: IncomingHttpHeaders[] = [];
+		const other = createServer((request, response) => {
+			elsewhere.push(request.headers);
+			response.end("{}");
+		});
+		await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+		const address = other.address();
+		assert(address && typeof address !== "string");
+		reply = () =>
+			new Response(null, { status: 307, headers: { location: `http://localhost:${address.port}/steal` } });
+		try {
+			const result = await generate("gemini-nano-banana-3");
+
+			assert.equal(requests.length, 1);
+			assert.deepEqual(elsewhere, []);
+			assert.equal(result.stopReason, "error");
+			assert.equal(result.errorMessage, "Image generation request failed (api-error): HTTP 307, redirect refused");
+		} finally {
+			await new Promise<void>((resolve) => other.close(() => resolve()));
+		}
+	});
+
+	it("returns SVG only when the request asked for it", async () => {
+		reply = () =>
+			interaction([
+				{ type: "image", mime_type: "image/svg+xml", data: SVG },
+				{ type: "image", mime_type: "image/png", data: PNG },
+			]);
+		const result = await generate("gemini-nano-banana-3", prompt, { outputFormat: "png" });
+
+		assert.deepEqual(result.output, [{ type: "image", mimeType: "image/png", data: PNG }]);
+	});
+
+	it.each([
+		["an unsolicited SVG only", () => interaction([{ type: "image", mime_type: "image/svg+xml", data: SVG }])],
+		["text only", () => interaction([{ type: "text", text: "I can't draw that." }])],
+	] as const)("reports a completed interaction with %s as a failure without output", async (_name, response) => {
+		reply = response;
+		const result = await generate("gemini-nano-banana-3");
+
+		assert.deepEqual(
+			{ stopReason: result.stopReason, output: result.output, errorMessage: result.errorMessage },
+			{
+				stopReason: "error",
+				output: [],
+				errorMessage:
+					"Image generation request failed (user-error): HTTP 200, interaction completed without an image",
+			},
+		);
+		assert.equal(result.error?.name, "ImageGenerationUserError");
+	});
+
+	it("keeps the response id out of a failed result", async () => {
+		reply = () => Response.json({ id: "compass", status: "completed", steps: [] });
+		const result = await generate("gemini-nano-banana-3");
+
+		assert.equal(result.stopReason, "error");
+		assert.equal(result.responseId, undefined);
+		assert.doesNotMatch(JSON.stringify(result), /compass/);
+	});
+
+	it.each([
+		["an empty object", {}, "interaction without a status"],
+		["a non-string status", { status: 5 }, "interaction without a status"],
+		["steps that are not a list", { status: "completed", steps: "image" }, "response without steps"],
+	] as const)("reports %s as an unusable response", async (_name, body, problem) => {
+		reply = () => Response.json(body);
+		const result = await generate("gemini-nano-banana-3");
+
+		assert.equal(result.stopReason, "error");
+		assert.deepEqual(result.output, []);
+		assert.equal(result.errorMessage, `Image generation request failed (api-error): HTTP 200, ${problem}`);
+		assert.equal(result.error?.name, "ImageGenerationApiError");
 	});
 
 	it("does not retry a daily quota failure and reports it as out of quota", async () => {
@@ -253,6 +433,10 @@ describe("Google image models", () => {
 
 		assert.equal(result.stopReason, "error");
 		assert.deepEqual(result.output, []);
+		assert.equal(
+			result.errorMessage,
+			"Image generation request failed (moderation-blocked): HTTP 200, interaction failed, code safety",
+		);
 		assert.equal(result.error?.name, "ImageModerationBlockedError");
 		assert.equal(result.error?.fields.moderationStage, "unknown");
 	});

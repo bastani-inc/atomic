@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
-import { postClassifierRequest } from "../src/api/classifier-shared.ts";
+import { postClassifierRequest, ResponseTooLargeError } from "../src/api/classifier-shared.ts";
 import { classify as classifyCloudflare } from "../src/api/cloudflare-workers-ai-system-one.ts";
 import { classify as classifyLlama } from "../src/api/llama-cpp-classify.ts";
 import { classify as classifyOpenAI } from "../src/api/openai-decisions.ts";
@@ -224,5 +224,49 @@ describe("postClassifierRequest transport retries", () => {
 		);
 
 		assert.equal(attempts, 1);
+	});
+});
+
+describe("postClassifierRequest response limits", () => {
+	it("cancels a streamed success body over the limit and does not retry it", async () => {
+		let attempts = 0;
+		let cancelled = false;
+		const fetch: typeof globalThis.fetch = async () => {
+			attempts += 1;
+			const body = new ReadableStream<Uint8Array>({
+				pull: (controller) => controller.enqueue(new TextEncoder().encode(`"${"x".repeat(1024)}`)),
+				cancel: () => {
+					cancelled = true;
+				},
+			});
+			return new Response(body, { status: 200 });
+		};
+		await assert.rejects(
+			postClassifierRequest(
+				"Test",
+				url,
+				model,
+				{},
+				{ apiKey: "secret", maxRetries: 2, fetch },
+				{ maxResponseBytes: 4096 },
+			),
+			(error: unknown) =>
+				error instanceof ResponseTooLargeError && error.limitBytes === 4096 && error.status === 200,
+		);
+		assert.equal(attempts, 1);
+		assert.equal(cancelled, true);
+	});
+
+	it("refuses a redirect when the key travels in a custom header", async () => {
+		let redirect: RequestInit["redirect"];
+		const fetch: typeof globalThis.fetch = async (_input, init) => {
+			redirect = init?.redirect;
+			return new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } });
+		};
+		await assert.rejects(
+			postClassifierRequest("Test", url, model, {}, { apiKey: "secret", fetch }, { apiKeyHeader: "x-goog-api-key" }),
+			(error: unknown) => error instanceof Error && "status" in error && error.status === 302,
+		);
+		assert.equal(redirect, "manual");
 	});
 });
