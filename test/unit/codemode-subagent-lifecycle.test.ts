@@ -591,11 +591,11 @@ test("a message for the session moves a launch to the background, and its task I
 		assert.equal(taskIds.length, 1);
 		// The call's card shows the launch's own card once the launch ended, not a stopped one.
 		const host = h.session.getAgentTaskHost();
-		const card = (toolCallId: string) =>
+		const card = (receipt: SubagentToolResult) =>
 			stripVTControlCharacters(
-				renderSubagentToolResult(launched as SubagentToolResult, { expanded: false, isPartial: false }, theme, {
+				renderSubagentToolResult(receipt, { expanded: false, isPartial: false }, theme, {
 					state: {},
-					toolCallId,
+					toolCallId: "moved-launch",
 					invalidate() {},
 					args: { agent: "worker", task: "moved launch" },
 					getTaskRecord: (taskId) => host.taskRecords().find((task) => task.ref.taskId === taskId),
@@ -603,10 +603,11 @@ test("a message for the session moves a launch to the background, and its task I
 					.render(120)
 					.join("\n"),
 			);
-		assert.doesNotMatch(card("moved-launch"), /Stopped|Preparing/);
-		assert.match(card("moved-launch"), /worker/);
+		const receipt = launched as SubagentToolResult;
+		assert.doesNotMatch(card(receipt), /Stopped|Preparing/);
+		assert.match(card(receipt), /worker/);
 		assert.match(
-			card("a-call-this-process-did-not-run"),
+			card({ ...receipt, details: { ...receipt.details, movedLaunch: "a-launch-this-process-does-not-keep" } }),
 			/Went on in the background · a later message gives its outcome/,
 			"a reopened transcript says where the outcome is",
 		);
@@ -629,6 +630,90 @@ test("a message for the session moves a launch to the background, and its task I
 	} finally {
 		release.resolve();
 		await h.cleanup();
+	}
+});
+
+test("two sessions' launches moved under the same call id each show their own launch, until their session closes", async () => {
+	release = Promise.withResolvers<void>();
+	const sessions = await Promise.all(
+		[0, 1].map(() =>
+			createHarness({
+				extensionFactories: [
+					createCodemodeExtension(),
+					(api) => {
+						installBuiltinTaskOwnerIdentity(api);
+						return registerSubagentExtension(api);
+					},
+				],
+				initialActiveToolNames: ["codemode", "subagent"],
+			}),
+		),
+	);
+	try {
+		const moved = await Promise.all(
+			sessions.map(async (h, index) => {
+				const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+				assert.ok(subagent);
+				h.session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "Read this first" }],
+					timestamp: Date.now(),
+				});
+				const launched = await subagent.execute("same-call-id", {
+					agent: "worker",
+					task: `launch ${index}`,
+					context: "fresh",
+					progress: false,
+				});
+				h.session.agent.clearSteeringQueue();
+				assert.match(getMessageText(launched), /the subagent launch goes on in the background/);
+				const outcome = await vi.waitFor(
+					() => {
+						const entry = h.sessionManager
+							.getEntries()
+							.find((item) => item.type === "custom_message" && item.customType === "subagent_launch_outcome");
+						assert.ok(entry?.type === "custom_message");
+						return entry;
+					},
+					{ timeout: 10_000 },
+				);
+				return { h, launched, taskIds: (outcome.details as { taskIds: string[] }).taskIds };
+			}),
+		);
+		assert.notDeepEqual(moved[0]!.taskIds, moved[1]!.taskIds);
+		const card = (launched: unknown) => {
+			const asked: string[] = [];
+			const text = stripVTControlCharacters(
+				renderSubagentToolResult(launched as SubagentToolResult, { expanded: false, isPartial: false }, theme, {
+					state: {},
+					toolCallId: "same-call-id",
+					invalidate() {},
+					args: { agent: "worker", task: "launch" },
+					getTaskRecord: (taskId) => {
+						asked.push(taskId);
+						return undefined;
+					},
+				})
+					.render(120)
+					.join("\n"),
+			);
+			return { text, asked };
+		};
+		for (const { launched, taskIds } of moved) {
+			const shown = card(launched);
+			assert.ok(shown.asked.length > 0, shown.text);
+			assert.deepEqual([...new Set(shown.asked)], taskIds, "each card shows its own launch's task");
+		}
+		await moved[0]!.h.cleanup();
+		assert.match(
+			card(moved[0]!.launched).text,
+			/Went on in the background · a later message gives its outcome/,
+			"a closed session's launch is no longer kept",
+		);
+		assert.deepEqual([...new Set(card(moved[1]!.launched).asked)], moved[1]!.taskIds);
+	} finally {
+		release.resolve();
+		for (const h of sessions) await h.cleanup();
 	}
 });
 

@@ -36,7 +36,7 @@ import {
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
 import type { TaskResult, WaitOutcome } from "../../../coding-agent/src/core/tasks/contracts.js";
-import { movedLaunchState } from "../runs/foreground/moved-launch.js";
+import { movedLaunchState, onMovedLaunchEnd } from "../runs/foreground/moved-launch.js";
 import { currentChildWorktreeNote } from "../runs/foreground/run-worktrees.js";
 import {
 	clearSubagentChildTranscriptCache,
@@ -1451,41 +1451,50 @@ export function renderSubagentToolCall(args: SubagentParamsLike, theme: Theme, c
 }
 
 /**
- * The card of a launch that a message moved to the background: preparing while it prepares, then the card of its own
- * result, whose subagents it shows as they run. A reopened transcript, whose launch this process did not run, says
- * where its outcome is.
+ * The card of a launch that a message moved to the background under the key `key`: preparing while it prepares, then
+ * the card of its own result, whose subagents it shows as they run. A reopened transcript, whose launch this process
+ * does not keep, says where its outcome is.
  */
 function renderMovedLaunch(
+	key: string,
 	options: { expanded: boolean; isPartial: boolean },
 	theme: Theme,
 	context: RenderContext,
 ): Component {
 	const request = renderRequests.get(context.state) ?? (context.args as SubagentParamsLike | undefined);
+	const labels = expandParallelTasksBounded(request).items;
 	let ended: Component | undefined;
+	let stopRedraw: (() => void) | undefined;
 	return {
 		invalidate() {
 			ended?.invalidate();
 		},
 		render(width) {
-			const launch = movedLaunchState(context.toolCallId);
+			const launch = movedLaunchState(key);
 			if (launch?.kind === "ended") {
+				stopRedraw?.();
 				ended ??= renderSubagentToolResult(launch.result, options, theme, context);
 				return ended.render(width);
 			}
-			return new ToolBlock({
-				status: launch === undefined ? "info" : "running",
-				title: "Agent",
-				args: formatAgentBlockArgs(request?.agent, request?.task),
-				details: new OneLine(
-					theme.fg(
-						"muted",
-						launch === undefined
-							? "Went on in the background · a later message gives its outcome"
-							: "Preparing · continues in the background",
-					),
-				),
-				outputPad: context.outputPad,
-			}).render(width);
+			// Once the launch ends, the card draws again with its result.
+			if (launch?.kind === "preparing") stopRedraw ??= onMovedLaunchEnd(key, () => context.invalidate());
+			const line =
+				launch === undefined
+					? "Went on in the background · a later message gives its outcome"
+					: "Preparing · continues in the background";
+			const blocks = (
+				labels.length > 0 ? labels : [{ agent: request?.agent ?? "agent", task: request?.task ?? "" }]
+			).map(
+				(label) =>
+					new ToolBlock({
+						status: launch === undefined ? "info" : "running",
+						title: "Agent",
+						args: formatAgentBlockArgs(label.agent, label.task),
+						details: new OneLine(theme.fg("muted", line)),
+						outputPad: context.outputPad,
+					}),
+			);
+			return (blocks.length === 1 ? blocks[0]! : new ToolBlockGroup(blocks)).render(width);
 		},
 	};
 }
@@ -1501,7 +1510,8 @@ export function renderSubagentToolResult(
 		clearSubagentChildTranscriptCache(context.state);
 		expandedSectionCaches.delete(context.state);
 	}
-	if (result.details?.movedLaunch === true) return renderMovedLaunch(options, theme, context);
+	if (result.details?.movedLaunch !== undefined)
+		return renderMovedLaunch(result.details.movedLaunch, options, theme, context);
 	const burst = getBurstDisplay(context.toolCallId);
 	if (burst && !burst.owner) return new ToolBlockGroup([]);
 	result = burst?.result ?? result;

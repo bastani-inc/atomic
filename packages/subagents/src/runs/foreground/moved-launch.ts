@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { type AgentTaskHost, type ExtensionAPI, type ExtensionContext, initTheme, NoticeLine } from "@bastani/atomic";
 import type { Component } from "@bastani/atomic-tui";
 import type { SubagentToolResult } from "../../shared/types.js";
@@ -14,22 +15,49 @@ interface LaunchOutcomeDetails {
 	readonly error?: true;
 }
 
-/**
- * The launches of this process that a message moved to the background, by their tool call id: null while the launch
- * still prepares, then its result, which their cards show.
- */
-const movedLaunches = new Map<string, SubagentToolResult | null>();
+interface MovedLaunch {
+	/** What the card of the launch shows of its result, once it ended. */
+	result?: SubagentToolResult;
+	/** Redraw the cards that show the launch, once it ends. */
+	readonly redraws: Set<() => void>;
+}
 
 /**
- * The launch that a message moved to the background in the tool call `toolCallId`: `preparing` while it prepares, its
- * result once it ended, or undefined when this process did not run it, as in a reopened transcript.
+ * The launches of this process that a message moved to the background, by the key their receipts carry: one per
+ * launch, so two calls with the same call id never share one. A closed session drops its own, and only the newest are
+ * kept.
+ */
+const movedLaunches = new Map<string, MovedLaunch>();
+/** The most moved launches this process keeps for their cards. */
+const MOVED_LAUNCHES_KEPT = 256;
+
+/**
+ * The launch that a message moved to the background under the key `key`: `preparing` while it prepares, what its card
+ * shows of its result once it ended, or undefined when this process does not keep it, as in a reopened transcript.
  */
 export function movedLaunchState(
-	toolCallId: string,
+	key: string,
 ): { readonly kind: "preparing" } | { readonly kind: "ended"; readonly result: SubagentToolResult } | undefined {
-	const launch = movedLaunches.get(toolCallId);
+	const launch = movedLaunches.get(key);
 	if (launch === undefined) return undefined;
-	return launch === null ? { kind: "preparing" } : { kind: "ended", result: launch };
+	return launch.result === undefined ? { kind: "preparing" } : { kind: "ended", result: launch.result };
+}
+
+/** Runs `redraw` once the launch under the key `key` ends; returns what stops it. */
+export function onMovedLaunchEnd(key: string, redraw: () => void): () => void {
+	const launch = movedLaunches.get(key);
+	if (launch === undefined || launch.result !== undefined) return () => {};
+	launch.redraws.add(redraw);
+	return () => launch.redraws.delete(redraw);
+}
+
+/** What the card of a launch needs of its result: its details, and the text of a failure. */
+function cardResult(result: SubagentToolResult): SubagentToolResult {
+	return {
+		content: result.isError === true ? result.content : [],
+		details: { ...result.details, results: [] },
+		...(result.isError === true ? { isError: true } : {}),
+	};
 }
 
 /** The text of a launch's result, as the message that reports it gives it. */
@@ -88,14 +116,13 @@ export function renderLaunchOutcome(
 }
 
 /**
- * Runs `launch`, the model's subagent launch in the tool call `toolCallId` with all it does before its children are
- * admitted, until a message for the session of `ctx` arrives. Then the call returns at once, and the launch goes on
- * under its own signal, which only the session's end stops. Its result reaches the session once, as a message.
+ * Runs `launch`, a model's subagent launch with all it does before its children are admitted, until a message for the
+ * session of `ctx` arrives. Then the call returns at once, and the launch goes on under its own signal, which only the
+ * session's end stops. Its result reaches the session once, as a message.
  */
 export async function launchUntilMessage(
 	pi: Pick<ExtensionAPI, "sendMessage">,
 	ctx: ExtensionContext,
-	toolCallId: string,
 	callSignal: AbortSignal,
 	onUpdate: LaunchUpdate,
 	mode: "single" | "parallel",
@@ -139,11 +166,18 @@ export async function launchUntilMessage(
 	callSignal.removeEventListener("abort", stopWithCall);
 	if (first.kind === "done") return first.result;
 	attached = false;
-	movedLaunches.set(toolCallId, null);
+	const key = randomUUID();
+	const record: MovedLaunch = { redraws: new Set() };
+	movedLaunches.set(key, record);
+	for (const oldest of movedLaunches.keys()) {
+		if (movedLaunches.size <= MOVED_LAUNCHES_KEPT) break;
+		movedLaunches.delete(oldest);
+	}
 	const session = ctx.getCurrentSessionSignal?.() ?? ctx.sessionSignal;
 	const stopWithSession = () => own.abort(session?.reason);
 	if (session?.aborted) stopWithSession();
 	else session?.addEventListener("abort", stopWithSession, { once: true });
+	session?.addEventListener("abort", () => movedLaunches.delete(key), { once: true });
 	void run
 		.then(
 			(result) => result,
@@ -154,7 +188,9 @@ export async function launchUntilMessage(
 			}),
 		)
 		.then((result) => {
-			movedLaunches.set(toolCallId, result);
+			record.result = cardResult(result);
+			for (const redraw of record.redraws) redraw();
+			record.redraws.clear();
 			if (session?.aborted === true) return;
 			// A failure needs the model now; the task IDs of a launch are read at its next step.
 			return pi.sendMessage(launchOutcomeMessage(result), { triggerTurn: result.isError === true });
@@ -168,6 +204,6 @@ export async function launchUntilMessage(
 				text: "A message for this session arrived, so the subagent launch goes on in the background. A message gives its task IDs, or why it failed. Do not launch it again.",
 			},
 		],
-		details: { mode, results: [], movedLaunch: true },
+		details: { mode, results: [], movedLaunch: key },
 	};
 }

@@ -431,7 +431,6 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 					return launchUntilMessage(
 						atomic,
 						ctx,
-						id,
 						executionSignal,
 						onUpdate,
 						(args.tasks?.length ?? 0) > 0 ? "parallel" : "single",
