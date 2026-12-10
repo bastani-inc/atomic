@@ -126,7 +126,7 @@ To start a dev server, file watcher, or tunnel without waiting, pass `wait: { ki
 
 Atomic starts a limited number of shell commands at once, counting every session's and every subagent's shells together. A command holds its slot only while it starts: until its first output, or for 10 seconds when it prints nothing. Then it gives its slot back and runs on, so dev servers and watchers that never end hold no slot.
 
-A command you launch while all slots are taken waits in a queue and starts by itself as soon as one of the starting commands has started. It never waits for a running command to end, and Atomic never stops a running command to make room.
+A command you launch while all slots are taken waits in a queue. It starts by itself as soon as one of the starting commands has started. It never waits for a running command to end, and Atomic never stops a running command to make room.
 
 A queued command works like any other shell task:
 

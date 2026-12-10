@@ -487,8 +487,11 @@ function endCommandStart(claim: SlotClaim): void {
 	grantCommandSlots(environment.commandSlots.release(claim.session));
 }
 
-/** How often a starting command is looked at for its first output. */
-const COMMAND_START_POLL_MS = 25;
+/**
+ * How often a starting command is looked at for its first output: one read of a byte each time, for at most the start
+ * hold, so a burst of launches costs a bounded number of reads.
+ */
+const COMMAND_START_POLL_MS = 100;
 /**
  * The longest a command holds its slot once it was let go to run, when it shows no output first: as long as a
  * foreground wait for a command takes to yield by default.
@@ -2019,13 +2022,16 @@ export class TaskSupervisor {
 	 * that ends sooner gives it back as it ends.
 	 */
 	#watchCommandStart(claim: SlotClaim, task: TaskLease): void {
-		const holdEndsAt = performance.now() + COMMAND_START_HOLD_MS;
+		// The hold runs out on its own timer, whatever the reads do: one that stalls never keeps the slot.
+		const hold = setTimeout(() => endCommandStart(claim), COMMAND_START_HOLD_MS);
+		hold.unref?.();
 		void (async () => {
-			while (claim.phase === "slotted" && !claim.startEnded && performance.now() < holdEndsAt) {
+			while (claim.phase === "slotted" && !claim.startEnded) {
 				const page = await this.readTaskOutput(task, { start: "0", maximumBytes: 1 }).catch(() => undefined);
 				if (page === undefined || !page.ok || page.value.chunks.length > 0) break;
 				await new Promise((resolve) => setTimeout(resolve, COMMAND_START_POLL_MS));
 			}
+			clearTimeout(hold);
 			endCommandStart(claim);
 		})();
 	}

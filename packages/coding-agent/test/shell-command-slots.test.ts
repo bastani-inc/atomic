@@ -149,6 +149,33 @@ test.runIf(posix)(
 	COMMAND_START_HOLD_MS + 20_000,
 );
 
+test.runIf(posix)(
+	"a command whose output cannot be read gives its slot back once its start hold runs out, and a queued command starts",
+	async () => {
+		const run = harness({ maxShellCommands: 1 });
+		// Every read of a command's output stalls, as when the reads' workers or the spool are stuck.
+		Object.defineProperty(run.supervisor, "readTaskOutput", {
+			value: () => new Promise(() => {}),
+			configurable: true,
+		});
+		try {
+			const stalled = await run.launch("stalled", undefined, true);
+			const queued = await run.launch("queued", undefined, true);
+			assert.ok(await until(() => run.ran("stalled")));
+			assert.ok(
+				await until(() => run.ran("queued"), COMMAND_START_HOLD_MS + 5_000),
+				"the queued command starts once the start hold ran out, though no read of the first command's output returned",
+			);
+			await run.stop(stalled);
+			await run.stop(queued);
+		} finally {
+			Reflect.deleteProperty(run.supervisor, "readTaskOutput");
+			await run.close();
+		}
+	},
+	COMMAND_START_HOLD_MS + 20_000,
+);
+
 test.runIf(posix)("a queued command that is cancelled never runs and leaves the queue (#7111)", async () => {
 	const run = harness({ maxShellCommands: 1 });
 	try {

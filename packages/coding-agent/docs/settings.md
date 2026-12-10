@@ -565,7 +565,7 @@ Or escape each backslash:
 
 ## Tasks
 
-The following settings control background tasks and how many shell commands run at once:
+The following settings control background tasks and how many shell commands start at once:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |

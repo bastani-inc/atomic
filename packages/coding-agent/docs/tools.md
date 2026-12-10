@@ -383,7 +383,7 @@ Know these execution, observation, and output rules:
   - Atomic keeps the `cd` when `CDPATH` applies to a relative path without a leading dot. It also keeps it when it cannot go into the directory.
   - If shell startup defines `cd` as an alias or function, such as `cdnvm` of nvm, the command starts there. It goes back to the original directory, and runs as you wrote it. As a result, your `cd` gets the same argument and directories.
 - **`env` and session variables:** Adds or overrides environment variables for the command. Each key must match `^[A-Za-z_][A-Za-z0-9_]*$`. Names that are not valid fail before the process starts. Atomic automatically sets `ATOMIC_SESSION_ID`, `ATOMIC_PROVIDER`, `ATOMIC_MODEL`, and `ATOMIC_REASONING_LEVEL`, and the legacy `PI_*` aliases. It removes overrides from the caller for those keys, and for `ATOMIC_SESSION_FILE` and `PI_SESSION_FILE`.
-- **Shell command slots:** Atomic starts a limited number of shell commands at the same time across its sessions and their subagents. A command holds its slot only while it starts (until its first output, or 10 seconds without output), so commands that run for good hold none. By default, the limit is four for each CPU, with a minimum of 32. See [`tasks.maxShellCommands`](/settings#tasks).
+- **Shell command slots:** Atomic starts a limited number of shell commands at the same time across its sessions and their subagents. A command holds its slot only while it starts: until its first output, or 10 seconds without output. Commands that never end hold none. By default, the limit is four for each CPU, with a minimum of 32. See [`tasks.maxShellCommands`](/settings#tasks).
   - A command launched while all slots are in use returns its task ID immediately with `Command is queued (task ...)`. It waits in a queue, and starts automatically as soon as one of the starting commands has started.
   - `wait` and `kill` work on it as on all tasks. Its `timeout` counts from its start. See [Shell command slots](/background-tasks#shell-command-slots).
 - **Standard input:** A command that runs without `pty: true` gets no input. Its standard input is empty, as with `/dev/null`. As a result, a command that reads it, such as `cat`, `grep pattern` with no file, or `read`, gets the end of input and continues immediately. It does not wait.
@@ -410,7 +410,7 @@ The following table describes `timeout` values:
 
 ### Background servers and watchers {#long-running-servers-and-watchers}
 
-Start dev servers, file watchers, local databases, or tunnels with `wait: { kind: "background" }`. They run with no timeout until you stop them with `kill({ id })` or `/tasks`, until they exit, or until the session closes. A session resume does not start earlier servers again. Each one holds a [shell command slot](/background-tasks#shell-command-slots) while it runs. For daily management and `/tasks` controls, see [Background tasks](/background-tasks).
+Start dev servers, file watchers, local databases, or tunnels with `wait: { kind: "background" }`. They run with no timeout until you stop them with `kill({ id })` or `/tasks`, until they exit, or until the session closes. A session resume does not start earlier servers again. Each one holds a [shell command slot](/background-tasks#shell-command-slots) only while it starts. For daily management and `/tasks` controls, see [Background tasks](/background-tasks).
 
 The expansion of the internal URLs `skill://`, `local://`, and `artifact://` obeys these rules:
 
@@ -774,6 +774,6 @@ Use these checks when a built-in tool refuses a call or fails:
 
 - **`read` stops with an oversized-read error:** Give a smaller line range, such as `src/app.ts:1-200`. You can also use `search` to find the matching lines first.
 - **`read` blocks a `localhost` or private-network URL:** For local development servers, use [`fetch_content`](/web-access#fetch-pages-and-media). If your workflow must use `read`, set `ATOMIC_ALLOW_PRIVATE_URL_READS=1`.
-- **`bash` says `Command is queued (task ...)`, and the command does not start:** Atomic already runs the maximum number of shell commands. The command starts automatically when one ends. To start it sooner, stop background servers and watchers that you do not need. Use `/tasks`, or call `kill({ id })`. See [Shell command slots](/background-tasks#shell-command-slots).
+- **`bash` says `Command is queued (task ...)`, and the command does not start:** Atomic is already starting the maximum number of shell commands. The command starts automatically as soon as one of them has started, within about 10 seconds. See [Shell command slots](/background-tasks#shell-command-slots).
 - **`bash` fails on native Windows with `ContainmentUnavailable`:** Install [Git for Windows](https://git-scm.com/download/win), so that Atomic uses Git Bash instead of the legacy WSL `bash.exe`. You can also run Atomic in WSL. See [Run Atomic on Windows](/windows).
 - **`powershell` is not in `/tools`:** Make sure that you are on native Windows, and that PowerShell 7 or Windows PowerShell 5.1 is installed. If you use a custom `defaultTools` allowlist, include `"powershell"`.
