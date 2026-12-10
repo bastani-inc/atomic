@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, test, vi } from "vitest";
 import { EndedQueueMemory } from "../../packages/intercom/broker/client.js";
 import { RELEASED_RECIPIENT_TARGET } from "../../packages/intercom/broker/restoring-recipients.js";
@@ -16,6 +17,7 @@ import {
 	resume,
 	SETTLE_MS,
 	type Session,
+	SHARED_PREFIX,
 	tempDirs,
 	untilGone,
 	WAIT,
@@ -134,6 +136,45 @@ test(
 		await vi.waitFor(() => assert.deepEqual(ids(), [result.id]), WAIT);
 		await sleep(SETTLE_MS);
 		assert.deepEqual(ids(), [result.id], "it arrives once");
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a message that reaches the child while the store is still counting is answered delivered once, and no row stays behind",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "released-keep-count-"));
+		tempDirs.push(directory);
+		const shared = join(directory, "shared.db");
+		const loadGate = join(directory, "load-gate");
+		writeFileSync(loadGate, "closed");
+		const host = new Host(shared, undefined, loadGate);
+		await host.start();
+		const ownerSession = await owner(host, "released-keep-count");
+		const sender = await connect(host, "released-keep-count-sender");
+		const childName = "subagent-keep-count-1";
+		await useUpTheMinute(host, ownerSession, sender, childName);
+
+		await ownerSession.client.reserveReleasedChildren([{ childName, wake: true }]);
+		const sending = sender.client.send(childName, { text: "reaches it first", wakeEndedRecipient: true });
+		await vi.waitFor(async () => assert.equal((await ownerSession.client.brokerStatus())?.heldSends, 1), WAIT);
+		// The child comes back and takes the message while the store has not counted what it keeps.
+		const child = await comeBack(host, ownerSession, childName);
+		await vi.waitFor(() => assert.equal(child.received.length, 1), WAIT);
+		writeFileSync(loadGate, "open");
+
+		const result = await sending;
+		assert.equal(result.delivered, true, JSON.stringify(result));
+		await sleep(SETTLE_MS);
+		const database = new DatabaseSync(shared, { readOnly: true });
+		try {
+			const kept = database
+				.prepare(`SELECT count(*) AS rows FROM ${SHARED_PREFIX}intercom_ended_child_queue WHERE message_id = ?`)
+				.get(result.id) as { rows: number };
+			assert.equal(kept.rows, 0, "no row is kept for a message that reached its child");
+		} finally {
+			database.close();
+		}
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );

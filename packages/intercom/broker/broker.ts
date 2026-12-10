@@ -3022,18 +3022,29 @@ class IntercomBroker {
       deadlineTimer = setTimeout(() => resolve({ kind: "unknown" }), ENDED_QUEUE_SEND_BUDGET_MS);
       deadlineTimer.unref?.();
     });
-    void Promise.race([this.keepReleasedSend(held, child, deadlineAt), pastDeadline]).then((outcome) => {
+    // An outcome that comes while the message is being kept (the child took it already) is its answer.
+    this.endedQueue.awaitAnswer(held.messageId);
+    const keeping = this.keepReleasedSend(held, child, deadlineAt);
+    let answeredFirst = false;
+    // A write that ends after the deadline answered leaves nothing waiting for its answer.
+    void keeping.finally(() => {
+      if (answeredFirst) this.endedQueue.takeEarly(held.messageId);
+    });
+    void Promise.race([keeping, pastDeadline]).then((outcome) => {
       clearTimeout(deadlineTimer);
+      answeredFirst = outcome.kind === "unknown";
       const early = this.endedQueue.takeEarly(held.messageId);
+      if (early !== undefined) {
+        writeMessageIfOpen(
+          held.socket,
+          early.kind === "delivered"
+            ? { type: "delivered", messageId: held.messageId, ...attempt }
+            : { type: "delivery_failed", messageId: held.messageId, ...attempt, reason: early.reason },
+        );
+        return;
+      }
       if (outcome.kind === "kept") {
-        if (early === undefined) queued();
-        else
-          writeMessageIfOpen(
-            held.socket,
-            early.kind === "delivered"
-              ? { type: "delivered", messageId: held.messageId, ...attempt }
-              : { type: "delivery_failed", messageId: held.messageId, ...attempt, reason: early.reason },
-          );
+        queued();
         return;
       }
       if (outcome.kind === "refused" && this.restoringRecipients.drop(held)) {
@@ -3068,6 +3079,8 @@ class IntercomBroker {
     const target = held.clientMessage.to.trim();
     const notKept = (why: string): ReleasedKeepOutcome => ({ kind: "refused", reason: notKeptReason(target, why) });
     await this.endedQueue.untilCounted(deadlineAt);
+    // Settled already while the count was awaited (it reached the child, or failed): there is nothing left to keep.
+    if (this.endedQueue.hasEarly(held.messageId)) return { kind: "kept" };
     // The sender's wake chain is kept with the message, so the child is woken within its bounds after a restart too.
     const chain = this.restoringRecipients.chainOf(held);
     if (chain !== undefined) setWakeChain(held, chain);
