@@ -10,6 +10,7 @@ import { UNAUTHORIZED_REPLY_REASON } from "../../packages/intercom/broker/delive
 import { departureKey } from "../../packages/intercom/broker/departed-children.js";
 import { ENDED_CHILD_WAKE_CHAIN_MAX, EndedChildWakeBudget } from "../../packages/intercom/broker/ended-child-wakes.js";
 import {
+	type HeldSendPin,
 	LOCAL_RETRY_LOOKUP_BOUND_MS,
 	MULTI_NODE_OUTCOME_POLL_INTERVAL_MS,
 	MultiNodeRouter,
@@ -44,7 +45,9 @@ import {
 import { PendingQuestionIndex } from "../../packages/intercom/broker/pending-question-index.js";
 import { REGISTRATION_CONNECT_HEADROOM_MS } from "../../packages/intercom/broker/registration-bounds.js";
 import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
+import { notHeldAgainReason } from "../../packages/intercom/broker/released-queue.js";
 import {
+	type HeldSend,
 	notWokenReason,
 	RESTORING_RECIPIENT_HOLD_MS,
 	type ReleasedWakeBudget,
@@ -463,7 +466,8 @@ async function startNode(
 			...(options.answersDeferred === true
 				? {
 						answerDeferred: (held, timeoutMs) => answered.push({ messageId: held.messageId, timeoutMs }),
-						dispatchHeld: (held) => dispatched.push(held.messageId),
+						dispatchHeld: (held, recipient) =>
+							dispatched.push(recipient === undefined ? held.messageId : `${held.messageId} to ${recipient}`),
 						failHeld: (held, _childName, reason) => failedHeld.push({ messageId: held.messageId, reason }),
 					}
 				: {}),
@@ -3461,6 +3465,254 @@ describe("released child sends queued across faults (#4401)", () => {
 		await vi.advanceTimersByTimeAsync(OUTBOX_BACKUP_POLL_INTERVAL_MS);
 		await flush();
 		assert.deepEqual(wakeFramesOf(owner), [WAKE]);
+	});
+
+	describe("a send its sender's broker kept, held again after that broker restarts", () => {
+		/** A send a broker answered `queued` for the released child, as the broker that restarted takes it up again. */
+		function keptSend(sender: BrokerConnectedSession, to = CHILD): HeldSend {
+			const id = randomUUID();
+			return {
+				socket: fakeSocket(),
+				senderId: sender.info.id,
+				messageId: id,
+				clientMessage: {
+					type: "send",
+					to,
+					wakeEndedRecipient: true,
+					awaitRestoringRecipient: true,
+					message: { id, timestamp: 1, content: { text: "kept" } },
+				},
+			};
+		}
+
+		const pinOf = (
+			owner: BrokerConnectedSession,
+			child: BrokerConnectedSession,
+			chain?: { readonly depth: number; readonly remainingMs: number },
+			recipients: readonly string[] = aliasesOf(child),
+		): HeldSendPin => ({
+			childName: CHILD,
+			reservationKey: reservationKeyFor(releasedReservationKey(CHILD)),
+			ownerSessionId: owner.info.id,
+			recipients,
+			...(chain === undefined ? {} : { chain }),
+		});
+
+		async function heldRows(node: Node) {
+			const listed = await node.state.heldSends.list(reservationKeyFor(releasedReservationKey(CHILD)));
+			assert.equal(listed.status, "listed");
+			return listed.status === "listed" ? listed.sends : [];
+		}
+
+		/** An owner's broker that reserved a released child, and the restarted broker of a sender, both bounding wakes. */
+		async function restarted() {
+			const shared = await cluster();
+			const ownerNode = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+			});
+			const origin = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+				answersDeferred: true,
+			});
+			const owner = session("owner");
+			await register(ownerNode, owner);
+			const child = await releasedChild(ownerNode);
+			return { shared, ownerNode, origin, owner, child };
+		}
+
+		/** The sender's broker checks its holds, as a hint from the owner's broker makes it. */
+		async function checkHolds(shared: Cluster, node: Node): Promise<void> {
+			const hints = await shared.connectBus();
+			cleanups.push(() => hints.close());
+			await hints.publish({ brokerId: node.router.brokerId, reason: "outcome", version: 0 });
+			await flush();
+			await flush();
+		}
+
+		test("is held for the same owner's reservation with the chain its row was stamped with, which its wake carries", async () => {
+			const { ownerNode, origin, owner, child } = await restarted();
+			reserveReleased(ownerNode, owner, child);
+			await flush();
+			// Its sender, as restored, starts no chain now: the chain kept with the send is what counts.
+			const held = keptSend(session("sender"));
+			await origin.router.holdKept(held, pinOf(owner, child, { depth: 3, remainingMs: 60_000 }));
+			await flush();
+			await flush();
+			const rows = await heldRows(origin);
+			assert.deepEqual(
+				rows.map((row) => ({ id: row.request.message.id, depth: row.chain?.depth })),
+				[{ id: held.messageId, depth: 3 }],
+			);
+			assert.ok((rows[0]?.chain?.remainingMs ?? 0) > 50_000, "it still counts for as long as it did");
+			assert.deepEqual(wakeFramesOf(owner), [WAKE]);
+			assert.deepEqual(ownerNode.wakesSent, [{ childName: CHILD, depth: 3 }]);
+			assert.deepEqual(origin.failedHeld, []);
+			assert.deepEqual(origin.answered, [], "its sender was answered before the restart");
+		});
+
+		test("whose chain is not known is held without one, and asks for no wake", async () => {
+			const { ownerNode, origin, owner, child } = await restarted();
+			reserveReleased(ownerNode, owner, child);
+			await flush();
+			const held = keptSend(session("sender"));
+			await origin.router.holdKept(held, pinOf(owner, child));
+			await flush();
+			await flush();
+			assert.deepEqual(
+				(await heldRows(origin)).map((row) => ({ id: row.request.message.id, chain: row.chain })),
+				[{ id: held.messageId, chain: undefined }],
+			);
+			assert.deepEqual(wakeFramesOf(owner), []);
+			assert.deepEqual(origin.failedHeld, []);
+		});
+
+		test("is not held without its owner's reservation of the same child: none, another owner's, or one for another child of the name", async () => {
+			const { ownerNode, origin, owner, child } = await restarted();
+			const otherOwner = session("other-owner");
+			await register(ownerNode, otherOwner);
+			const reason = notHeldAgainReason(CHILD);
+			const notHeldAgain = async (): Promise<string> => {
+				const send = keptSend(session("sender"));
+				await origin.router.holdKept(send, pinOf(owner, child));
+				await flush();
+				return send.messageId;
+			};
+			const none = await notHeldAgain();
+			assert.deepEqual(origin.failedHeld, [{ messageId: none, reason }]);
+			reserveReleased(ownerNode, otherOwner, child);
+			await flush();
+			const another = await notHeldAgain();
+			assert.deepEqual(origin.failedHeld.at(-1), { messageId: another, reason }, "another owner's reservation");
+			assert.deepEqual(await heldRows(origin), []);
+			ownerNode.router.restoringReleased(releasedReservationKey(CHILD), otherOwner.info.id);
+			await flush();
+			// The owner gave the name to another child since: its reservation names that child's ids.
+			reserveReleased(ownerNode, owner, session(CHILD));
+			await flush();
+			const renamed = await notHeldAgain();
+			assert.deepEqual(origin.failedHeld.at(-1), { messageId: renamed, reason }, "a reservation of another child");
+			assert.equal(origin.failedHeld.length, 3);
+			assert.deepEqual(await heldRows(origin), []);
+		});
+
+		test("goes, when its child comes back, only to the session that registered as it: never to another the reservation lists, nor one that took the name after it was held again", async () => {
+			const { shared, ownerNode, origin, owner, child } = await restarted();
+			// The owner listed an unrelated session's id with the child's: it is live, and is not the child.
+			const unrelated = session("unrelated");
+			await register(origin, unrelated);
+			const listed = [unrelated.info.id, ...aliasesOf(child)];
+			reserveReleased(ownerNode, owner, child, { aliases: listed });
+			await flush();
+			const held = keptSend(session("sender"));
+			await origin.router.holdKept(held, pinOf(owner, child, { depth: 1, remainingMs: 0 }, listed));
+			await flush();
+			assert.equal((await heldRows(origin)).length, 1);
+			await register(origin, session(CHILD));
+
+			const back = await wakeAndRegister(ownerNode, owner, child);
+			await checkHolds(shared, origin);
+			assert.deepEqual(origin.dispatched, [`${held.messageId} to ${back.info.id}`]);
+			assert.deepEqual(origin.failedHeld, []);
+		});
+
+		test("handed on to the child's id, reaches only a session live with that id, never one named by it", async () => {
+			const { ownerNode, origin, child } = await restarted();
+			// Another session took the child's id as its name; the child itself is away.
+			const named = session(child.info.id);
+			await register(ownerNode, named);
+			const sender = session("sender");
+			await register(origin, sender);
+			const { request } = remoteSend(sender, child.info.id, false);
+			let notFound = 0;
+			origin.router.routeSend({ ...request, exactTarget: true, notFound: () => notFound++ });
+			await flush();
+			await flush();
+			assert.equal(notFound, 1);
+			assert.deepEqual(
+				framesOf(named).filter((frame) => frame.type === "message"),
+				[],
+			);
+		});
+
+		test("fails when its owner ends the reservation without the child registering: never to a listed id or the name", async () => {
+			const { shared, ownerNode, origin, owner, child } = await restarted();
+			const unrelated = session("unrelated");
+			await register(origin, unrelated);
+			const listed = [unrelated.info.id, ...aliasesOf(child)];
+			reserveReleased(ownerNode, owner, child, { aliases: listed });
+			await flush();
+			const held = keptSend(session("sender"));
+			await origin.router.holdKept(held, pinOf(owner, child, { depth: 1, remainingMs: 0 }, listed));
+			await flush();
+			await register(origin, session(CHILD));
+
+			ownerNode.router.restoringReleased(releasedReservationKey(CHILD), owner.info.id);
+			await flush();
+			await checkHolds(shared, origin);
+			assert.deepEqual(origin.dispatched, []);
+			assert.deepEqual(origin.failedHeld, [{ messageId: held.messageId, reason: notHeldAgainReason(CHILD) }]);
+		});
+
+		test("fails when it was sent to a listed id the child did not register with", async () => {
+			const { shared, ownerNode, origin, owner, child } = await restarted();
+			const unrelated = session("unrelated");
+			const listed = [unrelated.info.id, ...aliasesOf(child)];
+			reserveReleased(ownerNode, owner, child, { aliases: listed });
+			await flush();
+			const held = keptSend(session("sender"), unrelated.info.id);
+			await origin.router.holdKept(held, pinOf(owner, child, { depth: 1, remainingMs: 0 }, listed));
+			await flush();
+			await wakeAndRegister(ownerNode, owner, child);
+			await checkHolds(shared, origin);
+			assert.deepEqual(origin.dispatched, []);
+			assert.deepEqual(origin.failedHeld, [{ messageId: held.messageId, reason: notHeldAgainReason(CHILD) }]);
+		});
+
+		test("fails when another owner took its reservation's key over after it was held again, even when that owner's child registers by the same ids", async () => {
+			const { shared, ownerNode, origin, owner, child } = await restarted();
+			reserveReleased(ownerNode, owner, child);
+			await flush();
+			const held = keptSend(session("sender"));
+			await origin.router.holdKept(held, pinOf(owner, child, { depth: 1, remainingMs: 0 }));
+			await flush();
+			assert.equal((await heldRows(origin)).length, 1);
+			// The sender's broker reads the reservation only once all of this happened.
+			const reservations = origin.state.reservations;
+			const read = reservations.read.bind(reservations);
+			const later = Promise.withResolvers<void>();
+			vi.spyOn(reservations, "read").mockImplementation(async (key) => {
+				await later.promise;
+				return read(key);
+			});
+			ownerNode.router.restoringReleased(releasedReservationKey(CHILD), owner.info.id);
+			await flush();
+			const otherOwner = session("other-owner");
+			await register(ownerNode, otherOwner);
+			reserveReleased(ownerNode, otherOwner, child);
+			await flush();
+			await wakeAndRegister(ownerNode, otherOwner, child);
+			later.resolve();
+			await checkHolds(shared, origin);
+			assert.deepEqual(origin.dispatched, []);
+			assert.deepEqual(origin.failedHeld, [{ messageId: held.messageId, reason: notHeldAgainReason(CHILD) }]);
+		});
+
+		test("fails when the session that registers as the child is not the child it was kept for", async () => {
+			const { shared, ownerNode, origin, owner, child } = await restarted();
+			reserveReleased(ownerNode, owner, child);
+			await flush();
+			const held = keptSend(session("sender"));
+			await origin.router.holdKept(held, pinOf(owner, child, { depth: 1, remainingMs: 0 }));
+			await flush();
+			// The owner gave the name to another child, which registers under the owner's authority.
+			const other = session(CHILD);
+			reserveReleased(ownerNode, owner, other);
+			await flush();
+			await wakeAndRegister(ownerNode, owner, other);
+			await checkHolds(shared, origin);
+			assert.deepEqual(origin.dispatched, []);
+			assert.deepEqual(origin.failedHeld, [{ messageId: held.messageId, reason: notHeldAgainReason(CHILD) }]);
+		});
 	});
 });
 

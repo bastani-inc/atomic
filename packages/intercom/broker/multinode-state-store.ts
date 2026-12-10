@@ -585,8 +585,17 @@ export interface RestoringReservationLease {
 
 /** How a reservation ended; brokers holding sends for it read this to dispatch or refuse them. */
 export type RestoringReservationEnd =
-	/** The child registered: held sends are routed again. */
-	| { readonly outcome: "consumed" }
+	/**
+	 * The child registered: held sends are routed again. `sessionId` and `childTarget`: the registering session and the
+	 * normalized name it registered with, when the registration gave them (see `RestoringReservationRegistration`);
+	 * `authorizedBy`: the supervisor whose capability it presented, a released reservation's owner.
+	 */
+	| {
+			readonly outcome: "consumed";
+			readonly sessionId?: string;
+			readonly childTarget?: string;
+			readonly authorizedBy?: string;
+	  }
 	/** The owner ended it: held sends are refused with `refusal` when given, otherwise routed again. */
 	| { readonly outcome: "released"; readonly refusal?: string }
 	/** A newer restoration of the same child took it over: held sends keep waiting on `by`. */
@@ -608,11 +617,24 @@ export interface RestoringReservationRegistration {
 	readonly releasedOnly?: true;
 	/** The supervisor whose capability the registering child proved; a released child's reservation ends only with its owner's. */
 	readonly authorizedBy?: string;
+	/** The registering child's Intercom session id: kept with the ends it makes, with its `childTarget`. */
+	readonly sessionId?: string;
 	/**
 	 * The `insertionMark` read when the child began registering. Only reservations inserted up to it end by the child's
 	 * name: a later one was made by a release of the child after its registration began (#4488).
 	 */
 	readonly insertedBy?: number;
+}
+
+/** How a registration ends the reservations it takes: with the registering session and name, when it gave them. */
+export function consumedEnd(registered: RestoringReservationRegistration | undefined): RestoringReservationEnd {
+	if (registered?.sessionId === undefined) return { outcome: "consumed" };
+	return {
+		outcome: "consumed",
+		sessionId: registered.sessionId,
+		childTarget: registered.childTarget,
+		...(registered.authorizedBy === undefined ? {} : { authorizedBy: registered.authorizedBy }),
+	};
 }
 
 export interface RestoringReservationReleaseOutcome {

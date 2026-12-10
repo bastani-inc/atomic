@@ -1981,11 +1981,26 @@ export function registerRestoringReservationStoreConformance(
 				"another session's capability is not enough",
 			);
 			assert.equal((await a.read(releasedKey)).status, "active");
-			assert.deepEqual(await a.consume(releasedKey, { ...registered, authorizedBy: owner }), {
-				status: "consumed",
-				reservationKeys: [releasedKey],
-			});
-			assert.deepEqual(await a.read(releasedKey), { status: "ended", end: { outcome: "consumed" } });
+			assert.deepEqual(
+				await a.consume(releasedKey, { ...registered, authorizedBy: owner, sessionId: "registered-child-session" }),
+				{
+					status: "consumed",
+					reservationKeys: [releasedKey],
+				},
+			);
+			assert.deepEqual(
+				await a.read(releasedKey),
+				{
+					status: "ended",
+					end: {
+						outcome: "consumed",
+						sessionId: "registered-child-session",
+						childTarget: registered.childTarget,
+						authorizedBy: owner,
+					},
+				},
+				"the registering session and name are kept with the end",
+			);
 			assert.equal((await a.read(otherKey)).status, "active");
 		},
 	);

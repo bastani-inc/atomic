@@ -199,6 +199,8 @@ export interface JournalDeparture {
 		readonly messages: EndedChildMessages;
 		/** The child is released: its owner's next reservation of it takes its messages over. */
 		readonly released?: true;
+		/** Kept by the sender's broker for another broker's reservation `reservationKey` of the released child. */
+		readonly routed?: { readonly reservationKey: string };
 	};
 	/** The wake asked of the owner for these messages, if one is. */
 	readonly wake?: JournalWake;

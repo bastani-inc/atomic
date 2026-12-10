@@ -21,6 +21,7 @@ import {
 	isHeldWhilePaused,
 	PAUSED_RECIPIENT_TARGET,
 	RESUMING_RECIPIENT_TARGET,
+	setWakeChain,
 } from "../../packages/intercom/broker/ended-child-wakes.js";
 import type { HeldSend } from "../../packages/intercom/broker/restoring-recipients.js";
 import {
@@ -626,6 +627,76 @@ test("persisted admission-time chain evidence survives broker restart when the s
 			["m-clean", "m-peer"],
 		);
 		await broker4.queue.close();
+	} finally {
+		removeTempDirectory(dir);
+	}
+});
+
+test("messages a sender's broker kept for another broker's reservation come back with that reservation, its owner and their chain", async () => {
+	const dir = makeTempDirectory("ecq-routed-restart-");
+	try {
+		const dbPath = join(dir, "ended-child-queue.sqlite");
+		let mono = 10_000;
+		let wall = 1_700_000_000_000;
+		const clock = { mono: () => mono, wall: () => wall };
+		const broker1 = await openBrokerInstance(dbPath, "broker-1", clock, () => {});
+		const sender = durableSenderSession("sess-sender", "sender");
+		const departure: JournalDeparture = {
+			ownerSessionId: "remote-owner",
+			childKey: CHILD,
+			child: {
+				childName: CHILD,
+				group: "",
+				aliases: [],
+				outcome: "stopped",
+				messages: "wake",
+				released: true,
+				routed: { reservationKey: "reservation-1" },
+			},
+		};
+		const deep = durableSend("m-deep", sender);
+		setWakeChain(deep, broker1.budget.chainFrom(3, 120_000));
+		const unknown = durableSend("m-unknown", sender);
+		await broker1.queue.journal.queued(deep, departure);
+		await broker1.queue.journal.queued(unknown, departure);
+		await broker1.queue.close();
+
+		// A new process: its own monotonic clock, a minute later on the wall clock.
+		mono = 500;
+		wall += 60_000;
+		const broker2 = await openBrokerInstance(dbPath, "broker-2", clock, () => {});
+		const restored = broker2.restoredSnapshot;
+		assert.deepEqual(
+			restored?.routed.map(({ held, childName, reservationKey, ownerSessionId, chain }) => ({
+				id: held.messageId,
+				childName,
+				reservationKey,
+				ownerSessionId,
+				depth: chain?.depth,
+				remainingMs: chain === undefined ? undefined : broker2.budget.remainingMs(chain),
+			})),
+			[
+				{
+					id: "m-deep",
+					childName: CHILD,
+					reservationKey: "reservation-1",
+					ownerSessionId: "remote-owner",
+					depth: 3,
+					remainingMs: 60_000,
+				},
+				{
+					id: "m-unknown",
+					childName: CHILD,
+					reservationKey: "reservation-1",
+					ownerSessionId: "remote-owner",
+					depth: undefined,
+					remainingMs: undefined,
+				},
+			],
+		);
+		assert.deepEqual(restored?.ownerless, [], "they are not failed as messages whose launching session left");
+		assert.deepEqual(broker2.failed, []);
+		await broker2.queue.close();
 	} finally {
 		removeTempDirectory(dir);
 	}

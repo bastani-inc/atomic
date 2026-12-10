@@ -44,6 +44,11 @@ export interface EndedQueueChild {
 	 * owner's next reservation of it takes them over. Written in `child_json`, so an older broker reads it as ended.
 	 */
 	readonly released?: true;
+	/**
+	 * Kept by the sender's broker for the reservation `reservationKey` of a released child, held on another broker by
+	 * the row's owner (multi-node routing): after a restart it is held again only for that reservation of that owner.
+	 */
+	readonly routed?: { readonly reservationKey: string };
 }
 
 /** The wake the broker had asked the owner for when the row was last written. */

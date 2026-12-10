@@ -404,7 +404,12 @@ describe("replies to released askers across nodes (#4386)", () => {
 		});
 		await flush();
 		const reservation = await a.state.reservations.read(releasedReservationKey("worker"));
-		assert.deepEqual(reservation.status === "ended" && reservation.end, { outcome: "consumed" });
+		assert.deepEqual(reservation.status === "ended" && reservation.end, {
+			outcome: "consumed",
+			sessionId: woken.info.id,
+			childTarget: "worker",
+			authorizedBy: owner.info.id,
+		});
 		const sent = reply(replier, child.info.id, questionId, { expectedRecipientId: child.info.id });
 		b.router.routeSend(sent.request);
 		await vi.waitFor(() => assert.equal(handoffsTo(owner).length, 1), { timeout: 2_000, interval: 5 });
