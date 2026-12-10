@@ -262,7 +262,13 @@ for (const busy of ["model", "tool"] as const) {
 				record("broker-forward-confirmed-receipt", id, { receipt: await receipt });
 			}
 			await vi.waitFor(() => assert.ok(forwardLate));
-			assert.equal(visible.length, 0, "busy parent queues rather than interrupting");
+			await vi.waitFor(() =>
+				assert.deepEqual(
+					visible.map((entry) => entry.message.id),
+					[`${busy}-U1`, `${busy}-U2`],
+					"a busy parent admits each update at once, to read at its next step",
+				),
+			);
 			assert.notEqual(activeSignal?.aborted, true);
 			record("child-result-resolved", "terminal");
 			result.resolve(outcome);

@@ -89,6 +89,11 @@ export interface SupervisedCommandOwner {
 		budgetMs?: number,
 		onRegistered?: (wait: WaitLease) => void,
 	) => ReturnType<TaskSupervisor["waitForTaskId"]>;
+	/**
+	 * A new command's foreground observation, registered: a message for the session moves it to the background, as it
+	 * does a `waitForTask` wait.
+	 */
+	observesForeground?: (wait: WaitLease) => void;
 	/** Narrow a shared owner to the tasks this binding launched. */
 	ownsTask?: (taskId: TaskId) => boolean;
 	onCommandStarted?: (taskId: TaskId) => void;
@@ -311,7 +316,7 @@ export async function executeSupervisedCommand(
 	if (options.signal?.aborted) abort();
 	let done = false;
 	let offset = "0";
-	const observation = context.supervisor.initialObservation(task, wait).finally(() => {
+	const observation = context.supervisor.initialObservation(task, wait, context.observesForeground).finally(() => {
 		done = true;
 	});
 	const drain = async () => {

@@ -20,7 +20,7 @@ import {
 import type { CommandShellSetup } from "../shell-startup/shell-startup-files.ts";
 
 import { formatTimeoutSeconds } from "../tasks/cancel-reason.js";
-import type { WaitPolicy } from "../tasks/contracts.js";
+import type { WaitPolicy, YieldReason } from "../tasks/contracts.js";
 import { validateTaskHeartbeatMs } from "../tasks/heartbeat-notice.js";
 import { runFromStartingFolder, stripLeadingCdCommandAsync } from "./bash-leading-cd.ts";
 import {
@@ -144,7 +144,7 @@ export const bashToolSystemPromptContribution = Object.freeze({
 		"You can inspect ATOMIC_* or PI_* environment variables for current model and session details.",
 		'Use { action: "wait", id: taskId } to observe an existing shell task with the owner policy. Avoid repeated short polls; await completion notifications when no dependent work is blocked. Never relaunch a yielded command. Waiting never stops a command or changes when it stops.',
 		"For ordinary commands, omit wait to use the owner's observation policy (normally 10s). Do not routinely request one-second waits: premature yields add tool calls without making the command faster. Use a short budget only for a concrete responsiveness need, or explicit background observation when you have independent work to do. Explicit budgets, including zero for polling, remain available.",
-		"Choose foreground or background shell observation as needed without asking the user each time. Background yields after admission; foreground waits for its optional budget then the same command continues in background. Omitted wait uses owner-configured automatic background yield (default 10s). Observation never stops the command. Background requires a supported task owner; unbound foreground waits until completion regardless of budget.",
+		"Choose foreground or background shell observation as needed without asking the user each time. Background yields after admission; foreground waits for its optional budget, or until a message for this session arrives, then the same command continues in background. Omitted wait uses owner-configured automatic background yield (default 10s). Observation never stops the command. Background requires a supported task owner; unbound foreground waits until completion regardless of budget.",
 		"A command has no time limit: it runs until it exits, kill({ id: taskId }) stops it, or this session ends. Set timeout (in seconds) only when it must stop by a deadline; timeout: 600 stops it after 10 minutes. A command launched while Atomic already runs as many as it allows waits in a queue and starts by itself when one ends: it has its task ID at once, wait and kill work on it as on any task, and its timeout counts from its start.",
 	] as const),
 } as const);
@@ -177,10 +177,14 @@ const QUEUED = (taskId: string) => `Command is queued (task ${taskId}):`;
  * The text a launch that continues in the background ends with: its task, and what stops it. A command has no time
  * limit unless its launch set a timeout, which then stops it whether or not anyone waits on it (#4639).
  */
-export function stillRunningReceipt(taskId: string, timeoutSeconds: number | undefined): string {
+export function stillRunningReceipt(taskId: string, timeoutSeconds: number | undefined, reason?: YieldReason): string {
+	const moved =
+		reason === "input-needed" || reason === "intercom-coordination"
+			? " A message for this session arrived, so the command went on in the background; its result arrives as a completion notice."
+			: "";
 	return timeoutSeconds === undefined
-		? `${STILL_RUNNING(taskId)} It has no time limit: it runs until it exits, kill stops it, or this session ends.`
-		: `${STILL_RUNNING(taskId)} Its timeout stops it after ${formatTimeoutSeconds(timeoutSeconds * 1000)}.`;
+		? `${STILL_RUNNING(taskId)}${moved} It has no time limit: it runs until it exits, kill stops it, or this session ends.`
+		: `${STILL_RUNNING(taskId)}${moved} Its timeout stops it after ${formatTimeoutSeconds(timeoutSeconds * 1000)}.`;
 }
 
 /** The text a launch still waiting for a free shell-command slot ends with: why it has not started, and what starts it. */
@@ -744,7 +748,7 @@ export function createBashToolDefinition(
 										outputText,
 										queued
 											? queuedReceipt(observation.taskId, queued, timeout)
-											: stillRunningReceipt(observation.taskId, timeout),
+											: stillRunningReceipt(observation.taskId, timeout, observation.reason),
 									),
 								),
 							},

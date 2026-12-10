@@ -5,6 +5,7 @@ import { commitAdmittedCustomMessage, commitAdmittedCustomMessages } from "./age
 import { holdsTurnsForDetachedResults } from "./agent-session-detached-tools.ts";
 import { wakeIdleSessionForHeartbeat } from "./agent-session-heartbeat-wake.ts";
 import { cancelHeldInput, heldInputView } from "./agent-session-held-input.ts";
+import { moveWaitsForMessage, noticeTaskId } from "./agent-session-message-waits.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { noteMessageSaved, recordPersistenceFailure } from "./agent-session-persistence-failures.ts";
 import {
@@ -74,6 +75,7 @@ import {
 import { checkedCustomMessage } from "./session-manager-entries.ts";
 import { settingsWriteOwner } from "./settings-write-ownership.ts";
 import { parseSlashCommand } from "./slash-commands.js";
+import type { YieldReason } from "./tasks/contracts.js";
 import { noteUserMessageOrigin, runningInputHookOrigin } from "./user-message-origin.js";
 
 const interruptMutationQueues = new WeakMap<AgentSession, Promise<void>>();
@@ -855,9 +857,11 @@ export function _queueAgentMessage(
 	} else {
 		this.agent.steer(message);
 	}
-	const yieldReason = message.role === "user" ? "input-needed" : "intercom-coordination";
-	this._agentTaskHost?.yieldTaskWaits(yieldReason);
-	this._childTaskWaits.yieldAll(yieldReason);
+	moveWaitsForMessage(this, messageYieldReason(message), noticeTaskId(this, message));
+}
+
+function messageYieldReason(message: AgentMessage): YieldReason {
+	return message.role === "user" ? "input-needed" : "intercom-coordination";
 }
 
 export function _drainQueuedAgentMessages(this: AgentSession): DrainedAgentQueues {

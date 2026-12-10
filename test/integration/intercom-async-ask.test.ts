@@ -63,6 +63,10 @@ function session(options: {
 	readonly saved?: boolean;
 	/** An admitted subagent child's policy, as its launcher gives its session. */
 	readonly subagentPolicy?: object;
+	/** The session's foreground calls: each watcher in it moves its call to the background when run. */
+	readonly foregroundWatchers?: Set<() => void>;
+	/** Holds the saves of incoming messages until it settles, as a slow store does. */
+	readonly saveGate?: Promise<void>;
 }) {
 	const sessionId = options.sessionId ?? randomUUID();
 	const entries: Entry[] = options.entries ?? [];
@@ -71,6 +75,8 @@ function session(options: {
 	const tools = new Map<string, { execute: Execute }>();
 	const injected: InjectedMessage[] = [];
 	let idle = true;
+	/** A message for the session waits for the model's next step: the current call started before it arrived. */
+	let messageWaiting = false;
 	const record = (entry: Entry) => entries.push({ id: randomUUID(), timestamp: new Date().toISOString(), ...entry });
 	const context = {
 		hasUI: options.hasUI ?? true,
@@ -85,12 +91,23 @@ function session(options: {
 		},
 		ui: { confirm: async () => true, notify() {} },
 		...(options.subagentPolicy === undefined ? {} : { subagentPolicy: options.subagentPolicy }),
-		...(options.automaticBudgetMs === undefined
+		...(options.automaticBudgetMs === undefined && options.foregroundWatchers === undefined
 			? {}
-			: { getAgentTaskHost: () => ({ commandWaitBudgetMs: options.automaticBudgetMs, hasActiveTaskWaits: false }) }),
+			: {
+					getAgentTaskHost: () => ({
+						commandWaitBudgetMs: options.automaticBudgetMs,
+						hasActiveTaskWaits: false,
+						foregroundWatchers: options.foregroundWatchers,
+						messageWaiting: () => messageWaiting,
+					}),
+				}),
 	};
 	const deliver = (message: { customType?: string; content?: string; details?: unknown }, sendOptions?: object) => {
 		injected.push({ customType: message.customType, content: message.content, options: sendOptions });
+		// As the session itself does: a message for it moves the calls it waits on to the background, and one that
+		// starts before the model reads it.
+		messageWaiting = true;
+		for (const release of [...(options.foregroundWatchers ?? [])]) release();
 		record({
 			type: "custom_message",
 			customType: message.customType,
@@ -100,6 +117,20 @@ function session(options: {
 		});
 	};
 	const pi = {
+		// As Atomic gives the shipped Intercom extension: how to move a model's foreground call to the background.
+		[Symbol.for("atomic.intercom/foreground-calls@1")]: (
+			host: { readonly foregroundWatchers?: Set<() => void>; readonly messageWaiting?: () => boolean } | undefined,
+			release: () => void,
+		) => {
+			const watchers = host?.foregroundWatchers;
+			if (watchers === undefined) return () => {};
+			if (host?.messageWaiting?.() === true) {
+				release();
+				return () => {};
+			}
+			watchers.add(release);
+			return () => watchers.delete(release);
+		},
 		on(name: string, handler: LifecycleHandler) {
 			lifecycle.set(name, [...(lifecycle.get(name) ?? []), handler]);
 		},
@@ -110,6 +141,7 @@ function session(options: {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntries(entries: readonly { customType: string; data: unknown }[]) {
+			await options.saveGate;
 			for (const { customType, data } of entries) await this.appendEntry(customType, data);
 		},
 		async appendEntry(customType: string, data: unknown) {
@@ -147,6 +179,8 @@ function session(options: {
 		for (const handler of lifecycle.get(name) ?? []) await handler({ type: name, ...event }, context);
 	};
 	const call = (params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> => {
+		// A new call is the model's next step: it has read what arrived before it.
+		messageWaiting = false;
 		const tool = tools.get("intercom");
 		assert.ok(tool, "the intercom tool is registered");
 		return tool.execute(randomUUID(), params, signal, undefined, context);
@@ -301,6 +335,209 @@ test("an omitted wait uses the owner's automatic yield, and a foreground budget 
 		assert.equal(asked.details.pending, true);
 	}
 	assert.equal(asker.cards(/^Reply to your ask/).length, 0);
+});
+
+test("a message for the asker moves its wait for a reply to the background, and the reply arrives once as a message", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const asker = await started({ name: "asker-moved", foregroundWatchers });
+	const recipient = await started({ name: "recipient-moved" });
+
+	const asking = asker.call({
+		action: "ask",
+		to: "recipient-moved",
+		message: "long question?",
+		wait: { kind: "foreground", budgetMs: POLL_TIMEOUT_MS * 10 },
+	});
+	await questionArrives(recipient, "long question\\?");
+	await until(() => foregroundWatchers.size > 0, "the ask watches for a message for its session");
+	const movedAt = Date.now();
+	for (const release of [...foregroundWatchers]) release();
+	const asked = await asking;
+	assert.ok(Date.now() - movedAt < POLL_TIMEOUT_MS, "the call returned when the message arrived");
+	assert.equal(asked.isError, false, asked.content[0]?.text);
+	assert.equal(asked.details.pending, true);
+	assert.equal(foregroundWatchers.size, 0, "the call stopped watching");
+	// The message can come after the question goes out and before the ask waits for its reply. Then the ask goes on in
+	// the background, and a message gives the pending ask.
+	const text = asked.content[0]?.text ?? "";
+	const pending = /goes on in the background/.test(text)
+		? ((
+				await until(() => {
+					const cards = asker.cards(/^Outcome of the ask to recipient-moved/);
+					return cards.length > 0 ? cards : undefined;
+				}, "the pending ask")
+			)[0]?.content ?? "")
+		: text;
+	assert.match(pending, /No reply yet; a message for this session arrived\. Ask .* stays pending/);
+
+	const replied = await recipient.call({ action: "reply", to: "asker-moved", message: "late answer" });
+	assert.equal(replied.isError, false, replied.content[0]?.text);
+	await until(() => asker.cards(/late answer/).length > 0, "the reply arrives as a message");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(asker.cards(/late answer/).length, 1, "the reply arrives once");
+});
+
+test("a message for the sender moves its wait for a send's delivery to the background, and the send still arrives once", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const saved = Promise.withResolvers<void>();
+	const sender = await started({ name: "sender-moved", foregroundWatchers });
+	const recipient = await started({ name: "recipient-slow-save", saveGate: saved.promise });
+
+	const call = new AbortController();
+	const sending = sender.call({ action: "send", to: "recipient-slow-save", message: "slow to save" }, call.signal);
+	await until(() => foregroundWatchers.size > 0, "the send watches for a message for its session");
+	for (const release of [...foregroundWatchers]) release();
+	const sent = await sending;
+	// As Atomic does when a call returns: the call's own signal ends, and the send it moved goes on.
+	call.abort();
+	assert.equal(sent.isError, false, sent.content[0]?.text);
+	assert.match(sent.content[0]?.text ?? "", /goes on in the background/);
+	assert.equal(recipient.cards(/slow to save/).length, 0, "the recipient has not saved it yet");
+
+	saved.resolve();
+	await until(() => recipient.cards(/slow to save/).length > 0, "the recipient saves the message");
+	const outcomes = await until(() => {
+		const cards = sender.cards(/^Outcome of the send to recipient-slow-save/);
+		return cards.length > 0 ? cards : undefined;
+	}, "the sender learns the send's outcome");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(recipient.cards(/slow to save/).length, 1, "the message arrives once");
+	assert.equal(sender.cards(/^Outcome of the send/).length, 1, "the outcome arrives once");
+	assert.match(outcomes[0]?.content ?? "", /Message sent to recipient-slow-save/);
+	assert.equal(outcomes[0]?.options?.triggerTurn, false, "a delivered send does not start a turn");
+});
+
+test("a send that a message moves before it goes out keeps its place in the sender's order, and arrives once", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const sender = await started({ name: "sender-early-move", foregroundWatchers });
+	const recipient = await started({ name: "recipient-in-order" });
+
+	const call = new AbortController();
+	const sending = sender.call({ action: "send", to: "recipient-in-order", message: "first in order" }, call.signal);
+	// The message arrives before the send does anything that waits.
+	assert.ok(foregroundWatchers.size > 0, "the send watches from its start");
+	for (const release of [...foregroundWatchers]) release();
+	const moved = await sending;
+	call.abort();
+	assert.equal(moved.isError, false, moved.content[0]?.text);
+	assert.match(moved.content[0]?.text ?? "", /goes on in the background/);
+	const next = await sender.call({ action: "send", to: "recipient-in-order", message: "second in order" });
+	assert.equal(next.isError, false, next.content[0]?.text);
+
+	await until(() => recipient.cards(/second in order/).length > 0, "both messages arrive");
+	await until(
+		() =>
+			sender.cards(/^Outcome of the send to recipient-in-order/).length >=
+			(/goes on in the background/.test(next.content[0]?.text ?? "") ? 2 : 1),
+		"the outcome of each moved send",
+	);
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	const arrived = recipient.injected
+		.map((card) => card.content ?? "")
+		.filter((text) => /(first|second) in order/.test(text));
+	assert.equal(arrived.length, 2, JSON.stringify(arrived));
+	assert.match(arrived[0] ?? "", /first in order/, "the moved send keeps its place");
+	assert.match(arrived[1] ?? "", /second in order/);
+	// The first send's outcome is a message for the sender too, so it can move the second send as well.
+	const nextMoved = /goes on in the background/.test(next.content[0]?.text ?? "");
+	const outcomes = sender.cards(/^Outcome of the send/);
+	assert.equal(outcomes.length, nextMoved ? 2 : 1, JSON.stringify(outcomes));
+	for (const outcome of outcomes) assert.match(outcome.content ?? "", /Message sent to recipient-in-order/);
+});
+
+test("a pattern send that a message moves reaches each recipient once, and its outcome arrives once", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const sender = await started({ name: "sender-fan-moved", foregroundWatchers });
+	const first = await started({ name: "fan-moved-a" });
+	const second = await started({ name: "fan-moved-b" });
+
+	const sending = sender.call({ action: "send", to: "fan-moved-*", message: "to everyone", broadcast: true });
+	assert.ok(foregroundWatchers.size > 0, "the send watches from its start");
+	for (const release of [...foregroundWatchers]) release();
+	const moved = await sending;
+	assert.equal(moved.isError, false, moved.content[0]?.text);
+	assert.match(moved.content[0]?.text ?? "", /goes on in the background/);
+
+	const [outcome] = await until(() => {
+		const cards = sender.cards(/^Outcome of the send to fan-moved-\*/);
+		return cards.length > 0 ? cards : undefined;
+	}, "the pattern send's outcome");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	for (const recipient of [first, second]) assert.equal(recipient.cards(/to everyone/).length, 1);
+	assert.equal(sender.cards(/^Outcome of the send/).length, 1);
+	assert.match(outcome?.content ?? "", /reached 2 of 2 recipients/);
+	assert.match(outcome?.content ?? "", /- fan-moved-a \(.*\): delivered/);
+	assert.match(outcome?.content ?? "", /- fan-moved-b \(.*\): delivered/);
+});
+
+test("an ask that a message moves before its question is delivered stays pending, and its reply arrives once", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const asker = await started({ name: "asker-early-move", foregroundWatchers });
+	const recipient = await started({ name: "recipient-early-move" });
+
+	const call = new AbortController();
+	const asking = asker.call(
+		{
+			action: "ask",
+			to: "recipient-early-move",
+			message: "early question?",
+			wait: { kind: "foreground", budgetMs: POLL_TIMEOUT_MS * 10 },
+		},
+		call.signal,
+	);
+	assert.ok(foregroundWatchers.size > 0, "the ask watches from its start");
+	for (const release of [...foregroundWatchers]) release();
+	const moved = await asking;
+	call.abort();
+	assert.equal(moved.isError, false, moved.content[0]?.text);
+	assert.match(moved.content[0]?.text ?? "", /the ask to recipient-early-move goes on in the background/);
+
+	await questionArrives(recipient, "early question\\?");
+	const [outcome] = await until(() => {
+		const cards = asker.cards(/^Outcome of the ask to recipient-early-move/);
+		return cards.length > 0 ? cards : undefined;
+	}, "the asker learns the ask is pending");
+	assert.match(outcome?.content ?? "", /stays pending/);
+	assert.equal(outcome?.options?.triggerTurn, false);
+
+	const replied = await recipient.call({ action: "reply", to: "asker-early-move", message: "early answer" });
+	assert.equal(replied.isError, false, replied.content[0]?.text);
+	await until(() => asker.cards(/early answer/).length > 0, "the reply arrives as a message");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(recipient.cards(/early question/).length, 1, "the question arrives once");
+	assert.equal(asker.cards(/early answer/).length, 1, "the reply arrives once");
+	assert.equal(asker.cards(/^Outcome of the ask/).length, 1, "the outcome arrives once");
+});
+
+test("two sessions that ask each other while both wait get each ask at once, and each reply once", async () => {
+	const firstWatchers = new Set<() => void>();
+	const secondWatchers = new Set<() => void>();
+	const first = await started({ name: "mutual-first", foregroundWatchers: firstWatchers });
+	const second = await started({ name: "mutual-second", foregroundWatchers: secondWatchers });
+	const longWait = { kind: "foreground", budgetMs: POLL_TIMEOUT_MS * 10 };
+
+	const startedAt = Date.now();
+	const [firstAsked, secondAsked] = await Promise.all([
+		first.call({ action: "ask", to: "mutual-second", message: "first question?", wait: longWait }),
+		second.call({ action: "ask", to: "mutual-first", message: "second question?", wait: longWait }),
+	]);
+	assert.ok(Date.now() - startedAt < POLL_TIMEOUT_MS, "neither ask waited for its budget");
+	for (const asked of [firstAsked, secondAsked]) {
+		assert.equal(asked.isError, false, asked.content[0]?.text);
+		assert.equal(asked.details.pending, true, asked.content[0]?.text);
+	}
+	await questionArrives(first, "second question\\?");
+	await questionArrives(second, "first question\\?");
+
+	const firstReplied = await first.call({ action: "reply", to: "mutual-second", message: "answer from first" });
+	const secondReplied = await second.call({ action: "reply", to: "mutual-first", message: "answer from second" });
+	assert.equal(firstReplied.isError, false, firstReplied.content[0]?.text);
+	assert.equal(secondReplied.isError, false, secondReplied.content[0]?.text);
+	await until(() => first.cards(/answer from second/).length > 0, "the first session gets its reply");
+	await until(() => second.cards(/answer from first/).length > 0, "the second session gets its reply");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(first.cards(/answer from second/).length, 1, "each reply arrives once");
+	assert.equal(second.cards(/answer from first/).length, 1, "each reply arrives once");
 });
 
 test("a reply within the foreground budget is returned inline and never repeated as a message (#4751)", async () => {

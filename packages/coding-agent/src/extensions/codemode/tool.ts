@@ -10,6 +10,7 @@ import type { ToolDefinition, ToolInfo, ToolLoadout, ToolNamespace } from "../..
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
+import type { TASK_COMPLETION_MESSAGE_TYPE, TaskCompletionNotice } from "../../core/tasks/completion.js";
 import { str } from "../../core/tools/render-utils.ts";
 import { wrapToolDefinition } from "../../core/tools/tool-definition-wrapper.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
@@ -39,6 +40,32 @@ export interface CodemodeToolOptions {
 	getInlineBudget?: () => number | undefined;
 	/** Active model-only tools. Scripts cannot call them, so discovery answers an exact name with a hint. */
 	getModelOnlyTools?: () => readonly string[];
+}
+
+/** Per tool options, how the extension delivers the notice of a script that went on in the background. */
+const scriptNotices = new WeakMap<CodemodeToolOptions, (message: CodemodeCompletionMessage) => Promise<void> | void>();
+
+/** Lets scripts run with `options` go on in the background, delivering their notices through `notify`. */
+export function bindCodemodeNotices(
+	options: CodemodeToolOptions,
+	notify: (message: CodemodeCompletionMessage) => Promise<void> | void,
+): void {
+	scriptNotices.set(options, notify);
+}
+
+/** How scripts run with `options` deliver their notices; undefined keeps every script in the foreground. */
+export function codemodeNotices(
+	options: CodemodeToolOptions,
+): ((message: CodemodeCompletionMessage) => Promise<void> | void) | undefined {
+	return scriptNotices.get(options);
+}
+
+/** The notice a script that went on in the background delivers to its session once it ends. */
+export interface CodemodeCompletionMessage {
+	readonly customType: typeof TASK_COMPLETION_MESSAGE_TYPE;
+	readonly content: string;
+	readonly display: true;
+	readonly details: { readonly completionId: string; readonly taskId: string; notification: TaskCompletionNotice };
 }
 export const codemodeSchema = Type.Object({
 	code: Type.String({
@@ -94,7 +121,7 @@ tools, ALL_TOOLS and searchTools() matches cover only script-callable tools. Too
 With several text items, each starts with a ==> text N/M <== line. Console calls follow the other output in one <console_output> block, with one line per call.
 image() also saves each image to a temp file and the result names its path before the image.
 Successful scripts persist store writes on the current session branch; failed scripts discard writes. Unawaited calls are cancelled when the script ends.
-Optional first line: // @options: {"max_output_tokens": 1000, "timeout_ms": 60000}. Output defaults to 10000 tokens; there is no default deadline.`;
+Optional first line: // @options: {"max_output_tokens": 1000, "timeout_ms": 60000}. Output defaults to 10000 tokens; there is no default deadline. A message for this session moves a running script to the background: its result arrives later as a completion notice, later calls do not wait for it, and its store writes persist when it ends.`;
 
 export function createCodemodeDescription(
 	tools: readonly AgentTool[],

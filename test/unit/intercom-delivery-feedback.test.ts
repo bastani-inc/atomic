@@ -115,7 +115,7 @@ test("a busy parent's correlated delivery refusal appears immediately, never as 
 	}
 });
 
-test("ordinary child messages retain their FIFO idle delivery rather than being discarded as status", async () => {
+test("ordinary child messages reach a busy parent at once, in order, rather than being discarded as status", async () => {
 	vi.useFakeTimers();
 	const current = await fixture();
 	try {
@@ -124,13 +124,13 @@ test("ordinary child messages retain their FIFO idle delivery rather than being 
 			await vi.advanceTimersByTimeAsync(60);
 			await pending;
 		}
-		assert.equal(current.sent.length, 0);
-		current.setIdle(true);
-		await current.fire("agent_end");
-		await vi.advanceTimersByTimeAsync(2000);
 		assert.equal(current.sent.length, 2);
 		assert.match(current.sent[0]!.content, /first/);
 		assert.match(current.sent[1]!.content, /second/);
+		current.setIdle(true);
+		await current.fire("agent_end");
+		await vi.advanceTimersByTimeAsync(2000);
+		assert.equal(current.sent.length, 2, "going idle shows nothing again");
 	} finally {
 		await current.close();
 	}
@@ -168,40 +168,35 @@ test("idle delivery feedback does not start a new agent turn", async () => {
 	}
 });
 
-test("completion prelude cannot continue or roll back into a replacement parent session", async () => {
+test("a replacement parent session admits only its own messages after a completion", async () => {
 	vi.useFakeTimers();
 	const current = await fixture();
-	const gate = Promise.withResolvers<void>();
 	try {
 		for (const id of ["old-first", "old-second"]) {
 			const pending = current.deliver({ id, timestamp: 1, content: { text: id } });
 			await vi.advanceTimersByTimeAsync(60);
 			await pending;
 		}
-		current.setDeliveryGate(gate.promise);
-		const ordering = flushTaskCompletionMessages(
+		// The busy parent admitted both at once, so its completion has nothing left to put first.
+		await flushTaskCompletionMessages(
 			current.events,
 			{ runId: "child-run", intercomTarget: sender.name! },
 			"old-completion",
 		);
-		const rejected = assert.rejects(ordering, /retired/);
-		assert.equal(current.sent.length, 1);
+		assert.equal(current.sent.length, 2);
 		current.setSessionId("replacement-parent");
 		await current.fire("session_start");
-		current.setDeliveryGate(undefined);
 		const fresh = current.deliver({ id: "fresh", timestamp: 2, content: { text: "new-owner-message" } });
 		await vi.advanceTimersByTimeAsync(60);
 		await fresh;
-		gate.resolve();
-		await rejected;
 		current.setIdle(true);
 		await current.fire("agent_end");
 		await vi.advanceTimersByTimeAsync(1000);
-		assert.equal(current.sent.length, 2);
+		assert.equal(current.sent.length, 3);
 		assert.match(current.sent[0]!.content, /old-first/);
-		assert.match(current.sent[1]!.content, /new-owner-message/);
+		assert.match(current.sent[1]!.content, /old-second/);
+		assert.match(current.sent[2]!.content, /new-owner-message/);
 	} finally {
-		gate.resolve();
 		await current.close();
 	}
 });

@@ -102,7 +102,11 @@ export interface NestedToolCallHost {
 }
 interface CallScope {
 	recorder: NestedCallRecorder;
-	nextId: number;
+}
+/** The run of the calling tool a nested call belongs to: the run's own signal, and whether the run already returned. */
+export interface NestedCallRun {
+	readonly signal: AbortSignal;
+	readonly returned: boolean;
 }
 function textOf(result: AgentToolResult<unknown>): string {
 	return result.content
@@ -113,7 +117,15 @@ function textOf(result: AgentToolResult<unknown>): string {
 
 /** Nested execution retains Atomic's session scheduler rather than maintaining a competing lock. */
 export class NestedToolCallRunner {
+	/** The record the result of a call takes, by its call id, and the scope of a nested call while it runs. */
 	private scopes = new Map<string, CallScope>();
+	/**
+	 * Per run of a calling tool, the scope its nested calls record into, also after its result took the record: two runs
+	 * with the same call id never share one.
+	 */
+	private runs = new WeakMap<AbortSignal, CallScope>();
+	/** The number of the last nested call: each nested call id is unique in the session. */
+	private lastId = 0;
 	private host: NestedToolCallHost;
 	constructor(host: NestedToolCallHost) {
 		this.host = host;
@@ -123,15 +135,20 @@ export class NestedToolCallRunner {
 		name: string,
 		args: unknown,
 		options: NestedToolCallOptions = {},
+		run?: NestedCallRun,
 	): Promise<AgentToolCallOutcome> {
-		let scope = this.scopes.get(callerId);
+		let scope = run === undefined ? undefined : this.runs.get(run.signal);
 		if (!scope) {
-			scope = { recorder: new NestedCallRecorder(), nextId: 1 };
-			this.scopes.set(callerId, scope);
+			// A run that already returned, such as a script in the background, records into a scope no result takes.
+			scope = (run?.returned === true ? undefined : this.scopes.get(callerId)) ?? {
+				recorder: new NestedCallRecorder(),
+			};
+			if (run?.returned !== true) this.scopes.set(callerId, scope);
+			if (run !== undefined) this.runs.set(run.signal, scope);
 		}
 		const toolCall: AgentToolCall = {
 			type: "toolCall",
-			id: `${callerId}/${scope.nextId++}`,
+			id: `${callerId}/${++this.lastId}`,
 			name,
 			arguments: (args ?? {}) as AgentToolCall["arguments"],
 		};
@@ -143,7 +160,7 @@ export class NestedToolCallRunner {
 			args: toolCall.arguments,
 			parentToolCallId: callerId,
 		});
-		this.scopes.set(toolCall.id, { recorder: scope.recorder, nextId: 1 });
+		this.scopes.set(toolCall.id, { recorder: scope.recorder });
 		let outcome: AgentToolCallOutcome;
 		try {
 			outcome = await this.host.runToolCall(toolCall, callerId, options.signal, async (partialResult) => {

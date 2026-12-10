@@ -85,7 +85,8 @@ import { registerIntercomTool } from "./intercom-tool.js";
 import { registerIntercomOverlay } from "./overlay.js";
 import { registerIntercomLifecycle } from "./lifecycle.js";
 import { registerSubagentRelay } from "./subagent-relay.js";
-import { ForegroundDetachHandoff, handleForegroundInboundDelivery } from "./foreground-detach-handoff.js";
+import { bindForegroundCalls } from "./foreground-calls.js";
+import { ForegroundDetachHandoff } from "./foreground-detach-handoff.js";
 import { routeIncomingReply } from "./reply-routing.js";
 import { routePeerDisconnect, type PeerDisconnectNotice } from "./peer-disconnect-routing.js";
 import { BUSY_SESSION_WAIT_BOUND_MS, INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
@@ -185,6 +186,7 @@ function readIntercomPolicy(ctx: ExtensionContext): IntercomPolicyView | undefin
 }
 
 export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides: IntercomExtensionTestOverrides = {}) {
+  bindForegroundCalls(atomic);
   const inheritedIntercomSessionId = process.env[INTERCOM_SESSION_ID_ENV];
   const restoreIntercomSessionIdEnv = (): void => {
     if (inheritedIntercomSessionId === undefined) delete process.env[INTERCOM_SESSION_ID_ENV];
@@ -1189,65 +1191,18 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
         commit();
         return {};
       }
-      // Parent-addressed peers need not match an exact child handshake. Reach
-      // SDK admission while this owner is observing a task: persistence and
-      // model-queue insertion then yield its waits, never the child execution.
-      if (!activeContext.isIdle() && !activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
-        if (!activeContext.hasUI) {
-          // A run without a UI ends when its prompts do, so it has no idle moment to wait for: the message is saved now
-          // and read at its next step, as one an interactive session kept waiting past the bound is (#7328).
+      if (!activeContext.isIdle()) {
+        // A busy session's foreground owner of the exact child, such as a parallel launch observing it, is offered the
+        // message: its commit releases that observation and its queued siblings'. The offer runs beside the delivery,
+        // so a probe nothing answers never holds this message or a later one.
+        void foregroundDetachHandoff
+          .claim(from, message, messageGeneration, () => Boolean(getLiveContext(liveContext, messageGeneration)))
+          .catch(() => {});
+        // With no task wait under way, the session saves the message now and reads it at its next step.
+        if (!activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
           await admitEarlierFromSender(from, messageGeneration);
           await deliverToBusySession([entry], activeContext, messageGeneration);
           commit();
-          return {};
-        }
-        // Establish queue ownership before probing asynchronously. If a terminal
-        // barrier wins the race, the later foreground callback cannot redeliver.
-        pendingIdleMessages.enqueue(entry);
-        commit();
-        // The foreground owner's handshake runs outside the line: only what it surfaces takes a new place.
-        const handoff = handleForegroundInboundDelivery({
-          handoff: foregroundDetachHandoff,
-          from,
-          message,
-          generation: messageGeneration,
-          surface: () => {
-            // The surfaced message goes with the messages its sender queued before it, never ahead of them. They leave
-            // the queue now, as the owner claims them: their delivery waits for its place in line, and `onDelivered`
-            // and an idle flush that come first must not find them queued, or nothing would ever deliver them.
-            const surfaced = pendingIdleMessages.takeFromSenderThrough(entry);
-            if (surfaced.length === 0) return;
-            if (pendingIdleMessages.size === 0) clearInboundFlushTimer();
-            void inboundOrder
-              .run(async () => {
-                for (const earlier of surfaced.slice(0, -1)) {
-                  await retryStableDelivery({
-                    deliver: () => sendIncomingMessage(earlier, "prelude", messageGeneration, false),
-                    isCurrent: () => Boolean(getLiveContext(liveContext, messageGeneration)),
-                  });
-                }
-                replyTracker.queueTurnContext(replyContext);
-                await retryStableDelivery({ deliver: () => sendIncomingMessage(entry, "trigger", messageGeneration, false), isCurrent: () => Boolean(getLiveContext(liveContext, messageGeneration)) });
-              })
-              .catch(() => {});
-          },
-          isCurrent: () => Boolean(getLiveContext(liveContext, messageGeneration)),
-          onUnclaimed: () => {
-            // No exact foreground owner acknowledged the target. Preserve the
-            // established background/cross-session behavior by waiting for idle.
-            if (pendingIdleMessages.has(entry)) scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
-          },
-          onDelivered: () => { pendingIdleMessages.remove(entry); },
-        }).catch((error: unknown) => release(error));
-        return { done: handoff };
-      }
-      // Observing parents still owe the exact child first refusal: its commit
-      // releases parallel/queued sibling observations as well as its own wait.
-      // Unrelated peers remain unclaimed and reach protected SDK admission.
-      if (!activeContext.isIdle()) {
-        const disposition = await foregroundDetachHandoff.claim(from, message, messageGeneration, () => Boolean(getLiveContext(liveContext, messageGeneration)));
-        if (disposition === "abandoned") {
-          release(new Error("Intercom session retired during foreground-owner admission"));
           return {};
         }
       }

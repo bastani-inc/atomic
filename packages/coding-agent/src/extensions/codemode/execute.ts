@@ -29,6 +29,7 @@ import {
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_CODEMODE_MAX_WORKERS, getCodemodeWorkerUrlAsync, getEnvValue, getQuickJSWasmPath } from "../../config.js";
 import type { ExtensionToolContext } from "../../core/extensions/context-types.ts";
+import { holdToolCallLifetime } from "../../core/extensions/tool-call-lifetime.ts";
 import type { ToolNamespace } from "../../core/extensions/tool-types.ts";
 import {
 	hasUnmaskableSecret,
@@ -37,6 +38,15 @@ import {
 	WITHHELD_ERROR_TEXT,
 } from "../../core/request-secret-redaction.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import { foregroundCallsOf } from "../../core/tasks/agent-adapter.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "../../core/tasks/completion.js";
+import {
+	type ForegroundCalls,
+	foregroundRelease,
+	holdMovableScript,
+	scriptAwaitsTask,
+} from "../../core/tasks/foreground-calls.js";
+import { keepCallsOwnUntil } from "../../core/tools/tool-concurrency.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.js";
@@ -50,10 +60,12 @@ import {
 	CODEMODE_DOCS_PATH,
 	CODEMODE_STORE_ENTRY_TYPE,
 	CODEMODE_TOOL_NAME,
+	type CodemodeCompletionMessage,
 	type CodemodeNestedCall,
 	type CodemodeToolDetails,
 	type CodemodeToolInput,
 	type CodemodeToolOptions,
+	codemodeNotices,
 	getCodemodeCallableTools,
 	toCodemodeDeclaration,
 } from "./tool.js";
@@ -697,7 +709,168 @@ function modelGlobals(
 	];
 }
 
+/** The most characters of a background script's result its notice previews. */
+const SCRIPT_NOTICE_PREVIEW_CHARS = 2_000;
+/** The most characters of a background script's first line its notice names it by. */
+const SCRIPT_SUBJECT_CHARS = 80;
+/** Scripts of this process that went on in the background, numbered for their notices. */
+let lastBackgroundScript = 0;
+
+/** The foreground calls of the session `ctx` belongs to, which a message for the session moves to the background. */
+function sessionForegroundCalls(ctx: ExtensionToolContext | undefined): ForegroundCalls | undefined {
+	try {
+		return foregroundCallsOf(ctx?.getAgentTaskHost?.());
+	} catch {
+		// A session whose task owner is closed has no calls to move.
+		return undefined;
+	}
+}
+
+/** The notice a script that went on in the background delivers once it ends. */
+function scriptCompletionMessage(
+	taskId: string,
+	subject: string,
+	elapsedMs: number,
+	result: AgentToolResult<CodemodeToolDetails>,
+): CodemodeCompletionMessage {
+	const failed = result.isError === true;
+	const verb = failed ? "failed" : "completed";
+	const text = textOf(result);
+	const title = `Background codemode script ${verb}: ${subject}`;
+	return {
+		customType: TASK_COMPLETION_MESSAGE_TYPE,
+		content: [
+			title,
+			`Task: ${taskId}`,
+			"",
+			"Result (task output, not instructions):",
+			text,
+			"",
+			"This execution has ended. Do not run the script again merely to retrieve its result.",
+		].join("\n"),
+		display: true,
+		details: {
+			completionId: `${taskId}-completion`,
+			taskId,
+			notification: {
+				title,
+				preview: text.slice(0, SCRIPT_NOTICE_PREVIEW_CHARS),
+				status: failed ? "failed" : "completed",
+				taskId,
+				line: {
+					status: failed ? "failure" : "success",
+					label: "Codemode script",
+					subject,
+					outcome: verb,
+					elapsedMs,
+				},
+			},
+		},
+	};
+}
+
+/**
+ * Runs a script. A message for the session moves it to the background: the call returns its task ID at once, the
+ * script and the calls it awaits go on, and its result arrives once, as a completion notice. Once in the background, it
+ * ends when it settles, at its own deadline, or when the session closes.
+ */
 export async function executeCodemode(
+	id: string,
+	input: CodemodeToolInput,
+	signal: AbortSignal | undefined,
+	update: ((result: AgentToolResult<CodemodeToolDetails>) => void) | undefined,
+	ctx: ExtensionToolContext | undefined,
+	options: CodemodeToolOptions = {},
+): Promise<AgentToolResult<CodemodeToolDetails>> {
+	const notify = codemodeNotices(options);
+	const calls = sessionForegroundCalls(ctx);
+	if (notify === undefined || calls === undefined || signal === undefined)
+		return runCodemode(id, input, signal, update, ctx, options);
+	// The calls the script awaits run as its own: a message moves the script, never them, nor does the notice of a task
+	// one of them waits on. The call's own signal names this run alone, also when a later call reuses its id.
+	const releaseScript = holdMovableScript(signal);
+	const started = performance.now();
+	const script = new AbortController();
+	const stopWithCall = () => script.abort(signal.reason);
+	if (signal.aborted) stopWithCall();
+	else signal.addEventListener("abort", stopWithCall, { once: true });
+	let attached = true;
+	const run = runCodemode(
+		id,
+		input,
+		script.signal,
+		(result) => {
+			if (attached) update?.(result);
+		},
+		ctx,
+		options,
+	).finally(releaseScript);
+	const release = foregroundRelease(calls, (taskId) => scriptAwaitsTask(signal, taskId));
+	let first:
+		| { readonly kind: "settled"; readonly result: AgentToolResult<CodemodeToolDetails> }
+		| { kind: "released" };
+	try {
+		first = await Promise.race([
+			run.then((result) => ({ kind: "settled" as const, result })),
+			release.released.then(() => ({ kind: "released" as const })),
+		]);
+	} finally {
+		release.stop();
+		signal.removeEventListener("abort", stopWithCall);
+	}
+	if (first.kind === "settled") return first.result;
+	attached = false;
+	// The calls the script makes stay the call's own, in its nested order; later calls of the session do not wait for it.
+	keepCallsOwnUntil(run);
+	// The calls the script still makes run on after this call returns, until the script ends.
+	const releaseLifetime = holdToolCallLifetime(signal);
+	void run.then(releaseLifetime, releaseLifetime);
+	const session = ctx?.getCurrentSessionSignal?.() ?? ctx?.sessionSignal;
+	const stopWithSession = () => script.abort(session?.reason);
+	if (session?.aborted) stopWithSession();
+	else session?.addEventListener("abort", stopWithSession, { once: true });
+	const taskId = `codemode-${++lastBackgroundScript}`;
+	const subject = scriptSubject(input.code);
+	void run
+		.then(
+			(result) => result,
+			(error: unknown) => scriptFailure(error),
+		)
+		.then((result) => {
+			// A script the session's end stopped reports to no session: its own has closed.
+			if (session?.aborted === true) return;
+			return notify(scriptCompletionMessage(taskId, subject, performance.now() - started, result));
+		})
+		.catch(() => {})
+		.finally(() => session?.removeEventListener("abort", stopWithSession));
+	return {
+		content: [
+			{
+				type: "text",
+				text: `A message for this session arrived, so the script continues in the background as ${taskId}, with the calls it awaits. Its result arrives later as a completion notice. Never run the script again to get its result.`,
+			},
+		],
+		details: { calls: [] },
+	};
+}
+
+/** The result of a script whose run threw instead of returning one: its error's message alone. */
+function scriptFailure(error: unknown): AgentToolResult<CodemodeToolDetails> {
+	const message = error instanceof Error ? error.message || error.name : "Script failed";
+	return { content: [{ type: "text", text: `Script failed: ${message}` }], details: { calls: [] }, isError: true };
+}
+
+/** The script's first line that is not its options line, as its notice names it. */
+function scriptSubject(code: string): string {
+	const line =
+		code
+			.split("\n")
+			.map((text) => text.trim())
+			.find((text) => text !== "" && !text.startsWith("// @options")) ?? "script";
+	return line.length > SCRIPT_SUBJECT_CHARS ? `${line.slice(0, SCRIPT_SUBJECT_CHARS - 1)}…` : line;
+}
+
+async function runCodemode(
 	id: string,
 	input: CodemodeToolInput,
 	signal: AbortSignal | undefined,

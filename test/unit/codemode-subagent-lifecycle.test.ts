@@ -44,6 +44,26 @@ async function run(h: Harness, code: string, fails = false) {
 	return getMessageText(message);
 }
 
+/**
+ * Runs `code`, whose script waits on a child, and lets the children finish only once that wait has begun: the child's
+ * completion notice then comes for a task the script awaits, which moves no script to the background.
+ */
+async function runReleasingOnWait(h: Harness, code: string) {
+	const stop = h.session.subscribe((event) => {
+		if (
+			event.type === "tool_execution_start" &&
+			event.toolName === "subagent" &&
+			(event.args as { action?: unknown }).action === "wait"
+		)
+			release.resolve();
+	});
+	try {
+		return await run(h, code);
+	} finally {
+		stop();
+	}
+}
+
 test("a reopened parent rediscovers and resumes a script-launched child from its saved session", async () => {
 	const root = await mkdtemp(join(tmpdir(), "script-resume-"));
 	const open = (sessionManager: SessionManager) =>
@@ -104,8 +124,7 @@ test("a reopened parent rediscovers and resumes a script-launched child from its
 		assert.equal(child.childId, one.childId);
 		assert.equal(child.intercomTarget, one.intercomTarget);
 		assert.notEqual(child.taskId, one.taskId);
-		release.resolve();
-		const done = await run(
+		const done = await runReleasingOnWait(
 			h,
 			`return (await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})).result`,
 		);
@@ -341,8 +360,10 @@ test("a script waits for its child by the child id and Intercom name its launch 
 				outcome: "running",
 			});
 		}
-		release.resolve();
-		const waited = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.childId)}})`);
+		const waited = await runReleasingOnWait(
+			h,
+			`return await tools.subagent({action:'wait',id:${JSON.stringify(child.childId)}})`,
+		);
 		const settled = JSON.parse(waited.split("\n").at(-1)!);
 		assert.equal(settled.outcome, "settled");
 		assert.equal(settled.taskId, child.taskId);
@@ -450,8 +471,10 @@ test("a wait on an earlier task of a resumed child reports that attempt, and nam
 			`return (await tools.subagent({agent:'worker',task:'first pass',context:'fresh',progress:false})).tasks[0]`,
 		);
 		const child = JSON.parse(launched.split("\n").at(-1)!);
-		release.resolve();
-		const first = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
+		const first = await runReleasingOnWait(
+			h,
+			`return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`,
+		);
 		assert.equal(JSON.parse(first.split("\n").at(-1)!).outcome, "settled");
 		assert.equal(JSON.parse(first.split("\n").at(-1)!).currentTaskId, undefined, "no newer attempt yet");
 
@@ -492,8 +515,7 @@ test("the model's own wait on an earlier task of a resumed child reports that at
 			`return (await tools.subagent({agent:'worker',task:'first pass',context:'fresh',progress:false})).tasks[0]`,
 		);
 		const child = JSON.parse(launched.split("\n").at(-1)!);
-		release.resolve();
-		await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
+		await runReleasingOnWait(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
 		release = Promise.withResolvers<void>();
 		const resumed = await run(
 			h,
@@ -517,6 +539,118 @@ test("the model's own wait on an earlier task of a resumed child reports that at
 				`\nChild ${child.childId} now runs as ${current.taskId} (running); this result is from ${child.taskId} only.`,
 			),
 			text,
+		);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
+
+test("a resume that a message moved and that cannot start its child reports why, once", async () => {
+	release = Promise.withResolvers<void>();
+	const workDir = await mkdtemp(join(tmpdir(), "moved-resume-cwd-"));
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'gone cwd',context:'fresh',progress:false,cwd:${JSON.stringify(workDir)}})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		await run(h, `return await tools.subagent({action:'pause',id:${JSON.stringify(child.childId)}})`);
+		await rm(workDir, { recursive: true, force: true });
+		const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+		assert.ok(subagent);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const resumed = await subagent.execute("moved-failed-resume", {
+			action: "resume",
+			id: child.childId,
+			message: "continue",
+		});
+		h.session.agent.clearSteeringQueue();
+		assert.match(getMessageText(resumed), /goes on in the background with your message/);
+		const reports = () =>
+			h.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "subagent_resume_outcome");
+		await vi.waitFor(() => assert.equal(reports().length, 1, "the failure is reported"), { timeout: 10_000 });
+		const [report] = reports();
+		assert.ok(report?.type === "custom_message");
+		assert.match(
+			String(report.content),
+			/did not start it: it could not be resumed: its working directory no longer exists/,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(reports().length, 1, "the failure is reported once");
+	} finally {
+		release.resolve();
+		await h.cleanup();
+		await rm(workDir, { recursive: true, force: true });
+	}
+});
+
+test("a message for the session moves a direct resume to the background, and the child still runs once", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			// Loaded as Atomic loads the shipped extension, which it gives how to move a model's call to the background.
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'moved resume',context:'fresh',progress:false})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		await run(h, `return await tools.subagent({action:'pause',id:${JSON.stringify(child.childId)}})`);
+		const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+		assert.ok(subagent);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const resumed = await subagent.execute("direct-resume", {
+			action: "resume",
+			id: child.childId,
+			message: "continue the moved review",
+		});
+		h.session.agent.clearSteeringQueue();
+		assert.match(getMessageText(resumed), /goes on in the background with your message/);
+		assert.notEqual(resumed.isError, true);
+		release.resolve();
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					h.sessionManager
+						.getEntries()
+						.some(
+							(entry) =>
+								entry.type === "custom_message" &&
+								entry.customType === "task-completion" &&
+								String(entry.content).includes("completed: "),
+						),
+					"the resumed child's notice arrives",
+				),
+			{ timeout: 10_000 },
 		);
 	} finally {
 		release.resolve();

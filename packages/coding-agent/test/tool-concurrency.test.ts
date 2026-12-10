@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool } from "@bastani/atomic-agent-core";
@@ -5,6 +6,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { describe, expect, test, vi } from "vitest";
 import {
+	keepCallsOwnUntil,
 	resolveToolConcurrency,
 	scheduleToolExecution,
 	ToolExecutionScheduler,
@@ -253,4 +255,36 @@ describe("session tool batches", () => {
 			await harness.cleanup();
 		}
 	});
+});
+
+test("work an exclusive call left running after it returned holds no later call, and its own calls run as the call's", async () => {
+	const scheduler = new ToolExecutionScheduler();
+	const work = Promise.withResolvers<void>();
+	const later = Promise.withResolvers<void>();
+	const order: string[] = [];
+	let workDone: Promise<void> | undefined;
+	const first = await scheduler.schedule("exclusive", async () => {
+		workDone = work.promise.then(async () => {
+			// The work's own call runs as the call's, not behind the later exclusive call that still runs.
+			await scheduler.schedule("exclusive", async () => {
+				order.push("work's own call");
+			});
+			order.push("work ended");
+		});
+		keepCallsOwnUntil(workDone);
+		return "returned early";
+	});
+	assert.equal(first, "returned early");
+	const laterCall = scheduler.schedule("exclusive", async () => {
+		order.push("later call started");
+		await later.promise;
+		order.push("later call ended");
+	});
+	await vi.waitFor(() => assert.deepEqual(order, ["later call started"]), { timeout: 2_000 });
+	work.resolve();
+	await workDone;
+	assert.deepEqual(order, ["later call started", "work's own call", "work ended"]);
+	later.resolve();
+	await laterCall;
+	assert.deepEqual(order, ["later call started", "work's own call", "work ended", "later call ended"]);
 });

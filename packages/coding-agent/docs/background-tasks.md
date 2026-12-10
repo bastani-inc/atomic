@@ -72,17 +72,35 @@ Keep these completion rules in mind:
   - Another queued message arriving between two notices (such as an Intercom message) can split them into separate requests, and messages you send still go first. After an interrupt, notices wait for your next message.
   - When `subagent wait` already returned the result of a subagent, its notice joins the chat and does not start a new turn. `atomic -p` shows the answer, and does not reply to the notice.
   - If the save of a notice fails, Atomic tries again after 1 second. It doubles the delay after each failure, to a maximum of 30 seconds.
+- **Late notices.** SDK and RPC hosts get a `delivery_overdue` event for a notice that waited 60 seconds, and `delivery_recovered` when it arrives. See [JSON event stream](/json#delivery-reports).
 - **One notice per run.** Each run of a subagent, its first and every resume, sends its own notice, which shows only what that run wrote. A notice that waited while the subagent ran again still shows its own run's answer, not the later one. A run that wrote no text shows no result. Expanding the notice (`Ctrl+O`) shows the same run, its prompt, tool calls and answer, without what a later run wrote. If the session no longer holds the entry where the run ended, it shows the session through its end. Opening the subagent's chat shows the whole conversation.
-- **Late notices.** When a notice has waited 60 seconds without reaching its session, the footer shows one line about it, for example `A notice for worker-3 has waited 64 s`. With several late notices, the line counts them and names the one that has waited longest: `3 notices for 2 subagents have waited over 60 s; oldest: worker-3, 94 s`. The line changes at most every 30 seconds and clears after every late notice arrives. A notice for a subagent that is not running waits for that subagent to run again and does not count as late. SDK and RPC hosts get the same information as `delivery_overdue` and `delivery_recovered` events (see [JSON event stream](/json#delivery-reports)).
 - **Two kinds of pause and stop.**
   - `Esc` while you see a subagent pauses only its active turn. It shows `‖ paused` in yellow below **Working**. A message continues it.
   - `subagent({ action: "pause" | "quit", id })`, `x` two times in `/tasks` or the agent panel, or `Ctrl+X Ctrl+K` stops the subagent, and you can resume it. It shows a red `◯` stopped mark, with **paused · awaiting resume** or **quit · awaiting resume**.
   - To resume in both cases, send a message to the subagent or call `resume`.
 - **Resume IDs.** Expanding a completed, failed, paused, or quit subagent notice (`Ctrl+O`) displays `resume id CHILD_ID`. Permanently cancelled subagents, released subagents, and shells have no resume ID.
 
+## A message ends a wait {#message-ends-wait}
+
+When a message for the session arrives, a tool call that waits for a result moves to the background at once. The model reads the message at its next step, and does not wait for the call. The message can be one that you send, an Intercom message, a task heartbeat, or a task notice.
+
+These calls move to the background:
+
+- A `bash` or `powershell` command that the model watches, and `{ action: "wait" }` on a shell task.
+- A `history://` read or search, and `{ action: "wait" }` on a history task.
+- `subagent({ action: "wait", id })`. The subagent continues to run.
+- `subagent({ action: "resume", id })` while the subagent starts again. The resume continues, and the result of the subagent arrives as a completion notice. If the subagent cannot start, a message tells you why.
+- An Intercom `send` that waits for delivery. The send keeps its place in the order of your sends, and a message gives its outcome.
+- An Intercom `ask` that waits for delivery or for its reply. The ask stays pending, and the reply arrives later as a message.
+- A `codemode` script, with the calls that it awaits. The calls continue for the script, and the result of the script arrives later as a completion notice. Later tool calls do not wait for the script.
+
+A `subagent` launch is not in this list: it returns at admission and never waits for other subagents.
+
+The work continues, and its result arrives one time: in the call, or later as a notice. If a message already waits for the next step when one of these calls starts, the call moves to the background at once. A follow-up message waits for the end of the run, so it moves only a call that is already waiting.
+
 ## Background shells {#background-shells}
 
-When Atomic runs a [`bash`](/tools#bash) or [`powershell`](/tools#powershell) command, by default it watches the command for a maximum of 10 seconds. If the command still runs when that window ends, Atomic returns a task ID, such as `task-1-0-3`. The command continues to run in the background until one of these events occurs:
+When Atomic runs a [`bash`](/tools#bash) or [`powershell`](/tools#powershell) command, by default it watches the command for a maximum of 10 seconds. If the command still runs when that window ends, Atomic returns a task ID, such as `task-1-0-3`. A message for the session also ends the window at once (see [A message ends a wait](#message-ends-wait)). The command continues to run in the background until one of these events occurs:
 
 - It exits.
 - You stop it.
@@ -300,7 +318,6 @@ The following table lists common background task errors and how to fix them:
 | A shell command says `Command is queued (task ...)` and does not start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To start it sooner, stop a shell you no longer need with `kill` or `/tasks`. A raised setting applies after `/reload` or a restart. `/reload` keeps running shells, but it stops this session's queued ones before they start, so run those again. |
 | `1024 commands from this session are already waiting for a free command slot` | This session queued 1,024 shell commands, the most one session queues. | Stop commands you no longer need with `kill` or `/tasks`, then run the command again. |
 | Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
-| The footer says a notice has waited over 60 s | The session or subagent the notice is for is not taking messages yet. For example, it is waiting on a tool call's result, it is paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |
 | `TaskEvicted` when waiting on an older shell task | Atomic deleted the task's record and output file under the [retention rules](#lifetime-and-cleanup). | Read the original completion notice in chat, or rerun the command if you need fresh output. |
 | An app or browser opened by `bash`/`powershell` closes right away | Atomic tears down processes a finished shell call left behind (apps on Windows/Linux, `agent-browser` daemon on Windows). | Start it in a background call that stays open (`wait: { kind: "background" }`) and stop that task with `kill` when done. |
 

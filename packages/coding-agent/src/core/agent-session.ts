@@ -22,6 +22,7 @@ import { agentSessionEventsMethods } from "./agent-session-events.ts";
 import { agentSessionExportMethods } from "./agent-session-export.ts";
 import { agentSessionExtensionBindingsMethods } from "./agent-session-extension-bindings.ts";
 import { agentSessionMessageQueueMethods, installQueuedMessageTaking } from "./agent-session-message-queue.ts";
+import { waitingMessageYieldReason } from "./agent-session-message-waits.ts";
 import type { AgentSessionInternalSurface, AgentSessionPublicSurface, TurnPause } from "./agent-session-methods.ts";
 import { agentSessionModelsMethods } from "./agent-session-models.ts";
 import { agentSessionPersistenceFailureMethods } from "./agent-session-persistence-failures.ts";
@@ -79,6 +80,7 @@ import { applyToolModifiers } from "./settings-merge.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "./structured-output/resolver.js";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
 import { ChildTaskWaits } from "./tasks/child-command-owner.js";
+import { ForegroundCalls } from "./tasks/foreground-calls.js";
 import { createToolNameMatcher } from "./tool-selection.ts";
 import type { ToolStatusReport } from "./tool-status.js";
 import { defaultToolSelectionFor } from "./tools/index.js";
@@ -338,6 +340,9 @@ class AgentSessionBase {
 	protected _inheritedHistory: import("./tools/history-protocol.ts").ProjectHistory | undefined;
 	protected _resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	protected _childTaskWaits = new ChildTaskWaits();
+	protected _foregroundCalls = new ForegroundCalls(
+		weakly(this, (session) => waitingMessageYieldReason(session as unknown as AgentSessionInternalSurface)),
+	);
 	protected _taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
 	protected _settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
 	protected _historyTasks: import("./tools/history-tasks.ts").HistoryTaskRegistry | undefined;
@@ -616,3 +621,15 @@ Object.assign(
 		_setRuntimeSnapshotsOverride: setRuntimeSnapshotsOverride,
 	},
 );
+
+/**
+ * `read` of `target` while it lives. A task owner can outlive the session that bound it, as a released subagent's does
+ * while its shell runs, and what the owner keeps must not keep that session reachable.
+ */
+function weakly<T extends object, R>(target: T, read: (target: T) => R): () => R | undefined {
+	const ref = new WeakRef(target);
+	return () => {
+		const live = ref.deref();
+		return live === undefined ? undefined : read(live);
+	};
+}

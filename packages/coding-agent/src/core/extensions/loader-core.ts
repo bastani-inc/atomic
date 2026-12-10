@@ -12,6 +12,7 @@ import {
 } from "../source-info.ts";
 import { endTimingSpan, startTimingSpan } from "../timings.ts";
 import { getBuiltinExtensionEntryLabel } from "./builtin-extension-entry-labels.ts";
+import { installBuiltinForegroundCalls } from "./builtin-foreground-calls.js";
 import { installBuiltinChildRecordWriter } from "./builtin-subagent-record-writer.js";
 import { installBuiltinTaskOwnerIdentity } from "./builtin-subagent-task-owner.js";
 import { createLazyBuiltinFactory, getLazyBuiltinSpec } from "./lazy-builtin.js";
@@ -42,6 +43,7 @@ import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResul
 const runtimeEventBuses = new WeakMap<ExtensionRuntime, EventBus>();
 // Only loading the actual shipped file grants this identity; a custom loader's claimed source path does not.
 const subagentFactories = new WeakSet<ExtensionFactory>();
+const intercomFactories = new WeakSet<ExtensionFactory>();
 
 interface ExtensionSource {
 	identity: symbol;
@@ -224,6 +226,7 @@ async function loadExtension(
 		}
 
 		if (builtinLabel === "subagents") subagentFactories.add(factory);
+		if (builtinLabel === "intercom") intercomFactories.add(factory);
 		const factorySpan = startTimingSpan(`loadExtensions.${extensionPath}.factory`, "extensions");
 		const extension = await loadOwnedExtensionFromFactory(
 			[],
@@ -306,6 +309,7 @@ async function loadOwnedExtensionFromFactory(
 			installBuiltinChildRecordWriter(transaction.api, () => resolveInvocationRuntime(runtime));
 			installBuiltinTaskOwnerIdentity(transaction.api);
 		}
+		if (intercomFactories.has(factory)) installBuiltinForegroundCalls(transaction.api);
 		await factory(transaction.api);
 		transaction.commit();
 	} catch (error) {

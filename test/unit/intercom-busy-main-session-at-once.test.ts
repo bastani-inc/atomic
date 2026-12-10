@@ -4,7 +4,6 @@ import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.j
 import type { ExtensionContext, SendMessagesOptions } from "../../packages/coding-agent/src/core/extensions/types.js";
 import intercomHeavy from "../../packages/intercom/index-heavy.js";
 import type { IntercomExtensionTestOverrides } from "../../packages/intercom/intercom-test-seams.js";
-import { BUSY_SESSION_WAIT_BOUND_MS } from "../../packages/intercom/intercom-utils.js";
 import type { Message, SessionInfo } from "../../packages/intercom/types.js";
 
 function subagent(n: number): SessionInfo {
@@ -31,7 +30,7 @@ function useClock(): void {
 }
 
 /** A main session with a UI that stays busy until a test says otherwise, recording each batch it is sent. */
-async function busyMainSession(options: { readonly batchSend?: boolean } = {}) {
+async function busyMainSession(options: { readonly batchSend?: boolean; readonly activeTaskWait?: boolean } = {}) {
 	let idle = false;
 	const handlers = new Map<string, Array<(event: object, ctx: ExtensionContext) => void | Promise<void>>>();
 	let inbound!: Parameters<NonNullable<IntercomExtensionTestOverrides["captureInboundHandler"]>>[0];
@@ -63,6 +62,7 @@ async function busyMainSession(options: { readonly batchSend?: boolean } = {}) {
 		hasUI: true,
 		cwd: "/repo",
 		isIdle: () => idle,
+		...(options.activeTaskWait ? { getAgentTaskHost: () => ({ hasActiveTaskWaits: true }) } : {}),
 		ui: { notify() {} },
 		sessionManager: { getSessionId: () => "busy-main", getBranch: () => [] },
 	} as unknown as ExtensionContext;
@@ -84,117 +84,79 @@ async function busyMainSession(options: { readonly batchSend?: boolean } = {}) {
 	};
 }
 
-test("a main session kept busy gets each queued message within the bound plus one retry, in order, once (D3)", async () => {
+/** Long enough for a message's admission to finish: the foreground-owner probe and commit each wait 50 ms at most. */
+const ADMISSION_MS = 1_000;
+
+test("a busy main session gets each message at once, in the order it arrived, once", async () => {
 	useClock();
 	const session = await busyMainSession();
 	try {
 		const start = Date.now();
-		// A burst from three subagents, then one more message ten seconds later.
 		session.receive(subagent(1), update("a1", start));
 		session.receive(subagent(2), update("b1", start));
 		session.receive(subagent(1), update("a2", start));
-		await vi.advanceTimersByTimeAsync(10_000);
-		session.receive(subagent(3), update("c1", start + 10_000));
-		assert.equal(
-			session.batches.length,
-			0,
-			"nothing is shown while the session has been busy for less than the bound",
-		);
-
-		// The session stays busy for two minutes.
-		await vi.advanceTimersByTimeAsync(120_000);
-
+		await vi.advanceTimersByTimeAsync(ADMISSION_MS);
 		assert.deepEqual(
-			session.batches.map(({ ids }) => ids),
-			[["a1", "b1", "a2"], ["c1"]],
-			"the burst arrives as one batch once it has waited the bound, and the later message in its own, in order",
-		);
-		const [burst, later] = session.batches;
-		assert.ok(
-			burst!.at - start >= BUSY_SESSION_WAIT_BOUND_MS && burst!.at - start <= BUSY_SESSION_WAIT_BOUND_MS + 1_000,
-		);
-		assert.ok(
-			later!.at - (start + 10_000) >= BUSY_SESSION_WAIT_BOUND_MS &&
-				later!.at - (start + 10_000) <= BUSY_SESSION_WAIT_BOUND_MS + 1_000,
+			session.batches.flatMap(({ ids }) => ids),
+			["a1", "b1", "a2"],
+			"each message reaches the session while it works, without waiting for it to go idle",
 		);
 		for (const batch of session.batches) {
+			assert.ok(batch.at - start <= ADMISSION_MS);
 			// A follow-up is read only once the session would stop, which a session that keeps taking steering never does.
-			assert.equal(batch.options?.deliverAs, undefined, "read at the session's next step, as notices are");
+			assert.equal(batch.options?.deliverAs, undefined, "read at the session's next step");
 			assert.equal(batch.options?.persistWhenStreaming, true, "saved as a card while the session works");
 		}
 
-		// The session goes idle: nothing is shown again.
+		await vi.advanceTimersByTimeAsync(120_000);
 		session.setIdle(true);
 		await session.fire("agent_end");
 		await vi.advanceTimersByTimeAsync(5_000);
-		assert.equal(session.batches.length, 2, "each message once");
+		assert.equal(session.batches.flatMap(({ ids }) => ids).length, 3, "each message once");
 	} finally {
 		await session.close();
 	}
 });
 
-test("a main session busy for less than the bound still gets its queued messages when it goes idle (D3)", async () => {
+test("steady arrivals reach a busy main session as they come", async () => {
 	useClock();
 	const session = await busyMainSession();
 	try {
-		session.receive(subagent(1), update("short", Date.now()));
-		await vi.advanceTimersByTimeAsync(BUSY_SESSION_WAIT_BOUND_MS / 2);
-		assert.equal(session.batches.length, 0);
-		session.setIdle(true);
-		await session.fire("agent_end");
-		await vi.advanceTimersByTimeAsync(2_000);
-		assert.deepEqual(
-			session.batches.map(({ ids }) => ids),
-			[["short"]],
-		);
-		assert.notEqual(session.batches[0]!.options?.deliverAs, "followUp", "an idle session starts its turn as before");
-	} finally {
-		await session.close();
-	}
-});
-
-test("steady arrivals never put off a busy main session's waiting messages past the bound (D3)", async () => {
-	useClock();
-	const session = await busyMainSession();
-	try {
-		const start = Date.now();
-		session.receive(subagent(1), update("first", start));
-		// Another subagent sends a message every 100 ms for the next minute.
-		for (let index = 0; index < 600; index++) {
-			await vi.advanceTimersByTimeAsync(100);
+		for (let index = 0; index < 100; index++) {
 			session.receive(subagent(2), update(`steady-${index}`, Date.now()));
+			await vi.advanceTimersByTimeAsync(100);
 		}
-		const first = session.batches.find(({ ids }) => ids.includes("first"));
-		assert.ok(first, "the first message is shown while the others keep arriving");
-		assert.ok(first.at - start <= BUSY_SESSION_WAIT_BOUND_MS + 1_000);
+		await vi.advanceTimersByTimeAsync(ADMISSION_MS);
+		assert.deepEqual(
+			session.batches.flatMap(({ ids }) => ids),
+			Array.from({ length: 100 }, (_, index) => `steady-${index}`),
+		);
 	} finally {
 		await session.close();
 	}
 });
 
-test("a sender's waiting messages reach a busy main session in the order they arrived, whatever the wall clock does (D3)", async () => {
+test("a sender's messages reach a busy main session in the order they arrived, whatever the wall clock does", async () => {
 	useClock();
 	const session = await busyMainSession();
 	try {
 		const start = Date.now();
 		session.receive(subagent(1), update("earlier", start));
-		await vi.advanceTimersByTimeAsync(1_000);
+		await vi.advanceTimersByTimeAsync(10);
 		// The wall clock steps back an hour before the sender's next message arrives.
 		vi.setSystemTime(start - 3_600_000);
 		session.receive(subagent(1), update("later", start + 1_000));
-		await vi.advanceTimersByTimeAsync(BUSY_SESSION_WAIT_BOUND_MS * 3);
-		const shown = session.batches.flatMap(({ ids }) => ids);
-		assert.ok(shown.includes("earlier"), "the earlier message is shown");
-		assert.ok(
-			!shown.includes("later") || shown.indexOf("earlier") < shown.indexOf("later"),
-			"never the later one first",
+		await vi.advanceTimersByTimeAsync(ADMISSION_MS);
+		assert.deepEqual(
+			session.batches.flatMap(({ ids }) => ids),
+			["earlier", "later"],
 		);
 	} finally {
 		await session.close();
 	}
 });
 
-test("without a batch send, a busy main session still gets each held message at its next step, in order (D3)", async () => {
+test("without a batch send, a busy main session still gets each message at once, in order", async () => {
 	useClock();
 	const session = await busyMainSession({ batchSend: false });
 	try {
@@ -202,19 +164,54 @@ test("without a batch send, a busy main session still gets each held message at 
 		session.receive(subagent(1), update("a1", start));
 		session.receive(subagent(2), update("b1", start));
 		session.receive(subagent(1), update("a2", start));
-		await vi.advanceTimersByTimeAsync(BUSY_SESSION_WAIT_BOUND_MS + 2_000);
+		await vi.advanceTimersByTimeAsync(ADMISSION_MS);
 
 		assert.deepEqual(
 			session.batches.map(({ ids }) => ids),
 			[["a1"], ["b1"], ["a2"]],
-			"each held message once, in the order it arrived",
+			"each message once, in the order it arrived",
 		);
 		for (const batch of session.batches) {
-			// A follow-up is read only once the session would stop, which a session that keeps taking steering never does.
 			assert.equal(batch.options?.deliverAs, undefined, "read at the session's next step");
 			assert.equal(batch.options?.persistWhenStreaming, true, "saved as a card while the session works");
-			assert.notEqual(batch.options?.triggerTurn, true, "it starts no turn of its own");
 		}
+	} finally {
+		await session.close();
+	}
+});
+
+test("a busy main session with no task wait admits each peer's message without a foreground-owner probe", async () => {
+	useClock();
+	const session = await busyMainSession();
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("first", start));
+		session.receive(subagent(2), update("second", start));
+		await vi.advanceTimersByTimeAsync(1);
+		assert.deepEqual(
+			session.batches.flatMap(({ ids }) => ids),
+			["first", "second"],
+			"no message waits for a probe that only a foreground owner answers",
+		);
+	} finally {
+		await session.close();
+	}
+});
+
+test("a busy main session watching a command admits each peer's message while a foreground-owner probe is outstanding", async () => {
+	useClock();
+	const session = await busyMainSession({ activeTaskWait: true });
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("first", start));
+		session.receive(subagent(2), update("second", start));
+		session.receive(subagent(3), update("third", start));
+		await vi.advanceTimersByTimeAsync(1);
+		assert.deepEqual(
+			session.batches.flatMap(({ ids }) => ids),
+			["first", "second", "third"],
+			"an unanswered probe holds back neither its own message nor another peer's",
+		);
 	} finally {
 		await session.close();
 	}

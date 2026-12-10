@@ -15,8 +15,6 @@ import type {
 import { noOpUIContext } from "../../packages/coding-agent/src/core/extensions/runner-ui.js";
 import type { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { ModelSingleResponse } from "../../packages/coding-agent/src/core/tasks/contracts.js";
-import { INTERCOM_DETACH_REQUEST_EVENT } from "../../packages/intercom/foreground-detach-handoff.js";
-import { INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS } from "../../packages/intercom/intercom-utils.js";
 import { RECIPIENT_RECEIPT_TIMEOUT_MS } from "../../packages/intercom/retry-policy.js";
 import type { Attachment } from "../../packages/intercom/types.js";
 import { runSync } from "../../packages/subagents/src/runs/foreground/execution.js";
@@ -728,24 +726,15 @@ for (const winner of ["admission", "completion"] as const) {
 	});
 }
 
-/** Bound for an idle-queued inbound message to surface: several flush cycles, never a fixed pause. */
-const IDLE_QUEUE_DELIVERY_BOUND_MS = 10 * (INBOUND_FLUSH_DELAY_MS + INBOUND_IDLE_RETRY_MS);
-
 for (const ui of [true, false]) {
 	for (const action of ["send", "ask"] as const) {
-		test(`public ${action} reaches a busy ${ui ? "interactive parent once it is idle" : "headless parent at its next step"} when the child is background`, async () => {
+		test(`public ${action} reaches a busy ${ui ? "interactive" : "headless"} parent at its next step when the child is background`, async () => {
 			const workStarted = Promise.withResolvers<void>();
 			const releaseWork = Promise.withResolvers<void>();
-			const inboundProbe = Promise.withResolvers<void>();
 			let workSignal: AbortSignal | undefined;
-			let busy = true;
 			const parent = await observingParent(`background-${ui}-${action}`, "background", {
 				ui,
 				extensionFactory: (atomic) => {
-					// Synchronize on the real broker handler's busy-parent probe, not a
-					// sleep or a send receipt that could precede recipient processing.
-					const off = atomic.events.on(INTERCOM_DETACH_REQUEST_EVENT, () => inboundProbe.resolve());
-					atomic.on("session_shutdown", off);
 					atomic.registerTool({
 						name: "working",
 						label: "Working",
@@ -761,15 +750,6 @@ for (const ui of [true, false]) {
 				},
 			});
 			const peer = await endpoint(`background-peer-${ui}-${action}`);
-			const receivedWhileBusy: boolean[] = [];
-			const unsubscribe = parent.session.subscribe((event) => {
-				if (
-					event.type === "message_end" &&
-					event.message.role === "custom" &&
-					event.message.customType === "intercom_message"
-				)
-					receivedWhileBusy.push(busy);
-			});
 			const replies: Array<Awaited<ReturnType<typeof parent.execute>>> = [];
 			const respond: FauxResponseFactory = async (context) => {
 				if (
@@ -792,58 +772,33 @@ for (const ui of [true, false]) {
 				await workStarted.promise;
 				const result = peer.execute({ action, to: parent.id, message: "BACKGROUND-INPUT" }, asks.signal);
 				if (action === "send") assert.notEqual((await result).isError, true);
-				if (ui) {
-					await inboundProbe.promise;
-					assert.equal(incomingCards(parent).length, 0);
-				} else {
-					// Saved at once while the parent works, to be read at its next step.
-					await vi.waitFor(() => assert.equal(incomingCards(parent).length, 1), INNER_WAIT);
-				}
+				// Saved at once while the parent works, to be read at its next step, with or without a UI.
+				await vi.waitFor(() => assert.equal(incomingCards(parent).length, 1), INNER_WAIT);
 				assert.equal(parent.signal?.aborted, false);
 				assert.equal(workSignal?.aborted, false);
 				assert.deepEqual(ownerSnapshot(parent).tasks[0].observation, {
 					kind: "background",
 					reason: "default-background",
 				});
-				busy = false;
 				releaseWork.resolve();
 				await turn;
-				if (!ui) {
-					// A run without a UI ends when its prompt does, so it never waits for an idle moment: the message is read at
-					// its next step and answered before the same prompt ends.
-					assert.equal(incomingCards(parent).length, 1);
-					if (action === "ask") {
-						assert.equal(replies.length, 1, JSON.stringify(parent.session.messages));
-						assert.notEqual(replies[0]?.isError, true, JSON.stringify(replies));
-						assert.match(getMessageText(await result), /BACKGROUND-ANSWER/);
-					}
-					assert.equal(
-						peer.session.messages.some((message) =>
-							/Intercom delivery failed|busy in non-interactive mode/.test(getMessageText(message)),
-						),
-						false,
-					);
-				} else {
-					// The queued message surfaces through the idle flush: its post-turn grace period, then an idle retry
-					// while the turn's last events settle. vitest's 1 s default leaves a slow runner almost no margin
-					// beyond that schedule (#3981 CI, Windows).
-					await vi.waitFor(() => assert.equal(incomingCards(parent).length, 1), {
-						timeout: IDLE_QUEUE_DELIVERY_BOUND_MS,
-					});
-					assert.deepEqual(receivedWhileBusy, [false]);
-					if (action === "ask") {
-						await vi.waitFor(() => assert.equal(replies.length, 1, JSON.stringify(parent.session.messages)), {
-							timeout: IDLE_QUEUE_DELIVERY_BOUND_MS,
-						});
-						assert.notEqual(replies[0]?.isError, true, JSON.stringify(replies));
-						assert.match(getMessageText(await result), /BACKGROUND-ANSWER/);
-					}
+				// The session reads the message at its next step and answers it before the same prompt ends.
+				assert.equal(incomingCards(parent).length, 1);
+				if (action === "ask") {
+					assert.equal(replies.length, 1, JSON.stringify(parent.session.messages));
+					assert.notEqual(replies[0]?.isError, true, JSON.stringify(replies));
+					assert.match(getMessageText(await result), /BACKGROUND-ANSWER/);
 				}
+				assert.equal(
+					peer.session.messages.some((message) =>
+						/Intercom delivery failed|busy in non-interactive mode/.test(getMessageText(message)),
+					),
+					false,
+				);
 				assert.equal(ownerSnapshot(parent).tasks[0].execution.kind, "running");
 				assert.equal(parent.starts, 1);
 			} finally {
 				asks.abort();
-				unsubscribe();
 				releaseWork.resolve();
 				parent.release();
 				parent.session.pauseQueuedMessages();

@@ -374,6 +374,7 @@ Know these execution, observation, and output rules:
 
 - **Observation and background yield (`wait`, `action: "wait"`):** `wait` controls the observation time. It never changes the execution `timeout`.
   - In interactive and standard sessions, without `wait`, or without `budgetMs` on a foreground `wait`, the call yields after 10 seconds. The command continues to run.
+  - A message for the session makes the call yield at once. See [A message ends a wait](/background-tasks#message-ends-wait).
   - To return a task ID immediately, give `wait: { kind: "background" }`, without `budgetMs`. For a custom wait, give `wait: { kind: "foreground", budgetMs }`.
   - `null` is the same as no value for an optional field. Atomic refuses values that conflict or that are not valid.
   - Background mode and task waits need a task supervisor. Standalone SDK sessions without one wait until the command is complete.

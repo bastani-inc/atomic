@@ -19,6 +19,11 @@ export function bindTaskOwnerView(view: object, owner: object): void {
 	ownersOfViews.set(view, owner);
 }
 
+/** The owner an extension generation's `view` acts for; undefined for an owner itself. */
+export function taskOwnerOfView(view: object): object | undefined {
+	return ownersOfViews.get(view);
+}
+
 /** The identity of the task owner `host` is, or an extension generation's view of; undefined once the owner closed. */
 export function taskOwnerIdentity(host: object): object | undefined {
 	return identities.get(ownersOfViews.get(host) ?? host);

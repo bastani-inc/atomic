@@ -153,7 +153,7 @@ subagent({ action: "quit", id: childId })
 
 `childId` names the child for good. `taskId` names one run: a resume, a wake, or a restart runs the same child under a new `taskId`, and a `wait` reports only the run it names. Read the current `taskId` from `status` before you wait again, and message the child at its `intercomTarget`, never a `taskId`.
 
-`action: "wait"` uses the session's agent wait budget (default 30 seconds) unless `budgetMs` overrides it, and pressing **Escape** ends the wait immediately without stopping the child. Legacy calls that pass `wait` on a launch still run in the background. Custom SDK sessions without background task support wait for the child directly.
+`action: "wait"` uses the session's agent wait budget (default 30 seconds) unless `budgetMs` overrides it. Pressing **Escape**, or a message for your session, ends the wait immediately without stopping the child. Legacy calls that pass `wait` on a launch still run in the background. Custom SDK sessions without background task support wait for the child directly.
 
 For shell examples, output retention, keyboard controls, and session lifetimes, see [Background tasks](https://docs.bastani.ai/background-tasks).
 

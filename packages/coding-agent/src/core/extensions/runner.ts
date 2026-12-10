@@ -27,6 +27,7 @@ import { lifecycleScopeForOwner, sessionLifecycleScopes } from "../session-lifec
 import type { SessionManager } from "../session-manager.ts";
 import type { BuildSystemPromptOptions } from "../system-prompt.ts";
 import { normalizeBuildSystemPromptOptions } from "../system-prompt.ts";
+import { runNestedCall } from "../tasks/foreground-calls.js";
 import { presentQuestionnaire } from "../tools/ask-user-question/ask-user-question.js";
 import type { ProjectHistory } from "../tools/history-protocol.ts";
 import { bindBuiltinChildRecordSession } from "./builtin-subagent-record-writer.js";
@@ -1070,7 +1071,9 @@ export class ExtensionRunner {
 				};
 			const callSignal =
 				signal && options.signal ? AbortSignal.any([signal, options.signal]) : (options.signal ?? signal);
-			return this.executeToolFn(toolCallId, name, args, { ...options, signal: callSignal });
+			const execute = this.executeToolFn;
+			// The call runs as the own call of this run of the calling tool, by its own signal, not by its call id.
+			return runNestedCall(signal, () => execute(toolCallId, name, args, { ...options, signal: callSignal }));
 		});
 		return Object.defineProperties(this.createContext() as ExtensionToolContext, {
 			parentToolCallId: { value: this.parentToolCallId(toolCallId) },
