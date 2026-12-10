@@ -345,7 +345,7 @@ export async function runSinglePath(
 				task,
 				cwd: effectiveCwd,
 				options: runOptions,
-				schedule: sharedSubagentSlotPool().forSession(runId),
+				schedule: sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId),
 				recordChild: createSubagentChildRecordSink(deps.pi, ctx),
 				runSync: (childTask, options) => deps.runtime.runSync(launchCwd, agents, params.agent!, childTask, options),
 			}).result.finally(() => startHold?.settle());

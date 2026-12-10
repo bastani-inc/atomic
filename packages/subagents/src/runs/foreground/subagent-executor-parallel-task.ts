@@ -173,7 +173,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 	const host = input.ctx.getAgentTaskHost?.();
 	// Admit observations independently; only actual execution holds a per-run concurrency slot. Every run and session
 	// shares the process-wide start batches (strict lock order: per-run concurrency -> start batch).
-	const sessionKey = host ? subagentChildOwner(input.ctx).sessionId : input.runId;
+	const sessionKey = subagentChildOwner(input.ctx).sessionId;
 	const machineSchedule = sharedSubagentSlotPool().forSession(sessionKey);
 	const perRunSchedule = Number.isFinite(input.concurrencyLimit)
 		? createExecutionScheduler(input.concurrencyLimit)

@@ -540,6 +540,59 @@ describe("automatic subagent admission without fixed default cap", () => {
 		for (const launch of launches) assert.notEqual((await launch).isError, true);
 	});
 
+	test("launches without a task host queue by their owner session: first in, first out per owner, owners take turns", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-sdk-owners-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ batchSize: 1 });
+		const ownerA = makeOwnerlessContext(cwd, "owner-a");
+		const ownerB = makeOwnerlessContext(cwd, "owner-b");
+		const clock = new FakeClock();
+		const forever = Promise.withResolvers<void>();
+		cleanups.push(() => forever.resolve());
+		const started: string[] = [];
+		const runSync: Parameters<typeof makeExecutor>[0]["runSync"] = async (_cwd, _agents, agent, task, options) => {
+			started.push(task);
+			await clock.sleep(50);
+			options?.onFirstTurn?.();
+			await forever.promise;
+			return makeOkResult(agent, task);
+		};
+		const signal = new AbortController().signal;
+		const pool = sharedSubagentSlotPool();
+
+		// Each call comes from its own caller, as separate scripts or extensions of one session do.
+		const batch = makeExecutor({ cwd, runSync }).execute(
+			"owner-a-batch",
+			{ tasks: ["a0", "a1", "a2"].map((task) => ({ agent: "worker", task })) },
+			signal,
+			undefined,
+			ownerA,
+		);
+		await vi.waitFor(() => assert.equal(pool.waiting, 2), { timeout: START_WAIT_MS });
+		const laterA = makeExecutor({ cwd, runSync }).execute(
+			"owner-a-single",
+			{ agent: "worker", task: "a3" },
+			signal,
+			undefined,
+			ownerA,
+		);
+		await vi.waitFor(() => assert.equal(pool.waiting, 3), { timeout: START_WAIT_MS });
+		const otherB = makeExecutor({ cwd, runSync }).execute(
+			"owner-b-single",
+			{ agent: "worker", task: "b0" },
+			signal,
+			undefined,
+			ownerB,
+		);
+		await vi.waitFor(() => assert.equal(pool.waiting, 4), { timeout: START_WAIT_MS });
+		for (let step = 0; step < 20 && (started.length < 5 || pool.starting > 0); step++) await clock.advance(50);
+
+		// Owner a's single launch waits behind its earlier batch; owner b is served in turn, not after all of owner a.
+		assert.deepEqual(started, ["a0", "a1", "b0", "a2", "a3"]);
+		forever.resolve();
+		for (const launch of [batch, laterA, otherB]) assert.notEqual((await launch).isError, true);
+	});
+
 	test("with parallel.runningCapacity set, launches still start at most a batch at a time", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-capacity-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
