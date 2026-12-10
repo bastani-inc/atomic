@@ -764,6 +764,7 @@ class IntercomBroker {
       budget: this.releasedWakeBudget(),
       wake: (wake) => this.wakeRestoringRecipientOwner(wake),
       deferred: (held, timeoutMs) => this.answerDeferredSend(held, timeoutMs),
+      log: (text) => console.error(text),
     },
   );
   /** #5999 durable wake queue: where messages for subagents that ended are kept, so a broker restart loses none. */
@@ -4095,11 +4096,13 @@ class IntercomBroker {
   private wakeRestoringRecipientOwner(wake: RestoringRecipientWake): void {
     const owner = this.sessions.get(wake.ownerSessionId);
     if (owner === undefined) return;
-    writeMessageIfOpen(owner.socket, {
+    const written = writeMessageIfOpen(owner.socket, {
       type: "restoring_recipient_wake",
       childName: wake.childName,
       ...(wake.capability === undefined ? {} : { capability: wake.capability }),
     });
+    // A released child's wake went out: a send held for it whose hold runs out waits for it, answered `queued`.
+    if (written && wake.capability === undefined) this.restoringRecipients.wakeWentOut(wake.ownerSessionId, wake.childName);
   }
 
   private reserveRestoringRecipient(

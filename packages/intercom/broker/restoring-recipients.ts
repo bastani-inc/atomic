@@ -9,6 +9,12 @@ import { isReleasedReservationKey, normalizeReservationTarget, releasedReservati
 
 /** How long the broker holds a send for a subagent that is being restored; matches its owner's own wait (#3760). */
 export const RESTORING_RECIPIENT_HOLD_MS = 20_000;
+/**
+ * How long a send waits for a released subagent whose launching session is away, counted while it is away (see
+ * `ENDED_CHILD_OWNER_AWAY_MAX_MS`, the same bound): 7 days.
+ */
+export const OWNER_AWAY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+const OWNER_AWAY_DAYS = Math.round(OWNER_AWAY_MAX_MS / 86_400_000);
 /** The most a send can be held in total once its owner confirms it is waking the subagent, counted from the send's admission (#4326). */
 export const RESTORING_RECIPIENT_HOLD_MAX_MS = 120_000;
 /**
@@ -106,6 +112,11 @@ interface HeldEntry {
 	answered?: true;
 	/** Taken up again after a restart without its sender's wake chain: it never starts a wake on its own. */
 	noWake?: true;
+	/**
+	 * Its hold ran out after its child's wake went out: it is answered `queued` and waits for the child with no deadline,
+	 * until the child registers, its owner ends the reservation, or the owner is away longer than an owner may be.
+	 */
+	queuedPastHold?: true;
 }
 
 interface Reservation {
@@ -136,6 +147,11 @@ interface Reservation {
 	deferredWake?: { readonly dueAt: number; readonly timer: ReturnType<typeof setTimeout> };
 	/** The wake sent for the sends held now: how far down its chain, and when, so holds extend from it. */
 	sentWake?: { readonly depth: number; readonly at: number };
+	/**
+	 * A released child's wake was written to its owner (see {@link RestoringRecipients.wakeWentOut}): a send held for it
+	 * whose hold runs out is answered `queued` and kept, not failed. Cleared when the child is parked again.
+	 */
+	wokeOut?: true;
 	/** An answer to the child's own ask waits for it outside the held sends, and asked for a wake. */
 	answerWaiting?: boolean;
 	/**
@@ -172,8 +188,13 @@ export interface ReleasedWakeBudget {
 export interface ReleasedWakes {
 	readonly budget: ReleasedWakeBudget;
 	readonly wake: (wake: RestoringRecipientWake) => void;
-	/** A send held before its wake was deferred now waits for that wake, up to `timeoutMs`: answer its sender now. */
-	readonly deferred: (held: HeldSend, timeoutMs: number) => void;
+	/**
+	 * A send held before its wake was deferred now waits for that wake, up to `timeoutMs`, or, with none, for its child
+	 * with no deadline: answer its sender now.
+	 */
+	readonly deferred: (held: HeldSend, timeoutMs: number | undefined) => void;
+	/** How a send that waited for its child with no deadline ended. */
+	readonly log?: (text: string) => void;
 }
 
 export interface RestoringRecipientSizes {
@@ -391,6 +412,7 @@ export class RestoringRecipients {
 			addToIndex(this.byOwner, ownerSessionId, reservation);
 			// Nobody was asked to wake the child for the sends held meanwhile: the owner's next reservation asks.
 			reservation.wake = false;
+			delete reservation.wokeOut;
 			reservation.extended = false;
 		}
 	}
@@ -464,6 +486,7 @@ export class RestoringRecipients {
 		reservation.group = group;
 		reservation.dormant = dormant;
 		reservation.wake = wake;
+		if (!wake) delete reservation.wokeOut;
 		reservation.holdMs = reservationHoldMs(options);
 		reservation.starting = options.holdMs !== undefined;
 		if (options.replaceAliases === true && kept !== undefined) this.dropAliases(reservation, childTarget);
@@ -708,7 +731,7 @@ export class RestoringRecipients {
 		reservation.deferredWake = { dueAt: performance.now() + delay, timer };
 		const timeoutMs = this.holdTimeout(reservation);
 		for (const [held, entry] of reservation.held) {
-			if (held === fresh) continue;
+			if (held === fresh || entry.queuedPastHold === true) continue;
 			this.disarm(entry);
 			this.arm(held, entry, timeoutMs);
 			if (entry.answered === true) continue;
@@ -725,6 +748,16 @@ export class RestoringRecipients {
 	}
 
 	/**
+	 * The released child `childName`'s wake was written to its owner `ownerSessionId`: from now on a send held for it whose
+	 * hold runs out is answered `queued` and waits for the child with no deadline, instead of failing.
+	 */
+	wakeWentOut(ownerSessionId: string, childName: string): void {
+		const reservation = this.reservations.get(releasedReservationKey(childName));
+		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId || !reservation.wake) return;
+		reservation.wokeOut = true;
+	}
+
+	/**
 	 * The owner confirms it is waking this released child: every send held for it now may wait until
 	 * `RESTORING_RECIPIENT_HOLD_MAX_MS` after its admission, once per wake. Undefined when this owner holds no
 	 * reservation for the child; empty when this wake was already confirmed.
@@ -738,6 +771,7 @@ export class RestoringRecipients {
 		const extended: ExtendedHold[] = [];
 		const wokeAt = reservation.sentWake?.at ?? 0;
 		for (const [held, entry] of reservation.held) {
+			if (entry.queuedPastHold === true) continue;
 			const remaining = Math.max(0, Math.max(entry.admittedAt, wokeAt) + RESTORING_RECIPIENT_HOLD_MAX_MS - now);
 			this.disarm(entry);
 			this.arm(held, entry, remaining);
@@ -769,6 +803,7 @@ export class RestoringRecipients {
 		if (reservation !== undefined && reservation.gone === undefined) {
 			this.cameBack(reservation);
 			this.forget(reservation);
+			this.endQueued(reservation, "is handed on: the subagent registered");
 			held.push(...this.take(reservation));
 		}
 		if (registered === undefined) return held;
@@ -781,6 +816,7 @@ export class RestoringRecipients {
 			if (!hasGroup(registered.groups, orphan.group)) continue;
 			this.cameBack(orphan);
 			this.forget(orphan);
+			this.endQueued(orphan, "is handed on: the subagent registered");
 			held.push(...this.take(orphan));
 		}
 		return held;
@@ -800,6 +836,12 @@ export class RestoringRecipients {
 	): { readonly held: HeldSend[]; readonly gone?: string; readonly refusal?: string } | undefined {
 		const reservation = this.reservations.get(key);
 		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId) return undefined;
+		this.endQueued(
+			reservation,
+			goneReason !== undefined || refusal !== undefined
+				? "failed: the session that launched it gave it up"
+				: "is routed again: the session that launched it ended the reservation",
+		);
 		const held = this.take(reservation);
 		if (goneReason === undefined) {
 			this.forget(reservation);
@@ -826,13 +868,18 @@ export class RestoringRecipients {
 		for (const reservation of [...(this.byOwner.get(ownerSessionId) ?? [])]) {
 			if (returnAddress !== undefined && isReleasedReservationKey(reservation.key) && reservation.gone === undefined) {
 				this.orphans.set(reservation, returnAddress);
+				// A send waiting for the child with no deadline waits for its owner as long as an owner may be away.
+				for (const [held, entry] of reservation.held)
+					if (entry.queuedPastHold === true) this.arm(held, entry, Math.min(OWNER_AWAY_MAX_MS, MAX_TIMER_MS));
 				continue;
 			}
+			this.endQueued(reservation, "is routed again: the session that launched it left");
 			this.forget(reservation);
 			released.push(...this.take(reservation));
 		}
 		for (const oldest of this.orphans.keys()) {
 			if (this.orphans.size <= this.orphansMax) break;
+			this.endQueued(oldest, "is routed again: too many subagents wait for sessions that left");
 			this.forget(oldest);
 			released.push(...this.take(oldest));
 		}
@@ -992,9 +1039,21 @@ export class RestoringRecipients {
 	private expire(held: HeldSend, entry: HeldEntry): void {
 		const reservation = entry.reservation;
 		if (reservation.held.get(held) !== entry) return;
+		const orphaned = this.orphans.has(reservation);
+		// Its child's wake went out: it is answered `queued` and waits for the child, with no deadline, not failed.
+		if (!orphaned && reservation.wokeOut === true && reservation.wake && isReleasedReservationKey(reservation.key)) {
+			entry.queuedPastHold = true;
+			if (entry.answered !== true) {
+				entry.answered = true;
+				this.wakes?.deferred(held, undefined);
+			}
+			return;
+		}
 		this.detach(reservation, held);
-		if (this.orphans.has(reservation)) {
+		if (orphaned) {
 			const error = ownerSuspended(reservation, held);
+			if (entry.queuedPastHold === true)
+				this.logQueuedEnd(reservation, `failed: the session that launched it was away for ${OWNER_AWAY_DAYS} days`);
 			this.onExpired(held, error.message, error.code, error);
 			return;
 		}
@@ -1037,6 +1096,17 @@ export class RestoringRecipients {
 		removeFromIndex(this.byChild, normalizeTarget(reservation.childName), reservation);
 		removeFromIndex(this.byOwner, reservation.ownerSessionId, reservation);
 		for (const target of reservation.targets) removeFromIndex(this.byTarget, target, reservation);
+	}
+
+	/** Log how the sends `reservation` held with no deadline ended, as it is about to hand them on or refuse them. */
+	private endQueued(reservation: Reservation, how: string): void {
+		for (const entry of reservation.held.values()) if (entry.queuedPastHold === true) this.logQueuedEnd(reservation, how);
+	}
+
+	private logQueuedEnd(reservation: Reservation, how: string): void {
+		this.wakes?.log?.(
+			`Intercom: a message queued for released subagent ${JSON.stringify(reservation.childName)} after its hold ran out ${how}`,
+		);
 	}
 
 	private take(reservation: Reservation): HeldSend[] {
