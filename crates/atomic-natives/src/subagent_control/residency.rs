@@ -62,7 +62,7 @@ impl ResidencyInner {
 	fn change(
 		&mut self,
 		path: &ChildPath,
-		change: impl FnOnce(&mut ResidencyEntry),
+		edit: impl FnOnce(&mut ResidencyEntry),
 	) -> Result<(), ResidencyError> {
 		let Self { entries, loaded, evictable, .. } = self;
 		let entry = entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
@@ -70,7 +70,7 @@ impl ResidencyInner {
 		if entry.evictable() {
 			evictable.remove(&entry.last_used);
 		}
-		change(entry);
+		edit(&mut *entry);
 		if entry.evictable() {
 			evictable.insert(entry.last_used, path.clone());
 		}
@@ -124,10 +124,10 @@ impl Residency {
 	fn update(
 		&self,
 		path: &ChildPath,
-		change: impl FnOnce(&mut ResidencyEntry),
+		edit: impl FnOnce(&mut ResidencyEntry),
 	) -> Result<(), ResidencyError> {
 		let mut inner = self.lock()?;
-		inner.change(path, change)?;
+		inner.change(path, edit)?;
 		inner.shrink_to(self.capacity, None);
 		Ok(())
 	}

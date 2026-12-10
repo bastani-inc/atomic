@@ -525,7 +525,7 @@ mod tests {
 
 	use super::super::{
 		AgentRegistry, ChildPath, ChildSpec, Depth, LifecycleEvent, ParentContext, ReservationError,
-		StatusWatch,
+		ResidencyError, StatusWatch,
 	};
 	use super::*;
 
