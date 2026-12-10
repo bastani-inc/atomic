@@ -29,7 +29,7 @@ import type {
 	TaskExecutionHooks,
 	Usage,
 } from "../../shared/types.js";
-import { resolveTopLevelParallelRunningCapacity } from "../../shared/types.js";
+import { resolveExplicitTopLevelParallelRunningCapacity } from "../../shared/types.js";
 import { getOrCreateSubagentControl, unregisterSubagentControl } from "../inprocess/control-registry.js";
 import type { AttemptOutcome, ChildSpec, ParentContext, SubagentControlRuntime } from "../inprocess/runner.js";
 import type { SessionStartProgress } from "../inprocess/session-start-budget.js";
@@ -410,7 +410,7 @@ async function launchSingleInProcess(
 	const control = getOrCreateSubagentControl(
 		parent,
 		sessionRoot,
-		resolveTopLevelParallelRunningCapacity(options.runningCapacity),
+		resolveExplicitTopLevelParallelRunningCapacity(options.runningCapacity),
 	);
 	control.registerAgents([agent]);
 	const artifactsDir =

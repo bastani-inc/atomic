@@ -1,15 +1,14 @@
 use std::{
 	collections::BTreeMap,
-	sync::{Arc, Mutex},
+	sync::{Arc, Mutex, MutexGuard},
 };
 
-use super::{ChildPath, DEFAULT_EXECUTION_CAPACITY};
+use super::{ChildPath, DEFAULT_RESIDENT_RUNTIMES};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResidencyError {
 	UnknownChild,
 	NotUnloadable,
-	CapacityExhausted,
 	AlreadyProtected,
 }
 
@@ -18,7 +17,6 @@ impl std::fmt::Display for ResidencyError {
 		formatter.write_str(match self {
 			Self::UnknownChild => "child is not registered with residency",
 			Self::NotUnloadable => "child is not terminal, idle, and delivered",
-			Self::CapacityExhausted => "no residency slot is available",
 			Self::AlreadyProtected => "child already has a protected residency slot",
 		})
 	}
@@ -34,13 +32,48 @@ struct ResidencyEntry {
 	protected: bool,
 }
 
+impl ResidencyEntry {
+	fn unloadable(&self) -> bool {
+		self.loaded && self.terminal && !self.active_turn && !self.pending_delivery
+	}
+}
+
 #[derive(Default)]
 struct ResidencyInner {
 	entries: BTreeMap<ChildPath, ResidencyEntry>,
 	clock: u64,
 }
 
-/// LRU residency for loaded child runtimes.
+impl ResidencyInner {
+	fn tick(&mut self) -> u64 {
+		self.clock = self.clock.saturating_add(1);
+		self.clock
+	}
+
+	fn unload_least_recently_used(&mut self, keep: Option<&ChildPath>) -> Option<ChildPath> {
+		let candidate = self
+			.entries
+			.iter()
+			.filter(|(path, entry)| entry.unloadable() && !entry.protected && Some(*path) != keep)
+			.min_by_key(|(_, entry)| entry.last_used)
+			.map(|(path, _)| path.clone())?;
+		if let Some(entry) = self.entries.get_mut(&candidate) {
+			entry.loaded = false;
+		}
+		Some(candidate)
+	}
+
+	fn shrink_to(&mut self, capacity: usize, keep: Option<&ChildPath>) {
+		let mut loaded = loaded_count(self);
+		while loaded > capacity && self.unload_least_recently_used(keep).is_some() {
+			loaded -= 1;
+		}
+	}
+}
+
+/// LRU residency for loaded child runtimes. A load never waits: past
+/// `capacity`, idle runtimes unload least recently used first, and busy ones
+/// stay loaded until they become idle.
 #[derive(Clone)]
 pub struct Residency {
 	inner: Arc<Mutex<ResidencyInner>>,
@@ -49,7 +82,7 @@ pub struct Residency {
 
 impl Default for Residency {
 	fn default() -> Self {
-		Self::new(DEFAULT_EXECUTION_CAPACITY)
+		Self::new(DEFAULT_RESIDENT_RUNTIMES)
 	}
 }
 
@@ -62,16 +95,27 @@ impl Residency {
 		self.capacity
 	}
 
+	fn lock(&self) -> Result<MutexGuard<'_, ResidencyInner>, ResidencyError> {
+		self.inner.lock().map_err(|_| ResidencyError::UnknownChild)
+	}
+
+	fn update(
+		&self,
+		path: &ChildPath,
+		change: impl FnOnce(&mut ResidencyEntry),
+	) -> Result<(), ResidencyError> {
+		let mut inner = self.lock()?;
+		change(inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?);
+		inner.shrink_to(self.capacity, None);
+		Ok(())
+	}
+
 	pub fn register(&self, path: ChildPath, loaded: bool) -> Result<(), ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
+		let mut inner = self.lock()?;
 		if inner.entries.contains_key(&path) {
 			return Ok(());
 		}
-		if loaded && loaded_count(&inner) >= self.capacity {
-			return Err(ResidencyError::CapacityExhausted);
-		}
-		inner.clock = inner.clock.saturating_add(1);
-		let last_used = inner.clock;
+		let last_used = inner.tick();
 		inner.entries.insert(
 			path,
 			ResidencyEntry {
@@ -83,6 +127,7 @@ impl Residency {
 				protected: false,
 			},
 		);
+		inner.shrink_to(self.capacity, None);
 		Ok(())
 	}
 
@@ -91,14 +136,7 @@ impl Residency {
 	}
 
 	pub fn is_loaded(&self, path: &ChildPath) -> Result<bool, ResidencyError> {
-		self
-			.inner
-			.lock()
-			.map_err(|_| ResidencyError::UnknownChild)?
-			.entries
-			.get(path)
-			.map(|entry| entry.loaded)
-			.ok_or(ResidencyError::UnknownChild)
+		self.lock()?.entries.get(path).map(|entry| entry.loaded).ok_or(ResidencyError::UnknownChild)
 	}
 
 	pub fn loaded_count(&self) -> usize {
@@ -106,24 +144,18 @@ impl Residency {
 	}
 
 	pub fn touch(&self, path: &ChildPath) -> Result<(), ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
-		let clock = inner.clock.saturating_add(1);
-		inner.clock = clock;
-		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
-		entry.last_used = clock;
+		let mut inner = self.lock()?;
+		let clock = inner.tick();
+		inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?.last_used = clock;
 		Ok(())
 	}
 
 	pub fn set_terminal(&self, path: &ChildPath, terminal: bool) -> Result<(), ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
-		inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?.terminal = terminal;
-		Ok(())
+		self.update(path, |entry| entry.terminal = terminal)
 	}
 
 	pub fn set_active_turn(&self, path: &ChildPath, active: bool) -> Result<(), ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
-		inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?.active_turn = active;
-		Ok(())
+		self.update(path, |entry| entry.active_turn = active)
 	}
 
 	pub fn set_pending_delivery(
@@ -131,21 +163,19 @@ impl Residency {
 		path: &ChildPath,
 		pending: bool,
 	) -> Result<(), ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
-		inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?.pending_delivery = pending;
-		Ok(())
+		self.update(path, |entry| entry.pending_delivery = pending)
 	}
 
 	pub fn is_unloadable(&self, path: &ChildPath) -> Result<bool, ResidencyError> {
-		let inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
+		let inner = self.lock()?;
 		let entry = inner.entries.get(path).ok_or(ResidencyError::UnknownChild)?;
-		Ok(entry.loaded && entry.terminal && !entry.active_turn && !entry.pending_delivery)
+		Ok(entry.unloadable())
 	}
 
 	pub fn unload(&self, path: &ChildPath) -> Result<(), ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
+		let mut inner = self.lock()?;
 		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
-		if !(entry.loaded && entry.terminal && !entry.active_turn && !entry.pending_delivery) {
+		if !entry.unloadable() {
 			return Err(ResidencyError::NotUnloadable);
 		}
 		entry.loaded = false;
@@ -154,32 +184,14 @@ impl Residency {
 	}
 
 	pub fn evict_lru(&self) -> Option<ChildPath> {
-		let mut inner = self.inner.lock().ok()?;
-		let candidate = inner
-			.entries
-			.iter()
-			.filter(|(_, entry)| {
-				entry.loaded
-					&& entry.terminal
-					&& !entry.active_turn
-					&& !entry.pending_delivery
-					&& !entry.protected
-			})
-			.min_by_key(|(_, entry)| entry.last_used)
-			.map(|(path, _)| path.clone());
-		if let Some(path) = candidate.as_ref()
-			&& let Some(entry) = inner.entries.get_mut(path)
-		{
-			entry.loaded = false;
-		}
-		candidate
+		self.inner.lock().ok()?.unload_least_recently_used(None)
 	}
 
 	pub fn protect_for_load(
 		&self,
 		path: &ChildPath,
 	) -> Result<ProtectedResidencySlot, ResidencyError> {
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
+		let mut inner = self.lock()?;
 		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
 		if entry.protected {
 			return Err(ResidencyError::AlreadyProtected);
@@ -189,23 +201,14 @@ impl Residency {
 	}
 
 	pub fn ensure_child_loaded(&self, path: &ChildPath) -> Result<(), ResidencyError> {
-		if self.is_loaded(path)? {
-			self.touch(path)?;
-			return Ok(());
-		}
-		let protected = self.protect_for_load(path)?;
-		if self.loaded_count() >= self.capacity && self.evict_lru().is_none() {
-			drop(protected);
-			return Err(ResidencyError::CapacityExhausted);
-		}
-		let mut inner = self.inner.lock().map_err(|_| ResidencyError::UnknownChild)?;
-		let clock = inner.clock.saturating_add(1);
-		inner.clock = clock;
+		let mut inner = self.lock()?;
+		let clock = inner.tick();
 		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
-		entry.loaded = true;
 		entry.last_used = clock;
-		drop(inner);
-		drop(protected);
+		if !entry.loaded {
+			entry.loaded = true;
+			inner.shrink_to(self.capacity, Some(path));
+		}
 		Ok(())
 	}
 }

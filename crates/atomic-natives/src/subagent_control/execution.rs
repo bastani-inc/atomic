@@ -1,11 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use super::{AdmissionRefusal, DEFAULT_EXECUTION_CAPACITY};
+use super::AdmissionRefusal;
 
 #[derive(Clone)]
 pub struct ExecutionLimiter {
 	active: Arc<Mutex<usize>>,
-	capacity: usize,
+	capacity: Option<usize>,
 }
 
 impl Default for ExecutionLimiter {
@@ -16,24 +16,24 @@ impl Default for ExecutionLimiter {
 
 impl ExecutionLimiter {
 	pub fn new() -> Self {
-		Self::with_capacity(DEFAULT_EXECUTION_CAPACITY)
+		Self { active: Arc::new(Mutex::new(0)), capacity: None }
 	}
 
 	pub fn with_capacity(capacity: usize) -> Self {
-		Self { active: Arc::new(Mutex::new(0)), capacity }
+		Self { active: Arc::new(Mutex::new(0)), capacity: Some(capacity) }
 	}
 
-	pub fn capacity(&self) -> usize {
+	pub fn capacity(&self) -> Option<usize> {
 		self.capacity
 	}
 
 	pub fn active(&self) -> usize {
-		self.active.lock().map(|active| *active).unwrap_or(self.capacity)
+		*self.active.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
 	pub fn try_acquire(&self) -> Result<ExecutionGuard, AdmissionRefusal> {
-		let mut active = self.active.lock().map_err(|_| AdmissionRefusal::CapacityExhausted)?;
-		if *active >= self.capacity {
+		let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+		if self.capacity.is_some_and(|capacity| *active >= capacity) {
 			return Err(AdmissionRefusal::CapacityExhausted);
 		}
 		*active += 1;
@@ -41,9 +41,8 @@ impl ExecutionLimiter {
 	}
 
 	fn release(&self) {
-		if let Ok(mut active) = self.active.lock() {
-			*active = active.saturating_sub(1);
-		}
+		let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+		*active = active.saturating_sub(1);
 	}
 }
 

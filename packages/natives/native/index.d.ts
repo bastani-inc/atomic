@@ -114,7 +114,7 @@ export declare class StdinLease {}
  * weak reference to it.
  */
 export declare class SubagentControl {
-  constructor(parentPath: string, executionCapacity?: number | undefined | null)
+  constructor(parentPath: string, runningCapacity?: number | undefined | null)
   get parentPath(): string
   registerAgent(name: string): void
   admitChildSession(spec: NativeChildSpec, parent: NativeParentContext): NativeAdmissionResult

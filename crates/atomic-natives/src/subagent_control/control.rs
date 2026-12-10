@@ -10,9 +10,9 @@ use std::{
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 
 use super::{
-	AdmissionRefusal, AdmittedChild, AgentStatus, ChildPath, DEFAULT_EXECUTION_CAPACITY,
-	ExecutionGuard, ExecutionLimiter, GRACEFUL_INTERRUPTION_TIMEOUT_MS, Residency, ResidencyError,
-	StatusCallback, StatusUpdateCallback, TerminationCause,
+	AdmissionRefusal, AdmittedChild, AgentStatus, ChildPath, DEFAULT_RESIDENT_RUNTIMES,
+	ExecutionGuard, ExecutionLimiter, GRACEFUL_INTERRUPTION_TIMEOUT_MS, Residency, StatusCallback,
+	StatusUpdateCallback, TerminationCause,
 };
 /// Explicit termination causes. Timer/idle/wall-clock causes are intentionally
 /// absent, making timer-driven termination unrepresentable.
@@ -118,11 +118,12 @@ struct ControlState {
 }
 
 impl ControlState {
-	fn new(execution_capacity: usize) -> Self {
+	fn new(running_capacity: Option<usize>, resident_runtimes: usize) -> Self {
 		Self {
 			registry: super::AgentRegistry::new(),
-			limiter: ExecutionLimiter::with_capacity(execution_capacity),
-			residency: Residency::new(execution_capacity),
+			limiter: running_capacity
+				.map_or_else(ExecutionLimiter::new, ExecutionLimiter::with_capacity),
+			residency: Residency::new(resident_runtimes),
 			dispatch: Arc::new(DispatchGate::default()),
 			attempts: Mutex::new(HashMap::new()),
 			termination_receipts: Mutex::new(HashMap::new()),
@@ -149,23 +150,39 @@ pub struct SubagentControl {
 
 impl SubagentControl {
 	pub fn new(parent_path: impl AsRef<str>) -> Result<Self, String> {
-		Self::with_execution_capacity(parent_path, DEFAULT_EXECUTION_CAPACITY)
+		Self::with_resident_runtimes(parent_path, DEFAULT_RESIDENT_RUNTIMES)
 	}
 
 	pub fn with_execution_capacity(
 		parent_path: impl AsRef<str>,
 		capacity: usize,
 	) -> Result<Self, String> {
+		Self::with_state(parent_path, ControlState::new(Some(capacity), capacity))
+	}
+
+	pub fn with_resident_runtimes(
+		parent_path: impl AsRef<str>,
+		resident_runtimes: usize,
+	) -> Result<Self, String> {
+		Self::with_state(parent_path, ControlState::new(None, resident_runtimes))
+	}
+
+	fn with_state(parent_path: impl AsRef<str>, state: ControlState) -> Result<Self, String> {
 		let parent_path = ChildPath::new(parent_path)?;
-		Ok(Self { state: Arc::new(ControlState::new(capacity)), host: Weak::new(), parent_path })
+		Ok(Self { state: Arc::new(state), host: Weak::new(), parent_path })
 	}
 
 	pub(crate) fn with_host(
 		parent_path: ChildPath,
 		host: &Arc<HostMarker>,
-		capacity: usize,
+		running_capacity: Option<usize>,
 	) -> Self {
-		Self { state: Arc::new(ControlState::new(capacity)), host: Arc::downgrade(host), parent_path }
+		let resident_runtimes = running_capacity.unwrap_or(DEFAULT_RESIDENT_RUNTIMES);
+		Self {
+			state: Arc::new(ControlState::new(running_capacity, resident_runtimes)),
+			host: Arc::downgrade(host),
+			parent_path,
+		}
 	}
 
 	pub fn parent_path(&self) -> &ChildPath {
@@ -234,10 +251,11 @@ impl SubagentControl {
 			return Err(AdmissionRefusal::TerminalChild);
 		}
 		let guard = self.state.limiter.try_acquire()?;
-		self.state.residency.ensure_child_loaded(child.path()).map_err(|error| match error {
-			ResidencyError::CapacityExhausted => AdmissionRefusal::CapacityExhausted,
-			other => AdmissionRefusal::InvalidCwd(other.to_string()),
-		})?;
+		self
+			.state
+			.residency
+			.ensure_child_loaded(child.path())
+			.map_err(|error| AdmissionRefusal::InvalidCwd(error.to_string()))?;
 		self
 			.state
 			.residency
