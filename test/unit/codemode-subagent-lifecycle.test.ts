@@ -546,6 +546,61 @@ test("the model's own wait on an earlier task of a resumed child reports that at
 	}
 });
 
+test("a resume that a message moved and that cannot start its child reports why, once", async () => {
+	release = Promise.withResolvers<void>();
+	const workDir = await mkdtemp(join(tmpdir(), "moved-resume-cwd-"));
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'gone cwd',context:'fresh',progress:false,cwd:${JSON.stringify(workDir)}})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		await run(h, `return await tools.subagent({action:'pause',id:${JSON.stringify(child.childId)}})`);
+		await rm(workDir, { recursive: true, force: true });
+		const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+		assert.ok(subagent);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const resumed = await subagent.execute("moved-failed-resume", {
+			action: "resume",
+			id: child.childId,
+			message: "continue",
+		});
+		h.session.agent.clearSteeringQueue();
+		assert.match(getMessageText(resumed), /goes on in the background with your message/);
+		const reports = () =>
+			h.sessionManager
+				.getEntries()
+				.filter((entry) => entry.type === "custom_message" && entry.customType === "subagent_resume_outcome");
+		await vi.waitFor(() => assert.equal(reports().length, 1, "the failure is reported"), { timeout: 10_000 });
+		const [report] = reports();
+		assert.ok(report?.type === "custom_message");
+		assert.match(
+			String(report.content),
+			/did not start it: it could not be resumed: its working directory no longer exists/,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(reports().length, 1, "the failure is reported once");
+	} finally {
+		release.resolve();
+		await h.cleanup();
+		await rm(workDir, { recursive: true, force: true });
+	}
+});
+
 test("a message for the session moves a direct resume to the background, and the child still runs once", async () => {
 	release = Promise.withResolvers<void>();
 	const h = await createHarness({

@@ -112,6 +112,12 @@ export function scriptSendOutcome(
 	const { details } = result;
 	const outcome: Record<string, JsonValue> = { action: "send", target };
 	if (typeof details.messageId === "string") outcome.messageId = details.messageId;
+	if (!result.isError && details.pending === true) {
+		// The send goes on in the background, and a message reports its outcome: sending it again sends it twice.
+		outcome.outcome = "unknown";
+		outcome.reason = result.content.map(({ text }) => text).join("\n");
+		return outcome;
+	}
 	if (!result.isError) {
 		outcome.outcome = details.queued === true ? "queued" : details.delivered === true ? "delivered" : "cancelled";
 		return outcome;
