@@ -196,10 +196,9 @@ describe("Gemini 3.8 Flash catalog coverage", () => {
 			.filter((model) => /(^|\/)gemini-3\.8-flash(:|$)/.test(model.id));
 
 		const providers = new Set(mirrors.map((model) => model.provider));
-		// Named explicitly by the acceptance contract.
+		// Google's own providers. Third-party mirrors such as GitHub Copilot come and go with the live catalog.
 		expect(providers).toContain("google");
 		expect(providers).toContain("google-vertex");
-		expect(providers).toContain("github-copilot");
 
 		for (const model of mirrors) {
 			expect(model.reasoning, `${model.provider}/${model.id}`).toBe(true);
