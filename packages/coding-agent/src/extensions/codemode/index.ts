@@ -1,7 +1,13 @@
 import type { ExtensionFactory } from "../../core/extensions/types.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
-import { CODEMODE_TOOL_NAME, createCodemodeToolDefinition, loadCodemodeRenderers } from "./tool.js";
+import {
+	bindCodemodeNotices,
+	CODEMODE_TOOL_NAME,
+	type CodemodeToolOptions,
+	createCodemodeToolDefinition,
+	loadCodemodeRenderers,
+} from "./tool.js";
 
 export interface CodemodeExtensionOptions {
 	mode?: CodemodeMode;
@@ -26,27 +32,27 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 				// Partial context without sessionManager entries leaves renderer lazy.
 			}
 		});
-		atomic.registerTool(
-			createCodemodeToolDefinition({
-				models: options.models ?? true,
-				appendEntry: (type, data) => atomic.appendEntry(type, data),
-				notify: (message) => atomic.sendMessage(message, { triggerTurn: true, persistWhenStreaming: true }),
-				getToolNamespace: (name) => atomic.getAllTools().find((tool) => tool.name === name)?.namespace,
-				getToolGuidelines: () =>
-					new Map(atomic.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),
-				getMode: () =>
-					options.mode ??
-					(atomic.getSettings().codemode?.mode === "only" ? "only" : SETTINGS_DEFAULTS.codemode.mode),
-				getInlineBudget: () => options.inlineBudget ?? atomic.getSettings().codemode?.inlineBudget,
-				getModelOnlyTools: () => {
-					const active = new Set(atomic.getActiveTools());
-					return atomic
-						.getAllTools()
-						.filter((tool) => tool.exposure === "model-only" && active.has(tool.name))
-						.map((tool) => tool.name);
-				},
-			}),
+		const toolOptions: CodemodeToolOptions = {
+			models: options.models ?? true,
+			appendEntry: (type, data) => atomic.appendEntry(type, data),
+			getToolNamespace: (name) => atomic.getAllTools().find((tool) => tool.name === name)?.namespace,
+			getToolGuidelines: () =>
+				new Map(atomic.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),
+			getMode: () =>
+				options.mode ?? (atomic.getSettings().codemode?.mode === "only" ? "only" : SETTINGS_DEFAULTS.codemode.mode),
+			getInlineBudget: () => options.inlineBudget ?? atomic.getSettings().codemode?.inlineBudget,
+			getModelOnlyTools: () => {
+				const active = new Set(atomic.getActiveTools());
+				return atomic
+					.getAllTools()
+					.filter((tool) => tool.exposure === "model-only" && active.has(tool.name))
+					.map((tool) => tool.name);
+			},
+		};
+		bindCodemodeNotices(toolOptions, (message) =>
+			atomic.sendMessage(message, { triggerTurn: true, persistWhenStreaming: true }),
 		);
+		atomic.registerTool(createCodemodeToolDefinition(toolOptions));
 	};
 }
 export default createCodemodeExtension();

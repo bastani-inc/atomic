@@ -4,6 +4,7 @@ import type { SessionStore } from "../storage/session/types.js";
 import type { SupervisedCommandOwner } from "../tools/bash-pty-native.js";
 import type { AgentTaskHost } from "./agent-adapter.js";
 import type { TaskId, YieldReason } from "./contracts.js";
+import { insideScriptAwaitedCall } from "./foreground-calls.ts";
 import type { TaskHeartbeatMessage, TaskHeartbeatTarget } from "./heartbeat.js";
 import { type TaskSupervisor, taskTranscriptSource, type WaitLease } from "./supervisor.js";
 
@@ -532,6 +533,8 @@ export class ChildTaskWaits {
 	private readonly waits = new Map<WaitLease, TaskSupervisor>();
 
 	track(supervisor: TaskSupervisor, wait: WaitLease): void {
+		// A call a script awaits is not moved by a message: its script is.
+		if (insideScriptAwaitedCall()) return;
 		this.waits.set(wait, supervisor);
 		const remove = () => this.waits.delete(wait);
 		void supervisor.observeTaskWait(wait).then(remove, remove);

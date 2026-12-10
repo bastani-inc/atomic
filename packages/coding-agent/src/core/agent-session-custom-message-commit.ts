@@ -1,4 +1,5 @@
 import { holdsTurnsForDetachedResults } from "./agent-session-detached-tools.ts";
+import { moveWaitsForMessage } from "./agent-session-message-waits.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { keepRefusedInput } from "./agent-session-persistence-failures.ts";
 import {
@@ -182,6 +183,7 @@ async function commitCustomMessage<T>(
 			if (queued) startTurnAfterInterrupt(self, appMessage);
 		} else if (self.isStreaming || self._isPreparingRun) {
 			self._pendingCustomMessages.push(appMessage);
+			moveWaitsForMessage(self, "intercom-coordination");
 		} else {
 			await appendDurableStageAdmission(self, appMessage);
 		}
@@ -198,6 +200,7 @@ async function commitCustomMessage<T>(
 		await appendDurableStageAdmission(self, appMessage);
 	} else if ((self.isStreaming || self._isPreparingRun) && options?.triggerTurn === false) {
 		self._pendingCustomMessages.push(appMessage);
+		moveWaitsForMessage(self, "intercom-coordination");
 	} else if ((self.isStreaming || self._isPreparingRun) && useProtectedReconciliation) {
 		await queueProtectedStreamingCustomMessage(
 			self,
@@ -329,6 +332,7 @@ async function commitCustomMessages<T>(
 			}
 		} else if (self.isStreaming || self._isPreparingRun) {
 			self._pendingCustomMessages.push(...appMessages);
+			moveWaitsForMessage(self, "intercom-coordination");
 		} else {
 			await appendSentCustomMessages(self, appMessages);
 		}
@@ -341,6 +345,7 @@ async function commitCustomMessages<T>(
 		await appendSentCustomMessages(self, appMessages);
 	} else if ((self.isStreaming || self._isPreparingRun) && options?.triggerTurn === false) {
 		self._pendingCustomMessages.push(...appMessages);
+		moveWaitsForMessage(self, "intercom-coordination");
 	} else if ((self.isStreaming || self._isPreparingRun) && useProtectedReconciliation) {
 		await queueProtectedStreamingCustomMessages(self, appMessages, delivery, {
 			onQueued: () => {

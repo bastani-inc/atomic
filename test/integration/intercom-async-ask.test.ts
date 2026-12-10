@@ -73,6 +73,8 @@ function session(options: {
 	const tools = new Map<string, { execute: Execute }>();
 	const injected: InjectedMessage[] = [];
 	let idle = true;
+	/** A message for the session waits for the model's next step: the current call started before it arrived. */
+	let messageWaiting = false;
 	const record = (entry: Entry) => entries.push({ id: randomUUID(), timestamp: new Date().toISOString(), ...entry });
 	const context = {
 		hasUI: options.hasUI ?? true,
@@ -94,11 +96,16 @@ function session(options: {
 						commandWaitBudgetMs: options.automaticBudgetMs,
 						hasActiveTaskWaits: false,
 						foregroundWatchers: options.foregroundWatchers,
+						messageWaiting: () => messageWaiting,
 					}),
 				}),
 	};
 	const deliver = (message: { customType?: string; content?: string; details?: unknown }, sendOptions?: object) => {
 		injected.push({ customType: message.customType, content: message.content, options: sendOptions });
+		// As the session itself does: a message for it moves the calls it waits on to the background, and one that
+		// starts before the model reads it.
+		messageWaiting = true;
+		for (const release of [...(options.foregroundWatchers ?? [])]) release();
 		record({
 			type: "custom_message",
 			customType: message.customType,
@@ -110,11 +117,15 @@ function session(options: {
 	const pi = {
 		// As Atomic gives the shipped Intercom extension: how to move a model's foreground call to the background.
 		[Symbol.for("atomic.intercom/foreground-calls@1")]: (
-			host: { readonly foregroundWatchers?: Set<() => void> } | undefined,
+			host: { readonly foregroundWatchers?: Set<() => void>; readonly messageWaiting?: () => boolean } | undefined,
 			release: () => void,
 		) => {
 			const watchers = host?.foregroundWatchers;
 			if (watchers === undefined) return () => {};
+			if (host?.messageWaiting?.() === true) {
+				release();
+				return () => {};
+			}
 			watchers.add(release);
 			return () => watchers.delete(release);
 		},
@@ -165,6 +176,8 @@ function session(options: {
 		for (const handler of lifecycle.get(name) ?? []) await handler({ type: name, ...event }, context);
 	};
 	const call = (params: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> => {
+		// A new call is the model's next step: it has read what arrived before it.
+		messageWaiting = false;
 		const tool = tools.get("intercom");
 		assert.ok(tool, "the intercom tool is registered");
 		return tool.execute(randomUUID(), params, signal, undefined, context);
@@ -351,6 +364,37 @@ test("a message for the asker moves its wait for a reply to the background, and 
 	await until(() => asker.cards(/late answer/).length > 0, "the reply arrives as a message");
 	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
 	assert.equal(asker.cards(/late answer/).length, 1, "the reply arrives once");
+});
+
+test("two sessions that ask each other while both wait get each ask at once, and each reply once", async () => {
+	const firstWatchers = new Set<() => void>();
+	const secondWatchers = new Set<() => void>();
+	const first = await started({ name: "mutual-first", foregroundWatchers: firstWatchers });
+	const second = await started({ name: "mutual-second", foregroundWatchers: secondWatchers });
+	const longWait = { kind: "foreground", budgetMs: POLL_TIMEOUT_MS * 10 };
+
+	const startedAt = Date.now();
+	const [firstAsked, secondAsked] = await Promise.all([
+		first.call({ action: "ask", to: "mutual-second", message: "first question?", wait: longWait }),
+		second.call({ action: "ask", to: "mutual-first", message: "second question?", wait: longWait }),
+	]);
+	assert.ok(Date.now() - startedAt < POLL_TIMEOUT_MS, "neither ask waited for its budget");
+	for (const asked of [firstAsked, secondAsked]) {
+		assert.equal(asked.isError, false, asked.content[0]?.text);
+		assert.equal(asked.details.pending, true, asked.content[0]?.text);
+	}
+	await questionArrives(first, "second question\\?");
+	await questionArrives(second, "first question\\?");
+
+	const firstReplied = await first.call({ action: "reply", to: "mutual-second", message: "answer from first" });
+	const secondReplied = await second.call({ action: "reply", to: "mutual-first", message: "answer from second" });
+	assert.equal(firstReplied.isError, false, firstReplied.content[0]?.text);
+	assert.equal(secondReplied.isError, false, secondReplied.content[0]?.text);
+	await until(() => first.cards(/answer from second/).length > 0, "the first session gets its reply");
+	await until(() => second.cards(/answer from first/).length > 0, "the second session gets its reply");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(first.cards(/answer from second/).length, 1, "each reply arrives once");
+	assert.equal(second.cards(/answer from first/).length, 1, "each reply arrives once");
 });
 
 test("a reply within the foreground budget is returned inline and never repeated as a message (#4751)", async () => {

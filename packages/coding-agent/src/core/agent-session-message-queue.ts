@@ -5,6 +5,7 @@ import { commitAdmittedCustomMessage, commitAdmittedCustomMessages } from "./age
 import { holdsTurnsForDetachedResults } from "./agent-session-detached-tools.ts";
 import { wakeIdleSessionForHeartbeat } from "./agent-session-heartbeat-wake.ts";
 import { cancelHeldInput, heldInputView } from "./agent-session-held-input.ts";
+import { moveWaitsForMessage, noticeTaskId } from "./agent-session-message-waits.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { noteMessageSaved, recordPersistenceFailure } from "./agent-session-persistence-failures.ts";
 import {
@@ -856,25 +857,11 @@ export function _queueAgentMessage(
 	} else {
 		this.agent.steer(message);
 	}
-	const yieldReason = messageYieldReason(message);
-	this._agentTaskHost?.yieldTaskWaits(yieldReason);
-	this._childTaskWaits.yieldAll(yieldReason);
-	this._foregroundCalls.release(yieldReason);
+	moveWaitsForMessage(this, messageYieldReason(message), noticeTaskId(this, message));
 }
 
 function messageYieldReason(message: AgentMessage): YieldReason {
 	return message.role === "user" ? "input-needed" : "intercom-coordination";
-}
-
-/**
- * Why a foreground wait that starts now goes to the background at once: a message the run takes at its next turn
- * boundary waits, and the wait would put that boundary off. A follow-up waits for the run's end and a held message for
- * a resume, so neither moves a wait that starts later.
- */
-export function waitingMessageYieldReason(session: AgentSession): YieldReason | undefined {
-	const waiting = (session.agent as unknown as AgentQueueAccess).steeringQueue?.peek() ?? [];
-	if (waiting.length === 0) return undefined;
-	return waiting.some((message) => message.role === "user") ? "input-needed" : "intercom-coordination";
 }
 
 export function _drainQueuedAgentMessages(this: AgentSession): DrainedAgentQueues {

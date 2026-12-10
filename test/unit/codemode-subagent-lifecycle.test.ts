@@ -44,6 +44,26 @@ async function run(h: Harness, code: string, fails = false) {
 	return getMessageText(message);
 }
 
+/**
+ * Runs `code`, whose script waits on a child, and lets the children finish only once that wait has begun: the child's
+ * completion notice then comes for a task the script awaits, which moves no script to the background.
+ */
+async function runReleasingOnWait(h: Harness, code: string) {
+	const stop = h.session.subscribe((event) => {
+		if (
+			event.type === "tool_execution_start" &&
+			event.toolName === "subagent" &&
+			(event.args as { action?: unknown }).action === "wait"
+		)
+			release.resolve();
+	});
+	try {
+		return await run(h, code);
+	} finally {
+		stop();
+	}
+}
+
 test("a reopened parent rediscovers and resumes a script-launched child from its saved session", async () => {
 	const root = await mkdtemp(join(tmpdir(), "script-resume-"));
 	const open = (sessionManager: SessionManager) =>
@@ -104,8 +124,7 @@ test("a reopened parent rediscovers and resumes a script-launched child from its
 		assert.equal(child.childId, one.childId);
 		assert.equal(child.intercomTarget, one.intercomTarget);
 		assert.notEqual(child.taskId, one.taskId);
-		release.resolve();
-		const done = await run(
+		const done = await runReleasingOnWait(
 			h,
 			`return (await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})).result`,
 		);
@@ -341,8 +360,10 @@ test("a script waits for its child by the child id and Intercom name its launch 
 				outcome: "running",
 			});
 		}
-		release.resolve();
-		const waited = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.childId)}})`);
+		const waited = await runReleasingOnWait(
+			h,
+			`return await tools.subagent({action:'wait',id:${JSON.stringify(child.childId)}})`,
+		);
 		const settled = JSON.parse(waited.split("\n").at(-1)!);
 		assert.equal(settled.outcome, "settled");
 		assert.equal(settled.taskId, child.taskId);
@@ -450,8 +471,10 @@ test("a wait on an earlier task of a resumed child reports that attempt, and nam
 			`return (await tools.subagent({agent:'worker',task:'first pass',context:'fresh',progress:false})).tasks[0]`,
 		);
 		const child = JSON.parse(launched.split("\n").at(-1)!);
-		release.resolve();
-		const first = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
+		const first = await runReleasingOnWait(
+			h,
+			`return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`,
+		);
 		assert.equal(JSON.parse(first.split("\n").at(-1)!).outcome, "settled");
 		assert.equal(JSON.parse(first.split("\n").at(-1)!).currentTaskId, undefined, "no newer attempt yet");
 
@@ -492,8 +515,7 @@ test("the model's own wait on an earlier task of a resumed child reports that at
 			`return (await tools.subagent({agent:'worker',task:'first pass',context:'fresh',progress:false})).tasks[0]`,
 		);
 		const child = JSON.parse(launched.split("\n").at(-1)!);
-		release.resolve();
-		await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
+		await runReleasingOnWait(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.taskId)}})`);
 		release = Promise.withResolvers<void>();
 		const resumed = await run(
 			h,

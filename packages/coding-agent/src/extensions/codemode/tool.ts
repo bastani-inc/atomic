@@ -40,8 +40,24 @@ export interface CodemodeToolOptions {
 	getInlineBudget?: () => number | undefined;
 	/** Active model-only tools. Scripts cannot call them, so discovery answers an exact name with a hint. */
 	getModelOnlyTools?: () => readonly string[];
-	/** Delivers the notice of a script that went on in the background, starting a turn as a task completion does. */
-	notify?: (message: CodemodeCompletionMessage) => Promise<void> | void;
+}
+
+/** Per tool options, how the extension delivers the notice of a script that went on in the background. */
+const scriptNotices = new WeakMap<CodemodeToolOptions, (message: CodemodeCompletionMessage) => Promise<void> | void>();
+
+/** Lets scripts run with `options` go on in the background, delivering their notices through `notify`. */
+export function bindCodemodeNotices(
+	options: CodemodeToolOptions,
+	notify: (message: CodemodeCompletionMessage) => Promise<void> | void,
+): void {
+	scriptNotices.set(options, notify);
+}
+
+/** How scripts run with `options` deliver their notices; undefined keeps every script in the foreground. */
+export function codemodeNotices(
+	options: CodemodeToolOptions,
+): ((message: CodemodeCompletionMessage) => Promise<void> | void) | undefined {
+	return scriptNotices.get(options);
 }
 
 /** The notice a script that went on in the background delivers to its session once it ends. */

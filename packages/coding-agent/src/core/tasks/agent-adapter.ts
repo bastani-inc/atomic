@@ -3,7 +3,7 @@ import { asyncScope } from "../async-scope.ts";
 import { TaskCleanupError, type TaskCleanupPhase } from "./cleanup-error.js";
 import type * as C from "./contracts.js";
 import { trackAdmittedAgentTask } from "./execution-scope.js";
-import type { ForegroundCalls } from "./foreground-calls.ts";
+import { type ForegroundCalls, insideScriptAwaitedCall, noteScriptAwaitedTask } from "./foreground-calls.ts";
 import { defaultTaskHeartbeatMs, type TaskHeartbeatDelivery, TaskHeartbeatMonitor } from "./heartbeat.js";
 import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity, taskOwnerOfView } from "./owner-identity.ts";
 import { cancelPausedOwnerTasks } from "./pause.js";
@@ -44,6 +44,27 @@ export function trackForegroundWait(host: AgentTaskHost, wait: WaitLease): void 
 	messageWaitTrackers.get(taskOwnerOfView(host) ?? host)?.(wait);
 }
 
+/** Per owner, the tasks whose settlement a wait returned, newest last: their notices bring nothing new. */
+const settledByWaits = new WeakMap<object, Set<string>>();
+/** The most tasks per owner {@link settledByWaits} keeps. */
+const SETTLED_BY_WAITS_KEPT = 256;
+
+function noteSettledByWait(owner: object, taskId: string): void {
+	const settled = settledByWaits.get(owner) ?? new Set<string>();
+	settledByWaits.set(owner, settled);
+	settled.delete(taskId);
+	settled.add(taskId);
+	for (const oldest of settled) {
+		if (settled.size <= SETTLED_BY_WAITS_KEPT) break;
+		settled.delete(oldest);
+	}
+}
+
+/** Whether a wait through `host`, or a view of it, returned the settlement of the task `taskId`. */
+export function waitReturnedSettlement(host: AgentTaskHost, taskId: string): boolean {
+	return settledByWaits.get(taskOwnerOfView(host) ?? host)?.has(taskId) === true;
+}
+
 /** Per owner, its session's foreground calls: a message for the session moves them to the background. */
 const sessionForegroundCalls = new WeakMap<object, ForegroundCalls>();
 
@@ -73,6 +94,7 @@ export function watchForegroundCall(
  * while a message for the owner's session waits for the next turn boundary, which the wait would otherwise put off.
  */
 export function yieldModelWaitWhileMessagesWait(host: AgentTaskHost, wait: WaitLease): void {
+	if (insideScriptAwaitedCall()) return;
 	const owner = (taskOwnerOfView(host) ?? host) as AgentTaskHost;
 	const reason = sessionForegroundCalls.get(owner)?.waiting();
 	if (reason !== undefined) owner.ownerBinding.supervisor.yieldTaskWait(wait, reason);
@@ -351,6 +373,7 @@ export class AgentTaskHost {
 	 * `signal` ends the wait at once with `ObserverCancelled`, as it does when it is already aborted; the task keeps running.
 	 */
 	waitForTask(taskId: C.TaskId, budgetMs?: number, onRegistered?: (wait: WaitLease) => void, signal?: AbortSignal) {
+		noteScriptAwaitedTask(taskId);
 		let registered: WaitLease | undefined;
 		const stop = () => {
 			if (registered) this.supervisor.disposeTaskWait(registered);
@@ -362,6 +385,10 @@ export class AgentTaskHost {
 				this.trackMessageWait(wait);
 				onRegistered?.(wait);
 				if (signal?.aborted) stop();
+			})
+			.then((observed) => {
+				if (observed.ok && observed.value.kind === "settled") noteSettledByWait(this, taskId);
+				return observed;
 			})
 			.finally(() => signal?.removeEventListener("abort", stop));
 	}
@@ -387,6 +414,8 @@ export class AgentTaskHost {
 	}
 
 	private trackMessageWait(wait: WaitLease): void {
+		// A call a script awaits is not moved by a message: its script is.
+		if (insideScriptAwaitedCall()) return;
 		this.messageWaits.add(wait);
 		const remove = () => this.messageWaits.delete(wait);
 		void this.supervisor.observeTaskWait(wait).then(remove, remove);

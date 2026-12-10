@@ -4,6 +4,7 @@ import type { ToolResultMessage } from "@bastani/atomic-ai/compat";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import type { ExecuteToolOptions } from "./extensions/context-types.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.js";
+import { runNestedCall } from "./tasks/foreground-calls.ts";
 import { combineUsage } from "./usage-totals.ts";
 
 const runners = new WeakMap<AgentSession, NestedToolCallRunner>();
@@ -101,7 +102,9 @@ export function executeNestedToolCall(
 		});
 		runners.set(session, runner);
 	}
-	return runner.execute(callerId, name, args, options);
+	return runNestedCall(session.sessionManager.getSessionId(), callerId, () =>
+		runner!.execute(callerId, name, args, options),
+	);
 }
 
 export function recordNestedToolCalls(session: AgentSession, message: ToolResultMessage): void {

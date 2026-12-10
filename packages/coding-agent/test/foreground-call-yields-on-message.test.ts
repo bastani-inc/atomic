@@ -96,7 +96,13 @@ test("a foreground command started while a message waits for the next turn goes 
 	}
 });
 
-const ARRIVALS = ["user message", "Intercom message", "heartbeat", "completion notice"] as const;
+const ARRIVALS = [
+	"user message",
+	"Intercom message",
+	"heartbeat",
+	"completion notice",
+	"message without a turn",
+] as const;
 
 test.each(ARRIVALS)("a model's foreground command goes to the background when a %s arrives", async (arrival) => {
 	const harness = await createHarness({ settings: {}, initialActiveToolNames: [shell] });
@@ -155,7 +161,12 @@ test.each(ARRIVALS)("a model's foreground command goes to the background when a 
 				},
 				"trigger",
 			);
-		} else if (arrival === "heartbeat")
+		} else if (arrival === "message without a turn")
+			await session.sendCustomMessage(
+				{ customType: "test-note", content: "Change direction now", display: true },
+				{ triggerTurn: false },
+			);
+		else if (arrival === "heartbeat")
 			await session.sendCustomMessage(
 				{ customType: "test-heartbeat", content: "Change direction now", display: true },
 				{ triggerTurn: true, deliverAs: "steer", persistWhenStreaming: true },
@@ -229,7 +240,7 @@ test("a model's subagent wait started while a message waits for the next turn go
 	}
 });
 
-test("a codemode script goes to the background with the call it awaits when a message arrives, and its result arrives once", async () => {
+test("a codemode script goes to the background with the call it awaits when a message arrives, keeps running its calls, and its result arrives once", async () => {
 	const harness = await createHarness({
 		settings: {},
 		extensionFactories: [createCodemodeExtension()],
@@ -239,7 +250,8 @@ test("a codemode script goes to the background with the call it awaits when a me
 	const host = session.getAgentTaskHost();
 	const long = shellGate(shell, exitSeven);
 	const code = `const run = await tools.${shell}({ command: ${JSON.stringify(long.command)}, wait: { budgetMs: ${LONG_BUDGET_MS} }, timeout: 60 });
-return "script went on: " + run.output;`;
+const later = await tools.${shell}({ command: ${JSON.stringify(shell === "powershell" ? "Write-Output 'later call ran'" : "printf 'later call ran'")} });
+return "script went on: " + JSON.stringify(run) + " then " + JSON.stringify(later);`;
 	harness.setResponses([
 		fauxAssistantMessage(fauxToolCall("codemode", { code }), { stopReason: "toolUse" }),
 		fauxAssistantMessage("Read the message"),
@@ -264,13 +276,17 @@ return "script went on: " + run.output;`;
 			},
 			{ timeout: PROMPT_YIELD_MS },
 		);
-		long.open();
 		const notices = () =>
 			modelMessages(session).filter((message) => getMessageText(message).includes("Background codemode script"));
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(notices().length, 0, JSON.stringify(notices().map((m) => getMessageText(m))));
+		long.open();
 		await vi.waitFor(() => assert.equal(notices().length, 1, JSON.stringify(notices())), {
 			timeout: PROMPT_YIELD_MS,
 		});
-		assert.match(getMessageText(notices()[0]), /script went on/);
+		assert.match(getMessageText(notices()[0]), /script went on: [\s\S]*finished/, "the awaited command's own output");
+		assert.match(getMessageText(notices()[0]), /then [\s\S]*later call ran/, "a later call of the script still runs");
+		assert.doesNotMatch(getMessageText(notices()[0]), /Script failed|stopped/);
 		await settled(turn, PROMPT_YIELD_MS);
 	} finally {
 		session.pauseQueuedMessages();

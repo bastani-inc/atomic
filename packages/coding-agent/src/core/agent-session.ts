@@ -21,11 +21,8 @@ import { agentSessionDetachedToolMethods } from "./agent-session-detached-tools.
 import { agentSessionEventsMethods } from "./agent-session-events.ts";
 import { agentSessionExportMethods } from "./agent-session-export.ts";
 import { agentSessionExtensionBindingsMethods } from "./agent-session-extension-bindings.ts";
-import {
-	agentSessionMessageQueueMethods,
-	installQueuedMessageTaking,
-	waitingMessageYieldReason,
-} from "./agent-session-message-queue.ts";
+import { agentSessionMessageQueueMethods, installQueuedMessageTaking } from "./agent-session-message-queue.ts";
+import { waitingMessageYieldReason } from "./agent-session-message-waits.ts";
 import type { AgentSessionInternalSurface, AgentSessionPublicSurface, TurnPause } from "./agent-session-methods.ts";
 import { agentSessionModelsMethods } from "./agent-session-models.ts";
 import { agentSessionPersistenceFailureMethods } from "./agent-session-persistence-failures.ts";
@@ -343,8 +340,8 @@ class AgentSessionBase {
 	protected _inheritedHistory: import("./tools/history-protocol.ts").ProjectHistory | undefined;
 	protected _resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	protected _childTaskWaits = new ChildTaskWaits();
-	protected _foregroundCalls = new ForegroundCalls(() =>
-		waitingMessageYieldReason(this as unknown as AgentSessionInternalSurface),
+	protected _foregroundCalls = new ForegroundCalls(
+		weakly(this, (session) => waitingMessageYieldReason(session as unknown as AgentSessionInternalSurface)),
 	);
 	protected _taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
 	protected _settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
@@ -624,3 +621,15 @@ Object.assign(
 		_setRuntimeSnapshotsOverride: setRuntimeSnapshotsOverride,
 	},
 );
+
+/**
+ * `read` of `target` while it lives. A task owner can outlive the session that bound it, as a released subagent's does
+ * while its shell runs, and what the owner keeps must not keep that session reachable.
+ */
+function weakly<T extends object, R>(target: T, read: (target: T) => R): () => R | undefined {
+	const ref = new WeakRef(target);
+	return () => {
+		const live = ref.deref();
+		return live === undefined ? undefined : read(live);
+	};
+}

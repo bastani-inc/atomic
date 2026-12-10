@@ -9,6 +9,7 @@ import type { AgentTool } from "@bastani/atomic-agent-core";
 import { withBuiltinDiagnostics } from "../builtin-diagnostics.ts";
 import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
 import type { ExtensionRunner } from "./runner.ts";
+import { heldToolCallLifetime } from "./tool-call-lifetime.ts";
 import type { RegisteredTool } from "./types.ts";
 
 /**
@@ -21,12 +22,19 @@ export function wrapRegisteredTool(registeredTool: RegisteredTool, runner: Exten
 		execute: (id, args, signal, update) =>
 			withBuiltinDiagnostics(runner, async () => {
 				const lifetime = new AbortController();
-				const callSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+				const stopWithCall = () => lifetime.abort(signal?.reason);
+				if (signal?.aborted) stopWithCall();
+				else signal?.addEventListener("abort", stopWithCall, { once: true });
+				const callSignal = lifetime.signal;
 				const tool = wrapToolDefinition(registeredTool.definition, () => runner.createToolContext(id, callSignal));
 				try {
 					return await tool.execute(id, args, callSignal, update);
 				} finally {
-					lifetime.abort();
+					signal?.removeEventListener("abort", stopWithCall);
+					// Work the call left going on, such as a script in the background, ends its lifetime when it ends.
+					const held = heldToolCallLifetime(callSignal);
+					if (held === undefined) lifetime.abort();
+					else void held.then(() => lifetime.abort());
 				}
 			}),
 	};

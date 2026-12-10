@@ -29,6 +29,7 @@ import {
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_CODEMODE_MAX_WORKERS, getCodemodeWorkerUrlAsync, getEnvValue, getQuickJSWasmPath } from "../../config.js";
 import type { ExtensionToolContext } from "../../core/extensions/context-types.ts";
+import { holdToolCallLifetime } from "../../core/extensions/tool-call-lifetime.ts";
 import type { ToolNamespace } from "../../core/extensions/tool-types.ts";
 import {
 	hasUnmaskableSecret,
@@ -39,7 +40,12 @@ import {
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { foregroundCallsOf } from "../../core/tasks/agent-adapter.ts";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../../core/tasks/completion.ts";
-import { type ForegroundCalls, foregroundRelease } from "../../core/tasks/foreground-calls.ts";
+import {
+	type ForegroundCalls,
+	foregroundRelease,
+	holdMovableScript,
+	scriptAwaitsTask,
+} from "../../core/tasks/foreground-calls.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.js";
@@ -58,6 +64,7 @@ import {
 	type CodemodeToolDetails,
 	type CodemodeToolInput,
 	type CodemodeToolOptions,
+	codemodeNotices,
 	getCodemodeCallableTools,
 	toCodemodeDeclaration,
 } from "./tool.js";
@@ -774,9 +781,13 @@ export async function executeCodemode(
 	ctx: ExtensionToolContext | undefined,
 	options: CodemodeToolOptions = {},
 ): Promise<AgentToolResult<CodemodeToolDetails>> {
-	const notify = options.notify;
+	const notify = codemodeNotices(options);
 	const calls = sessionForegroundCalls(ctx);
 	if (notify === undefined || calls === undefined) return runCodemode(id, input, signal, update, ctx, options);
+	// The calls the script awaits run as its own: a message moves the script, never them, nor does the notice of a task
+	// one of them waits on.
+	const sessionId = ctx?.sessionManager.getSessionId() ?? "";
+	const releaseScript = holdMovableScript(sessionId, id);
 	const started = performance.now();
 	const script = new AbortController();
 	const stopWithCall = () => script.abort(signal?.reason);
@@ -792,8 +803,8 @@ export async function executeCodemode(
 		},
 		ctx,
 		options,
-	);
-	const release = foregroundRelease(calls);
+	).finally(releaseScript);
+	const release = foregroundRelease(calls, (taskId) => scriptAwaitsTask(sessionId, id, taskId));
 	let first:
 		| { readonly kind: "settled"; readonly result: AgentToolResult<CodemodeToolDetails> }
 		| { kind: "released" };
@@ -808,6 +819,11 @@ export async function executeCodemode(
 	}
 	if (first.kind === "settled") return first.result;
 	attached = false;
+	// The calls the script still makes run on after this call returns, until the script ends.
+	if (signal !== undefined) {
+		const releaseLifetime = holdToolCallLifetime(signal);
+		void run.then(releaseLifetime, releaseLifetime);
+	}
 	const session = ctx?.getCurrentSessionSignal?.() ?? ctx?.sessionSignal;
 	const stopWithSession = () => script.abort(session?.reason);
 	if (session?.aborted) stopWithSession();
