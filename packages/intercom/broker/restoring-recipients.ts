@@ -3,6 +3,7 @@ import { hasGroup } from "../group.js";
 import type { DeliveryFailureReasonCode } from "../types.js";
 import { type HoldSender, holdAdmitsSender } from "./group-membership.js";
 import { type IntercomRecipientGoneError, SubagentRecipientOwnerSuspendedError } from "./recipient-gone-errors.js";
+import type { WakeBudgetVerdict } from "./ended-child-wakes.js";
 import { ReleasedChildReservationError } from "./released-child-errors.js";
 import { isReleasedReservationKey, normalizeReservationTarget, releasedReservationKey } from "./released-children.js";
 
@@ -19,6 +20,8 @@ export const STARTING_RECIPIENT_HOLD_MAX_MS = 60 * 60_000;
 /** A reservation covers the child's name plus its Atomic session id and its pre-restart Intercom id. */
 const MAX_RESERVED_TARGETS = 8;
 const MAX_HELD_SENDS = 256;
+/** The longest delay one `setTimeout` takes (2^31 - 1 ms, about 24.8 days). */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /**
  * The most released-child reservations kept for owners that disconnected, across the broker (#4639); the oldest is
  * forgotten first.
@@ -104,6 +107,29 @@ interface Reservation {
 	/** Set once the owner reports the child gone; held and later senders get this refusal. */
 	gone?: string;
 	readonly held: Map<HeldSend, HeldEntry>;
+	/** A wake the bounds deferred: when it is due, its timer, and the chain of the send that asked for it. */
+	deferredWake?: { readonly dueAt: number; readonly timer: ReturnType<typeof setTimeout>; readonly chain?: string };
+	/** The wake sent for the sends held now: how far down its chain, and when, so holds extend from it. */
+	sentWake?: { readonly depth: number; readonly at: number };
+}
+
+/**
+ * The bounds on message wakes, shared with wakes of subagents that ended: a released child is woken by messages at most
+ * as often as they allow, and a chain of wakes stops at their depth.
+ */
+export interface ReleasedWakeBudget {
+	/** Whether a send from `chain`'s session may wake the child now, later (`deferMs`), or not at all (`why`). */
+	check(ownerSessionId: string, childName: string, chain: string | undefined): WakeBudgetVerdict;
+	/** Count a wake of the child, `depth` down its chain. */
+	commit(ownerSessionId: string, childName: string, depth: number): void;
+	/** The child came back from a wake `depth` down its chain: messages it sends wake one further down. */
+	awoke(ownerSessionId: string, childName: string, depth: number): void;
+}
+
+/** How wakes of released children are bounded, and how a wake the bounds deferred is sent once they allow it. */
+export interface ReleasedWakes {
+	readonly budget: ReleasedWakeBudget;
+	readonly wake: (wake: RestoringRecipientWake) => void;
 }
 
 export interface RestoringRecipientSizes {
@@ -146,6 +172,11 @@ function ownerSuspended(reservation: Reservation, held: Pick<HeldSend, "clientMe
 }
 
 const normalizeTarget = normalizeReservationTarget;
+
+/** Why a message did not wake a released child: the wake bounds refused it. */
+export function notWokenReason(childName: string, why: string): string {
+	return `Subagent ${JSON.stringify(childName)} was not woken for this message: ${why}. The message was not delivered.`;
+}
 
 export function restoringRecipientRetryReason(childName: string, starting = false): string {
 	return starting
@@ -240,6 +271,7 @@ export class RestoringRecipients {
 			error?: IntercomRecipientGoneError,
 		) => void,
 		private readonly orphansMax = ORPHANED_RESERVATIONS_MAX,
+		private readonly wakes?: ReleasedWakes,
 	) {}
 
 	/** Reservations kept for owners that disconnected (#4639). */
@@ -381,8 +413,7 @@ export class RestoringRecipients {
 			}
 		}
 		if (!wake || wasWakeable || reservation.held.size === 0) return undefined;
-		reservation.extended = false;
-		return this.wakeOf(reservation);
+		return this.wakeWithinBounds(reservation, undefined);
 	}
 
 	/**
@@ -428,6 +459,7 @@ export class RestoringRecipients {
 		sender: HoldSender,
 		held: HeldSend,
 		canHold: boolean,
+		chain?: string,
 	): RestoringRecipientAdmission {
 		const candidates = this.byTarget.get(normalizeTarget(target));
 		if (candidates === undefined) return { kind: "none" };
@@ -439,7 +471,7 @@ export class RestoringRecipients {
 		}
 		if (reservation === undefined) return { kind: "none" };
 		if (reservation.gone !== undefined) return { kind: "refused", reason: reservation.gone };
-		return this.holdOn(reservation, held, canHold);
+		return this.holdOn(reservation, held, canHold, chain);
 	}
 
 	/** Hold `held` for `reservation`, or refuse it when its client cannot wait or the reservation holds all it may. */
@@ -447,6 +479,7 @@ export class RestoringRecipients {
 		reservation: Reservation,
 		held: HeldSend,
 		canHold: boolean,
+		chain?: string,
 	): Exclude<RestoringRecipientAdmission, { kind: "none" }> {
 		const orphaned = this.orphans.has(reservation);
 		if (orphaned && (!canHold || reservation.held.size >= MAX_HELD_SENDS)) {
@@ -460,17 +493,72 @@ export class RestoringRecipients {
 				reasonCode: unrestoredReasonCode(reservation.key, reservation.wake),
 			};
 		}
-		const wake =
-			reservation.wake && !orphaned && reservation.held.size === 0
-				? this.wakeOf(reservation)
-				: undefined;
-		if (reservation.held.size === 0) reservation.extended = false;
-		const entry: HeldEntry = { timer: undefined, admittedAt: Date.now(), reservation };
-		this.arm(held, entry, reservation.holdMs);
+		let wake: RestoringRecipientWake | undefined;
+		if (reservation.wake && !orphaned && reservation.held.size === 0 && reservation.deferredWake === undefined) {
+			const verdict = this.wakes?.budget.check(reservation.ownerSessionId, reservation.childName, chain);
+			if (verdict !== undefined && !verdict.ok)
+				return { kind: "refused", reason: notWokenReason(reservation.childName, verdict.why) };
+			if (verdict?.deferMs !== undefined && verdict.deferMs > 0) this.deferWake(reservation, verdict.deferMs, chain);
+			else wake = this.sendWake(reservation, verdict?.depth ?? 1);
+		}
+		if (reservation.held.size === 0 && wake === undefined) reservation.extended = false;
+		// A send held while its wake is deferred waits for that wake and then for the hold every send gets.
+		const now = Date.now();
+		const timeoutMs = Math.max(reservation.holdMs, (reservation.deferredWake?.dueAt ?? now) - now + reservation.holdMs);
+		const entry: HeldEntry = { timer: undefined, admittedAt: now, reservation };
+		this.arm(held, entry, timeoutMs);
 		reservation.held.set(held, entry);
 		this.withHeld.add(reservation);
 		this.heldTotal += 1;
-		return { kind: "held", timeoutMs: reservation.holdMs, ...(wake === undefined ? {} : { wake }) };
+		return { kind: "held", timeoutMs, ...(wake === undefined ? {} : { wake }) };
+	}
+
+	/** The wake the bounds allow for `reservation`'s held sends now, if any; a deferred one is sent when it is due. */
+	private wakeWithinBounds(reservation: Reservation, chain: string | undefined): RestoringRecipientWake | undefined {
+		const verdict = this.wakes?.budget.check(reservation.ownerSessionId, reservation.childName, chain);
+		if (verdict !== undefined && !verdict.ok) {
+			const reason = notWokenReason(reservation.childName, verdict.why);
+			for (const held of this.take(reservation)) this.onExpired(held, reason, unrestoredReasonCode(reservation.key, true));
+			return undefined;
+		}
+		if (verdict?.deferMs !== undefined && verdict.deferMs > 0) {
+			this.deferWake(reservation, verdict.deferMs, chain);
+			return undefined;
+		}
+		return this.sendWake(reservation, verdict?.depth ?? 1);
+	}
+
+	/** Count the wake of `reservation` and return it, to send to its owner. */
+	private sendWake(reservation: Reservation, depth: number): RestoringRecipientWake {
+		this.wakes?.budget.commit(reservation.ownerSessionId, reservation.childName, depth);
+		reservation.sentWake = { depth, at: Date.now() };
+		reservation.extended = false;
+		return this.wakeOf(reservation);
+	}
+
+	/** Send `reservation`'s wake in `delayMs`, when the bounds next allow it; its held sends wait for it. */
+	private deferWake(reservation: Reservation, delayMs: number, chain: string | undefined): void {
+		this.clearDeferredWake(reservation);
+		const delay = Math.min(Math.max(1, Math.ceil(delayMs)), MAX_TIMER_MS);
+		const timer = setTimeout(() => {
+			if (reservation.deferredWake?.timer !== timer) return;
+			reservation.deferredWake = undefined;
+			this.liveTimers -= 1;
+			if (this.reservations.get(reservation.key) !== reservation || reservation.held.size === 0) return;
+			if (this.orphans.has(reservation) || !reservation.wake) return;
+			const wake = this.wakeWithinBounds(reservation, chain);
+			if (wake !== undefined) this.wakes?.wake(wake);
+		}, delay);
+		timer.unref?.();
+		this.liveTimers += 1;
+		reservation.deferredWake = { dueAt: Date.now() + delay, timer, ...(chain === undefined ? {} : { chain }) };
+	}
+
+	private clearDeferredWake(reservation: Reservation): void {
+		if (reservation.deferredWake === undefined) return;
+		clearTimeout(reservation.deferredWake.timer);
+		reservation.deferredWake = undefined;
+		this.liveTimers -= 1;
 	}
 
 	/**
@@ -485,8 +573,9 @@ export class RestoringRecipients {
 		reservation.extended = true;
 		const now = Date.now();
 		const extended: ExtendedHold[] = [];
+		const wokeAt = reservation.sentWake?.at ?? 0;
 		for (const [held, entry] of reservation.held) {
-			const remaining = Math.max(0, entry.admittedAt + RESTORING_RECIPIENT_HOLD_MAX_MS - now);
+			const remaining = Math.max(0, Math.max(entry.admittedAt, wokeAt) + RESTORING_RECIPIENT_HOLD_MAX_MS - now);
 			this.disarm(entry);
 			this.arm(held, entry, remaining);
 			extended.push({ held, timeoutMs: remaining });
@@ -515,6 +604,7 @@ export class RestoringRecipients {
 		const held: HeldSend[] = [];
 		const reservation = capability === undefined ? undefined : this.reservations.get(capability);
 		if (reservation !== undefined && reservation.gone === undefined) {
+			this.cameBack(reservation);
 			this.forget(reservation);
 			held.push(...this.take(reservation));
 		}
@@ -526,6 +616,7 @@ export class RestoringRecipients {
 				: orphan.dormant && capability !== undefined;
 			if (!takenByRegistration || orphan.gone !== undefined) continue;
 			if (!hasGroup(registered.groups, orphan.group)) continue;
+			this.cameBack(orphan);
 			this.forget(orphan);
 			held.push(...this.take(orphan));
 		}
@@ -685,7 +776,14 @@ export class RestoringRecipients {
 		}
 	}
 
+	/** The child of `reservation` registered: after a wake, the sends it makes now wake one further down the chain. */
+	private cameBack(reservation: Reservation): void {
+		if (reservation.sentWake !== undefined)
+			this.wakes?.budget.awoke(reservation.ownerSessionId, reservation.childName, reservation.sentWake.depth);
+	}
+
 	private forget(reservation: Reservation): void {
+		this.clearDeferredWake(reservation);
 		this.orphans.delete(reservation);
 		this.reservations.delete(reservation.key);
 		removeFromIndex(this.byChild, normalizeTarget(reservation.childName), reservation);
@@ -699,6 +797,8 @@ export class RestoringRecipients {
 		this.heldTotal -= reservation.held.size;
 		reservation.held.clear();
 		reservation.extended = false;
+		reservation.sentWake = undefined;
+		this.clearDeferredWake(reservation);
 		this.withHeld.delete(reservation);
 		return held;
 	}

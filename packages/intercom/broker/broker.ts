@@ -727,11 +727,22 @@ class IntercomBroker {
     console.error("Intercom broker released-asker reply route capacity reached; dropped routes are counted in broker_status");
   });
   private releasedReplyAcks = new Map<string, PendingReleasedReplyAck>();
-  private restoringRecipients = new RestoringRecipients((held, reason, reasonCode, error) =>
-    error === undefined ? this.failHeldSend(held, reason, reasonCode) : this.failHeldSendWith(held, error),
-  );
   /** #5999: the bounds on message wakes; with the durable wake queue, what they count outlives the broker too. */
   private readonly wakeBudget = new EndedChildWakeBudget();
+  /** Released children are woken by messages within the same bounds, counted under the same keys, as ended ones. */
+  private restoringRecipients = new RestoringRecipients(
+    (held, reason, reasonCode, error) =>
+      error === undefined ? this.failHeldSend(held, reason, reasonCode) : this.failHeldSendWith(held, error),
+    undefined,
+    {
+      budget: {
+        check: (owner, child, chain) => this.wakeBudget.check(departureKey(owner, child), chain),
+        commit: (owner, child, depth) => this.wakeBudget.commit(departureKey(owner, child), depth),
+        awoke: (owner, child, depth) => this.wakeBudget.awoke(departureKey(owner, child), depth),
+      },
+      wake: (wake) => this.wakeRestoringRecipientOwner(wake),
+    },
+  );
   /** #5999 durable wake queue: where messages for subagents that ended are kept, so a broker restart loses none. */
   private readonly endedQueue = new DurableEndedQueue({
     openStore: () => this.openEndedQueueStore(),
@@ -2885,7 +2896,13 @@ class IntercomBroker {
     // (the hold of a paused child, or of one starting) would hold its sender.
     const wakeSender = answersAsk === undefined && sendWakesEndedRecipient(clientMessage) ? wakeSenderOf(from) : undefined;
     if (wakeSender !== undefined && this.queueForEndedChildWake(held, target, wakeSender)) return true;
-    const admission = this.restoringRecipients.admit(target, sender, held, clientMessage.awaitRestoringRecipient === true);
+    const admission = this.restoringRecipients.admit(
+      target,
+      sender,
+      held,
+      clientMessage.awaitRestoringRecipient === true,
+      wakeSenderOf(from).wakeKey,
+    );
     if (admission.kind === "none")
       return this.holdForDepartedChild(held, target, sender, clientMessage.awaitRestoringRecipient === true, wakeSender);
     this.answerRestoringAdmission(held, admission);
