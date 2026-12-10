@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelsStoreEntry } from "@bastani/atomic-ai";
+import { getBuiltinModels } from "@bastani/atomic-ai/providers/all";
 import { afterEach, beforeEach, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
@@ -13,6 +14,7 @@ import { SettingsManager } from "../src/core/settings-manager.js";
 
 const provider = "github-copilot";
 const id = "account-chat";
+const known = getBuiltinModels(provider).find((model) => model.api === "openai-completions")?.id ?? "";
 const accountList = {
 	data: [
 		{
@@ -113,7 +115,6 @@ const receivers = {
 } satisfies Record<string, (rt: ModelRuntime) => ModelRuntime>;
 
 it.each(Object.entries(receivers))("refreshes and prompts with a %s runtime receiver (#5685)", async (_name, wrap) => {
-	const known = "gemini-3.8-flash";
 	const requests: string[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 		const request = new Request(input, init);
@@ -183,7 +184,7 @@ it.each(["preset", "fallback"] as const)(
 	"a usable %s handles the first prompt without an account lookup (#5685)",
 	async (choice) => {
 		const modelRuntime = await runtime();
-		const local = modelRuntime.getModel(provider, "gemini-3.8-flash");
+		const local = modelRuntime.getModel(provider, known);
 		assert.ok(local);
 		const settingsManager = SettingsManager.inMemory({ defaultProvider: provider, defaultModel: id });
 		const resourceLoader = new DefaultResourceLoader({
@@ -446,7 +447,7 @@ it("a superseded session restore cannot claim a miss observed before it started 
 
 it("reads an inherited model option once, after restoring the runtime (#5685)", async () => {
 	const modelRuntime = await runtime();
-	const selected = modelRuntime.getModel(provider, "gemini-3.8-flash");
+	const selected = modelRuntime.getModel(provider, known);
 	assert.ok(selected);
 	const marker = Symbol("session options");
 	const options = {
