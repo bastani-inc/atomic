@@ -265,6 +265,12 @@ async function startNode(
 		readonly deferWakeGate?: Promise<void>;
 		/** The first wake requests this broker takes are handed to it only once this settles, as when a take is slow. */
 		readonly firstTakeGate?: Promise<void>;
+		/** Writes to these sockets fail, as to a connection that just closed. */
+		readonly unwritable?: ReadonlySet<net.Socket>;
+		/** While `lost` is set, the hints other brokers send this one never reach it. */
+		readonly hints?: { lost: boolean };
+		/** Runs once each due time is written, before anyone is told of it. */
+		readonly afterDeferWake?: () => void;
 		/** Each due time written, with the wake generation it was for and what the database answered. */
 		readonly deferWakes?: Array<{ readonly wakeGeneration: number; readonly status: string }>;
 		/** #5607: the broker's host and process, as its membership records them. */
@@ -360,6 +366,7 @@ async function startNode(
 				await options.deferWakeGate;
 				const written = await inner.reservations.deferWake!(key, epoch, deferMs);
 				options.deferWakes?.push({ wakeGeneration: epoch.wakeGeneration, status: written.status });
+				options.afterDeferWake?.();
 				return written;
 			},
 		},
@@ -371,7 +378,10 @@ async function startNode(
 			published.push(hint);
 			return innerBus.publish(hint);
 		},
-		subscribe: (brokerId, listener) => innerBus.subscribe(brokerId, listener),
+		subscribe: (brokerId, listener) =>
+			innerBus.subscribe(brokerId, (event) => {
+				if (options.hints?.lost !== true) listener(event);
+			}),
 		close: () => innerBus.close(),
 	};
 	const sessions = new Map<string, BrokerConnectedSession>(
@@ -392,7 +402,7 @@ async function startNode(
 			sessions,
 			write: (socket, frame) => {
 				(socket as FakeSocket).frames.push(frame);
-				return true;
+				return options.unwritable?.has(socket) !== true;
 			},
 			writeConfirmed: (socket, frame, onSettled) => {
 				(socket as FakeSocket).frames.push(frame);
@@ -623,12 +633,18 @@ describe("router reservation wake (#4326)", () => {
 		};
 
 		/** An owner's broker that used up its child's minute of wakes, and a broker holding sends from another session. */
-		async function overTheRate(originBudget = new EndedChildWakeBudget()) {
+		async function overTheRate(
+			originBudget = new EndedChildWakeBudget(),
+			ownerOptions: { readonly afterDeferWake?: () => void; readonly unwritable?: ReadonlySet<net.Socket> } = {},
+			hints: { lost: boolean } = { lost: false },
+		) {
 			const shared = await cluster();
 			const ownerNode = await startNode(shared, {
 				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+				...ownerOptions,
 			});
 			const origin = await startNode(shared, {
+				hints,
 				releasedWakeBudget: releasedWakeBudget(originBudget),
 				answersDeferred: true,
 			});
@@ -675,6 +691,99 @@ describe("router reservation wake (#4326)", () => {
 			await flush();
 			assert.equal(wakeFramesOf(owner).length, 3, "the deferred wake goes out");
 			assert.deepEqual(origin.failedHeld, []);
+		});
+
+		test("a send held for a deferred wake outlives a jump of the database's clock before the wake, and is held the usual hold after it", async () => {
+			vi.useFakeTimers(FAKED);
+			// The database's clock jumps 30 s forward right after the owner's broker writes the due time: the wake looks
+			// due 30 s sooner than it is.
+			const { origin, owner, sender } = await overTheRate(undefined, {
+				afterDeferWake: () => vi.setSystemTime(Date.now() + 30_000),
+			});
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			assert.equal(origin.answered.length, 1);
+			// Past the hold the jumped clock gave it, but before the wake: still held.
+			for (let second = 0; second < 55; second++) {
+				vi.advanceTimersByTime(1_000);
+				await flush();
+			}
+			assert.deepEqual(origin.failedHeld, [], "held on while the wake it waits for has not gone out");
+			assert.equal(wakeFramesOf(owner).length, 2);
+			for (let second = 55; second < 61; second++) {
+				vi.advanceTimersByTime(1_000);
+				await flush();
+			}
+			assert.equal(wakeFramesOf(owner).length, 3, "the deferred wake went out");
+			// The usual hold from the wake, not from the jumped due time.
+			for (let second = 61; second < 75; second++) {
+				vi.advanceTimersByTime(1_000);
+				await flush();
+			}
+			assert.deepEqual(origin.failedHeld, [], "the child has the usual hold after the wake to come for it");
+		});
+
+		/** Lets `seconds` pass, a second at a time, as the brokers' timers and hints run. */
+		async function passSeconds(seconds: number): Promise<void> {
+			for (let second = 0; second < seconds; second++) {
+				vi.advanceTimersByTime(1_000);
+				await flush();
+			}
+		}
+
+		test("a hold that runs out after the child came back, before this broker was told, hands the send on instead of failing it", async () => {
+			vi.useFakeTimers(FAKED);
+			const hints = { lost: false };
+			const { ownerNode, origin, owner, sender, key } = await overTheRate(undefined, {}, hints);
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			assert.equal(origin.answered.length, 1);
+			// The owner gives the release up, as when the child comes back elsewhere; the hint never reaches this broker.
+			hints.lost = true;
+			ownerNode.router.restoringReleased(key, owner.info.id);
+			await flush();
+			await passSeconds(85);
+			assert.deepEqual(origin.failedHeld, []);
+			assert.ok(origin.dispatched.includes(id), "its hold ran out: it is handed on to the child");
+		});
+
+		test("a hold that runs out just after the deferred wake went out, before this broker was told, gives the child the usual hold", async () => {
+			vi.useFakeTimers(FAKED);
+			const { ownerNode, origin, sender, key } = await overTheRate();
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			assert.equal(origin.answered.length, 1);
+			const read = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(read.status === "active" && read.reservation.wakeDeferred === true);
+			// The wake goes out, and this broker is not told (as when the hint is lost).
+			const epoch = { fencingToken: read.reservation.fencingToken, wakeGeneration: read.reservation.wakeGeneration };
+			assert.equal(
+				(await ownerNode.state.reservations.wakeWentOut?.(reservationKeyFor(key), epoch))?.status,
+				"deferred",
+			);
+			await passSeconds(85);
+			assert.deepEqual(origin.failedHeld, [], "at the end of its hold, it gets the usual hold after the wake");
+			await passSeconds(20);
+			assert.equal(origin.failedHeld.length, 1, "and fails once that runs out with the child not back");
+		});
+
+		test("a deferred wake its owner could not be written stays deferred for the brokers holding sends", async () => {
+			vi.useFakeTimers(FAKED);
+			const unwritable = new Set<net.Socket>();
+			const { ownerNode, origin, owner, sender, key } = await overTheRate(undefined, { unwritable });
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			assert.equal(origin.answered.length, 1);
+			unwritable.add(owner.socket);
+			await passSeconds(61);
+			const read = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(read.status === "active");
+			assert.equal(read.reservation.wakeDeferred, true, "a wake not written to its owner did not go out");
 		});
 
 		test("a later send to the child while its wake is deferred is answered queued at once, and a sender that leaves keeps it held", async () => {

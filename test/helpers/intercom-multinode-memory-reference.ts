@@ -555,6 +555,7 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 		...(record.wakeDueAt !== undefined && record.wakeDueAt > Date.now()
 			? { wakeDueInMs: record.wakeDueAt - Date.now() }
 			: {}),
+		...(record.wakeDueAt !== undefined ? { wakeDeferred: true as const } : {}),
 		fencingToken: record.fencingToken,
 		...(record.gone === undefined ? {} : { gone: record.gone }),
 	});
@@ -693,6 +694,20 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 			}
 			record.wakeRequested = true;
 			return { status: "requested" };
+		},
+		async wakeWentOut(reservationKey, epoch) {
+			if (reservationKey.length === 0) return invalid("empty-reservation-key");
+			const record = shared.records.get(reservationKey);
+			if (
+				record === undefined ||
+				record.end !== undefined ||
+				record.wakeDueAt === undefined ||
+				record.fencingToken !== epoch.fencingToken ||
+				record.wakeGeneration !== epoch.wakeGeneration
+			)
+				return { status: "stale" };
+			delete record.wakeDueAt;
+			return { status: "deferred" };
 		},
 		async deferWake(reservationKey, epoch, deferMs) {
 			if (reservationKey.length === 0) return invalid("empty-reservation-key");

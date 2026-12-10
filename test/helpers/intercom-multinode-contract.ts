@@ -1880,6 +1880,19 @@ export function registerRestoringReservationStoreConformance(
 				status: "invalid",
 				reason: "empty-reservation-key",
 			});
+			// Deferred until its wake goes out, whatever the clocks say; only the owner's word for this generation ends it.
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDeferred, true);
+			assert.deepEqual(await b.wakeWentOut?.(RESERVATION_KEY, { ...epoch, wakeGeneration: wakeGeneration + 1 }), {
+				status: "stale",
+			});
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDeferred, true);
+			assert.deepEqual(await b.wakeWentOut?.(RESERVATION_KEY, epoch), { status: "deferred" });
+			const sent = expectStatus(await a.read(RESERVATION_KEY), "active").reservation;
+			assert.deepEqual(
+				{ deferred: sent.wakeDeferred, due: sent.wakeDueInMs },
+				{ deferred: undefined, due: undefined },
+			);
+			assert.deepEqual(await b.wakeWentOut?.(RESERVATION_KEY, epoch), { status: "stale" });
 
 			// Parked and made wakeable again: a new wake generation, with neither the deferral nor the chain of the last one.
 			await reserve(b, { wake: false });
