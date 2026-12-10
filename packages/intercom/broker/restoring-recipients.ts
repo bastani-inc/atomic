@@ -597,14 +597,20 @@ export class RestoringRecipients {
 	/**
 	 * An answer to the released child's own ask, held for it outside its held sends, asks to wake it: within the same
 	 * bounds as a send from the session that answered (`chain`), sharing the reservation's deferred wake. Without
-	 * `chain`, for an answer asked for again, the chain kept for the answer applies. `none` when the owner holds no
-	 * reservation for the child.
+	 * `chain`, for an answer asked for again, the chain kept for the answer applies. With `unknown`, for an answer whose
+	 * session's chain is not known any more, nothing is woken unless a chain is kept for the answer: it waits for the
+	 * child's next wake. `none` when the owner holds no reservation for the child.
 	 */
-	wakeForAnswer(ownerSessionId: string, childName: string, chain?: WakeChainEvidence): RestoringRecipientWake | "none" | undefined {
+	wakeForAnswer(
+		ownerSessionId: string,
+		childName: string,
+		chain?: WakeChainEvidence | "unknown",
+	): RestoringRecipientWake | "none" | undefined {
 		const reservation = this.reservations.get(releasedReservationKey(childName));
 		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId) return "none";
+		if (chain === "unknown" && reservation.answerChain === undefined) return undefined;
 		reservation.answerWaiting = true;
-		if (chain !== undefined) reservation.answerChain = chain;
+		if (chain !== undefined && chain !== "unknown") reservation.answerChain = chain;
 		if (reservation.deferredWake !== undefined) return undefined;
 		return this.wakeWithinBounds(reservation);
 	}

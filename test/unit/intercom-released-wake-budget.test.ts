@@ -301,4 +301,23 @@ describe("wakes of released children share the wake bounds of ended children", (
 		assert.equal(recipients.wakeForAnswer(OWNER, CHILD), undefined, "the replay is refused as the answer was");
 		assert.equal(wakes.length, 0);
 	});
+
+	test("an answer whose replier's chain is not known any more, as after a broker restart, waits for the child's next wake", () => {
+		const recipients = newRecipients();
+		release(recipients);
+		assert.equal(recipients.wakeForAnswer(OWNER, CHILD, "unknown"), undefined);
+		assert.equal(wakes.length, 0);
+		// Once the chain of an answer is known, an answer asked for again without it wakes the child within it.
+		assert.deepEqual(recipients.wakeForAnswer(OWNER, CHILD, budget.captureChain(undefined)), {
+			ownerSessionId: OWNER,
+			childName: CHILD,
+		});
+		release(recipients, OWNER, false);
+		release(recipients);
+		assert.deepEqual(
+			recipients.wakeForAnswer(OWNER, CHILD, "unknown"),
+			{ ownerSessionId: OWNER, childName: CHILD },
+			"asked for again, it wakes the child within the chain kept for it",
+		);
+	});
 });

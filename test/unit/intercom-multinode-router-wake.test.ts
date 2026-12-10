@@ -263,6 +263,8 @@ async function startNode(
 		readonly answersDeferred?: boolean;
 		/** Deferred wakes' due times are written only once this settles, as when the database is slow to answer. */
 		readonly deferWakeGate?: Promise<void>;
+		/** The first wake requests this broker takes are handed to it only once this settles, as when a take is slow. */
+		readonly firstTakeGate?: Promise<void>;
 		/** Each due time written, with the wake generation it was for and what the database answered. */
 		readonly deferWakes?: Array<{ readonly wakeGeneration: number; readonly status: string }>;
 		/** #5607: the broker's host and process, as its membership records them. */
@@ -276,6 +278,7 @@ async function startNode(
 	const { owners: _owners, ...ownerless } = inner.knownSessions;
 	const spied: Spied = { requestWakeCalls: [], takeWakeCalls: [], heldListCalls: 0 };
 	let consumeFailures = options.consumeFailures ?? 0;
+	let tookFirst = false;
 	const state: IntercomBrokerStateStore = (options.wrap ?? ((built: IntercomBrokerStateStore) => built))({
 		...inner,
 		...(options.withoutOwners === true ? { knownSessions: ownerless } : {}),
@@ -340,7 +343,12 @@ async function startNode(
 			takeWakeRequests: async (brokerId) => {
 				spied.takeWakeCalls.push(brokerId);
 				if (options.takeInvalid === true) return { status: "invalid", reason: "empty-broker-id" };
-				return inner.reservations.takeWakeRequests(brokerId);
+				const taken = await inner.reservations.takeWakeRequests(brokerId);
+				if (!tookFirst && taken.status === "taken" && taken.requests.length > 0) {
+					tookFirst = true;
+					await options.firstTakeGate;
+				}
+				return taken;
 			},
 			renew: async (lease) =>
 				options.loseReservationRenewals === true ? { status: "renewed" } : inner.reservations.renew(lease),
@@ -469,11 +477,12 @@ function reserve(
 	});
 }
 
+/** A send held by a broker of this version (`chain` from its sender, root by default), or by an older one (`null`). */
 async function seedHeldSend(
 	node: Node,
 	reservationKey: string,
 	sender: BrokerConnectedSession,
-	chain?: { readonly depth: number; readonly remainingMs: number },
+	chain: { readonly depth: number; readonly remainingMs: number } | null = { depth: 1, remainingMs: 0 },
 ): Promise<void> {
 	const id = randomUUID();
 	const held = await node.state.heldSends.hold({
@@ -485,7 +494,7 @@ async function seedHeldSend(
 			to: "child",
 			message: { id, timestamp: 1, content: { text: "hi" } },
 		} as HeldSendRequest,
-		...(chain === undefined ? {} : { chain }),
+		...(chain === null ? {} : { chain }),
 	});
 	assert.equal(held.status, "held");
 }
@@ -880,6 +889,71 @@ describe("router reservation wake (#4326)", () => {
 			await flush();
 			assert.equal(wakeFramesOf(owner).length, 1);
 			assert.deepEqual(ownerNode.wakesSent, [{ childName: "child", depth: 1 }]);
+		});
+
+		test("a send an older broker held, whose chain is not known, is not woken for again when the child becomes wakeable", async () => {
+			const node = await startNode(await cluster(), {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+			});
+			const owner = session("owner");
+			node.sessions.set(owner.info.id, owner);
+			const key = releasedReservationKey("child");
+			await seedHeldSend(node, reservationKeyFor(key), session("old-sender"), null);
+			reserve(node, key, owner, true);
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 0, "it waits for a wake another send asks for");
+			await seedHeldSend(node, reservationKeyFor(key), session("sender"));
+			reserve(node, key, owner, false);
+			await flush();
+			reserve(node, key, owner, true);
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 1, "a send whose chain is known wakes the child");
+		});
+
+		test("a wake request taken for a wake generation that changed before it was handled does not wake the child again", async () => {
+			vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+			let open: () => void = () => {};
+			const gate = new Promise<void>((resolve) => {
+				open = resolve;
+			});
+			const node = await startNode(await cluster(), {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+				firstTakeGate: gate,
+			});
+			const owner = session("owner");
+			node.sessions.set(owner.info.id, owner);
+			const key = releasedReservationKey("child");
+			reserve(node, key, owner, true);
+			await flush();
+			// A send held on another broker asks for the wake of this wake generation; the owner's broker takes the request
+			// at its outcome poll, and handles it late.
+			await seedHeldSend(node, reservationKeyFor(key), session("sender"));
+			const read = await node.state.reservations.read(reservationKeyFor(key));
+			assert.ok(read.status === "active");
+			const { fencingToken, wakeGeneration } = read.reservation;
+			assert.equal(
+				(
+					await node.state.reservations.requestWake(reservationKeyFor(key), {
+						fencingToken,
+						wakeGeneration,
+						messageId: "m",
+					})
+				).status,
+				"requested",
+			);
+			await vi.advanceTimersByTimeAsync(MULTI_NODE_OUTCOME_POLL_INTERVAL_MS);
+			assert.equal(wakeFramesOf(owner).length, 0);
+			// Meanwhile the child is parked and made wakeable again, and that generation's own request wakes it.
+			reserve(node, key, owner, false);
+			await flush();
+			reserve(node, key, owner, true);
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 1);
+			open();
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 1, "the earlier generation's request goes nowhere");
 		});
 
 		test("a deferred wake whose reservation ended before it was due does not wake a later release of the child", async () => {

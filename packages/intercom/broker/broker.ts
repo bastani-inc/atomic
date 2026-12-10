@@ -855,7 +855,7 @@ class IntercomBroker {
       if (this.restoringRecipients.releasedOwner(childName) !== ownerSessionId) return;
       // The answer comes from another session: the child is woken as far down the chain as that session is.
       const replier = this.sessions.get(replierSessionId);
-      const chain = replier === undefined ? undefined : this.wakeBudget.captureChain(wakeSenderOf(replier).wakeKey);
+      const chain = replier === undefined ? "unknown" : this.wakeBudget.captureChain(wakeSenderOf(replier).wakeKey);
       this.afterDeparture(() => this.wakeReleasedChildForReply(ownerSessionId, childName, chain));
     });
     this.pendingQuestions.failToConnectedAskerWhen((question, returnAddress) =>
@@ -2037,13 +2037,13 @@ class IntercomBroker {
         for (const child of validation.children) {
           published.push(this.reserveReleasedChild(currentId!, owner.registrationGroup, child, order));
           this.releasedAskerReplies.attach(child.childName, currentId!);
-          // #4751: a failed ask kept for the child wakes it again, so it is delivered.
-          if (
-            child.wake &&
-            (this.pendingQuestions.hasHeldForReleasedChild(child.childName, currentId!) ||
-              this.pendingQuestions.hasHeldForReleasedAsker(child.childName, currentId!))
-          )
+          // #4751: a failed ask kept for the child wakes it again, so it is delivered. A reply kept for it wakes it only
+          // as far down the chain as its replier was, when that is still known (not after a broker restart); otherwise it
+          // waits for the child's next wake.
+          if (child.wake && this.pendingQuestions.hasHeldForReleasedChild(child.childName, currentId!))
             this.wakeReleasedChildForReply(currentId!, child.childName);
+          else if (child.wake && this.pendingQuestions.hasHeldForReleasedAsker(child.childName, currentId!))
+            this.wakeReleasedChildForReply(currentId!, child.childName, "unknown");
           this.dispatchHeldSends(this.departedChildren.supersede(currentId!, child.childName));
         }
         // #5352: acknowledged once senders on other brokers can find the reservations (bounded by the router).
@@ -3798,13 +3798,20 @@ class IntercomBroker {
    * A reply or failure held for a released child's own ask wakes it within the same bounds as a message from a peer:
    * an ask brings one answer, but that answer still comes from another session. Over the rate, the wake goes out when
    * the bounds allow it; past the chain depth, it does not go out, and the answer waits for the child's next wake.
+   * `chain` is the replier's; a failure Intercom gives starts none; `unknown`, for a reply whose replier's chain is not
+   * known any more, wakes the child only with the chain kept for its answer, and otherwise waits for its next wake.
    */
-  private wakeReleasedChildForReply(ownerSessionId: string, childName: string, chain?: WakeChainEvidence): void {
+  private wakeReleasedChildForReply(
+    ownerSessionId: string,
+    childName: string,
+    chain?: WakeChainEvidence | "unknown",
+  ): void {
     const shared = this.restoringRecipients.wakeForAnswer(ownerSessionId, childName, chain);
     if (shared !== "none") {
       if (shared !== undefined) this.wakeRestoringRecipientOwner(shared);
       return;
     }
+    if (chain === "unknown") return;
     const key = departureKey(ownerSessionId, childName);
     if (this.deferredReplyWakes.has(key)) return;
     const evidence = chain ?? this.wakeBudget.captureChain(undefined);

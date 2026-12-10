@@ -3769,10 +3769,15 @@ export class MultiNodeRouter {
 	): Promise<{ readonly messageId: string; readonly chain?: RestoringReservationWakeChain } | undefined> {
 		const held = await this.state.heldSends.list(reservation.reservationKey);
 		// The first held send that may wake the child asks for the wake, with the chain the broker holding it stamped from
-		// its sender; one from a chain of wakes too long is passed over, and reaches the child with the one that wakes it.
+		// its sender. One from a chain of wakes too long is passed over, and reaches the child with the one that wakes it;
+		// so is one whose chain is not known (an older broker held it), which woke the child itself when it was held.
+		const bounded = this.host.releasedWakeBudget !== undefined;
 		const first =
 			held.status === "listed"
-				? held.sends.find((send) => this.chainRefusal(reservation, send.chain) === undefined)
+				? held.sends.find(
+						(send) =>
+							(!bounded || send.chain !== undefined) && this.chainRefusal(reservation, send.chain) === undefined,
+					)
 				: undefined;
 		if (first !== undefined)
 			return first.chain === undefined
@@ -3843,11 +3848,20 @@ export class MultiNodeRouter {
 		return verdict.ok ? undefined : verdict.why;
 	}
 
-	/** Tell the owners connected here that a send started holding for a released child they reserved (#4326). */
+	/**
+	 * Tell the owners connected here that a send started holding for a released child they reserved (#4326): each
+	 * request only while its reservation stands in the wake generation it was taken for, read when it is handled, so a
+	 * request handled late never wakes a later generation.
+	 */
 	private async deliverWakeRequests(): Promise<void> {
 		const taken = await this.state.reservations.takeWakeRequests(this.brokerId);
 		if (taken.status !== "taken") return;
-		for (const request of taken.requests) this.deliverWakeRequest(request);
+		for (const request of taken.requests) {
+			const current = await this.activeReservation(request.reservationKey);
+			if (current?.wake !== true || current.ownerSessionId !== request.ownerSessionId || !sameEpoch(current, request))
+				continue;
+			this.deliverWakeRequest(request);
+		}
 	}
 
 	/**
