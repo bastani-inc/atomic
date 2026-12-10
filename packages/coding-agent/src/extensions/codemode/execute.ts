@@ -46,6 +46,7 @@ import {
 	holdMovableScript,
 	scriptAwaitsTask,
 } from "../../core/tasks/foreground-calls.ts";
+import { holdSchedulerPlace } from "../../core/tools/tool-concurrency.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.js";
@@ -819,6 +820,9 @@ export async function executeCodemode(
 	}
 	if (first.kind === "settled") return first.result;
 	attached = false;
+	// The script keeps the call's place among the session's calls until it ends: a later call waits for it as for an
+	// exclusive call, and the calls the script makes are still the call's own.
+	holdSchedulerPlace(run);
 	// The calls the script still makes run on after this call returns, until the script ends.
 	if (signal !== undefined) {
 		const releaseLifetime = holdToolCallLifetime(signal);

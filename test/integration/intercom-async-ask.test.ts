@@ -65,6 +65,8 @@ function session(options: {
 	readonly subagentPolicy?: object;
 	/** The session's foreground calls: each watcher in it moves its call to the background when run. */
 	readonly foregroundWatchers?: Set<() => void>;
+	/** Holds the saves of incoming messages until it settles, as a slow store does. */
+	readonly saveGate?: Promise<void>;
 }) {
 	const sessionId = options.sessionId ?? randomUUID();
 	const entries: Entry[] = options.entries ?? [];
@@ -139,6 +141,7 @@ function session(options: {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntries(entries: readonly { customType: string; data: unknown }[]) {
+			await options.saveGate;
 			for (const { customType, data } of entries) await this.appendEntry(customType, data);
 		},
 		async appendEntry(customType: string, data: unknown) {
@@ -364,6 +367,27 @@ test("a message for the asker moves its wait for a reply to the background, and 
 	await until(() => asker.cards(/late answer/).length > 0, "the reply arrives as a message");
 	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
 	assert.equal(asker.cards(/late answer/).length, 1, "the reply arrives once");
+});
+
+test("a message for the sender moves its wait for a send's delivery to the background, and the send still arrives once", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const saved = Promise.withResolvers<void>();
+	const sender = await started({ name: "sender-moved", foregroundWatchers });
+	const recipient = await started({ name: "recipient-slow-save", saveGate: saved.promise });
+
+	const sending = sender.call({ action: "send", to: "recipient-slow-save", message: "slow to save" });
+	await until(() => foregroundWatchers.size > 0, "the send watches for a message for its session");
+	for (const release of [...foregroundWatchers]) release();
+	const sent = await sending;
+	assert.equal(sent.isError, false, sent.content[0]?.text);
+	assert.match(sent.content[0]?.text ?? "", /goes on in the background/);
+	assert.equal(recipient.cards(/slow to save/).length, 0, "the recipient has not saved it yet");
+
+	saved.resolve();
+	await until(() => recipient.cards(/slow to save/).length > 0, "the recipient saves the message");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(recipient.cards(/slow to save/).length, 1, "the message arrives once");
+	assert.equal(sender.cards(/was not delivered/).length, 0, "a delivered send reports nothing more");
 });
 
 test("two sessions that ask each other while both wait get each ask at once, and each reply once", async () => {

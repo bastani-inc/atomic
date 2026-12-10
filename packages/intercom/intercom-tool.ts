@@ -185,6 +185,34 @@ async function describeAskRecipient(client: IntercomClient, to: string, recipien
   return { name, state: "busy", currentAction: activity.startsWith("tool:") ? `running ${activity.slice(5)}` : activity };
 }
 
+/** Resolves once a message for the session `ctx` belongs to arrives; `stop` ends the watch. */
+function watchedRelease(ctx: Pick<ExtensionContext, "getAgentTaskHost">): {
+  readonly released: Promise<void>;
+  readonly stop: () => void;
+} {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const stop = watchForegroundCall(ctx, () => resolve());
+  return { released: promise, stop };
+}
+
+/** Reports the outcome of a send that went on in the background and was not delivered, as a message for the session. */
+async function reportBackgroundSend(
+  atomic: Pick<ExtensionAPI, "sendMessage">,
+  to: string,
+  outcome: { readonly content: readonly { readonly type: string; readonly text?: string }[] },
+): Promise<void> {
+  const text = outcome.content.map((part) => part.text ?? "").join("\n");
+  await atomic.sendMessage(
+    {
+      customType: "intercom_send_outcome",
+      content: `The send to ${to} that went on in the background was not delivered: ${text}`,
+      display: true,
+      details: { to },
+    },
+    { triggerTurn: true, persistWhenStreaming: true },
+  );
+}
+
 function askPendingText(askId: string, to: string, recipient: AskRecipient, stopped?: string): string {
   const state = recipient.state === "unknown"
     ? ""
@@ -822,7 +850,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               };
             }
             const messageId = retryIdentity.messageId;
-            const sending = await inTurn(connectedClient, (connection) => {
+            const turn = inTurn(connectedClient, (connection) => {
               const written = sendUnlessWorkflowTarget(connection, sendTo, {
                 messageId,
                 beforeWrite: guardWrite(messageId),
@@ -837,20 +865,66 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               });
               place?.wrote(connection);
               return written;
-            });
-            if (sending === undefined) {
-              const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
+            }).then((written) => written);
+            const attempt = retryIdentity;
+            const cancelled = (): IntercomAttemptResult => {
+              const retained = retainInconclusiveRetry(retryIdentities, attempt);
               retryIdentity = undefined;
               return {
-                content: [{ type: "text", text: "Cancelled" }],
+                content: [{ type: "text" as const, text: "Cancelled" }],
                 isError: true,
                 details: retryErrorDetails(retained.retryToken),
               };
-            }
-            const result = await sending;
-
-            if (result.queued === true) {
-              retryIdentities.release(retryIdentity);
+            };
+            const sent = async (result: SendResult): Promise<IntercomAttemptResult> => {
+              if (result.queued === true) {
+                retryIdentities.release(attempt);
+                retryIdentity = undefined;
+                await atomic.appendEntry("intercom_sent", {
+                  to,
+                  message: { text: message, attachments, replyTo },
+                  messageId: result.id,
+                  timestamp: Date.now(),
+                });
+                const endedQueue = endedRecipientQueue(result.target);
+                return {
+                  content: [{
+                    type: "text",
+                    text: endedQueue === undefined ? `Message queued for ${to}` : resumingRecipientText(to, endedQueue, false),
+                  }],
+                  isError: false,
+                  details: {
+                    messageId: result.id,
+                    delivered: false,
+                    queued: true,
+                    target: result.target,
+                    position: result.position,
+                    ...(endedQueue === undefined ? {} : { [endedQueue]: true as const }),
+                  },
+                };
+              }
+              if (!result.delivered) {
+                const retained = retainInconclusiveRetry(retryIdentities, attempt);
+                retryIdentity = undefined;
+                const errorText = result.reason ?? "Session may not exist or has disconnected.";
+                const unknown = outcomeUnknownResult(result);
+                return {
+                  content: [{
+                    type: "text",
+                    text: undeliveredText("Message", to, errorText, unknown),
+                  }],
+                  isError: true,
+                  details: retryToken === undefined
+                    ? { messageId: result.id, delivered: false, reason: result.reason, ...(unknown ? { outcome: "unknown" as const } : {}) }
+                    : {
+                        delivered: false,
+                        reason: result.reason,
+                        ...(unknown ? { outcome: "unknown" as const } : {}),
+                        ...(retained.retryToken === undefined ? {} : { retryToken: retained.retryToken }),
+                      },
+                };
+              }
+              retryIdentities.release(attempt);
               retryIdentity = undefined;
               await atomic.appendEntry("intercom_sent", {
                 to,
@@ -858,57 +932,44 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                 messageId: result.id,
                 timestamp: Date.now(),
               });
-              const endedQueue = endedRecipientQueue(result.target);
+              if (replyTo) activeReplyTracker().markReplied(replyTo);
               return {
-                content: [{
-                  type: "text",
-                  text: endedQueue === undefined ? `Message queued for ${to}` : resumingRecipientText(to, endedQueue, false),
-                }],
+                content: [{ type: "text", text: `Message sent to ${to}` }],
                 isError: false,
-                details: {
-                  messageId: result.id,
-                  delivered: false,
-                  queued: true,
-                  target: result.target,
-                  position: result.position,
-                  ...(endedQueue === undefined ? {} : { [endedQueue]: true as const }),
-                },
+                details: { messageId: result.id, delivered: true },
               };
+            };
+            // A message for this session moves the wait for the outcome to the background: the send goes on, and a message
+            // reports it if it is not delivered.
+            const moved = watchedRelease(ctx);
+            let first: { readonly kind: "sent"; readonly result: SendResult | undefined } | { readonly kind: "moved" };
+            try {
+              first = await Promise.race([
+                turn.then((result) => ({ kind: "sent" as const, result })),
+                moved.released.then(() => ({ kind: "moved" as const })),
+              ]);
+            } finally {
+              moved.stop();
             }
-            if (!result.delivered) {
-              const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
-              retryIdentity = undefined;
-              const errorText = result.reason ?? "Session may not exist or has disconnected.";
-              const unknown = outcomeUnknownResult(result);
-              return {
-                content: [{
-                  type: "text",
-                  text: undeliveredText("Message", to, errorText, unknown),
-                }],
-                isError: true,
-                details: retryToken === undefined
-                  ? { messageId: result.id, delivered: false, reason: result.reason, ...(unknown ? { outcome: "unknown" as const } : {}) }
-                  : {
-                      delivered: false,
-                      reason: result.reason,
-                      ...(unknown ? { outcome: "unknown" as const } : {}),
-                      ...(retained.retryToken === undefined ? {} : { retryToken: retained.retryToken }),
-                    },
-              };
-            }
-            retryIdentities.release(retryIdentity);
-            retryIdentity = undefined;
-            await atomic.appendEntry("intercom_sent", {
-              to,
-              message: { text: message, attachments, replyTo },
-              messageId: result.id,
-              timestamp: Date.now(),
-            });
-            if (replyTo) activeReplyTracker().markReplied(replyTo);
+            if (first.kind === "sent") return first.result === undefined ? cancelled() : await sent(first.result);
+            void turn
+              .then(
+                (result) => (result === undefined ? cancelled() : sent(result)),
+                (error: unknown): IntercomAttemptResult => ({
+                  content: [{ type: "text", text: `Failed to send: ${getErrorMessage(error)}` }],
+                  isError: true,
+                  details: { error: true },
+                }),
+              )
+              .then((outcome) => (outcome.isError === true ? reportBackgroundSend(atomic, to, outcome) : undefined))
+              .catch(() => {});
             return {
-              content: [{ type: "text", text: `Message sent to ${to}` }],
+              content: [{
+                type: "text",
+                text: `A message for this session arrived, so the send to ${to} goes on in the background. If it is not delivered, a message says so.`,
+              }],
               isError: false,
-              details: { messageId: result.id, delivered: true },
+              details: { messageId, delivered: false, pending: true },
             };
           } catch (error) {
             let failure = error;

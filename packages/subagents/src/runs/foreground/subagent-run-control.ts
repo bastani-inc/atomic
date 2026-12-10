@@ -13,6 +13,7 @@ import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { subagentStartStatus } from "../shared/start-progress.js";
 import { attemptKeptHere, type SubagentAttemptReason } from "./attempt-notice.js";
 import { awaitAutomaticRecoveryGuard, beginSubagentRecoveryLifecycle } from "./crash-loop-guard.js";
+import { messageForSession } from "./model-wait-yield.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -984,6 +985,7 @@ async function stopChildren(
 
 /** What {@link unlessInterrupted} gives when the turn that asked for the work was interrupted first. */
 const INTERRUPTED = Symbol("interrupted");
+const MOVED: unique symbol = Symbol("moved");
 
 /**
  * `work`'s outcome, or {@link INTERRUPTED} once `signal` aborts first: an interrupted turn does not wait for run control
@@ -1000,6 +1002,14 @@ function unlessInterrupted<T>(work: Promise<T>, signal: AbortSignal | undefined)
 	if (signal.aborted) interrupt();
 	else signal.addEventListener("abort", interrupt, { once: true });
 	return Promise.race([work, interrupted.promise]).finally(() => signal.removeEventListener("abort", interrupt));
+}
+
+/** The answer of a resume that a message for the session moved to the background: it goes on. */
+function movedResume(record: OwnedChild, message: string | undefined) {
+	return controlResult(
+		`A message for this session arrived, so the resume of ${label(record)} goes on in the background${message ? " with your message" : ""}. Its result arrives as a task completion; subagent({ action: "status", id: "${record.childId}" }) shows how it is going.`,
+		{ action: "resume", children: [] },
+	);
 }
 
 /** The answer of a resume its caller's turn interrupted: whether the resume was withdrawn, or had begun and goes on. */
@@ -1175,17 +1185,27 @@ async function resumeChild(
 	// on: a child it ran again was recorded over the record read for it by then. A queued resume's wake keeps the record
 	// it reads itself.
 	void resuming.then(read.release, read.release);
-	let outcome: SubagentChildRestoreOutcome | typeof INTERRUPTED;
+	let outcome: SubagentChildRestoreOutcome | typeof INTERRUPTED | typeof MOVED;
+	// A message for this session moves a direct resume to the background: it cannot be withdrawn, and goes on. A queued
+	// resume answers at once.
+	const arrival = queued === undefined ? messageForSession(ctx.getAgentTaskHost?.()) : undefined;
 	try {
 		// A queued resume answers an interruption itself; a direct one cannot be withdrawn, and goes on.
-		outcome = await (queued ?? unlessInterrupted(Promise.race([admission.promise, resuming]), signal));
+		outcome = await (queued ??
+			Promise.race([
+				unlessInterrupted(Promise.race([admission.promise, resuming]), signal),
+				...(arrival === undefined ? [] : [arrival.arrived.then((): typeof MOVED => MOVED)]),
+			]));
 	} catch (error) {
 		if (error instanceof ReleasedChildResumeInterruptedError)
 			return interruptedResume(record, error.withdrawn, message);
 		// A wake relaunched the child before it took this resume: it runs, so resume refuses it.
 		if (error instanceof ReleasedChildResumeRunningError) return alreadyRunning(record, error.taskId);
 		throw error;
+	} finally {
+		arrival?.stop();
 	}
+	if (outcome === MOVED) return movedResume(record, message);
 	if (outcome === INTERRUPTED) return interruptedResume(record, false, message);
 	if (outcome.kind === "terminal") return errorResult(action, `${label(record)} is terminal and cannot be resumed.`);
 	if (outcome.kind === "crash-loop-paused")

@@ -24,6 +24,28 @@ export function resolveToolConcurrency<TArgs>(
 	}
 }
 
+/** The place a scheduled call holds while it runs, and the work it keeps the place for after it returns. */
+interface SchedulerPlace {
+	readonly holds: Promise<void>[];
+}
+
+/** The place of the call that runs now, in whichever scheduler gave it. */
+const currentPlace = asyncScope<SchedulerPlace>();
+
+/**
+ * Keeps the place of the call that runs now until `work` settles, also after the call returns: later calls wait for it
+ * as they wait for the call, and the calls the work makes are still the call's own. A call that runs unscheduled keeps
+ * no place.
+ */
+export function holdSchedulerPlace(work: Promise<unknown>): void {
+	currentPlace.getStore()?.holds.push(
+		work.then(
+			() => undefined,
+			() => undefined,
+		),
+	);
+}
+
 /**
  * Orders tool executions in the order they start. The agent loop starts a batch's calls in
  * assistant-message order, so an exclusive call observes every earlier call's effects and no
@@ -56,21 +78,31 @@ export class ToolExecutionScheduler {
 				: this.#lastExclusive
 					? [this.#lastExclusive]
 					: [];
+		const place: SchedulerPlace = { holds: [] };
 		const execute = () => {
 			const scope = { mode, active: true };
-			return this.#scope.run(scope, async () => {
-				try {
-					return await run();
-				} finally {
-					scope.active = false;
-				}
-			});
+			return this.#scope.run(scope, () =>
+				currentPlace.run(place, async () => {
+					try {
+						return await run();
+					} finally {
+						if (place.holds.length === 0) scope.active = false;
+						else
+							void Promise.all(place.holds).then(() => {
+								scope.active = false;
+							});
+					}
+				}),
+			);
 		};
 		const task = blockers.length === 0 ? invoke(execute) : Promise.all(blockers).then(execute);
-		const settled = task.then(
-			() => undefined,
-			() => undefined,
-		);
+		const settled = task
+			.then(
+				() => undefined,
+				() => undefined,
+			)
+			.then(() => Promise.all(place.holds))
+			.then(() => undefined);
 		if (mode === "exclusive") {
 			this.#lastExclusive = settled;
 			this.#sharedSinceExclusive.clear();

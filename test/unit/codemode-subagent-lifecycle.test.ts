@@ -545,3 +545,60 @@ test("the model's own wait on an earlier task of a resumed child reports that at
 		await h.cleanup();
 	}
 });
+
+test("a message for the session moves a direct resume to the background, and the child still runs once", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			// Loaded as Atomic loads the shipped extension, which it gives how to move a model's call to the background.
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'moved resume',context:'fresh',progress:false})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		await run(h, `return await tools.subagent({action:'pause',id:${JSON.stringify(child.childId)}})`);
+		const subagent = h.session.agent.state.tools.find((tool) => tool.name === "subagent");
+		assert.ok(subagent);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const resumed = await subagent.execute("direct-resume", {
+			action: "resume",
+			id: child.childId,
+			message: "continue the moved review",
+		});
+		h.session.agent.clearSteeringQueue();
+		assert.match(getMessageText(resumed), /goes on in the background with your message/);
+		assert.notEqual(resumed.isError, true);
+		release.resolve();
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					h.sessionManager
+						.getEntries()
+						.some(
+							(entry) =>
+								entry.type === "custom_message" &&
+								entry.customType === "task-completion" &&
+								String(entry.content).includes("completed: "),
+						),
+					"the resumed child's notice arrives",
+				),
+			{ timeout: 10_000 },
+		);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
