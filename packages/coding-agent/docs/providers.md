@@ -369,6 +369,7 @@ The following table shows the environment variable and the `auth.json` key of ea
 | GitHub Copilot | `COPILOT_GITHUB_TOKEN` | `github-copilot` |
 | Google Decisions | Reuses `google` API key, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` | *(uses `google`)* |
 | Google Gemini | `GEMINI_API_KEY` | `google` |
+| Gemini Images | Reuses `google` API key, `GEMINI_API_KEY`, or `GOOGLE_API_KEY` | *(uses `google`)* |
 | Google Vertex AI | `GOOGLE_CLOUD_API_KEY` (or Application Default Credentials (ADC) / service account) | `google-vertex` |
 | Groq | `GROQ_API_KEY` | `groq` |
 | Hugging Face | `HF_TOKEN` | `huggingface` |
@@ -722,6 +723,16 @@ The following table shows frequent Gemini Decisions errors, and what to do:
 
 When fallback is allowed, structured decisions try the next applicable candidate or the current chat model. A chat fallback does not return probabilities. Direct codemode calls report the failure, and they do not select a different model. See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
 
+### Gemini Images {#gemini-images}
+
+`google-images` generates and edits images with Google's Nano Banana models, such as `gemini-nano-banana-3` and `gemini-3-pro-image`. It uses the [Gemini API](https://ai.google.dev/gemini-api/docs/image-generation). Call these models from [codemode](/codemode#gemini-image-options-and-constraints) or from an extension. They never show in `/model`.
+
+- **Key:** Atomic uses your Gemini API key in this order: the key that you saved with `/login google`, `GEMINI_API_KEY`, then `GOOGLE_API_KEY`. There is no `/login google-images` entry. A Vertex AI credential does not work.
+- **Privacy:** Atomic asks Google not to store the requests. Atomic does not follow a redirect, so your key goes only to the configured endpoint.
+- **Errors:** A blocked prompt or image returns a `moderation-blocked` error. A used-up daily quota returns `quota-exceeded`. Atomic does not retry either error.
+
+For the models and their options, see [Use image models](/models#use-image-models).
+
 ### TypeSafe Jev {#typesafe-jev}
 
 `typesafe/jev-latest` and `typesafe/jev-1.14.0` are the direct TypeSafe classifiers of Atomic. Save your key with `/login typesafe`, or set `TYPESAFE_API_KEY`. Stored credentials have priority.
@@ -738,7 +749,7 @@ Know these rules when you use TypeSafe Jev:
   - **OpenCode Zen:** `opencode/jev-1.13`, `jev-1.13-free`. 32K, text only.
 - **Failures and fallback:** Atomic skips classifier candidates when a schema is not a finite Choice. For missing credentials, size refusals, refusals, or malformed classifier output, Atomic uses your chat model or the next candidate. `HTTP 401` shows a key that is not valid, `HTTP 422` a contract error, and `HTTP 429` or `529` a rate limit or an overload. See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
 
-For all built-in classifiers and image models, see [Use classifier models](/models#use-classifier-models) and [Use image models](/models#use-image-models). The classifiers include Gemini Decisions, OpenAI Decisions, Cloudflare Clef, OpenRouter, Vercel AI Gateway, and local `llama.cpp`. The image models are `openai-images` and `openrouter`.
+For all built-in classifiers and image models, see [Use classifier models](/models#use-classifier-models) and [Use image models](/models#use-image-models). The classifiers include Gemini Decisions, OpenAI Decisions, Cloudflare Clef, OpenRouter, Vercel AI Gateway, and local `llama.cpp`. The image models are `openai-images`, `google-images`, and `openrouter`.
 
 ### Morph compaction {#morph-compaction}
 

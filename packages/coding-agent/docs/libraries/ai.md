@@ -219,7 +219,10 @@ The following providers ship built in:
   - `openai-images` and `openai-decisions`: they share OpenAI API keys.
 - **OpenAI Codex:** ChatGPT subscription through OAuth.
 - **Anthropic:** `anthropic` (API key, bearer token, workload identity federation, or Claude Pro/Max OAuth) and `anthropic-api` (`anthropicApiProvider()`, API-key-only so API billing stays separate from Claude Pro/Max OAuth).
-- **Google:** `google` (Gemini API key) and `google-decisions` (`googleDecisionsProvider()`, Gemini Decisions classifier sharing the `google` API key).
+- **Google:**
+  - `google`: Gemini API key.
+  - `google-decisions` (`googleDecisionsProvider()`): the Gemini Decisions classifier. It shares the `google` API key.
+  - `google-images` (`googleImagesProvider()`): the Nano Banana image models. It shares the `google` API key.
 - **Vertex AI:** Gemini models through Google Cloud Vertex AI.
 - **Azure:** Azure OpenAI Responses and Microsoft Foundry Chat Completions.
 - **Amazon Bedrock:** AWS Converse streaming models.
@@ -435,7 +438,7 @@ Streaming calls report the same failures as stream `error` events.
 A provider can reuse another provider's stored API key instead of requiring a separate sign-in by listing provider IDs in `ApiKeyAuth.borrowCredentialsFrom` or using `sharedApiKeyAuth(name, envVars, providerIds)`. Borrowing skips stored OAuth credentials and falls back to environment variables when no stored key qualifies. The following built-in providers borrow API keys:
 
 - `openai-images` and `openai-decisions` borrow from `["openai-api", "openai"]`, then fall back to `OPENAI_API_KEY`.
-- `google-decisions` borrows from `["google"]`, then falls back to `GEMINI_API_KEY` and `GOOGLE_API_KEY`.
+- `google-decisions` and `google-images` borrow from `["google"]`, then fall back to `GEMINI_API_KEY` and `GOOGLE_API_KEY`.
 
 `getAuth()`, `checkAuth()`, `getAvailable()`, `login()`, and `logout()` accept optional cancellation signals and remain unbounded when omitted. Provider `login`, `ApiKeyAuth.check`, `ApiKeyAuth.resolve`, and `OAuthAuth.refresh` implementations always receive a concrete `AbortSignal` and must honor it for blocking work.
 
@@ -569,7 +572,7 @@ Built-in providers read these environment variables in Node.js (in browsers, pas
 | TypeSafe | `TYPESAFE_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` |
 | NVIDIA NIM | `NVIDIA_API_KEY` |
-| Google | `GEMINI_API_KEY` (`google-decisions` borrows from `google`, then checks `GEMINI_API_KEY` and `GOOGLE_API_KEY`) |
+| Google | `GEMINI_API_KEY` (`google-decisions` and `google-images` borrow from `google`, then check `GEMINI_API_KEY` and `GOOGLE_API_KEY`) |
 | Vertex AI | `GOOGLE_CLOUD_API_KEY`, or `GOOGLE_CLOUD_PROJECT` (or `GCLOUD_PROJECT`) plus `GOOGLE_CLOUD_LOCATION` and ADC |
 | Mistral | `MISTRAL_API_KEY` |
 | Groq | `GROQ_API_KEY` |
@@ -900,7 +903,7 @@ if (model.input.includes("image")) {
 
 ## Image generation
 
-Image models live in the same `Models` collection and on the same `Provider` as chat models, sharing provider auth. They have `type: "image"` (`ImageModel`) and run through `models.generateImages()`, which returns `AssistantImages`. Never pass an `ImageModel` to `stream()`, which rejects it. Built-in image generation ships on `openrouter` and `openai-images`.
+Image models live in the same `Models` collection and on the same `Provider` as chat models, sharing provider auth. They have `type: "image"` (`ImageModel`) and run through `models.generateImages()`, which returns `AssistantImages`. Never pass an `ImageModel` to `stream()`, which rejects it. Built-in image generation ships on `openrouter`, `openai-images`, and `google-images`.
 
 ### Generate images
 
@@ -1094,10 +1097,49 @@ The following table lists every typed image error class:
 | `ImageGenerationRateLimitError` (`isImageGenerationRateLimitError`) | `rate-limited` | HTTP `429` rate limit. | Yes | Same as `api-error` |
 | `ImageGenerationServerError` (`isImageGenerationServerError`) | `server-error` | HTTP `5xx` server failure. | Yes | Same as `api-error` |
 | `ImageGenerationUserError` (`isImageGenerationUserError`) | `user-error` | `error.type` is `image_generation_user_error`; change the prompt or input images (`apiCode` discriminates the cause). | No | Same as `api-error` |
-| `ImageModerationBlockedError` (`isImageModerationBlockedError`) | `moderation-blocked` | `error.code` is `moderation_blocked`. | No | `moderationStage` (`input`, `output`, `unknown`), `categories` |
+| `ImageModerationBlockedError` (`isImageModerationBlockedError`) | `moderation-blocked` | OpenAI's `error.code` is `moderation_blocked`, or a Google safety filter blocked the request. For Google, `categories` holds Google's code, such as `safety` or `prohibited_content`. | No | `moderationStage` (`input`, `output`, `unknown`), `categories` |
 | `ImageGenerationTimeoutError` (`isImageGenerationTimeoutError`) | `timeout` | Request exceeded `timeoutMs`. | Yes | `timeoutMs`, `elapsedMs`, `phase` |
 
 All classes extend `ImageGenerationError`, and `isImageGenerationError()` matches any of them (including serialized objects across process boundaries whose `name` and `code` match). Use `findImageGenerationError(error, guard)` to walk a `cause` chain (up to eight links) and `isRetryableImageGenerationError()` to test retryability. With `maxRetries`, rate-limit and server errors retry automatically while quota and user errors do not.
+
+### Gemini image API
+
+The `google-images` provider serves Google's Nano Banana models over the Gemini Interactions API:
+
+- Models: `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image`, and `gemini-2.5-flash-image`.
+- Credentials: the API key stored for `google`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
+- Requests: sent with `store: false`. A redirect is refused, so the key never goes to another origin.
+
+Text and image blocks go to the model in order. The model edits the first image and uses the other images as references. Give options as `GoogleImagesOptions`:
+
+```typescript
+import { getBuiltinImageModel } from "@bastani/atomic-ai/providers/all";
+
+const banana = getBuiltinImageModel("google-images", "gemini-nano-banana-3");
+const result = await models.generateImages(
+  banana,
+  { input: [{ type: "text", text: "A brass compass game icon" }] },
+  { size: "2048x2048", outputFormat: "png", background: "transparent" },
+);
+```
+
+`GoogleImagesOptions` takes these fields:
+
+- `size`: `"auto"`, or a size from Google's size table. The size chooses the aspect ratio and the resolution tier.
+- `outputFormat`: `"png"` or `"jpeg"`, or `"svg"` on a model with `capabilities.svg`.
+- `background`: `"transparent"`, `"opaque"`, or `"auto"`.
+- `complexity`: sent as `thinking_level`, on a model with `capabilities.complexity`.
+- `n`: `1`, or omit it.
+
+The limits of each built-in model are in [Gemini image options](/models#gemini-image-options). Before Atomic sends a request, it refuses what Google cannot take. The refusal is an `ImageGenerationConfigError` with one of these reasons:
+
+| `reason` | When it fires |
+| --- | --- |
+| `unsupported-by-model` | An option that the model does not accept: `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, or `safetyIdentifier`. Also `n` other than `1`, a format other than PNG, JPEG, or SVG, and an image role. Also a resolution, aspect ratio, `background`, or `complexity` value that the model does not support. |
+| `conflicts-with-option` | `background: "transparent"` with an `outputFormat` other than `"png"`. |
+| `out-of-range` | A `size` that is not `"auto"` and is not in Google's size table. |
+
+A response that has no image fails, also when its status is 200. An SVG request fails when no SVG comes back. A completed interaction with only text returns `ImageGenerationUserError`. A response in an unexpected shape returns `ImageGenerationApiError`. Errors name only the HTTP status and Google's known codes, and never repeat Google's message.
 
 ## Classification
 

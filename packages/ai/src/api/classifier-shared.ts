@@ -3,9 +3,11 @@ import { calculateCost } from "../models.ts";
 import type {
 	ClassifierApi,
 	ClassifierModel,
-	ClassifierOptions,
 	ClassifierResult,
+	ImageApi,
+	ImageModel,
 	ProviderHeaders,
+	ProviderRequestOptions,
 	Usage,
 } from "../types.ts";
 import { formatDurationText } from "../utils/durations/text.ts";
@@ -30,6 +32,41 @@ function httpError(label: string, response: Response, body: string): ClassifierH
 	error.headers = response.headers;
 	error.body = body;
 	return error;
+}
+
+/** A response body over the request's byte limit. The body is cancelled and the request is not retried. */
+export class ResponseTooLargeError extends Error {
+	readonly status: number;
+	readonly headers: Headers;
+	readonly body = "";
+	readonly limitBytes: number;
+
+	constructor(label: string, response: Response, limitBytes: number) {
+		super(`${label} returned a response over ${limitBytes} bytes`);
+		this.name = "ResponseTooLargeError";
+		this.status = response.status;
+		this.headers = response.headers;
+		this.limitBytes = limitBytes;
+	}
+}
+
+async function readBody(label: string, response: Response, limitBytes: number | undefined): Promise<string> {
+	if (limitBytes === undefined) return response.text();
+	if (!response.body) return "";
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let received = 0;
+	let text = "";
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) return text + decoder.decode();
+		received += value.byteLength;
+		if (received > limitBytes) {
+			await reader.cancel().catch(() => undefined);
+			throw new ResponseTooLargeError(label, response, limitBytes);
+		}
+		text += decoder.decode(value, { stream: true });
+	}
 }
 
 function timeoutError(timeoutMs: number): ClassifierHttpError {
@@ -95,18 +132,31 @@ export function requiredNumber(label: string, value: unknown, field: string): nu
 }
 
 interface ClassifierRequestRules {
+	/**
+	 * Sends the key in this header instead of `authorization`. Fetch drops only `authorization` on a cross-origin
+	 * redirect, so a request with a custom key header refuses every redirect.
+	 */
 	apiKeyHeader?: string;
+	/** Sent after the content type and credential and before the model's and the caller's headers, which override them. */
+	headers?: ProviderHeaders;
 	noRetryStatuses?: readonly number[];
 	maxRequestBytes?: number;
+	/** The most bytes a successful response body may have; a larger one fails with {@link ResponseTooLargeError}. */
+	maxResponseBytes?: number;
+	/** The most bytes an error response body may have; a larger one fails with {@link ResponseTooLargeError}. */
+	maxErrorResponseBytes?: number;
 	noRetry?: (error: Error) => boolean;
 }
 
+type JsonRequestModel = ClassifierModel<ClassifierApi> | ImageModel<ImageApi>;
+
 function requestHeaders(
-	model: ClassifierModel<ClassifierApi>,
+	model: JsonRequestModel,
 	apiKey: string,
 	optionsHeaders?: ProviderHeaders,
 	identity?: ClientIdentity,
 	apiKeyHeader?: string,
+	ruleHeaders?: ProviderHeaders,
 ): Record<string, string> {
 	return (
 		providerHeadersToRecord(
@@ -115,18 +165,19 @@ function requestHeaders(
 				"content-type": "application/json",
 				...(apiKeyHeader ? { [apiKeyHeader]: apiKey } : { authorization: `Bearer ${apiKey}` }),
 			},
+			ruleHeaders,
 			model.headers,
 			optionsHeaders,
 		) ?? {}
 	);
 }
 
-export async function postClassifierRequest(
+export async function postClassifierRequest<TModel extends JsonRequestModel>(
 	label: string,
 	url: URL,
-	model: ClassifierModel<ClassifierApi>,
+	model: TModel,
 	body: unknown,
-	options: ClassifierOptions | undefined,
+	options: ProviderRequestOptions<TModel> | undefined,
 	rules?: ClassifierRequestRules,
 ): Promise<unknown> {
 	if (!options?.apiKey) throw new Error(`No API key for provider: ${model.provider}`);
@@ -157,13 +208,25 @@ export async function postClassifierRequest(
 			try {
 				const next = await requestFetch(url, {
 					method: "POST",
-					headers: requestHeaders(model, apiKey, options.headers, options.identity, rules?.apiKeyHeader),
+					headers: requestHeaders(
+						model,
+						apiKey,
+						options.headers,
+						options.identity,
+						rules?.apiKeyHeader,
+						rules?.headers,
+					),
 					body: serialized,
 					signal,
+					...(rules?.apiKeyHeader ? { redirect: "manual" as const } : {}),
 				});
-				if (!next.ok) throw httpError(label, next, await next.text());
+				if (!next.ok) throw httpError(label, next, await readBody(label, next, rules?.maxErrorResponseBytes));
 				try {
-					return { response: next, json: (await next.json()) as unknown };
+					const json: unknown =
+						rules?.maxResponseBytes === undefined
+							? await next.json()
+							: JSON.parse(await readBody(label, next, rules.maxResponseBytes));
+					return { response: next, json };
 				} catch (error) {
 					if (error instanceof SyntaxError) throw new InvalidClassifierJsonError(error.message, { cause: error });
 					throw error;
@@ -194,7 +257,7 @@ export async function postClassifierRequest(
 			maxRetryDelayMs: options.maxRetryDelayMs,
 			signal: options.signal,
 			noRetryStatuses: rules?.noRetryStatuses,
-			noRetry: rules?.noRetry,
+			noRetry: (error) => error instanceof ResponseTooLargeError || rules?.noRetry?.(error) === true,
 		},
 		retryTransport,
 	);

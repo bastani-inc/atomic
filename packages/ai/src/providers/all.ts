@@ -16,6 +16,7 @@ import { fireworksProvider } from "./fireworks.ts";
 import { githubCopilotProvider } from "./github-copilot.ts";
 import { googleProvider } from "./google.ts";
 import { googleDecisionsProvider } from "./google-decisions.ts";
+import { googleImagesProvider } from "./google-images.ts";
 import { googleVertexProvider } from "./google-vertex.ts";
 import { groqProvider } from "./groq.ts";
 import { huggingfaceProvider } from "./huggingface.ts";
@@ -155,6 +156,7 @@ export function builtinProviders(): Provider[] {
 		githubCopilotProvider(),
 		googleProvider(),
 		googleDecisionsProvider(),
+		googleImagesProvider(),
 		googleVertexProvider(),
 		groqProvider(),
 		huggingfaceProvider(),

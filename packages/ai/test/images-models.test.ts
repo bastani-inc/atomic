@@ -459,14 +459,14 @@ describe("Models with image models", () => {
 		expect(provider.getModels().every((model) => isModelType(model, "chat"))).toBe(true);
 		expect(provider.getAllModels?.().some((model) => isModelType(model, "image"))).toBe(true);
 		expect(images.every((m) => m.type === "image" && m.api === "openrouter-images")).toBe(true);
-		// OpenRouter image models stay on openrouter; openai-images is the only other built-in image provider.
+		// OpenRouter image models stay on openrouter; openai-images and google-images are the other built-in image providers.
 		expect(
 			models
 				.getModelsOfType("image")
 				.every((m) => (m.provider === "openrouter") === (m.api === "openrouter-images")),
 		).toBe(true);
 		expect(new Set(models.getModelsOfType("image").map((m) => m.provider))).toEqual(
-			new Set(["openrouter", "openai-images"]),
+			new Set(["openrouter", "openai-images", "google-images"]),
 		);
 
 		// One upstream id can expose separate chat and image operations.

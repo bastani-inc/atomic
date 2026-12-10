@@ -324,7 +324,7 @@ For a custom proxy to a different classifier service, set `imageInput` and `send
 
 Image models generate and edit images instead of chatting and never appear in `/model`. Call them from [codemode](/codemode#generate-images) with `models.getAvailableOfType("image")` and `models.generateImages()`, or from an extension with `ctx.modelRegistry.generateImages()`.
 
-Atomic includes two built-in image providers:
+Atomic includes three built-in image providers:
 
 - **OpenAI Images (`openai-images`):**
   - **Models:** `gpt-image-1`, `gpt-image-1-mini`, `gpt-image-1.5`, `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, and `gpt-image-2.6-sunburst`.
@@ -337,6 +337,13 @@ Atomic includes two built-in image providers:
     - `complexity`: `"low"`, `"medium"`, or `"high"` on GPT Image 2.6.
     - `safetyIdentifier`: a maximum of 128 characters.
   - **SVG and animated GIF (GPT Image 2.6):** `outputFormat: "svg"` needs `n: 1`, or no `n`. If your account needs `svg.model`, keep `svg` unset. Then Atomic automatically retries with `gpt-6.1-sol`. To use a specific authoring model, give `svg: { model, reasoning }`. `outputFormat: "gif"` accepts `frameCount` (`2`–`16`, default `9`) and `frameDurationMs` (`20`–`2000`, default `200`, rounded to 10 ms).
+- **Gemini Images (`google-images`):** Generate and edit images with Google's Nano Banana models through the Gemini API.
+  - **Authentication:** No separate `/login` entry. Atomic uses your Gemini API key in this order: the key that you saved with `/login google`, `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
+  - **Editing:** Give text and image blocks in `input`, in order. The model edits the first image and uses the other images as references. Google documents a maximum of 14 images. Image roles (`markup` and `mask`) are not supported.
+  - **Output:** Each request returns one image, and sometimes text. If a request returns no image, Atomic reports an error.
+  - **Options:** The options and limits differ by model. See [Gemini image options](#gemini-image-options).
+  - **Refused options:** Atomic refuses an option before it sends the request if the model does not accept it. It also refuses `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, and `safetyIdentifier`.
+  - **Privacy and errors:** Atomic asks Google not to store the requests. A blocked prompt or image returns a moderation error, and Atomic does not retry it.
 - **OpenRouter (`openrouter`):**
   - Reuses your OpenRouter credential (`/login openrouter` or `OPENROUTER_API_KEY`).
   - Exposes multi-vendor image models through OpenRouter's image generation API—such as `google/gemini-2.5-flash-image`, `google/gemini-3-pro-image`, `black-forest-labs/flux.2-pro`, `black-forest-labs/flux-3-image`, `openai/gpt-image-2.6-flare`, and `recraft/recraft-v4-pro-vector`. OpenRouter image models ignore OpenAI-specific `ImagesOptions`.
@@ -375,6 +382,31 @@ return {
 
 To register a custom image provider or API, see [Build custom providers](/custom-provider).
 
+### Gemini image options {#gemini-image-options}
+
+All `google-images` models accept these options:
+
+- `size`: `"auto"`, or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), for example `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and the resolution. The model chooses the exact pixels.
+- `outputFormat`: `"png"` or `"jpeg"`.
+- `n`: `1`, or omit it.
+
+The following table shows the other options and limits of each model:
+
+| Model | Resolutions | 1:4, 4:1, 1:8, and 8:1 sizes | `background` | `complexity` | `outputFormat: "svg"` |
+| --- | --- | --- | --- | --- | --- |
+| `gemini-nano-banana-3` | 1K, 2K, 4K, 8K | Yes | Yes | `"low"`, `"medium"`, `"high"` | Yes |
+| `gemini-nano-banana-2.1` | 1K, 2K, 4K | Yes | No | `"low"`, `"medium"`, `"high"` | No |
+| `gemini-3.1-flash-image` | 1K, 2K, 4K | Yes | No | `"low"`, `"high"` | No |
+| `gemini-3.1-flash-lite-image` | 1K, 2K, 4K | No | No | `"low"`, `"high"` | No |
+| `gemini-3-pro-image` | 1K, 2K, 4K | No | No | No | No |
+| `gemini-2.5-flash-image` | 1K | No | No | No | No |
+
+- `background` is `"transparent"`, `"opaque"`, or `"auto"`. `"transparent"` needs `outputFormat: "png"`, or no `outputFormat`.
+- `complexity` sets how long the model thinks before it draws.
+- `outputFormat: "svg"` returns a layered SVG and a PNG preview. If no SVG comes back, the request fails.
+
+Atomic refuses an option that a model does not accept before it sends the request. The error is `invalid-option`, and `error.fields.field` names the option.
+
 ## Fallbacks and credentials {#fallbacks-and-credentials}
 
 A model chain starts with a pinned model followed by `fallbackModels` in a session or subagent; `model: "auto"` starts with your configured default model. Atomic evaluates candidates in the chain with these rules:
@@ -395,6 +427,7 @@ Use these checks when a custom provider or model does not behave as expected:
   - You edited `~/.atomic/agent/models.json`, not a project-local `.atomic/models.json`.
 - **A local OpenAI-compatible server returns `HTTP 400`:** Set `"supportsDeveloperRole": false` and `"supportsReasoningEffort": false` under `compat`, then run `/reload`.
 - **Image generation fails with ChatGPT sign-in:** `openai-images` and `openai-decisions` skip ChatGPT sign-in and require an OpenAI API key. Save one with `/login openai-api` or export `OPENAI_API_KEY`.
+- **Gemini image models are missing from `models.getAvailableOfType("image")`:** `google-images` needs a Gemini API key. Save one with `/login google`, or export `GEMINI_API_KEY`.
 
 ## Next steps
 
