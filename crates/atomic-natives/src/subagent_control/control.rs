@@ -673,6 +673,7 @@ mod tests {
 		control.finish_child_attempt(fourth, AgentStatus::Ok).expect("finish fourth");
 		assert_eq!(control.limiter().active(), 0);
 		assert_eq!(residency.loaded_count(), 2);
+		residency.assert_indexes_match_entries();
 	}
 
 	#[tokio::test(flavor = "current_thread")]
@@ -717,6 +718,7 @@ mod tests {
 		residency.set_pending_delivery(&child, false).expect("delivered");
 		residency.unload(&child).expect("unloadable");
 		assert!(!residency.is_loaded(&child).expect("state"));
+		residency.assert_indexes_match_entries();
 	}
 
 	#[test]
@@ -740,6 +742,49 @@ mod tests {
 		let protected = residency.protect_for_load(&cold).expect("protect cold slot");
 		assert_eq!(residency.evict_lru(), Some(second));
 		drop(protected);
+		residency.assert_indexes_match_entries();
+	}
+
+	#[test]
+	fn residency_unloads_an_idle_runtime_once_its_protection_ends() {
+		let residency = Residency::new(1);
+		let idle = path("parent/analysis_1");
+		let busy = path("parent/analysis_2");
+		residency.register(idle.clone(), true).expect("idle");
+		let protected = residency.protect_for_load(&idle).expect("protect idle");
+		residency.set_terminal(&idle, true).expect("idle terminal");
+		residency.register(busy.clone(), true).expect("busy");
+		residency.set_active_turn(&busy, true).expect("busy active");
+		assert_eq!(residency.loaded_count(), 2, "a protected runtime stays loaded");
+		drop(protected);
+		assert_eq!(residency.loaded_count(), 1);
+		assert!(!residency.is_loaded(&idle).expect("idle state"));
+		residency.assert_indexes_match_entries();
+	}
+
+	#[test]
+	fn a_burst_of_100_000_child_turns_unloads_each_idle_runtime_once() {
+		const CHILDREN: usize = 100_000;
+		const RESIDENT: usize = 1_000;
+		let residency = Residency::new(RESIDENT);
+		let children: Vec<_> =
+			(1..=CHILDREN).map(|index| path(&format!("parent/analysis_{index}"))).collect();
+		let mut unloads = 0;
+		for child in &children {
+			residency.register(child.clone(), false).expect("register");
+			let before = residency.loaded_count();
+			residency.ensure_child_loaded(child).expect("load");
+			unloads += before + 1 - residency.loaded_count();
+			residency.set_active_turn(child, true).expect("active");
+			residency.set_active_turn(child, false).expect("idle");
+			residency.set_terminal(child, true).expect("terminal");
+			assert!(residency.loaded_count() <= RESIDENT);
+		}
+		assert_eq!(unloads, CHILDREN - RESIDENT);
+		assert_eq!(residency.loaded_count(), RESIDENT);
+		assert!(!residency.is_loaded(&children[CHILDREN - RESIDENT - 1]).expect("older state"));
+		assert!(residency.is_loaded(&children[CHILDREN - RESIDENT]).expect("newer state"));
+		residency.assert_indexes_match_entries();
 	}
 
 	#[test]
@@ -771,6 +816,7 @@ mod tests {
 		residency.set_pending_delivery(&loaded_at_registration, false).expect("third delivered");
 		assert_eq!(residency.loaded_count(), 1);
 		assert!(residency.is_loaded(&second).expect("an active runtime stays loaded"));
+		residency.assert_indexes_match_entries();
 	}
 
 	#[test]

@@ -36,12 +36,21 @@ impl ResidencyEntry {
 	fn unloadable(&self) -> bool {
 		self.loaded && self.terminal && !self.active_turn && !self.pending_delivery
 	}
+
+	fn evictable(&self) -> bool {
+		self.unloadable() && !self.protected
+	}
 }
 
+/// Every entry by path, plus two indexes kept in step with it on each change:
+/// how many entries are loaded, and the evictable ones by `last_used` (each
+/// clock tick goes to one entry, so the keys are unique).
 #[derive(Default)]
 struct ResidencyInner {
 	entries: BTreeMap<ChildPath, ResidencyEntry>,
 	clock: u64,
+	loaded: usize,
+	evictable: BTreeMap<u64, ChildPath>,
 }
 
 impl ResidencyInner {
@@ -50,24 +59,37 @@ impl ResidencyInner {
 		self.clock
 	}
 
-	fn unload_least_recently_used(&mut self, keep: Option<&ChildPath>) -> Option<ChildPath> {
-		let candidate = self
-			.entries
-			.iter()
-			.filter(|(path, entry)| entry.unloadable() && !entry.protected && Some(*path) != keep)
-			.min_by_key(|(_, entry)| entry.last_used)
-			.map(|(path, _)| path.clone())?;
-		if let Some(entry) = self.entries.get_mut(&candidate) {
-			entry.loaded = false;
+	fn change(
+		&mut self,
+		path: &ChildPath,
+		change: impl FnOnce(&mut ResidencyEntry),
+	) -> Result<(), ResidencyError> {
+		let Self { entries, loaded, evictable, .. } = self;
+		let entry = entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
+		let was_loaded = entry.loaded;
+		if entry.evictable() {
+			evictable.remove(&entry.last_used);
 		}
+		change(entry);
+		if entry.evictable() {
+			evictable.insert(entry.last_used, path.clone());
+		}
+		match (was_loaded, entry.loaded) {
+			(false, true) => *loaded += 1,
+			(true, false) => *loaded -= 1,
+			_ => {},
+		}
+		Ok(())
+	}
+
+	fn unload_least_recently_used(&mut self, keep: Option<&ChildPath>) -> Option<ChildPath> {
+		let candidate = self.evictable.values().find(|path| Some(*path) != keep).cloned()?;
+		self.change(&candidate, |entry| entry.loaded = false).ok()?;
 		Some(candidate)
 	}
 
 	fn shrink_to(&mut self, capacity: usize, keep: Option<&ChildPath>) {
-		let mut loaded = loaded_count(self);
-		while loaded > capacity && self.unload_least_recently_used(keep).is_some() {
-			loaded -= 1;
-		}
+		while self.loaded > capacity && self.unload_least_recently_used(keep).is_some() {}
 	}
 }
 
@@ -105,7 +127,7 @@ impl Residency {
 		change: impl FnOnce(&mut ResidencyEntry),
 	) -> Result<(), ResidencyError> {
 		let mut inner = self.lock()?;
-		change(inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?);
+		inner.change(path, change)?;
 		inner.shrink_to(self.capacity, None);
 		Ok(())
 	}
@@ -117,9 +139,9 @@ impl Residency {
 		}
 		let last_used = inner.tick();
 		inner.entries.insert(
-			path,
+			path.clone(),
 			ResidencyEntry {
-				loaded,
+				loaded: false,
 				terminal: false,
 				active_turn: false,
 				pending_delivery: false,
@@ -127,7 +149,10 @@ impl Residency {
 				protected: false,
 			},
 		);
-		inner.shrink_to(self.capacity, None);
+		if loaded {
+			inner.change(&path, |entry| entry.loaded = true)?;
+			inner.shrink_to(self.capacity, None);
+		}
 		Ok(())
 	}
 
@@ -140,14 +165,13 @@ impl Residency {
 	}
 
 	pub fn loaded_count(&self) -> usize {
-		self.inner.lock().map(|inner| loaded_count(&inner)).unwrap_or(0)
+		self.inner.lock().map(|inner| inner.loaded).unwrap_or(0)
 	}
 
 	pub fn touch(&self, path: &ChildPath) -> Result<(), ResidencyError> {
 		let mut inner = self.lock()?;
 		let clock = inner.tick();
-		inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?.last_used = clock;
-		Ok(())
+		inner.change(path, |entry| entry.last_used = clock)
 	}
 
 	pub fn set_terminal(&self, path: &ChildPath, terminal: bool) -> Result<(), ResidencyError> {
@@ -174,13 +198,14 @@ impl Residency {
 
 	pub fn unload(&self, path: &ChildPath) -> Result<(), ResidencyError> {
 		let mut inner = self.lock()?;
-		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
+		let entry = inner.entries.get(path).ok_or(ResidencyError::UnknownChild)?;
 		if !entry.unloadable() {
 			return Err(ResidencyError::NotUnloadable);
 		}
-		entry.loaded = false;
-		entry.protected = false;
-		Ok(())
+		inner.change(path, |entry| {
+			entry.loaded = false;
+			entry.protected = false;
+		})
 	}
 
 	pub fn evict_lru(&self) -> Option<ChildPath> {
@@ -192,29 +217,38 @@ impl Residency {
 		path: &ChildPath,
 	) -> Result<ProtectedResidencySlot, ResidencyError> {
 		let mut inner = self.lock()?;
-		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
+		let entry = inner.entries.get(path).ok_or(ResidencyError::UnknownChild)?;
 		if entry.protected {
 			return Err(ResidencyError::AlreadyProtected);
 		}
-		entry.protected = true;
+		inner.change(path, |entry| entry.protected = true)?;
 		Ok(ProtectedResidencySlot { residency: self.clone(), path: path.clone() })
 	}
 
 	pub fn ensure_child_loaded(&self, path: &ChildPath) -> Result<(), ResidencyError> {
 		let mut inner = self.lock()?;
 		let clock = inner.tick();
-		let entry = inner.entries.get_mut(path).ok_or(ResidencyError::UnknownChild)?;
-		entry.last_used = clock;
-		if !entry.loaded {
+		inner.change(path, |entry| {
+			entry.last_used = clock;
 			entry.loaded = true;
-			inner.shrink_to(self.capacity, Some(path));
-		}
+		})?;
+		inner.shrink_to(self.capacity, Some(path));
 		Ok(())
 	}
-}
 
-fn loaded_count(inner: &ResidencyInner) -> usize {
-	inner.entries.values().filter(|entry| entry.loaded).count()
+	#[cfg(test)]
+	pub(super) fn assert_indexes_match_entries(&self) {
+		let inner = self.inner.lock().expect("residency lock");
+		let loaded = inner.entries.values().filter(|entry| entry.loaded).count();
+		let evictable: BTreeMap<u64, ChildPath> = inner
+			.entries
+			.iter()
+			.filter(|(_, entry)| entry.evictable())
+			.map(|(path, entry)| (entry.last_used, path.clone()))
+			.collect();
+		assert_eq!(inner.loaded, loaded, "loaded count");
+		assert_eq!(inner.evictable, evictable, "evictable index");
+	}
 }
 
 /// Keeps a cold slot out of LRU eviction while its runtime is loaded.
@@ -226,9 +260,9 @@ pub struct ProtectedResidencySlot {
 impl Drop for ProtectedResidencySlot {
 	fn drop(&mut self) {
 		if let Ok(mut inner) = self.residency.inner.lock()
-			&& let Some(entry) = inner.entries.get_mut(&self.path)
+			&& inner.change(&self.path, |entry| entry.protected = false).is_ok()
 		{
-			entry.protected = false;
+			inner.shrink_to(self.residency.capacity, None);
 		}
 	}
 }
