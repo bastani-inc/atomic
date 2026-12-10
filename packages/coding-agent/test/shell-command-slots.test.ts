@@ -152,12 +152,13 @@ test.runIf(posix)(
 test.runIf(posix)(
 	"a command whose output cannot be read gives its slot back once its start hold runs out, and a queued command starts",
 	async () => {
+		const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+			TaskSupervisor: { prototype: { readTaskOutput: (...args: unknown[]) => unknown } };
+		};
+		const read = natives.TaskSupervisor.prototype.readTaskOutput;
 		const run = harness({ maxShellCommands: 1 });
-		// Every read of a command's output stalls, as when the reads' workers or the spool are stuck.
-		Object.defineProperty(run.supervisor, "readTaskOutput", {
-			value: () => new Promise(() => {}),
-			configurable: true,
-		});
+		// Every native read of a command's output stalls, as when the reads' workers or the spool are stuck.
+		natives.TaskSupervisor.prototype.readTaskOutput = () => new Promise(() => {});
 		try {
 			const stalled = await run.launch("stalled", undefined, true);
 			const queued = await run.launch("queued", undefined, true);
@@ -169,7 +170,7 @@ test.runIf(posix)(
 			await run.stop(stalled);
 			await run.stop(queued);
 		} finally {
-			Reflect.deleteProperty(run.supervisor, "readTaskOutput");
+			natives.TaskSupervisor.prototype.readTaskOutput = read;
 			await run.close();
 		}
 	},

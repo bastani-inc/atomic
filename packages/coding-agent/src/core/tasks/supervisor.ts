@@ -363,6 +363,8 @@ type SlotClaim = {
 	retired: boolean;
 	/** Its command has started (first output, or its start hold ran out) and gave its slot back while it runs on. */
 	startEnded: boolean;
+	/** How its start is watched while it holds its slot once let go to run (see `watchCommandStarts`). */
+	startWatch?: CommandStartWatch;
 	/** It has no terminal, so its input ends as it starts (see `#endInput`). */
 	readonly pipe: boolean;
 	task?: TaskLease;
@@ -468,6 +470,7 @@ function grantCommandSlots(claims: readonly SlotClaim[], launching?: SlotClaim):
  */
 function endCommandClaim(claim: SlotClaim): void {
 	if (claim.phase === "ended") return;
+	startingClaims.delete(claim);
 	const holding = claim.phase === "slotted" && !claim.startEnded;
 	if (claim.phase === "waiting") environment.commandSlots.cancel(claim);
 	claim.phase = "ended";
@@ -482,14 +485,66 @@ function endCommandClaim(claim: SlotClaim): void {
  * bound how many commands start at once, the costly part, never how many run, so a queued command always starts.
  */
 function endCommandStart(claim: SlotClaim): void {
+	startingClaims.delete(claim);
 	if (claim.phase !== "slotted" || claim.startEnded) return;
 	claim.startEnded = true;
 	grantCommandSlots(environment.commandSlots.release(claim.session));
 }
 
+/** How a command let go to run is watched for its start: when its hold runs out, and whether it printed yet. */
+type CommandStartWatch = {
+	/** When, by `performance.now()`, its start hold runs out. */
+	readonly holdEndsAt: number;
+	/** Resolves true once the command printed, or can no longer be read (it is gone). */
+	readonly printed: () => Promise<boolean>;
+	/** A read is under way: the next one waits for it, and the hold runs out whatever it does. */
+	reading: boolean;
+};
+
+/** Claims whose commands were let go to run and still hold their slots while they start. */
+const startingClaims = new Set<SlotClaim>();
+/** The one timer that watches every starting command, armed only while a launch waits for a slot. */
+let startWatcher: ReturnType<typeof setInterval> | undefined;
+
 /**
- * How often a starting command is looked at for its first output: one read of a byte each time, for at most the start
- * hold, so a burst of launches costs a bounded number of reads.
+ * A slot a starting command holds matters only to a launch that waits for one: while some launch waits, one timer
+ * looks at every starting command each {@link COMMAND_START_POLL_MS}, and gives a command's slot back at its first
+ * output or once its start hold ran out, whatever its reads do. While none waits, nothing is watched or timed.
+ */
+function watchCommandStarts(): void {
+	if (startWatcher === undefined) {
+		if (startingClaims.size === 0 || environment.commandSlots.waiting === 0) return;
+		startWatcher = setInterval(watchCommandStarts, COMMAND_START_POLL_MS);
+		startWatcher.unref?.();
+	}
+	const now = performance.now();
+	for (const claim of [...startingClaims]) {
+		const watch = claim.startWatch;
+		if (watch === undefined || claim.phase !== "slotted" || claim.startEnded || now >= watch.holdEndsAt) {
+			endCommandStart(claim);
+			continue;
+		}
+		if (watch.reading) continue;
+		watch.reading = true;
+		watch.printed().then(
+			(printed) => {
+				watch.reading = false;
+				if (printed) endCommandStart(claim);
+			},
+			() => {
+				watch.reading = false;
+			},
+		);
+	}
+	if (startingClaims.size === 0 || environment.commandSlots.waiting === 0) {
+		clearInterval(startWatcher);
+		startWatcher = undefined;
+	}
+}
+
+/**
+ * How often a starting command is looked at for its first output while a launch waits: one read of a byte each time,
+ * for at most the start hold, so a burst of launches costs a bounded number of reads.
  */
 const COMMAND_START_POLL_MS = 100;
 /**
@@ -1970,6 +2025,8 @@ export class TaskSupervisor {
 		if (!granted) return undefined;
 		state.slotClaims.set(operation, claim);
 		grantCommandSlots(granted, claim);
+		// It waits: the commands that hold the slots it waits for are watched until they have started.
+		if (claim.phase === "waiting") watchCommandStarts();
 		return claim;
 	}
 	/**
@@ -2017,23 +2074,22 @@ export class TaskSupervisor {
 		}
 	}
 	/**
-	 * Gives the claim's slot back once its command has started: at its first output, or `COMMAND_START_HOLD_MS` after it
-	 * was let go to run when it shows none (a silent command, or one that waits for input), whichever comes first. One
-	 * that ends sooner gives it back as it ends.
+	 * The claim's command was let go to run: it holds its slot until its first output, or `COMMAND_START_HOLD_MS` from
+	 * now when it shows none (a silent command, or one that waits for input), whichever comes first, or until it ends.
+	 * Its output is read straight from the native task, never through `readTaskOutput`, whose readers keep cursors.
 	 */
 	#watchCommandStart(claim: SlotClaim, task: TaskLease): void {
-		// The hold runs out on its own timer, whatever the reads do: one that stalls never keeps the slot.
-		const hold = setTimeout(() => endCommandStart(claim), COMMAND_START_HOLD_MS);
-		hold.unref?.();
-		void (async () => {
-			while (claim.phase === "slotted" && !claim.startEnded) {
-				const page = await this.readTaskOutput(task, { start: "0", maximumBytes: 1 }).catch(() => undefined);
-				if (page === undefined || !page.ok || page.value.chunks.length > 0) break;
-				await new Promise((resolve) => setTimeout(resolve, COMMAND_START_POLL_MS));
-			}
-			clearTimeout(hold);
-			endCommandStart(claim);
-		})();
+		const native = this.#task(task).native;
+		claim.startWatch = {
+			holdEndsAt: performance.now() + COMMAND_START_HOLD_MS,
+			reading: false,
+			printed: async () => {
+				const page = await this.#native.readTaskOutput(native, { start: "0", maximumBytes: 1 });
+				return !page.ok || page.value.chunks.length > 0;
+			},
+		};
+		startingClaims.add(claim);
+		watchCommandStarts();
 	}
 	/**
 	 * A command without a terminal reads the end of its input as it starts, as from /dev/null: nothing types into it, and a
