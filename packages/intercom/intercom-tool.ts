@@ -569,6 +569,8 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
       let callMoved = false;
       /** Ends the ask's wait for its reply, while it waits. */
       let stopReplyWait: (() => void) | undefined;
+      /** The ask's question is delivered: what it still does before it waits for the reply is short. */
+      let replyWaitNext = false;
       const writtenReach = new Map<string, IntercomReachPolicy | undefined>();
       const guardWrite = (messageId: string) => (reach: IntercomReachPolicy | undefined): void => {
         if (writtenReach.has(messageId) && !sameReachPolicy(writtenReach.get(messageId), reach)) {
@@ -1325,6 +1327,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               };
             }
             askDelivered = true;
+            replyWaitNext = true;
             retryIdentities.release(retryIdentity);
             retryIdentity = undefined;
             outboundAsks().open({ askId: questionId, to, recipientId: replyFrom, question });
@@ -1830,9 +1833,10 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
       }
       // A message for this session moves a send or an ask to the background with all that it still does: its
       // connection, its place in the session's send order, its retries and its delivery. Its outcome arrives once.
+      // An ask whose question is delivered ends at once instead, with its pending ask: it stops waiting for the reply.
       const onMove = (): boolean => {
         callMoved = true;
-        if (stopReplyWait === undefined) return false;
+        if (stopReplyWait === undefined) return replyWaitNext;
         stopReplyWait();
         return true;
       };

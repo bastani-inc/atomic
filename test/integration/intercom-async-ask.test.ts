@@ -355,12 +355,20 @@ test("a message for the asker moves its wait for a reply to the background, and 
 	const asked = await asking;
 	assert.ok(Date.now() - movedAt < POLL_TIMEOUT_MS, "the call returned when the message arrived");
 	assert.equal(asked.isError, false, asked.content[0]?.text);
-	assert.match(
-		asked.content[0]?.text ?? "",
-		/^No reply yet; a message for this session arrived\. Ask .* stays pending/,
-	);
 	assert.equal(asked.details.pending, true);
 	assert.equal(foregroundWatchers.size, 0, "the call stopped watching");
+	// The message can come after the question goes out and before the ask waits for its reply. Then the ask goes on in
+	// the background, and a message gives the pending ask.
+	const text = asked.content[0]?.text ?? "";
+	const pending = /goes on in the background/.test(text)
+		? ((
+				await until(() => {
+					const cards = asker.cards(/^Outcome of the ask to recipient-moved/);
+					return cards.length > 0 ? cards : undefined;
+				}, "the pending ask")
+			)[0]?.content ?? "")
+		: text;
+	assert.match(pending, /No reply yet; a message for this session arrived\. Ask .* stays pending/);
 
 	const replied = await recipient.call({ action: "reply", to: "asker-moved", message: "late answer" });
 	assert.equal(replied.isError, false, replied.content[0]?.text);
