@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A message for a session now also moves a `subagent` launch that still prepares its subagents, for example while it creates a worktree. The launch continues, and a message gives its task IDs or tells you why it failed ([#8135](https://github.com/bastani-inc/atomic/pull/8135)).
+- A shell command that prints nothing holds its shell command slot for as long as its host's automatic command wait takes to yield, instead of always 10 seconds. SDK hosts that set a shorter or longer command wait get that hold; the default stays 10 seconds ([#8141](https://github.com/bastani-inc/atomic/pull/8141)).
+
+### Fixed
+
+- Intercom messages queued for a released subagent over its wake limit now survive an Intercom broker restart. The launching session's broker keeps them with the messages for finished subagents, and the subagent gets each once, in order, at its next allowed wake ([#8134](https://github.com/bastani-inc/atomic/pull/8134)).
+
 ## [0.12.3-alpha.2] - 2026-12-10
 
 Atomic 0.12.3-alpha.2 moves a tool call that waits to the background when a message arrives. It also lets subagents and shell commands start without a wait for others to end, limits wakes of released subagents, and fixes Bedrock proxy requests.
