@@ -1017,6 +1017,15 @@ interface DeferredWake {
 	readonly epoch: RestoringReservationWakeEpoch;
 }
 
+/**
+ * What became of a wake request on the owner's broker: written to its owner; deferred (now, or already); not written
+ * (its owner is gone, or its socket closed); refused for its chain; or taken for an earlier reservation.
+ */
+type WakeDelivery = "sent" | "deferred" | "unsent" | "refused" | "stale";
+
+/** How long a deferred wake that could not be written to its owner, still connected, waits before it is tried again. */
+const DEFERRED_WAKE_RETRY_MS = 1_000;
+
 /** Whether `a` and `b` name the same reservation and wake generation. */
 const sameEpoch = (a: RestoringReservationWakeEpoch, b: RestoringReservationWakeEpoch): boolean =>
 	a.fencingToken === b.fencingToken && a.wakeGeneration === b.wakeGeneration;
@@ -1338,6 +1347,8 @@ export class MultiNodeRouter {
 	 */
 	private readonly handOffs = new Map<string, HandOff>();
 	private readonly mirrored = new Map<string, MirroredReservation>();
+	/** Deferrals whose end could not be written yet, by reservation key: tried again at each outcome poll. */
+	private readonly deferralsToEnd = new Map<string, RestoringReservationWakeEpoch>();
 	/** Wakes the wake bounds deferred, by reservation key. */
 	private readonly deferredWakes = new Map<string, DeferredWake>();
 	/** Reservations with a backup-poll wake check queued or running: one each while the store stalls, not a backlog. */
@@ -3875,41 +3886,43 @@ export class MultiNodeRouter {
 	 * waits for that one); past the chain depth, it does not go out. A wake that goes out is recorded on the owner's
 	 * reservation of the child, so the child counts as woken that far down the chain when it comes back.
 	 */
-	private deliverWakeRequest(request: RestoringReservationWakeRequest): boolean {
-		if (this.closed) return false;
+	private deliverWakeRequest(request: RestoringReservationWakeRequest): WakeDelivery {
+		if (this.closed) return "unsent";
 		const owner = this.host.sessions.get(request.ownerSessionId);
-		if (owner === undefined) return false;
+		if (owner === undefined) return "unsent";
 		// Taken for a reservation this broker no longer mirrors under that fencing token: an earlier one's, so stale.
 		const mirrored = this.mirrored.get(request.reservationKey);
-		if (mirrored !== undefined && mirrored.lease.fencingToken !== request.fencingToken) return false;
+		if (mirrored !== undefined && mirrored.lease.fencingToken !== request.fencingToken) return "stale";
 		const budget = this.host.releasedWakeBudget;
 		let depth = 1;
 		if (budget !== undefined) {
 			const pending = this.deferredWakes.get(request.reservationKey);
 			if (pending !== undefined) {
-				if (sameEpoch(pending.epoch, request)) return false;
+				if (sameEpoch(pending.epoch, request)) return "deferred";
 				clearTimeout(pending.timer);
 				this.deferredWakes.delete(request.reservationKey);
 			}
 			const chain = request.chain === undefined ? undefined : budget.chainFrom(request.chain.depth, request.chain.remainingMs);
 			const verdict = budget.check(request.ownerSessionId, request.childName, chain);
-			if (!verdict.ok) return false;
+			if (!verdict.ok) return "refused";
 			if (verdict.deferMs !== undefined && verdict.deferMs > 0) {
 				this.deferWakeRequest(request, verdict.deferMs);
-				return false;
+				return "deferred";
 			}
-			budget.commit(request.ownerSessionId, request.childName, verdict.depth);
 			depth = verdict.depth;
 		}
 		const mirror = this.mirrored.get(request.reservationKey);
-		this.host.releasedWakeSent?.(request.ownerSessionId, request.childName, depth);
 		const written = this.host.write(owner.socket, {
 			type: "restoring_recipient_wake",
 			childName: request.childName,
 			...(mirror?.capability === undefined ? {} : { capability: mirror.capability }),
 		});
+		// One written nowhere did not wake the child, and counts as no wake: a later look may ask again.
+		if (!written) return "unsent";
+		budget?.commit(request.ownerSessionId, request.childName, depth);
+		this.host.releasedWakeSent?.(request.ownerSessionId, request.childName, depth);
 		if (mirror !== undefined) mirror.woken = true;
-		return written;
+		return "sent";
 	}
 
 	/**
@@ -3970,11 +3983,30 @@ export class MultiNodeRouter {
 			await this.wakeWaitingChild(key);
 			return;
 		}
-		// It went out (written to its owner): the brokers holding sends for it stop holding them past its due time, and
-		// give the child the usual hold from now.
-		if (!this.deliverWakeRequest(request)) return;
-		const sent = await this.state.reservations.wakeWentOut?.(key, deferred.epoch);
-		if (sent?.status === "deferred") await this.tellHoldingBrokers(key);
+		const delivery = this.deliverWakeRequest(request);
+		if (delivery === "deferred" || delivery === "stale") return;
+		// Written nowhere while its owner is still connected: tried again shortly, still deferred meanwhile.
+		if (delivery === "unsent" && !this.closed && this.host.sessions.has(request.ownerSessionId)) {
+			this.deferWakeRequest(request, DEFERRED_WAKE_RETRY_MS);
+			return;
+		}
+		// It went out, was refused, or its owner is gone: the deferral is over, and the brokers holding sends for it give
+		// the child the usual hold from now, never more.
+		await this.endDeferral(key, deferred.epoch);
+	}
+
+	/**
+	 * The deferred wake of `key`'s `epoch` is over: written to the reservation, and told to the brokers holding sends.
+	 * A write that fails is tried again at each outcome poll, so no deferral outlives its wake.
+	 */
+	private async endDeferral(key: string, epoch: RestoringReservationWakeEpoch): Promise<void> {
+		const ended = await this.state.reservations.wakeWentOut?.(key, epoch).catch(() => undefined);
+		if (ended === undefined || ended.status === "invalid") {
+			if (this.state.reservations.wakeWentOut !== undefined) this.deferralsToEnd.set(key, epoch);
+			return;
+		}
+		if (this.deferralsToEnd.get(key) === epoch) this.deferralsToEnd.delete(key);
+		if (ended.status === "deferred") await this.tellHoldingBrokers(key);
 	}
 
 	/** The owner released the reservation; `gone` is the formatted gone refusal kept as a marker. */
@@ -8047,6 +8079,7 @@ export class MultiNodeRouter {
 		if ([...this.waiters.values()].some((waiter) => !waiter.queued)) await this.checkOutcomes();
 		if (this.holds.size > 0) await this.checkHolds();
 		if (this.mirrored.size > 0) await this.deliverWakeRequests();
+		for (const [key, epoch] of [...this.deferralsToEnd]) await this.endDeferral(key, epoch);
 	}
 
 	private async recordKnown(session: BrokerConnectedSession, entry: PresenceEntry): Promise<void> {

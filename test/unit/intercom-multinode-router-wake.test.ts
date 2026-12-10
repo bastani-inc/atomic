@@ -265,6 +265,8 @@ async function startNode(
 		readonly deferWakeGate?: Promise<void>;
 		/** The first wake requests this broker takes are handed to it only once this settles, as when a take is slow. */
 		readonly firstTakeGate?: Promise<void>;
+		/** While `left` is above 0, ending a deferral fails, as on a transient database error, and counts down. */
+		readonly wakeWentOutFailures?: { left: number };
 		/** Writes to these sockets fail, as to a connection that just closed. */
 		readonly unwritable?: ReadonlySet<net.Socket>;
 		/** While `lost` is set, the hints other brokers send this one never reach it. */
@@ -361,6 +363,14 @@ async function startNode(
 			consume: async (key, registered) => {
 				if (consumeFailures-- > 0) throw new Error("consume failed: shared database is busy");
 				return inner.reservations.consume(key, registered);
+			},
+			wakeWentOut: async (key, epoch) => {
+				const failures = options.wakeWentOutFailures;
+				if (failures !== undefined && failures.left > 0) {
+					failures.left--;
+					throw new Error("shared database is busy");
+				}
+				return inner.reservations.wakeWentOut!(key, epoch);
 			},
 			deferWake: async (key, epoch, deferMs) => {
 				await options.deferWakeGate;
@@ -635,7 +645,11 @@ describe("router reservation wake (#4326)", () => {
 		/** An owner's broker that used up its child's minute of wakes, and a broker holding sends from another session. */
 		async function overTheRate(
 			originBudget = new EndedChildWakeBudget(),
-			ownerOptions: { readonly afterDeferWake?: () => void; readonly unwritable?: ReadonlySet<net.Socket> } = {},
+			ownerOptions: {
+				readonly afterDeferWake?: () => void;
+				readonly unwritable?: ReadonlySet<net.Socket>;
+				readonly wakeWentOutFailures?: { left: number };
+			} = {},
 			hints: { lost: boolean } = { lost: false },
 		) {
 			const shared = await cluster();
@@ -771,7 +785,7 @@ describe("router reservation wake (#4326)", () => {
 			assert.equal(origin.failedHeld.length, 1, "and fails once that runs out with the child not back");
 		});
 
-		test("a deferred wake its owner could not be written stays deferred for the brokers holding sends", async () => {
+		test("a deferred wake its owner could not be written stays deferred and is tried again, until it is written", async () => {
 			vi.useFakeTimers(FAKED);
 			const unwritable = new Set<net.Socket>();
 			const { ownerNode, origin, owner, sender, key } = await overTheRate(undefined, { unwritable });
@@ -780,10 +794,51 @@ describe("router reservation wake (#4326)", () => {
 			await flush();
 			assert.equal(origin.answered.length, 1);
 			unwritable.add(owner.socket);
+			await passSeconds(63);
+			const deferred = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(deferred.status === "active");
+			assert.equal(deferred.reservation.wakeDeferred, true, "a wake not written to its owner did not go out");
+			const tries = wakeFramesOf(owner).length;
+			assert.ok(tries > 3, "it is tried again while its owner is connected");
+			unwritable.delete(owner.socket);
+			await passSeconds(2);
+			assert.equal(wakeFramesOf(owner).length, tries + 1, "written once its owner can be written");
+			const sent = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(sent.status === "active" && sent.reservation.wakeDeferred === undefined, "and the deferral is over");
+			assert.deepEqual(origin.failedHeld, []);
+		});
+
+		test("a deferred wake whose owner left ends the deferral, so the brokers holding sends hold them no longer than usual", async () => {
+			vi.useFakeTimers(FAKED);
+			const { ownerNode, origin, owner, sender, key } = await overTheRate();
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			ownerNode.sessions.delete(owner.info.id);
 			await passSeconds(61);
 			const read = await ownerNode.state.reservations.read(reservationKeyFor(key));
-			assert.ok(read.status === "active");
-			assert.equal(read.reservation.wakeDeferred, true, "a wake not written to its owner did not go out");
+			assert.ok(read.status === "active" && read.reservation.wakeDeferred === undefined);
+			await passSeconds(25);
+			assert.equal(origin.failedHeld.length, 1, "the send fails once the usual hold after the deferral runs out");
+		});
+
+		test("a deferral whose end could not be written is ended at a later outcome poll", async () => {
+			vi.useFakeTimers({
+				toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"],
+			});
+			const failures = { left: 1 };
+			const { ownerNode, origin, owner, sender, key } = await overTheRate(undefined, {
+				wakeWentOutFailures: failures,
+			});
+			origin.router.routeSend(remoteSend(sender, "child", true).request);
+			await flush();
+			await flush();
+			await passSeconds(61);
+			assert.equal(wakeFramesOf(owner).length, 3);
+			assert.equal(failures.left, 0, "ending the deferral failed once");
+			await passSeconds(MULTI_NODE_OUTCOME_POLL_INTERVAL_MS / 1_000 + 1);
+			const read = await ownerNode.state.reservations.read(reservationKeyFor(key));
+			assert.ok(read.status === "active" && read.reservation.wakeDeferred === undefined, "a later poll ended it");
 		});
 
 		test("a later send to the child while its wake is deferred is answered queued at once, and a sender that leaves keeps it held", async () => {
