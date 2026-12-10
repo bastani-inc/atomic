@@ -90,7 +90,7 @@ test("a configured running capacity admits that many concurrent child turns of a
 	}
 });
 
-test("without a configured running capacity, a run's child turns past 1000 start at once and idle children unload", async () => {
+test("without a configured running capacity, a run's child turns past 1000 start at once and idle children past 1000 show as cold", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-capacity-"));
 	clearSubagentControls();
 	try {
@@ -118,9 +118,9 @@ test("without a configured running capacity, a run's child turns past 1000 start
 		assert.equal(loaded().length, RESIDENT_CHILD_RUNTIMES + 2, "every running child stays loaded");
 
 		for (const token of tokens) control.native.finishChildAttempt(token, "ok");
-		assert.equal(loaded().length, RESIDENT_CHILD_RUNTIMES, "idle children unload down to 1000");
+		assert.equal(loaded().length, RESIDENT_CHILD_RUNTIMES, "idle children past 1000 show as cold");
 		const loadedPaths = new Set(loaded().map((child) => child.path));
-		assert.equal(loadedPaths.has(paths[0]!), false, "the least recently used idle child unloads first");
+		assert.equal(loadedPaths.has(paths[0]!), false, "the least recently used idle child turns cold first");
 		assert.equal(loadedPaths.has(paths.at(-1)!), true);
 	} finally {
 		clearSubagentControls();

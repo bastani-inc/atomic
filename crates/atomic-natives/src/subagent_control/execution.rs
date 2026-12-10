@@ -67,3 +67,29 @@ impl Drop for ExecutionGuard {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_poisoned_turn_counter_keeps_counting_turns() {
+		let limiter = ExecutionLimiter::with_capacity(2);
+		let first = limiter.try_acquire().expect("first turn");
+		let poisoner = limiter.clone();
+		let poisoning = std::thread::spawn(move || {
+			let _active = poisoner.active.lock().expect("turn counter");
+			panic!("poison the turn counter");
+		})
+		.join();
+		assert!(poisoning.is_err());
+		assert!(limiter.active.is_poisoned());
+		assert_eq!(limiter.active(), 1);
+		let second = limiter.try_acquire().expect("second turn");
+		assert!(matches!(limiter.try_acquire(), Err(AdmissionRefusal::CapacityExhausted)));
+		drop(first);
+		second.release();
+		assert_eq!(limiter.active(), 0);
+		drop(limiter.try_acquire().expect("a turn after both ended"));
+	}
+}
