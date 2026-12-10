@@ -72,6 +72,7 @@ Keep these completion rules in mind:
   - Another queued message arriving between two notices (such as an Intercom message) can split them into separate requests, and messages you send still go first. After an interrupt, notices wait for your next message.
   - When `subagent wait` already returned the result of a subagent, its notice joins the chat and does not start a new turn. `atomic -p` shows the answer, and does not reply to the notice.
   - If the save of a notice fails, Atomic tries again after 1 second. It doubles the delay after each failure, to a maximum of 30 seconds.
+- **Late notices.** SDK and RPC hosts get a `delivery_overdue` event for a notice that waited 60 seconds, and `delivery_recovered` when it arrives. See [JSON event stream](/json#delivery-reports).
 - **One notice per run.** Each run of a subagent, its first and every resume, sends its own notice, which shows only what that run wrote. A notice that waited while the subagent ran again still shows its own run's answer, not the later one. A run that wrote no text shows no result. Expanding the notice (`Ctrl+O`) shows the same run, its prompt, tool calls and answer, without what a later run wrote. If the session no longer holds the entry where the run ended, it shows the session through its end. Opening the subagent's chat shows the whole conversation.
 - **Two kinds of pause and stop.**
   - `Esc` while you see a subagent pauses only its active turn. It shows `‖ paused` in yellow below **Working**. A message continues it.
@@ -79,9 +80,23 @@ Keep these completion rules in mind:
   - To resume in both cases, send a message to the subagent or call `resume`.
 - **Resume IDs.** Expanding a completed, failed, paused, or quit subagent notice (`Ctrl+O`) displays `resume id CHILD_ID`. Permanently cancelled subagents, released subagents, and shells have no resume ID.
 
+## A message ends a wait {#message-ends-wait}
+
+When a message for the session arrives, a tool call that waits for a result moves to the background at once. The model reads the message at its next step, and does not wait for the call. The message can be one that you send, an Intercom message, a task heartbeat, or a task notice.
+
+These calls move to the background:
+
+- A `bash` or `powershell` command that the model watches, and `{ action: "wait" }` on a shell task.
+- A `history://` read or search, and `{ action: "wait" }` on a history task.
+- `subagent({ action: "wait", id })`. The subagent continues to run.
+- An Intercom `ask` that waits for its reply. The ask stays pending, and the reply arrives later as a message.
+- A `codemode` script, with the calls that it awaits. The result of the script arrives later as a completion notice.
+
+The work continues, and its result arrives one time: in the call, or later as a notice. If a message already waits for the next step when one of these calls starts, the call moves to the background at once. A follow-up message waits for the end of the run, so it moves only a call that is already waiting.
+
 ## Background shells {#background-shells}
 
-When Atomic runs a [`bash`](/tools#bash) or [`powershell`](/tools#powershell) command, by default it watches the command for a maximum of 10 seconds. If the command still runs when that window ends, Atomic returns a task ID, such as `task-1-0-3`. A message for the session also ends the window at once: a message you send, an Intercom message, a task heartbeat, or a task notice. The model then reads the message without waiting for the command. The command continues to run in the background until one of these events occurs:
+When Atomic runs a [`bash`](/tools#bash) or [`powershell`](/tools#powershell) command, by default it watches the command for a maximum of 10 seconds. If the command still runs when that window ends, Atomic returns a task ID, such as `task-1-0-3`. A message for the session also ends the window at once (see [A message ends a wait](#message-ends-wait)). The command continues to run in the background until one of these events occurs:
 
 - It exits.
 - You stop it.
