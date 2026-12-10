@@ -89,8 +89,12 @@ These calls move to the background:
 - A `bash` or `powershell` command that the model watches, and `{ action: "wait" }` on a shell task.
 - A `history://` read or search, and `{ action: "wait" }` on a history task.
 - `subagent({ action: "wait", id })`. The subagent continues to run.
+- `subagent({ action: "resume", id })` while the subagent starts again. The resume continues, and the result of the subagent arrives as a completion notice.
+- An Intercom `send` that waits for delivery. The send continues. If the message is not delivered, a message tells you.
 - An Intercom `ask` that waits for its reply. The ask stays pending, and the reply arrives later as a message.
-- A `codemode` script, with the calls that it awaits. The result of the script arrives later as a completion notice.
+- A `codemode` script, with the calls that it awaits. The calls continue for the script, and the result of the script arrives later as a completion notice. Later tool calls start after the script ends.
+
+A `subagent` launch is not in this list: it returns at admission and never waits for other subagents.
 
 The work continues, and its result arrives one time: in the call, or later as a notice. If a message already waits for the next step when one of these calls starts, the call moves to the background at once. A follow-up message waits for the end of the run, so it moves only a call that is already waiting.
 
