@@ -53,6 +53,7 @@ type ReservationRow = SqliteRow & {
 	wake: number;
 	wake_generation: number;
 	wake_due_in_ms: number | bigint;
+	wake_deferred: number | bigint | boolean;
 	fencing_token: number;
 	reservation_order: number;
 	gone_json: string | null;
@@ -109,6 +110,7 @@ function reservationOf(row: ReservationRow): RestoringReservation {
 		wake: row.wake === 1,
 		wakeGeneration: row.wake_generation,
 		...(Number(row.wake_due_in_ms) > 0 ? { wakeDueInMs: Number(row.wake_due_in_ms) } : {}),
+		...(Number(row.wake_deferred) > 0 || row.wake_deferred === true ? { wakeDeferred: true as const } : {}),
 		fencingToken: row.fencing_token,
 		...(row.gone_json === null ? {} : { gone: JSON.parse(row.gone_json) as string }),
 	};
@@ -283,7 +285,8 @@ async function openRestoringReservationStoreInCatalog({
 		targets_json, "group" AS reservation_group, dormant, wake, wake_generation, fencing_token, "order" AS reservation_order,
 		gone AS gone_json, end_json,
 		${greatest("0", `${nowMs} - renewed_at`)} AS age_ms,
-		${greatest("0", `wake_due_at - ${nowMs}`)} AS wake_due_in_ms`;
+		${greatest("0", `wake_due_at - ${nowMs}`)} AS wake_due_in_ms,
+		CASE WHEN wake_due_at > 0 THEN 1 ELSE 0 END AS wake_deferred`;
 	const readRow = (executor: SqliteExecutor, reservationKey: string) =>
 		executor.get<ReservationRow>(`SELECT ${columns} FROM ${table} WHERE reservation_key = ?`, reservationKey);
 	const activeRows = (executor: SqliteExecutor) =>
@@ -495,6 +498,19 @@ async function openRestoringReservationStoreInCatalog({
 								reservationKey,
 							);
 				return { status: changes > 0 ? "requested" : "not-wakeable" };
+			}, serial);
+		},
+		async wakeWentOut(reservationKey, epoch): Promise<RestoringReservationDeferWakeResult> {
+			if (reservationKey.length === 0) return invalid("empty-reservation-key");
+			return database.transaction(async (tx) => {
+				const { changes } = await tx.run(
+					`UPDATE ${table} SET wake_due_at = 0
+					 WHERE reservation_key = ? AND fencing_token = ? AND wake_generation = ? AND end_json IS NULL AND wake_due_at > 0`,
+					reservationKey,
+					epoch.fencingToken,
+					epoch.wakeGeneration,
+				);
+				return { status: changes > 0 ? "deferred" : "stale" };
 			}, serial);
 		},
 		async deferWake(reservationKey, epoch, deferMs): Promise<RestoringReservationDeferWakeResult> {
