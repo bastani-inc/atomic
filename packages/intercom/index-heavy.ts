@@ -1189,8 +1189,9 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
         commit();
         return {};
       }
-      // A run without a UI ends when its prompts do: a busy one saves the message now and reads it at its next step.
-      if (!activeContext.isIdle() && !activeContext.hasUI && !activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
+      // A busy session saves the message now and reads it at its next step. With no task wait under way, no foreground
+      // owner can claim it, so it skips that handshake.
+      if (!activeContext.isIdle() && !activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
         await admitEarlierFromSender(from, messageGeneration);
         await deliverToBusySession([entry], activeContext, messageGeneration);
         commit();

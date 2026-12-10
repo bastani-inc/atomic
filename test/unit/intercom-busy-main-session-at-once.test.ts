@@ -178,3 +178,21 @@ test("without a batch send, a busy main session still gets each message at once,
 		await session.close();
 	}
 });
+
+test("a busy main session with no task wait admits each peer's message without a foreground-owner probe", async () => {
+	useClock();
+	const session = await busyMainSession();
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("first", start));
+		session.receive(subagent(2), update("second", start));
+		await vi.advanceTimersByTimeAsync(1);
+		assert.deepEqual(
+			session.batches.flatMap(({ ids }) => ids),
+			["first", "second"],
+			"no message waits for a probe that only a foreground owner answers",
+		);
+	} finally {
+		await session.close();
+	}
+});
