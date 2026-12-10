@@ -15,7 +15,12 @@ import { MessageAdmissionBoundary } from "./message-admission.js";
 import { finishSessionLifecycleCleanClose } from "./session-crash-loop.ts";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
-import { AgentTaskHost, type CommandInBackground, yieldWaitsWhileMessagesWait } from "./tasks/agent-adapter.js";
+import {
+	AgentTaskHost,
+	type CommandInBackground,
+	trackForegroundWait,
+	yieldWaitsWhileMessagesWait,
+} from "./tasks/agent-adapter.js";
 import {
 	adoptChildNoticeRecords,
 	bindChildNoticeDelivery,
@@ -622,11 +627,16 @@ function releaseDeliveredTaskRecord(
  */
 export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner | undefined {
 	const waiting = () => waitingMessageYieldReason(this);
-	if (!isSubagentChildSession(this))
+	if (!isSubagentChildSession(this)) {
+		const host = this.getAgentTaskHost();
 		return waitingUntilSettled(
-			yieldingWhileMessagesWait(this.getAgentTaskHost().ownerBinding, waiting),
+			yieldingWhileMessagesWait(
+				{ ...host.ownerBinding, observesForeground: (wait) => trackForegroundWait(host, wait) },
+				waiting,
+			),
 			hasToolDetachment(this),
 		);
+	}
 	if (!this._parentCommandTaskOwner || this._disposed) return undefined;
 	const canAcceptHeartbeat = () =>
 		!this._disposed &&

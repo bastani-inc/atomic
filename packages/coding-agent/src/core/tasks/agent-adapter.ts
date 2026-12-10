@@ -35,6 +35,14 @@ export interface CommandInBackground {
 	readonly spoolIno?: string;
 }
 
+/** Per owner, how it tracks a wait it did not register itself, so that a message for its session moves that wait too. */
+const messageWaitTrackers = new WeakMap<object, (wait: WaitLease) => void>();
+
+/** Tracks `wait`, a command's first foreground observation through `host` or a view of it, as `waitForTask` waits are. */
+export function trackForegroundWait(host: AgentTaskHost, wait: WaitLease): void {
+	messageWaitTrackers.get(taskOwnerOfView(host) ?? host)?.(wait);
+}
+
 /** Per owner, why a model's wait that starts now goes to the background at once: a message waits for its session. */
 const waitingMessages = new WeakMap<object, () => C.YieldReason | undefined>();
 
@@ -152,14 +160,12 @@ export class AgentTaskHost {
 		supervisor: TaskSupervisor;
 		owner: OwnerLease;
 		waitForTask: AgentTaskHost["waitForTask"];
-		observesForeground: (wait: WaitLease) => void;
 		onCommandBackground: (taskId: C.TaskId) => Promise<void>;
 	} {
 		return {
 			supervisor: this.supervisor,
 			owner: this.owner,
 			waitForTask: this.waitForTask.bind(this),
-			observesForeground: (wait) => this.trackMessageWait(wait),
 			onCommandBackground: (taskId) => this.noteCommandInBackground(taskId),
 		};
 	}
@@ -167,6 +173,7 @@ export class AgentTaskHost {
 	constructor(binding: AgentTaskHostBinding) {
 		this.binding = binding;
 		openTaskOwnerIdentity(this);
+		messageWaitTrackers.set(this, (wait) => this.trackMessageWait(wait));
 		// The native host keeps this binding as long as the owner lives; the heartbeat belongs to whichever session
 		// binds the owner, so it reaches the monitor only through `updateBinding`.
 		const { heartbeat: _heartbeat, ...hostBinding } = binding;
@@ -441,7 +448,6 @@ export class AgentTaskHost {
 					supervisor,
 					owner,
 					waitForTask: view.waitForTask,
-					observesForeground: checked((wait: WaitLease) => host.ownerBinding.observesForeground(wait)),
 					onCommandBackground: (taskId: C.TaskId) => view.noteCommandInBackground(taskId),
 				};
 			},
