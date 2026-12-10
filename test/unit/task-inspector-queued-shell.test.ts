@@ -37,7 +37,8 @@ async function queuedShell() {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-queued-detail-"));
 	const host = new AgentTaskHost({
 		scope: { kind: "session", sessionId: crypto.randomUUID() },
-		tasks: { wait: { kind: "automatic", commandBudgetMs: 0 } },
+		// Its command waits yield late, so the first command, silent, holds the only slot as long as it starts.
+		tasks: { wait: { kind: "automatic", commandBudgetMs: 120_000 } },
 		authorizeLaunch() {},
 		commandSlots: () => ({ maxShellCommands: 1 }),
 	});

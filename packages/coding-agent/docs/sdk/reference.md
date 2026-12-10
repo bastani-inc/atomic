@@ -1811,7 +1811,7 @@ Use `isTaskToolError(value)` and `rehydrateTaskToolError(value)` to inspect and 
 
 ### Supervised command SDK
 
-For shell integration, use the exported Bash and PowerShell factories with a trusted `taskOwner` binding. Execution timeout and observation budget are separate. The automatic command wait is normally 10,000 ms; `until-settled` waits for completion. A yielded command remains owned, and later waits can read retained output with explicit omission markers.
+For shell integration, use the exported Bash and PowerShell factories with a trusted `taskOwner` binding. Execution timeout and observation budget are separate. The automatic command wait is normally 10,000 ms; `until-settled` waits for completion. A shell command that prints nothing holds its [shell command slot](/background-tasks#shell-command-slots) for as long as the automatic command wait, or for 10,000 ms under `until-settled`. A yielded command remains owned, and later waits can read retained output with explicit omission markers.
 
 Without a supported owner, explicit background execution is refused. Native Windows legacy WSL `bash.exe` is not supported for owned commands; run Atomic inside WSL instead. See [Waiting for existing shell tasks](#waiting-for-existing-shell-tasks), [Background tasks](/background-tasks), and [Background tasks reference](/background-tasks/reference) for caller usage.
 
