@@ -191,6 +191,8 @@ class FakeClock {
 		for (const timer of due) this.#timers.splice(this.#timers.indexOf(timer), 1);
 		for (const timer of due) timer.wake();
 		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+		// Let I/O a launch waits on (session records, worktree checks) finish, however slow the machine is.
+		await new Promise((resolve) => setTimeout(resolve, 1));
 	}
 }
 
@@ -291,6 +293,27 @@ describe("machineSubagentLimit and SubagentSlotQueue", () => {
 		);
 		assert.equal(q.waiting, 0);
 		assert.equal(q.starting, 0);
+	});
+
+	test("a ticket whose child begins its first turn as soon as it is dispatched still frees its start slot", async () => {
+		const pool = new ProcessSubagentSlotPool({ batchSize: 2, disableRuntimeBackpressure: true });
+		const composed = composeExecutionSchedulers(createExecutionScheduler(100), pool.forSession("s"));
+		const forever = Promise.withResolvers<void>();
+		let started = 0;
+		for (let i = 0; i < 5; i++) {
+			const ticket = composed.reserve!();
+			ticket(async () => {
+				started++;
+				ticket.finishStart?.();
+				await forever.promise;
+			});
+			ticket.onObserved();
+		}
+		for (let turn = 0; turn < 20 && started < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(started, 5);
+		assert.equal(pool.starting, 0);
+		forever.resolve();
+		pool.dispose();
 	});
 
 	test("handles > 2,000 queued items in O(N) time without caps", () => {
@@ -533,7 +556,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 		const launches = ["one", "two", "three"].map((task, i) =>
 			executor.execute(`single-${i}`, { agent: "worker", task }, new AbortController().signal, undefined, ctx),
 		);
-		for (let step = 0; step < 20 && (started.length < 3 || starting > 0); step++) await clock.advance(50);
+		for (let step = 0; step < 500 && (started.length < 3 || starting > 0); step++) await clock.advance(50);
 		assert.deepEqual([...started].sort(), ["one", "three", "two"]);
 		assert.equal(peakStarting, 1, "each single launch waited for its turn to start");
 		forever.resolve();
@@ -585,7 +608,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 			ownerB,
 		);
 		await vi.waitFor(() => assert.equal(pool.waiting, 4), { timeout: START_WAIT_MS });
-		for (let step = 0; step < 20 && (started.length < 5 || pool.starting > 0); step++) await clock.advance(50);
+		for (let step = 0; step < 500 && (started.length < 5 || pool.starting > 0); step++) await clock.advance(50);
 
 		// Owner a's single launch waits behind its earlier batch; owner b is served in turn, not after all of owner a.
 		assert.deepEqual(started, ["a0", "a1", "b0", "a2", "a3"]);

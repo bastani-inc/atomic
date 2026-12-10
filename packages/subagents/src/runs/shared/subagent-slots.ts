@@ -347,7 +347,12 @@ export class ProcessSubagentSlotPool {
 				onEntered();
 			};
 			const cancel = (): boolean => handle?.cancel() ?? false;
-			const finishStart = (): void => handle?.finishStart();
+			// A dispatch that starts at once can finish its start before `scheduleDirect` returns its handle.
+			let finishedEarly = false;
+			const finishStart = (): void => {
+				if (handle === undefined) finishedEarly = true;
+				else handle.finishStart();
+			};
 			const ticket = (dispatch: () => Promise<void>): void => {
 				if (state === "reserved") {
 					state = "ready";
@@ -355,10 +360,12 @@ export class ProcessSubagentSlotPool {
 						state = "dispatched";
 						if (entered) resolveAdmission();
 					});
+					if (finishedEarly) handle.finishStart();
 					maybeResolve();
 					return;
 				}
 				handle = scheduleDirect(dispatch);
+				if (finishedEarly) handle.finishStart();
 			};
 			return Object.assign(ticket, {
 				limit: Number.POSITIVE_INFINITY,
