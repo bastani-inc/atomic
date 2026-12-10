@@ -852,11 +852,16 @@ class IntercomBroker {
     );
     // #4992: a reply or failure held for a released subagent wakes it through its owner, also after a restart.
     this.pendingQuestions.onHeldForReleasedAsker((ownerSessionId, childName, replierSessionId) => {
-      if (this.restoringRecipients.releasedOwner(childName) !== ownerSessionId) return;
       // The answer comes from another session: the child is woken as far down the chain as that session is.
       const replier = this.sessions.get(replierSessionId);
-      const chain = replier === undefined ? "unknown" : this.wakeBudget.captureChain(wakeSenderOf(replier).wakeKey);
-      this.afterDeparture(() => this.wakeReleasedChildForReply(ownerSessionId, childName, chain));
+      const chain = replier === undefined ? undefined : this.wakeBudget.captureChain(wakeSenderOf(replier).wakeKey);
+      // Its owner is not back yet, as after a broker restart: the chain waits for its next reservation of the child,
+      // whose wake for the answer is then as deep.
+      if (this.restoringRecipients.releasedOwner(childName) !== ownerSessionId) {
+        if (chain !== undefined) this.restoringRecipients.rememberAnswerChain(ownerSessionId, childName, chain);
+        return;
+      }
+      this.afterDeparture(() => this.wakeReleasedChildForReply(ownerSessionId, childName, chain ?? "unknown"));
     });
     this.pendingQuestions.failToConnectedAskerWhen((question, returnAddress) =>
       this.isConnectedAs(question.senderSessionId, returnAddress),

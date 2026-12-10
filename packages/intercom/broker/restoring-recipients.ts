@@ -33,6 +33,13 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * forgotten first.
  */
 export const ORPHANED_RESERVATIONS_MAX = 4_096;
+/** The most answer chains kept for released children whose owner holds no reservation yet; the oldest go first. */
+const AWAY_ANSWER_CHAINS_MAX = 4_096;
+
+/** The deeper of two wake chains: an answer held with either wakes the child no less far down than both. */
+function deeperChain(kept: WakeChainEvidence | undefined, chain: WakeChainEvidence): WakeChainEvidence {
+	return kept === undefined || chain.depth >= kept.depth ? chain : kept;
+}
 
 /** A send the broker is holding for a subagent that is being restored. */
 export interface HeldSend {
@@ -208,6 +215,10 @@ function ownerSuspended(reservation: Reservation, held: Pick<HeldSend, "clientMe
 
 const normalizeTarget = normalizeReservationTarget;
 
+/** The key of an answer chain kept for an owner's released child. */
+const awayAnswerKey = (ownerSessionId: string, childName: string): string =>
+	JSON.stringify([ownerSessionId, normalizeTarget(childName)]);
+
 /** Why a message did not wake a released child: the wake bounds refused it. */
 export function notWokenReason(childName: string, why: string): string {
 	return `Subagent ${JSON.stringify(childName)} was not woken for this message: ${why}. The message was not delivered.`;
@@ -296,6 +307,11 @@ export class RestoringRecipients {
 	 */
 	private readonly orphans = new Map<Reservation, string>();
 	private heldTotal = 0;
+	/**
+	 * Chains of answers held for released children while their owner held no reservation of them, as before the owner is
+	 * back after a broker restart: the owner's next reservation of the child keeps it (see {@link rememberAnswerChain}).
+	 */
+	private readonly awayAnswerChains = new Map<string, WakeChainEvidence>();
 	/** Why the latest wake the bounds refused was refused, for the send that asked for it. */
 	private lastRefusal: string | undefined;
 	private liveTimers = 0;
@@ -431,6 +447,11 @@ export class RestoringRecipients {
 				if (previous.held.size > 0) this.withHeld.delete(previous);
 			}
 			if (created.held.size > 0) this.withHeld.add(created);
+			const away = this.awayAnswerChains.get(awayAnswerKey(ownerSessionId, childName));
+			if (away !== undefined && isReleasedReservationKey(key)) {
+				created.answerChain = away;
+				this.awayAnswerChains.delete(awayAnswerKey(ownerSessionId, childName));
+			}
 			this.reservations.set(key, created);
 			addToIndex(this.byChild, childTarget, created);
 			addToIndex(this.byOwner, ownerSessionId, created);
@@ -613,6 +634,28 @@ export class RestoringRecipients {
 		if (chain !== undefined && chain !== "unknown") reservation.answerChain = chain;
 		if (reservation.deferredWake !== undefined) return undefined;
 		return this.wakeWithinBounds(reservation);
+	}
+
+	/**
+	 * An answer to the released child's own ask is held for it, from a session whose wake chain was `chain` when it
+	 * answered. Kept with the owner's reservation of the child, or, while the owner holds none (it is not back yet), for
+	 * the owner's next reservation of it, so a wake asked for the answer then is as deep. Of several answers, the
+	 * deepest chain is kept.
+	 */
+	rememberAnswerChain(ownerSessionId: string, childName: string, chain: WakeChainEvidence): void {
+		const reservation = this.reservations.get(releasedReservationKey(childName));
+		if (reservation !== undefined && reservation.ownerSessionId === ownerSessionId) {
+			reservation.answerChain = deeperChain(reservation.answerChain, chain);
+			return;
+		}
+		const key = awayAnswerKey(ownerSessionId, childName);
+		const kept = this.awayAnswerChains.get(key);
+		this.awayAnswerChains.delete(key);
+		this.awayAnswerChains.set(key, deeperChain(kept, chain));
+		for (const oldest of this.awayAnswerChains.keys()) {
+			if (this.awayAnswerChains.size <= AWAY_ANSWER_CHAINS_MAX) break;
+			this.awayAnswerChains.delete(oldest);
+		}
 	}
 
 	/** A wake of the released child went out for an answer held for it: its registration then counts as woken. */

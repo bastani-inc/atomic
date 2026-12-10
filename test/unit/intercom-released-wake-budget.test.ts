@@ -320,4 +320,20 @@ describe("wakes of released children share the wake bounds of ended children", (
 			"asked for again, it wakes the child within the chain kept for it",
 		);
 	});
+
+	test("an answer held before the owner is back, as after a broker restart, wakes the child within its replier's chain once the owner reserves it", () => {
+		const recipients = newRecipients();
+		const deepKey = departureKey("other-owner", "deep-replier");
+		budget.awoke(deepKey, ENDED_CHILD_WAKE_CHAIN_MAX);
+		// No reservation yet: the owner is not back. A reply from a session that starts no chain is kept for it.
+		recipients.rememberAnswerChain(OWNER, CHILD, budget.captureChain(undefined));
+		release(recipients);
+		assert.deepEqual(recipients.wakeForAnswer(OWNER, CHILD, "unknown"), { ownerSessionId: OWNER, childName: CHILD });
+
+		// One from a chain past the limit stays past it when the owner reserves the child.
+		const other = "worker-two";
+		recipients.rememberAnswerChain(OWNER, other, budget.captureChain(deepKey));
+		recipients.reserve(releasedReservationKey(other), OWNER, other, "default", [], { dormant: true, wake: true });
+		assert.equal(recipients.wakeForAnswer(OWNER, other, "unknown"), undefined);
+	});
 });
