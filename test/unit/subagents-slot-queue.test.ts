@@ -118,6 +118,17 @@ function makeHostContext(cwd: string, sessionId = "owner-scale-test") {
 	return { host, ctx };
 }
 
+/** A context with no task host, as an embedded SDK session has. */
+function makeOwnerlessContext(cwd: string, sessionId: string): ExtensionContext {
+	const { getAgentTaskHost: _host, ...ctx } = makeHostContext(cwd, sessionId).ctx as ExtensionContext & {
+		getAgentTaskHost?: unknown;
+	};
+	return ctx as ExtensionContext;
+}
+
+/** How long a test waits for queued launches to start before it fails. */
+const START_WAIT_MS = 5_000;
+
 function makeExecutor(input: {
 	cwd: string;
 	agents?: AgentConfig[];
@@ -457,6 +468,244 @@ describe("automatic subagent admission without fixed default cap", () => {
 		gate.resolve();
 		await allDone.promise;
 		assert.equal(done, 50);
+	});
+
+	test("a launch without a task host starts every child of a batch larger than the start bound, though none finishes", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-sdk-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ batchSize: 2 });
+		const ctx = makeOwnerlessContext(cwd, "owner-sdk-batch");
+		const forever = Promise.withResolvers<void>();
+		cleanups.push(() => forever.resolve());
+		const started: number[] = [];
+		let starting = 0;
+		let peakStarting = 0;
+
+		const executor = makeExecutor({
+			cwd,
+			runSync: async (_cwd, _agents, agent, task, options) => {
+				started.push(Number(task.split("-")[1]));
+				starting++;
+				peakStarting = Math.max(peakStarting, starting);
+				await new Promise((resolve) => setImmediate(resolve));
+				starting--;
+				options?.onFirstTurn?.();
+				await forever.promise;
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const tasks = Array.from({ length: 6 }, (_, i) => ({ agent: "worker", task: `sdk-${i}` }));
+		const launched = executor.execute("launch-sdk", { tasks }, new AbortController().signal, undefined, ctx);
+		await vi.waitFor(() => assert.equal(started.length, 6), { timeout: START_WAIT_MS });
+		assert.deepEqual(started, [0, 1, 2, 3, 4, 5]);
+		assert.ok(peakStarting <= 2, `${peakStarting} children started at once; the batch is 2`);
+		forever.resolve();
+		assert.notEqual((await launched).isError, true);
+	});
+
+	test("single launches without a task host share the start bound", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-sdk-single-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ batchSize: 1 });
+		const ctx = makeOwnerlessContext(cwd, "owner-sdk-single");
+		const clock = new FakeClock();
+		const forever = Promise.withResolvers<void>();
+		cleanups.push(() => forever.resolve());
+		const started: string[] = [];
+		let starting = 0;
+		let peakStarting = 0;
+
+		const executor = makeExecutor({
+			cwd,
+			runSync: async (_cwd, _agents, agent, task, options) => {
+				started.push(task);
+				starting++;
+				peakStarting = Math.max(peakStarting, starting);
+				await clock.sleep(50);
+				starting--;
+				options?.onFirstTurn?.();
+				await forever.promise;
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const launches = ["one", "two", "three"].map((task, i) =>
+			executor.execute(`single-${i}`, { agent: "worker", task }, new AbortController().signal, undefined, ctx),
+		);
+		for (let step = 0; step < 20 && (started.length < 3 || starting > 0); step++) await clock.advance(50);
+		assert.deepEqual([...started].sort(), ["one", "three", "two"]);
+		assert.equal(peakStarting, 1, "each single launch waited for its turn to start");
+		forever.resolve();
+		for (const launch of launches) assert.notEqual((await launch).isError, true);
+	});
+
+	test("with parallel.runningCapacity set, launches still start at most a batch at a time", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-capacity-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ batchSize: 2 });
+		const { ctx } = makeHostContext(cwd, "owner-capacity");
+		const gate = Promise.withResolvers<void>();
+		cleanups.push(() => gate.resolve());
+		let starting = 0;
+		let peakStarting = 0;
+		let done = 0;
+		const allDone = Promise.withResolvers<void>();
+
+		const executor = makeExecutor({
+			cwd,
+			parallel: { runningCapacity: 100 },
+			runSync: async (_cwd, _agents, agent, task) => {
+				starting++;
+				peakStarting = Math.max(peakStarting, starting);
+				await gate.promise;
+				starting--;
+				if (++done === 6) allDone.resolve();
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const tasks = Array.from({ length: 6 }, (_, i) => ({ agent: "worker", task: `capped-${i}` }));
+		const result = await executor.execute("launch-capacity", { tasks }, new AbortController().signal, undefined, ctx);
+		assert.notEqual(result.isError, true);
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(peakStarting, 2, "children that never begin a turn hold the batch of 2");
+		gate.resolve();
+		await allDone.promise;
+	});
+
+	test("a resumed queued child frees its start slot at its first turn, so another session's launch starts", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-resume-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		const { host } = makeHostContext(cwd, "owner-resume-slot");
+		const pool = new ProcessSubagentSlotPool({ batchSize: 1, disableRuntimeBackpressure: true });
+		cleanups.push(() => pool.dispose());
+		const forever = Promise.withResolvers<void>();
+		cleanups.push(() => forever.resolve());
+
+		const occupied = Promise.withResolvers<void>();
+		const occupying = Promise.withResolvers<void>();
+		pool.forSession("other")(async () => {
+			occupying.resolve();
+			await occupied.promise;
+		});
+		await occupying.promise;
+
+		const runId = "resume-slot-run";
+		const firstTurn = Promise.withResolvers<void>();
+		const first = await runAgentTask({
+			host,
+			cwd,
+			agent: "worker",
+			agents: [makeAgent("worker")],
+			task: "runs on",
+			options: { runId, index: 0, cwd },
+			schedule: pool.forSession("owner-resume-slot").reserve!(),
+			runtime: {
+				runSync: async (_cwd, _agents, agent, task, opts) => {
+					opts?.taskExecution?.reportStart?.(undefined);
+					firstTurn.resolve();
+					await forever.promise;
+					return makeOkResult(agent, task);
+				},
+			},
+		});
+		assert.equal(first.kind, "admitted");
+		const taskId = first.observation.taskId;
+		assert.ok((await host.cancelTask(taskId, "pause")).ok);
+		assert.equal(stopQueuedSubagentChild(taskId, "paused"), true);
+		const restart = takeStoppedQueuedSubagentChild(taskId, subagentChildId(runId, 0));
+		assert.ok(restart);
+		occupied.resolve();
+		const resumed = await restart.start({ host, recordChild: { record() {} }, onTerminal() {} });
+		assert.equal(resumed.kind, "admitted");
+		await firstTurn.promise;
+
+		// The resumed child runs on; a launch from another session still gets the only start slot.
+		let laterStarted = false;
+		pool.forSession("later")(async () => {
+			laterStarted = true;
+		});
+		await vi.waitFor(() => assert.equal(laterStarted, true), { timeout: START_WAIT_MS });
+	});
+
+	test("a burst of 100 woken children starts at most a batch at a time, and every one starts", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-wake-burst-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		const batch = 4;
+		const total = 100;
+		setSharedSubagentSlotPoolForTests({ batchSize: batch });
+		const store = new MemorySessionStore();
+		const parent = await SessionManager.create(store, cwd);
+		const ownerSessionId = parent.getSessionId();
+		const { host } = makeHostContext(cwd, ownerSessionId);
+		const ctx = {
+			cwd,
+			sessionManager: parent,
+			model: { provider: "openai", id: "gpt-5" },
+			thinkingLevel: "medium",
+			modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5" }] },
+			getAgentTaskHost: () => host,
+		} as unknown as ExtensionContext;
+		const forever = Promise.withResolvers<void>();
+		cleanups.push(() => forever.resolve());
+		let started = 0;
+		let peakStarting = 0;
+		const pi = {
+			events: { on: () => () => {}, emit: () => {} },
+			getSessionName: () => "parent",
+			getSettings: () => ({}),
+			appendEntry: () => {},
+			sendMessage: () => {},
+		} as unknown as ExtensionAPI;
+		const deps: Parameters<typeof restoreSubagentChild>[0] = {
+			pi,
+			config: { intercomBridge: { mode: "off" as const } },
+			discoverAgents: () => ({ agents: [makeAgent("worker")] }),
+			runtime: {
+				runSync: async (_cwd, _agents, agent, task, opts) => {
+					peakStarting = Math.max(peakStarting, sharedSubagentSlotPool().starting);
+					await new Promise((resolve) => setImmediate(resolve));
+					opts?.taskExecution?.reportStart?.(undefined);
+					started++;
+					await forever.promise;
+					return makeOkResult(agent, task);
+				},
+			},
+		};
+		for (let i = 0; i < total; i++) {
+			const childSession = await SessionManager.create(store, cwd);
+			await childSession.appendMessage({ role: "user", content: `wake-${i}`, timestamp: Date.now() });
+			await parent.appendCustomEntry("subagent-child", {
+				version: 1 as const,
+				childId: `burst-run-${i}:0`,
+				runId: `burst-run-${i}`,
+				index: 0,
+				agent: "worker",
+				state: "terminal" as const,
+				terminalStatus: "released",
+				cwd,
+				childSessionId: childSession.getSessionId(),
+				owner: { kind: "session" as const, sessionId: ownerSessionId },
+				task: `wake-${i}`,
+				title: `wake-${i}`,
+				launch: { task: `wake-${i}` },
+				inherited: {},
+			});
+		}
+
+		const outcomes = await Promise.all(
+			Array.from({ length: total }, (_, i) =>
+				restoreSubagentChild(deps, ctx, `burst-run-${i}:0`, {
+					prompt: `continue-${i}`,
+					outsideWakeSlot: (wait) => wait,
+				}),
+			),
+		);
+		for (const outcome of outcomes) assert.equal(outcome.kind, "restored");
+		await vi.waitFor(() => assert.equal(started, total), { timeout: START_WAIT_MS });
+		assert.ok(peakStarting <= batch, `${peakStarting} woken children started at once; the batch is ${batch}`);
+		assert.equal(sharedSubagentSlotPool().waiting, 0);
 	});
 
 	test("cancelling a queued child removes it from the start queue so it never starts", async () => {

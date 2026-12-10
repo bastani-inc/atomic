@@ -255,6 +255,8 @@ export interface RunSyncOptions {
 	sessionStartTimeoutMs?: number;
 	/** The child's start ran out of its budget and is about to be retried: hold sends to it again for the retry. */
 	onStartRetry?: () => Promise<void> | void;
+	/** The child's first turn began: its start is over, and the next queued launch may start. */
+	onFirstTurn?: () => void;
 	/** Test-only in-process session stub configuration; production runs create a real AgentSession. */
 	testSession?:
 		| false

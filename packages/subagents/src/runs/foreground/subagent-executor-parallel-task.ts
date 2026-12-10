@@ -171,20 +171,16 @@ const PARALLEL_ADMISSION_CONCURRENCY = 16;
 export async function runForegroundParallelTasks(input: ForegroundParallelRunInput): Promise<SingleResult[]> {
 	const intercomDetachController = new AbortController();
 	const host = input.ctx.getAgentTaskHost?.();
-	// Admit observations independently; only actual execution holds a per-run concurrency slot.
-	// When no explicit runningCapacity is configured, every run and session shares the process-wide start batches
-	// (strict lock order: per-run concurrency -> start batch).
+	// Admit observations independently; only actual execution holds a per-run concurrency slot. Every run and session
+	// shares the process-wide start batches (strict lock order: per-run concurrency -> start batch).
 	const sessionKey = host ? subagentChildOwner(input.ctx).sessionId : input.runId;
-	const machineSchedule =
-		input.runningCapacity === undefined ? sharedSubagentSlotPool().forSession(sessionKey) : undefined;
+	const machineSchedule = sharedSubagentSlotPool().forSession(sessionKey);
 	const perRunSchedule = Number.isFinite(input.concurrencyLimit)
 		? createExecutionScheduler(input.concurrencyLimit)
 		: undefined;
 	const schedule =
 		input.schedule ??
-		(perRunSchedule && machineSchedule
-			? composeExecutionSchedulers(perRunSchedule, machineSchedule)
-			: (perRunSchedule ?? machineSchedule ?? createExecutionScheduler(Number.POSITIVE_INFINITY)));
+		(perRunSchedule ? composeExecutionSchedulers(perRunSchedule, machineSchedule) : machineSchedule);
 	const tickets = input.tasks.map(() => schedule.reserve?.());
 	const taskCwds = input.tasks.map((task, index) =>
 		resolveParallelTaskCwd(task, input.paramsCwd, input.worktreeSetup, index),

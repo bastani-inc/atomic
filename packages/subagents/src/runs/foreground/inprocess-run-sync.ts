@@ -431,7 +431,8 @@ async function launchSingleInProcess(
 	const launchedAt = elapsedSpan.dispatchedAt;
 	let startAttempt = 1;
 	let stalledStart: SubagentStartProgress["stalled"];
-	const reportStart = (progress: SessionStartProgress | undefined, awaitingRelease = false, notRetried = false) =>
+	const reportStart = (progress: SessionStartProgress | undefined, awaitingRelease = false, notRetried = false) => {
+		if (progress === undefined) options.onFirstTurn?.();
 		options.taskExecution?.reportStart?.(
 			progress === undefined
 				? undefined
@@ -444,6 +445,7 @@ async function launchSingleInProcess(
 						...(notRetried ? { notRetried: true } : {}),
 					},
 		);
+	};
 	const spec: ChildSpec = {
 		elapsedSpan,
 		onElapsedSpanChanged: options.onElapsedSpanChanged,

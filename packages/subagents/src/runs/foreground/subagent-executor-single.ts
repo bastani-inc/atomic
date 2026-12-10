@@ -300,11 +300,8 @@ export async function runSinglePath(
 			// by its completion notice. Single calls share the process-wide start batches with parallel launches.
 			let progressCleanup: Promise<void> | undefined;
 			if (isScriptSubagentCall(ctx)) signal.throwIfAborted();
-			const machineSchedule =
-				deps.config.parallel?.runningCapacity === undefined
-					? sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId)
-					: undefined;
-			const ticket = machineSchedule?.reserve?.();
+			const machineSchedule = sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId);
+			const ticket = machineSchedule.reserve?.();
 			let response: Awaited<ReturnType<typeof runAgentTask>>;
 			try {
 				response = await runAgentTask({
@@ -321,7 +318,7 @@ export async function runSinglePath(
 					onDispatched: (wasQueued) => {
 						if (wasQueued) void startHold?.renew();
 					},
-					...(ticket || machineSchedule ? { schedule: ticket ?? machineSchedule } : {}),
+					schedule: ticket ?? machineSchedule,
 					awaitTicketAdmission: false,
 					runtime: deps.runtime,
 					recordChild: createSubagentChildRecordSink(deps.pi, ctx),
@@ -340,13 +337,15 @@ export async function runSinglePath(
 			// #3981: model fallback can retire the launching session while the child runs, and its context then throws on
 			// every read. The working directory is fixed at launch.
 			const launchCwd = ctx.cwd;
-			// No task host owns this launch: it is recorded in this session like one, so run control reaches it.
+			// No task host owns this launch: it is recorded in this session like one, so run control reaches it. It starts
+			// in the same process-wide start batches as every other launch.
 			r = await runOwnerlessChild({
 				agent: params.agent!,
 				agentSource: agentConfig.source,
 				task,
 				cwd: effectiveCwd,
 				options: runOptions,
+				schedule: sharedSubagentSlotPool().forSession(runId),
 				recordChild: createSubagentChildRecordSink(deps.pi, ctx),
 				runSync: (childTask, options) => deps.runtime.runSync(launchCwd, agents, params.agent!, childTask, options),
 			}).result.finally(() => startHold?.settle());

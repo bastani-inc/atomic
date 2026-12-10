@@ -3,7 +3,7 @@ import { spanElapsedMs, type TaskElapsedSpan } from "@bastani/atomic";
 import type { AgentSource } from "../../agents/agent-types.js";
 import type { RunSyncOptions, SingleResult } from "../../shared/types.js";
 import { SubagentRunControlStop } from "../shared/cancellation-recovery.js";
-import { isExecutionTicket } from "../shared/parallel-utils.js";
+import { type ExecutionScheduler, isExecutionTicket } from "../shared/parallel-utils.js";
 import { type AdmittedSubagentChild, admittedSubagentChild, recordSubagentAdmission } from "./released-child-resume.js";
 import {
 	beginWorktreeExecution,
@@ -127,7 +127,7 @@ export function runOwnerlessChild(input: {
 	 */
 	readonly ownerSignal?: AbortSignal;
 	readonly recordChild: SubagentChildRecordSink;
-	readonly schedule?: (dispatch: () => Promise<void>) => void;
+	readonly schedule?: ExecutionScheduler;
 	readonly runSync: (task: string, options: RunSyncOptions) => Promise<SingleResult>;
 }): OwnerlessChildLaunch {
 	const launchId = `sdk-${randomUUID()}`;
@@ -145,6 +145,10 @@ export function runOwnerlessChild(input: {
 	let elapsedSpan: TaskElapsedSpan | undefined;
 	let exitTime: number | undefined;
 	let stoppedBeforeDispatch = false;
+	// A bare scheduler starts the child on a ticket of its own, so the child's first turn frees its start slot.
+	const schedule = isExecutionTicket(input.schedule)
+		? input.schedule
+		: (input.schedule?.reserve?.() ?? input.schedule);
 	const forked = input.forked ?? (input.options.sessionManager !== undefined && input.options.resumeSession !== true);
 	const record = (
 		state: SubagentChildRecordInput["state"],
@@ -324,6 +328,10 @@ export function runOwnerlessChild(input: {
 					};
 					record("running");
 				},
+				onFirstTurn: () => {
+					options.onFirstTurn?.();
+					if (isExecutionTicket(schedule)) schedule.finishStart?.();
+				},
 				onChildLaunch: (started) => {
 					childLaunch = {
 						...(started.model ? { launchModel: started.model } : {}),
@@ -334,14 +342,14 @@ export function runOwnerlessChild(input: {
 					record("running");
 				},
 			});
-			if (isExecutionTicket(input.schedule)) input.schedule.onEntered();
+			if (isExecutionTicket(schedule)) schedule.onEntered();
 			const child = await running;
 			// Handoff settles only the caller's observation. The launch, its stop and its worktree live until exit.
 			return child.detached
 				? child
 				: await recordExit(child, input.options.onDetachedExit ? options.onDetachedExit : undefined);
 		} catch (error) {
-			if (isExecutionTicket(input.schedule)) input.schedule.onEntered();
+			if (isExecutionTicket(schedule)) schedule.onEntered();
 			if (takeSubagentChildStop(launchId) !== undefined) unparkRunWorktree(runId, index);
 			if (finishWorktree) {
 				// Sample at failure without adding an end to a span the runner left open.
@@ -359,7 +367,6 @@ export function runOwnerlessChild(input: {
 	liveLaunches.set(launchId, launch);
 	// Pause or quit right after the launch must find the child, also while it waits for a slot. Nothing of a queued
 	// launch survives a restart but its records: they say how to start it fresh then.
-	const schedule = input.schedule;
 	record(
 		"running",
 		undefined,
