@@ -29,7 +29,7 @@ export const observationWaitSchema = Object.assign(
 	}),
 	{
 		description:
-			'How long to wait for a result. Waiting never stops the work. Leave this out or use { kind: "foreground" } to wait the default time (usually 10 seconds). Use { kind: "background" } to return without waiting, or { budgetMs: 50 } to wait up to 50 milliseconds. A budget without kind means foreground.',
+			'How long to wait for a result. Waiting never stops the work, and a message for this session ends the wait at once. Leave this out or use { kind: "foreground" } to wait the default time (usually 10 seconds). Use { kind: "background" } to return without waiting, or { budgetMs: 50 } to wait up to 50 milliseconds. A budget without kind means foreground.',
 	},
 );
 

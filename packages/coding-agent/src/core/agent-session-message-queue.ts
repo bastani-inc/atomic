@@ -74,6 +74,7 @@ import {
 import { checkedCustomMessage } from "./session-manager-entries.ts";
 import { settingsWriteOwner } from "./settings-write-ownership.ts";
 import { parseSlashCommand } from "./slash-commands.js";
+import type { YieldReason } from "./tasks/contracts.ts";
 import { noteUserMessageOrigin, runningInputHookOrigin } from "./user-message-origin.js";
 
 const interruptMutationQueues = new WeakMap<AgentSession, Promise<void>>();
@@ -855,9 +856,24 @@ export function _queueAgentMessage(
 	} else {
 		this.agent.steer(message);
 	}
-	const yieldReason = message.role === "user" ? "input-needed" : "intercom-coordination";
+	const yieldReason = messageYieldReason(message);
 	this._agentTaskHost?.yieldTaskWaits(yieldReason);
 	this._childTaskWaits.yieldAll(yieldReason);
+}
+
+function messageYieldReason(message: AgentMessage): YieldReason {
+	return message.role === "user" ? "input-needed" : "intercom-coordination";
+}
+
+/**
+ * Why a foreground wait that starts now goes to the background at once: a message the run takes at its next turn
+ * boundary waits, and the wait would put that boundary off. A follow-up waits for the run's end and a held message for
+ * a resume, so neither moves a wait that starts later.
+ */
+export function waitingMessageYieldReason(session: AgentSession): YieldReason | undefined {
+	const waiting = (session.agent as unknown as AgentQueueAccess).steeringQueue?.peek() ?? [];
+	if (waiting.length === 0) return undefined;
+	return waiting.some((message) => message.role === "user") ? "input-needed" : "intercom-coordination";
 }
 
 export function _drainQueuedAgentMessages(this: AgentSession): DrainedAgentQueues {

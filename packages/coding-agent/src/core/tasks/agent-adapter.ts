@@ -4,7 +4,7 @@ import { TaskCleanupError, type TaskCleanupPhase } from "./cleanup-error.js";
 import type * as C from "./contracts.js";
 import { trackAdmittedAgentTask } from "./execution-scope.js";
 import { defaultTaskHeartbeatMs, type TaskHeartbeatDelivery, TaskHeartbeatMonitor } from "./heartbeat.js";
-import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity } from "./owner-identity.ts";
+import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity, taskOwnerOfView } from "./owner-identity.ts";
 import { cancelPausedOwnerTasks } from "./pause.js";
 import {
 	automaticWaitBudgetMs,
@@ -33,6 +33,24 @@ export interface CommandInBackground {
 	readonly spoolDev?: string;
 	/** Inode number of the bound output spool file on POSIX (decimal string). */
 	readonly spoolIno?: string;
+}
+
+/** Per owner, why a model's wait that starts now goes to the background at once: a message waits for its session. */
+const waitingMessages = new WeakMap<object, () => C.YieldReason | undefined>();
+
+/** The model's waits through `host` go to the background as they start while `waiting` names a waiting message. */
+export function yieldWaitsWhileMessagesWait(host: AgentTaskHost, waiting: () => C.YieldReason | undefined): void {
+	waitingMessages.set(host, waiting);
+}
+
+/**
+ * Moves `wait`, a model's foreground wait just registered through `host` or a view of it, to the background at once
+ * while a message for the owner's session waits for the next turn boundary, which the wait would otherwise put off.
+ */
+export function yieldModelWaitWhileMessagesWait(host: AgentTaskHost, wait: WaitLease): void {
+	const owner = (taskOwnerOfView(host) ?? host) as AgentTaskHost;
+	const reason = waitingMessages.get(owner)?.();
+	if (reason !== undefined) owner.ownerBinding.supervisor.yieldTaskWait(wait, reason);
 }
 
 export type AgentTaskHostBinding = Omit<TrustedTaskHost, "createRunner"> & {
@@ -134,12 +152,14 @@ export class AgentTaskHost {
 		supervisor: TaskSupervisor;
 		owner: OwnerLease;
 		waitForTask: AgentTaskHost["waitForTask"];
+		observesForeground: (wait: WaitLease) => void;
 		onCommandBackground: (taskId: C.TaskId) => Promise<void>;
 	} {
 		return {
 			supervisor: this.supervisor,
 			owner: this.owner,
 			waitForTask: this.waitForTask.bind(this),
+			observesForeground: (wait) => this.trackMessageWait(wait),
 			onCommandBackground: (taskId) => this.noteCommandInBackground(taskId),
 		};
 	}
@@ -421,6 +441,7 @@ export class AgentTaskHost {
 					supervisor,
 					owner,
 					waitForTask: view.waitForTask,
+					observesForeground: checked((wait: WaitLease) => host.ownerBinding.observesForeground(wait)),
 					onCommandBackground: (taskId: C.TaskId) => view.noteCommandInBackground(taskId),
 				};
 			},

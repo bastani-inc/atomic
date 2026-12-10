@@ -356,6 +356,6 @@ test("bundled background documentation and guidance do not reintroduce foregroun
 	}
 	assert.match(
 		DEFAULT_PROMPT_GUIDANCE.join("\n"),
-		/A wait ends when it reaches its budget or the user presses Esc, and the child keeps running/,
+		/A wait ends when it reaches its budget, a message for this session arrives or the user presses Esc, and the child keeps running/,
 	);
 });

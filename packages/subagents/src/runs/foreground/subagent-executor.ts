@@ -26,6 +26,7 @@ import {
 import { inspectInProcessChildStatus } from "../inprocess/control-status.js";
 import { filterModelsByScope, resolveSessionModelScope } from "../shared/model-scope.js";
 import { takeLegacyForegroundWait, withLegacyForegroundWaitNote } from "./legacy-foreground-wait.js";
+import { modelWaitRegistered } from "./model-wait-yield.js";
 import { admittedSubagentChild } from "./released-child-resume.js";
 import {
 	CLEANUP_IN_BACKGROUND,
@@ -168,7 +169,12 @@ async function handleManagementRequest(input: {
 		const observed =
 			host && target !== undefined
 				? await host
-						.waitForTask(target as import("@bastani/atomic").TaskId, budgetMs, undefined, waitSignal)
+						.waitForTask(
+							target as import("@bastani/atomic").TaskId,
+							budgetMs,
+							modelWaitRegistered(host),
+							waitSignal,
+						)
 						.finally(() => deadline?.dispose())
 				: { ok: false as const, error: { code: "UnknownTask", message: "Task not found in this owner" } };
 		if (

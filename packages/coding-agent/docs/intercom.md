@@ -167,8 +167,7 @@ Because the reply hint is enabled by default, recipients can answer with `interc
 When a message arrives, delivery timing depends on the recipient's mode:
 
 - **Idle sessions:** Any idle session (interactive or SDK) starts a new turn immediately.
-- **Busy interactive main sessions:** Incoming messages wait until the session becomes idle. Or, after a maximum of 30 seconds, they arrive together as one steering batch at its next step. Atomic checks every 500 ms. Task notices work the same way.
-- **Busy sessions without a UI (`-p`, `--mode json`, SDK):** The session reads each incoming message at its next step, and does not wait for idle. As a result, a busy `atomic -p` main session can answer the question of a subagent in the same run.
+- **Busy sessions:** The session reads each incoming message at its next step, and does not wait for idle. A command, wait, or other tool call that waits continues in the background, so that the step comes at once. As a result, a busy `atomic -p` main session can answer the question of a subagent in the same run.
 - **Finished print runs (`-p`, `--mode json`):** After a print run finishes its prompts, arriving messages do not start new turns. Saved sessions record the message, and do not reply to asks. `--no-session` runs fail incoming asks, because the recipient ended before it replied. Subagents stop when the print run exits.
 - **Isolating headless runs:** Any session in the run's Intercom group can steer it this way. To keep a headless run isolated, start it in its own group (for example `ATOMIC_INTERCOM_GROUP=nightly-check atomic -p "PROMPT"`), or give an SDK session its own `intercom` group.
 
@@ -178,11 +177,11 @@ The recipient saves each message before it confirms `delivered` to the sender. M
 
 ### Delivery modes for working subagents
 
-Working subagents act on incoming `send` and `ask` messages in their active session, as the case-sensitive `delivery` option of the sender tells. Busy interactive main sessions wait until idle, or until a message waited 30 seconds. Busy sessions without a UI read it at their next step. The following table lists the three delivery modes:
+Working subagents act on incoming `send` and `ask` messages in their active session, as the case-sensitive `delivery` option of the sender tells. Busy main sessions read a message at their next step. The following table lists the three delivery modes:
 
 | `delivery` | When a working subagent receives it | Use it for |
 | --- | --- | --- |
-| `"steer"` (default) | After its current tool calls finish, without cancelling current work. | Ordinary coordination, findings, and updates. |
+| `"steer"` (default) | After its current tool calls finish, without cancelling current work. A tool call that waits continues in the background, so it finishes at once. | Ordinary coordination, findings, and updates. |
 | `"followUp"` | After the subagent finishes and stops, or, while other messages keep it working, after three turns they started. | Low-priority notes or follow-up tasks. |
 | `"interrupt"` | Immediately; cancels the current model call or cancellable tool call, then runs the message next. | Urgent corrections or stop orders. |
 

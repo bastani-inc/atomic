@@ -6,7 +6,7 @@ import {
 	isResumingDetachedTurn,
 	waitsOnDetachedResults,
 } from "./agent-session-detached-tools.ts";
-import { pendingCustomMessageSaved } from "./agent-session-message-queue.ts";
+import { pendingCustomMessageSaved, waitingMessageYieldReason } from "./agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { hasUnreadProtectedCustomMessage } from "./agent-session-persistent-custom-messages.ts";
 import type { DeliveryReportItem } from "./agent-session-types.js";
@@ -15,7 +15,7 @@ import { MessageAdmissionBoundary } from "./message-admission.js";
 import { finishSessionLifecycleCleanClose } from "./session-crash-loop.ts";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
-import { AgentTaskHost, type CommandInBackground } from "./tasks/agent-adapter.js";
+import { AgentTaskHost, type CommandInBackground, yieldWaitsWhileMessagesWait } from "./tasks/agent-adapter.js";
 import {
 	adoptChildNoticeRecords,
 	bindChildNoticeDelivery,
@@ -54,7 +54,7 @@ import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatDelivery } from "./tasks
 import { bindOwnerTaskStore, OwnerTaskStore } from "./tasks/owner-store.js";
 import { isOwnRestorableEnvelope } from "./tasks/resume-selection.js";
 import { type SettledShell, SettledShells, SHELL_OUTPUT_NOT_KEPT } from "./tasks/settled-shells.js";
-import { loadTaskOwnTranscriptEntries, taskTranscriptSource } from "./tasks/supervisor.js";
+import { loadTaskOwnTranscriptEntries, taskTranscriptSource, type WaitLease } from "./tasks/supervisor.js";
 import { taskResumer } from "./tasks/task-resumer.ts";
 import type { SupervisedCommandOwner } from "./tools/bash-pty-native.js";
 import { HistoryTaskRegistry } from "./tools/history-tasks.ts";
@@ -474,6 +474,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		},
 	});
 	this._agentTaskHost = host;
+	yieldWaitsWhileMessagesWait(host, () => waitingMessageYieldReason(this));
 	// A subagent that runs again takes the notices of its shells that an earlier process left unacknowledged.
 	adoptChildNoticeRecords(host, (childId, records) => {
 		outbox.adoptLaunchedIntents(childId, records);
@@ -620,8 +621,12 @@ function releaseDeliveredTaskRecord(
  * so they appear in the parent's `/tasks` and outlive the child.
  */
 export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner | undefined {
+	const waiting = () => waitingMessageYieldReason(this);
 	if (!isSubagentChildSession(this))
-		return waitingUntilSettled(this.getAgentTaskHost().ownerBinding, hasToolDetachment(this));
+		return waitingUntilSettled(
+			yieldingWhileMessagesWait(this.getAgentTaskHost().ownerBinding, waiting),
+			hasToolDetachment(this),
+		);
 	if (!this._parentCommandTaskOwner || this._disposed) return undefined;
 	const canAcceptHeartbeat = () =>
 		!this._disposed &&
@@ -661,9 +666,41 @@ export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner
 		},
 	};
 	return waitingUntilSettled(
-		this._parentCommandTaskOwner.bind(this.sessionManager.getSessionId(), route, this._childTaskWaits),
+		yieldingWhileMessagesWait(
+			this._parentCommandTaskOwner.bind(this.sessionManager.getSessionId(), route, this._childTaskWaits),
+			waiting,
+		),
 		hasToolDetachment(this),
 	);
+}
+
+/**
+ * The model's shell waits through `owner` go to the background as they start while `waiting` names a message waiting
+ * for the session's next turn boundary, which a foreground wait would otherwise put off.
+ */
+function yieldingWhileMessagesWait(
+	owner: SupervisedCommandOwner,
+	waiting: () => C.YieldReason | undefined,
+): SupervisedCommandOwner {
+	const yieldIfWaiting = (wait: WaitLease) => {
+		const reason = waiting();
+		if (reason !== undefined) owner.supervisor.yieldTaskWait(wait, reason);
+	};
+	const wait: TaskWait =
+		owner.waitForTask ??
+		((taskId, budgetMs, onRegistered) => owner.supervisor.waitForTaskId(owner.owner, taskId, budgetMs, onRegistered));
+	return {
+		...owner,
+		observesForeground: (registered) => {
+			owner.observesForeground?.(registered);
+			yieldIfWaiting(registered);
+		},
+		waitForTask: (taskId, budgetMs, onRegistered) =>
+			wait(taskId, budgetMs, (registered) => {
+				onRegistered?.(registered);
+				yieldIfWaiting(registered);
+			}),
+	};
 }
 
 /**

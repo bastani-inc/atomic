@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
+import { test, vi } from "vitest";
+import { createIncomingMessageSender } from "../../intercom/incoming-message-delivery.js";
+import type { AgentSession } from "../src/core/agent-session.js";
+import { yieldModelWaitWhileMessagesWait } from "../src/core/tasks/agent-adapter.js";
+import type { OperationId, TaskResult } from "../src/core/tasks/contracts.js";
+import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { shellGate } from "./helpers/shell-gate.js";
+import { createHarness, getMessageText } from "./suite/harness.js";
+
+const shell = process.platform === "win32" ? "powershell" : "bash";
+const exitSeven = shell === "powershell" ? "Write-Output 'finished'; exit 7" : "printf 'finished'; exit 7";
+const LONG_BUDGET_MS = 120_000;
+const PROMPT_YIELD_MS = 15_000;
+
+function shellTool(session: AgentSession) {
+	const registered = session.agent.state.tools.find((item) => item.name === shell);
+	assert.ok(registered, `${shell} must be registered on the session`);
+	return registered;
+}
+
+async function settled<T>(call: Promise<T>, withinMs: number): Promise<T> {
+	let timer: NodeJS.Timeout | undefined;
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new Error(`the call did not return within ${withinMs} ms`)), withinMs);
+	});
+	try {
+		return await Promise.race([call, late]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+test("a foreground command with a long budget goes to the background when the user sends a message", async () => {
+	const harness = await createHarness({ settings: {}, initialActiveToolNames: [shell] });
+	const { session } = harness;
+	session.pauseQueuedMessages();
+	try {
+		const gate = shellGate(shell, exitSeven);
+		const call = shellTool(session).execute("long-foreground", {
+			command: gate.command,
+			wait: { budgetMs: LONG_BUDGET_MS },
+			timeout: 60,
+		});
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		await session.steer("Stop and read this");
+		const observation = ((await settled(call, PROMPT_YIELD_MS)).details as BashToolDetails).observation;
+		assert.equal(observation?.kind, "yielded");
+		if (observation?.kind !== "yielded") return;
+		assert.equal(observation.reason, "input-needed");
+		gate.open();
+		const finished = await shellTool(session).execute("settle", { action: "wait", id: observation.taskId });
+		assert.equal((finished.details as BashToolDetails).exitCode, 7);
+	} finally {
+		await session.closeSessionTasks();
+		harness.cleanup();
+	}
+});
+
+test("a foreground command started while a message waits for the next turn goes to the background at once", async () => {
+	const harness = await createHarness({ settings: {}, initialActiveToolNames: [shell] });
+	const { session } = harness;
+	try {
+		session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const gate = shellGate(shell, exitSeven);
+		const call = shellTool(session).execute("late-foreground", {
+			command: gate.command,
+			wait: { budgetMs: LONG_BUDGET_MS },
+			timeout: 60,
+		});
+		const observation = ((await settled(call, PROMPT_YIELD_MS)).details as BashToolDetails).observation;
+		assert.equal(observation?.kind, "yielded");
+		if (observation?.kind !== "yielded") return;
+		assert.equal(observation.reason, "input-needed");
+		session.agent.clearSteeringQueue();
+		gate.open();
+		const finished = await shellTool(session).execute("settle", { action: "wait", id: observation.taskId });
+		assert.equal((finished.details as BashToolDetails).exitCode, 7);
+	} finally {
+		await session.closeSessionTasks();
+		harness.cleanup();
+	}
+});
+
+const ARRIVALS = ["user message", "Intercom message", "heartbeat", "completion notice"] as const;
+
+test.each(ARRIVALS)("a model's foreground command goes to the background when a %s arrives", async (arrival) => {
+	const harness = await createHarness({ settings: {}, initialActiveToolNames: [shell] });
+	const { session } = harness;
+	const host = session.getAgentTaskHost();
+	const long = shellGate(shell, exitSeven);
+	const short = shellGate(shell, exitSeven);
+	harness.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall(shell, { command: long.command, wait: { budgetMs: LONG_BUDGET_MS }, timeout: 60 }),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage("Read the message"),
+		fauxAssistantMessage("Read the message"),
+	]);
+	let earlier: string | undefined;
+	if (arrival === "completion notice") {
+		const launched = await shellTool(session).execute("earlier", {
+			command: short.command,
+			wait: { kind: "background" },
+		});
+		const observation = (launched.details as BashToolDetails).observation;
+		assert.equal(observation?.kind, "yielded");
+		earlier = observation?.taskId;
+	}
+	const turn = session.prompt("Run the long command");
+	try {
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					host
+						.taskRecords()
+						.some(
+							(task) =>
+								task.kind === "command" &&
+								task.ref.taskId !== earlier &&
+								task.execution.kind === "running" &&
+								task.observation.kind === "foreground",
+						),
+				),
+			{ timeout: PROMPT_YIELD_MS },
+		);
+		if (arrival === "user message") await session.steer("Change direction now");
+		else if (arrival === "Intercom message") {
+			const send = createIncomingMessageSender({
+				pi: { sendMessage: (message, options) => session.sendCustomMessage(message, options) },
+				currentGeneration: () => 1,
+				canDeliver: () => true,
+				queueTurnContext() {},
+			});
+			await send(
+				{
+					from: { id: "peer", cwd: "/peer", model: "test", pid: 1, startedAt: 1, lastActivity: 1 },
+					message: { id: randomUUID(), timestamp: 1, content: { text: "Change direction now" } },
+					bodyText: "Change direction now",
+				},
+				"trigger",
+			);
+		} else if (arrival === "heartbeat")
+			await session.sendCustomMessage(
+				{ customType: "test-heartbeat", content: "Change direction now", display: true },
+				{ triggerTurn: true, deliverAs: "steer", persistWhenStreaming: true },
+			);
+		else short.open();
+		await settled(turn, PROMPT_YIELD_MS);
+		const result = session.messages.find((message) => message.role === "toolResult" && message.toolName === shell);
+		assert.ok(result && result.role === "toolResult");
+		const observation = (result.details as BashToolDetails).observation;
+		assert.equal(observation?.kind, "yielded");
+		if (observation?.kind !== "yielded") return;
+		assert.equal(observation.reason, arrival === "user message" ? "input-needed" : "intercom-coordination");
+		if (arrival !== "completion notice")
+			assert.equal(
+				session.messages.filter(
+					(message) =>
+						getMessageText(message).includes("Change direction now") &&
+						!("excludeFromContext" in message && message.excludeFromContext === true),
+				).length,
+				1,
+			);
+		session.pauseQueuedMessages();
+		long.open();
+		const finished = await shellTool(session).execute("settle", { action: "wait", id: observation.taskId });
+		assert.equal((finished.details as BashToolDetails).exitCode, 7);
+	} finally {
+		session.pauseQueuedMessages();
+		long.open();
+		short.open();
+		await turn.catch(() => {});
+		await session.closeSessionTasks();
+		harness.cleanup();
+	}
+});
+
+test("a model's subagent wait started while a message waits for the next turn goes to the background at once; other waits run on", async () => {
+	const harness = await createHarness({ settings: {} });
+	const { session } = harness;
+	const host = session.getAgentTaskHost();
+	const result = Promise.withResolvers<TaskResult>();
+	try {
+		const started = await host.startAgentTask(
+			{ kind: "agent", agent: "worker", task: "Keep working" },
+			randomUUID() as OperationId,
+			() => ({ result: result.promise, cleanup: result.promise.then(() => ({ kind: "reaped" as const })) }),
+		);
+		assert.ok(started.ok);
+		await host.observeAgentLaunch(started.value.taskId, { kind: "background" });
+		session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+
+		const modelWait = await settled(
+			host.waitForTask(started.value.taskId, LONG_BUDGET_MS, (wait) => yieldModelWaitWhileMessagesWait(host, wait)),
+			PROMPT_YIELD_MS,
+		);
+		assert.ok(modelWait.ok && modelWait.value.kind === "yielded");
+		assert.equal(modelWait.value.reason, "input-needed");
+
+		const SHORT_BUDGET_MS = 300;
+		const otherWait = await host.waitForTask(started.value.taskId, SHORT_BUDGET_MS);
+		assert.ok(otherWait.ok && otherWait.value.kind === "yielded");
+		assert.equal(otherWait.value.reason, "elapsed", "a wait Atomic itself makes is not moved by a waiting message");
+	} finally {
+		session.agent.clearSteeringQueue();
+		result.resolve({ kind: "cancelled", cause: "user" });
+		await host.close("session-close");
+		harness.cleanup();
+	}
+});

@@ -521,6 +521,7 @@ export function createChildCommandTaskOwner(
 						waits.track(supervisor, wait);
 						onRegistered?.(wait);
 					}),
+				observesForeground: (wait) => waits.track(supervisor, wait),
 			};
 		},
 	};

@@ -40,6 +40,7 @@ import {
 	renderLateToolResultNotice,
 	SUBAGENT_LATE_TOOL_RESULT_TYPE,
 } from "../runs/foreground/late-tool-result-notice.js";
+import { bindModelWaitYield } from "../runs/foreground/model-wait-yield.js";
 import registerSubagentNotify, { type SubagentNotifyDetails } from "../runs/foreground/notify.js";
 import { bindTaskOwnerIdentity } from "../runs/foreground/released-child-resume.js";
 import { bindReleasedChildWakes } from "../runs/foreground/released-child-wakes.js";
@@ -265,6 +266,7 @@ class SubagentControlNoticeComponent implements Component {
 export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 	const lifecycle = beginApiLifecycle(atomic);
 	bindTaskOwnerIdentity(atomic);
+	bindModelWaitYield(atomic);
 	const registrationFailureCleanups: Array<() => void> = [];
 	let runtimeCleanupInstalled = false;
 	try {

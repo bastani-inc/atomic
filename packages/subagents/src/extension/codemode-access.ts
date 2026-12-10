@@ -7,6 +7,7 @@ import {
 } from "@bastani/atomic";
 import type { JsonValue } from "@bastani/atomic-ai";
 import { Type } from "@bastani/atomic-ai";
+import { modelWaitRegistered } from "../runs/foreground/model-wait-yield.js";
 import { admittedSubagentChild } from "../runs/foreground/released-child-resume.js";
 import {
 	currentChildWorktreeNote,
@@ -202,7 +203,7 @@ export async function waitForScriptChild(ctx: ExtensionContext, params: Subagent
 	const deadline = tree && worktreeWaitDeadline(tree);
 	const waitSignal = deadline ? AbortSignal.any([signal, deadline.signal]) : signal;
 	const observed = await host
-		.waitForTask(taskId, params.budgetMs ?? host.boundedAgentWaitBudgetMs, undefined, waitSignal)
+		.waitForTask(taskId, params.budgetMs ?? host.boundedAgentWaitBudgetMs, modelWaitRegistered(host), waitSignal)
 		.finally(() => deadline?.dispose());
 	const note = () => tree && currentChildWorktreeNote(tree.runId, tree.index);
 	const observing = (outcome: "running" | "stopped-waiting") => {
