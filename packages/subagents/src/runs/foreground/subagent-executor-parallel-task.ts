@@ -171,9 +171,9 @@ const PARALLEL_ADMISSION_CONCURRENCY = 16;
 export async function runForegroundParallelTasks(input: ForegroundParallelRunInput): Promise<SingleResult[]> {
 	const intercomDetachController = new AbortController();
 	const host = input.ctx.getAgentTaskHost?.();
-	// Admit observations independently; only actual execution holds a concurrency slot.
-	// When no explicit runningCapacity overrides machine sizing, share the process-wide machine slot pool
-	// across all runs and sessions (strict lock order: per-run concurrency -> machine active slots -> startup wave).
+	// Admit observations independently; only actual execution holds a per-run concurrency slot.
+	// When no explicit runningCapacity is configured, every run and session shares the process-wide start batches
+	// (strict lock order: per-run concurrency -> start batch).
 	const sessionKey = host ? subagentChildOwner(input.ctx).sessionId : input.runId;
 	const machineSchedule =
 		input.runningCapacity === undefined ? sharedSubagentSlotPool().forSession(sessionKey) : undefined;
@@ -236,8 +236,8 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			input.sharedAutoIntercomGroup,
 			input.ctx.intercomPolicy,
 		);
-		// Acquire the Intercom starting hold up-front for children within immediate active capacity (and ownerless
-		// runs), and defer holds for excess children beyond active capacity until dispatch so 200-1000 task bursts
+		// Acquire the Intercom starting hold up-front for children of a run that fits one start batch (and ownerless
+		// runs), and defer holds for larger runs until each child's batch starts so 200-1000 task bursts
 		// neither flood the broker at launch nor stall `subagents:*` broadcasts while queued.
 		let startHold: StartingChildHold = { renew: () => Promise.resolve(), settle() {} };
 		let holdAcquired = false;
@@ -261,7 +261,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			holdPromise = pending;
 			return pending;
 		};
-		const immediateHoldLimit = sharedSubagentSlotPool().activeLimit;
+		const immediateHoldLimit = sharedSubagentSlotPool().batchSize;
 		if (!host || input.tasks.length <= immediateHoldLimit) {
 			await acquireStartHold();
 		}

@@ -129,7 +129,7 @@ export function resolveTopLevelParallelRunningCapacity(value: unknown): number {
 	return normalizeTopLevelParallelValue(value) ?? DEFAULT_RUNNING_CAPACITY;
 }
 
-/** Explicit `parallel.runningCapacity` when configured; undefined lets automatic machine-bounded admission apply. */
+/** Explicit `parallel.runningCapacity` when configured; undefined starts subagents in machine-sized batches. */
 export function resolveExplicitTopLevelParallelRunningCapacity(value: unknown): number | undefined {
 	return normalizeTopLevelParallelValue(value);
 }

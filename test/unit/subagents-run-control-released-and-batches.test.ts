@@ -82,6 +82,10 @@ import {
 	subagentChildrenAwaitingResume,
 } from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
 import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
+import {
+	resetSharedSubagentSlotPoolForTests,
+	setSharedSubagentSlotPoolForTests,
+} from "../../packages/subagents/src/runs/shared/subagent-slots.js";
 import * as worktrees from "../../packages/subagents/src/runs/shared/worktree.js";
 import * as artifactStorage from "../../packages/subagents/src/shared/artifacts.js";
 import type { RunSyncOptions, SubagentToolResult } from "../../packages/subagents/src/shared/types.js";
@@ -1917,6 +1921,38 @@ test("an owner restart wakes its earlier released children with interrupted call
 	assert.equal(h.runs.filter((run) => run.options.redispatchDetachedCalls).length, 0, "no detached call is re-run");
 	const interrupted = interruptedStillRunningResult(RELEASED_CALL);
 	assert.equal(h.runs.filter((run) => readsLate(run, interrupted)).length, 2);
+});
+
+test("a woken released child starts while another woken child still runs, with no parallel.runningCapacity", async () => {
+	setSharedSubagentSlotPoolForTests({ batchSize: 1 });
+	cleanups.push(async () => resetSharedSubagentSlotPoolForTests());
+	const h = harness();
+	h.releaseOriginal = true;
+	for (const runId of ["runs-on1", "runs-on2"]) {
+		await settled(h, await h.admit(runId));
+		await h.waitForLatest(`${runId}:0`, (record) => record.terminalStatus === SUBAGENT_CHILD_RELEASED_STATUS);
+	}
+	h.releaseOriginal = false;
+	const gate = Promise.withResolvers<void>();
+	h.finishOn.set(SUBAGENT_RELEASED_WAKE_PROMPT, gate);
+	const dispatcher = new AgentWakeDispatcher();
+	const unbind = bindReleasedChildWakes(h.deps, h.ctx, h.deps.pi.events, dispatcher);
+	cleanups.push(async () => unbind());
+	const sessionId = h.sessionManager.getSessionId();
+	const woken = () => h.runs.filter((run) => readsOf(run).includes(SUBAGENT_RELEASED_WAKE_PROMPT)).length;
+
+	const wakes = ["runs-on1", "runs-on2"].map((runId, index) =>
+		dispatcher.deliver(subagentWakeKey(sessionId, `${runId}:0`), { id: `intercom:${index}`, kind: "intercom" }),
+	);
+	try {
+		// Each woken run holds on until the gate opens, and a start batch holds one launch: both still run at once.
+		await vi.waitFor(() => assert.equal(woken(), 2), { timeout: RECORD_WAIT_MS });
+	} finally {
+		gate.resolve();
+	}
+
+	await Promise.all(wakes);
+	for (const runId of ["runs-on1", "runs-on2"]) assert.equal(h.latest(`${runId}:0`)?.terminalStatus, "ok");
 });
 
 test("status reports a failed child-record append to its owner, not another owner (#4326)", async () => {

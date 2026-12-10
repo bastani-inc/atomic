@@ -38,11 +38,12 @@ import {
 } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
 import {
 	machineSubagentLimit,
-	machineSubagentStartLimit,
 	ProcessSubagentSlotPool,
 	resetSharedSubagentSlotPoolForTests,
 	SubagentSlotQueue,
 	setSharedSubagentSlotPoolForTests,
+	sharedSubagentSlotPool,
+	subagentStartBatchSize,
 } from "../../packages/subagents/src/runs/shared/subagent-slots.js";
 import {
 	resolveTopLevelParallelMaxTasks,
@@ -162,8 +163,28 @@ function makeExecutor(input: {
 	});
 }
 
+/** Time that moves only when a test advances it, so start durations are exact and nothing sleeps for real. */
+class FakeClock {
+	now = 0;
+	readonly #timers: Array<{ readonly at: number; readonly wake: () => void }> = [];
+
+	sleep(ms: number): Promise<void> {
+		const woken = Promise.withResolvers<void>();
+		this.#timers.push({ at: this.now + ms, wake: woken.resolve });
+		return woken.promise;
+	}
+
+	async advance(ms: number): Promise<void> {
+		this.now += ms;
+		const due = this.#timers.filter((timer) => timer.at <= this.now);
+		for (const timer of due) this.#timers.splice(this.#timers.indexOf(timer), 1);
+		for (const timer of due) timer.wake();
+		for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+	}
+}
+
 describe("machineSubagentLimit and SubagentSlotQueue", () => {
-	test("derives machine-bounded active and startup limits across small, medium, and large hosts", () => {
+	test("derives machine sizing and start batch sizes across small, medium, and large hosts", () => {
 		const GiB = 1024 * 1024 * 1024;
 		// Tiny 1-core / 512 MiB container bounded by RAM
 		assert.equal(
@@ -181,89 +202,91 @@ describe("machineSubagentLimit and SubagentSlotQueue", () => {
 			machineSubagentLimit({ cpus: 32, totalMemoryBytes: 128 * GiB, heapLimitBytes: 4 * GiB, openFiles: 128 }),
 			8,
 		);
-		// Startup wave concurrency stays bounded up to 8 while never starving small batches
-		assert.equal(machineSubagentStartLimit(4), 4);
-		assert.equal(machineSubagentStartLimit(8), 8);
-		assert.equal(machineSubagentStartLimit(16), 8);
-		assert.equal(machineSubagentStartLimit(48), 8);
+		// A start batch holds up to 8 launches and never none
+		assert.equal(subagentStartBatchSize(4), 4);
+		assert.equal(subagentStartBatchSize(8), 8);
+		assert.equal(subagentStartBatchSize(16), 8);
+		assert.equal(subagentStartBatchSize(48), 8);
+		assert.equal(subagentStartBatchSize(0), 8);
 	});
 
-	test("enforces active limit, startup wave limit, FIFO per session, round-robin across sessions, and cancel cleanup", () => {
-		const q = new SubagentSlotQueue<string>({ activeLimit: 3, startLimit: 2 });
-		// Session A submits 4, session B submits 2
+	test("starts a waiting launch once one ahead finished starting, never waiting for running launches to end", () => {
+		const q = new SubagentSlotQueue<string>({ batchSize: 2 });
+		// Fewer than a batch are starting, so a1 and a2 start at once.
 		assert.deepEqual(q.enqueue("A", "a1"), ["a1"]);
 		assert.deepEqual(q.enqueue("A", "a2"), ["a2"]);
-		// Startup wave limit (2) holds a3, a4 even though activeLimit is 3
+		// A batch of 2 is starting: everything else waits.
 		assert.deepEqual(q.enqueue("A", "a3"), []);
-		assert.deepEqual(q.enqueue("A", "a4"), []);
 		assert.deepEqual(q.enqueue("B", "b1"), []);
 		assert.deepEqual(q.enqueue("B", "b2"), []);
-		assert.equal(q.active, 2);
+		assert.deepEqual(q.enqueue("A", "a4"), []);
 		assert.equal(q.starting, 2);
 		assert.equal(q.waiting, 4);
 
-		// Finishing startup of a1 frees a startup slot: A was waiting first so a3 goes first, cursor moves to B
+		// a1 began its first turn and keeps running: A's oldest waiting launch starts, and B is next in turn.
 		assert.deepEqual(q.finishStart("a1"), ["a3"]);
-		assert.equal(q.active, 3);
-		assert.equal(q.starting, 2);
-		// Finishing startup of a2 frees startup slot, but activeLimit (3) is full
-		assert.deepEqual(q.finishStart("a2"), []);
-		assert.equal(q.active, 3);
-		assert.equal(q.starting, 1);
-
-		// Cancel waiting b2 before dispatch: removed immediately, never granted
+		// a2 keeps running too: B's oldest starts.
+		assert.deepEqual(q.finishStart("a2"), ["b1"]);
+		// A waiting launch can be cancelled before it starts, and only once.
 		assert.equal(q.cancel("b2"), true);
 		assert.equal(q.cancel("b2"), false);
-		assert.equal(q.waiting, 2);
-
-		// Releasing a1 grants b1 (fair round-robin serves B ahead of A's a4)
-		assert.deepEqual(q.release("a1"), ["b1"]);
 		assert.equal(q.waiting, 1);
-		assert.equal(q.active, 3);
-
-		// Releasing a2 frees an active slot, while a3 and b1 still fill the startup wave (startLimit = 2)
-		assert.deepEqual(q.release("a2"), []);
-		assert.equal(q.active, 2);
-		assert.equal(q.starting, 2);
-
-		// Once a3 finishes startup, a4 enters immediately (FIFO within A)
+		// a1, a2 and a3 all still run, and a4 starts anyway.
 		assert.deepEqual(q.finishStart("a3"), ["a4"]);
 		assert.equal(q.waiting, 0);
-		assert.equal(q.active, 3);
+		// Finishing a launch that is not starting changes nothing.
+		assert.deepEqual(q.finishStart("a1"), []);
+		assert.deepEqual(q.finishStart("b1"), []);
+		assert.deepEqual(q.finishStart("a4"), []);
+		assert.equal(q.starting, 0);
 	});
 
-	test("overload back-pressure pauses dispatch while active >= 1 and never deadlocks at active == 0", () => {
+	test("under pressure a batch holds one launch, never none, so the queue always drains", () => {
 		let pressure = true;
-		const q = new SubagentSlotQueue<string>({
-			activeLimit: 4,
-			startLimit: 4,
-			underPressure: () => pressure,
-		});
-		// At active == 0, pressure NEVER blocks: first item dispatches for liveness
+		const q = new SubagentSlotQueue<string>({ batchSize: 4, underPressure: () => pressure });
 		assert.deepEqual(q.enqueue("s1", "t1"), ["t1"]);
-		// While active >= 1 and pressure is true, t2 and t3 wait
 		assert.deepEqual(q.enqueue("s1", "t2"), []);
 		assert.deepEqual(q.enqueue("s1", "t3"), []);
-		assert.equal(q.active, 1);
-		assert.equal(q.waiting, 2);
-
-		// Releasing t1 drops active to 0: even with pressure still true, t2 dispatches (no starvation!)
-		assert.deepEqual(q.release("t1"), ["t2"]);
-		assert.equal(q.active, 1);
-		assert.equal(q.waiting, 1);
-
-		// Pressure clears -> dispatch() grants t3 immediately
+		assert.deepEqual(q.enqueue("s1", "t4"), []);
+		// Pressure never clears, and t1 keeps running: t2 still starts, one at a time.
+		assert.deepEqual(q.finishStart("t1"), ["t2"]);
+		assert.deepEqual(q.finishStart("t2"), ["t3"]);
+		// Pressure clears: the rest starts beside t3, up to a batch of 4.
 		pressure = false;
-		assert.deepEqual(q.dispatch(), ["t3"]);
-		assert.equal(q.active, 2);
+		assert.deepEqual(q.enqueue("s1", "t5"), ["t4", "t5"]);
+		assert.equal(q.starting, 3);
 		assert.equal(q.waiting, 0);
+	});
+
+	test("200 queued launches whose children never finish all start, at most a batch at a time, first in first out", () => {
+		const batch = 8;
+		const q = new SubagentSlotQueue<number>({ batchSize: batch });
+		const started: number[] = [];
+		for (let i = 0; i < 200; i++) started.push(...q.enqueue("s1", i));
+		assert.deepEqual(
+			started,
+			Array.from({ length: batch }, (_, i) => i),
+		);
+		assert.equal(q.waiting, 200 - batch);
+		let next = 0;
+		while (next < started.length) {
+			assert.ok(q.starting <= batch, `${q.starting} launches start at once`);
+			// The oldest starting child begins its first turn and then runs forever; no child ever ends.
+			started.push(...q.finishStart(started[next++]!));
+		}
+		assert.deepEqual(
+			started,
+			Array.from({ length: 200 }, (_, i) => i),
+		);
+		assert.equal(q.waiting, 0);
+		assert.equal(q.starting, 0);
 	});
 
 	test("handles > 2,000 queued items in O(N) time without caps", () => {
-		const q = new SubagentSlotQueue<number>({ activeLimit: 4, startLimit: 2 });
+		const q = new SubagentSlotQueue<number>({ batchSize: 2 });
 		const t0 = performance.now();
 		for (let i = 0; i < 2500; i++) q.enqueue("s1", i);
-		assert.equal(q.active, 2);
+		assert.equal(q.starting, 2);
 		assert.equal(q.waiting, 2498);
 		// Reserve 2,000 tickets on createExecutionScheduler in O(N)
 		const sched = createExecutionScheduler(4);
@@ -279,10 +302,10 @@ describe("automatic subagent admission without fixed default cap", () => {
 		assert.equal(resolveTopLevelParallelMaxTasks(100), 100);
 	});
 
-	test("launches 1,050 tasks in one call with no default cap, queues beyond machine limit FIFO, and completes all", async () => {
+	test("launches 1,050 tasks in one call with no default cap, starts them a batch at a time in FIFO order, and completes all", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-1050-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 6, startLimit: 3 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 3 });
 
 		const { host, ctx } = makeHostContext(cwd, "owner-1050");
 		let active = 0;
@@ -314,9 +337,9 @@ describe("automatic subagent admission without fixed default cap", () => {
 		assert.equal(response?.kind, "parallel");
 		assert.equal(response.slots.length, total);
 
-		// Wait for all 1,050 tasks to drain through the 6-slot machine pool
+		// Wait for all 1,050 tasks to drain. These children report no first turn, so each starts until it ends.
 		await allDone.promise;
-		assert.ok(peak <= 6, `peak active ${peak} never exceeds machine limit 6`);
+		assert.ok(peak <= 3, `peak starting ${peak} never exceeds the batch of 3`);
 		assert.equal(completed, total);
 		// FIFO order preserved
 		assert.deepEqual(
@@ -326,10 +349,56 @@ describe("automatic subagent admission without fixed default cap", () => {
 		void host;
 	});
 
-	test("50 concurrent task-hosted subagent calls all succeed without duplicate rejection and share the machine pool", async () => {
+	test("200 launches whose children run forever all start, at most a batch at a time, in FIFO order", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-batch-start-forever-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		const batch = 4;
+		const total = 200;
+		const START_MS = 50;
+		setSharedSubagentSlotPoolForTests({ batchSize: batch });
+		const { ctx } = makeHostContext(cwd, "owner-forever");
+		const clock = new FakeClock();
+		const forever = Promise.withResolvers<void>();
+		cleanups.push(() => forever.resolve());
+		const started: number[] = [];
+		let starting = 0;
+		let peakStarting = 0;
+
+		const executor = makeExecutor({
+			cwd,
+			runSync: async (_cwd, _agents, agent, task, options) => {
+				started.push(Number(task.split("-")[1]));
+				starting++;
+				peakStarting = Math.max(peakStarting, starting);
+				await clock.sleep(START_MS);
+				starting--;
+				// The first turn began; from here the child runs until the test ends, and no child ever finishes.
+				options?.taskExecution?.reportStart?.(undefined);
+				await forever.promise;
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const tasks = Array.from({ length: total }, (_, i) => ({ agent: "worker", task: `forever-${i}` }));
+		const result = await executor.execute("launch-forever", { tasks }, new AbortController().signal, undefined, ctx);
+		assert.notEqual(result.isError, true);
+		for (let step = 0; step < 4 * total && (started.length < total || starting > 0); step++) {
+			await clock.advance(START_MS);
+		}
+
+		assert.deepEqual(
+			started,
+			Array.from({ length: total }, (_, i) => i),
+		);
+		assert.ok(peakStarting <= batch, `${peakStarting} children started at once; the batch is ${batch}`);
+		assert.equal(sharedSubagentSlotPool().waiting, 0);
+		assert.equal(sharedSubagentSlotPool().starting, 0);
+	});
+
+	test("50 concurrent task-hosted subagent calls all succeed without duplicate rejection and share the start batches", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-50calls-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 4, startLimit: 2 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 2 });
 
 		const { ctx } = makeHostContext(cwd, "owner-50");
 		const gate = Promise.withResolvers<void>();
@@ -376,9 +445,9 @@ describe("automatic subagent admission without fixed default cap", () => {
 		for (const r of results) {
 			assert.notEqual(r.isError, true, `call failed: ${r.content[0]?.type === "text" ? r.content[0].text : ""}`);
 		}
-		// While blocked on gate, active must never exceed machine limit 4, and remaining children show as queued
+		// Children blocked on the gate never report a first turn, so they keep the batch of 2 and the rest show as queued
 		await new Promise((r) => setTimeout(r, 30));
-		assert.ok(peak <= 4, `peak active ${peak} <= 4 across all 50 calls`);
+		assert.ok(peak <= 2, `peak starting ${peak} <= 2 across all 50 calls`);
 		const watched = ctx.getAgentTaskHost!().watchOwnerTasks();
 		assert.ok(watched.ok);
 		const queuedCount = watched.value.snapshot.tasks.filter((t) => t.execution.kind === "queued").length;
@@ -390,10 +459,10 @@ describe("automatic subagent admission without fixed default cap", () => {
 		assert.equal(done, 50);
 	});
 
-	test("cancelling a queued child removes it from the machine slot queue so it never starts", async () => {
+	test("cancelling a queued child removes it from the start queue so it never starts", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-cancel-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 1, startLimit: 1 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 1 });
 
 		const { host, ctx } = makeHostContext(cwd, "owner-cancel");
 		const gate = Promise.withResolvers<void>();
@@ -438,7 +507,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 	test("defers fork SessionManager creation until a queued child is dispatched", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-lazy-fork-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 2 });
 
 		let forkOpens = 0;
 		const { ctx } = makeHostContext(cwd, "owner-fork");
@@ -475,7 +544,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 		);
 		assert.notEqual(res.isError, true);
 		await new Promise((r) => setTimeout(r, 30));
-		assert.equal(forkOpens, 2, "only the 2 dispatched children forked while 6 remain queued");
+		assert.equal(forkOpens, 2, "only the 2 starting children forked while 6 remain queued");
 
 		gate.resolve();
 		await allDone.promise;
@@ -483,11 +552,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 	});
 
 	test("cancelling a task waiting in the inner machine pool releases its outer per-run slot immediately", async () => {
-		const machine = new ProcessSubagentSlotPool({
-			activeLimit: 1,
-			startLimit: 1,
-			disableRuntimeBackpressure: true,
-		});
+		const machine = new ProcessSubagentSlotPool({ batchSize: 1, disableRuntimeBackpressure: true });
 		cleanups.push(() => machine.dispose());
 		const occupied = Promise.withResolvers<void>();
 		const occupying = Promise.withResolvers<void>();
@@ -520,7 +585,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 		occupied.resolve();
 		await new Promise((resolve) => setImmediate(resolve));
 		await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(machine.active, 0);
+		assert.equal(machine.starting, 0);
 		assert.equal(cancelledDispatches, 0);
 		assert.equal(nextStarted, true, "next task starts once outer slot is freed on inner cancel");
 	});
@@ -529,7 +594,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-queued-fork-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
 		const { host } = makeHostContext(cwd, "owner-queued-fork");
-		const pool = new ProcessSubagentSlotPool({ activeLimit: 1, startLimit: 1, disableRuntimeBackpressure: true });
+		const pool = new ProcessSubagentSlotPool({ batchSize: 1, disableRuntimeBackpressure: true });
 		cleanups.push(() => pool.dispose());
 
 		const occupied = Promise.withResolvers<void>();
@@ -579,10 +644,10 @@ describe("automatic subagent admission without fixed default cap", () => {
 		assert.equal(manager?.getSessionId(), "captured-fork-session");
 	});
 
-	test("restored children without a live sibling scheduler share the process-wide machine slot pool", async () => {
+	test("restored children without a live sibling scheduler share the process-wide start batches", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-restore-pool-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 2 });
 
 		const store = new MemorySessionStore();
 		const parent = await SessionManager.create(store, cwd);
@@ -650,13 +715,13 @@ describe("automatic subagent admission without fixed default cap", () => {
 		assert.equal(outcomes.length, 4);
 		await allDone.promise;
 		assert.equal(completed, 4);
-		assert.ok(peak <= 2, `restored children respected machine pool cap 2 (peak=${peak})`);
+		assert.ok(peak <= 2, `restored children started at most a batch of 2 at once (peak=${peak})`);
 	});
 
 	test("woken children with outsideWakeSlot release startup wave slots on first turn and do not leak wake closures into runSchedules", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-wake-start-slot-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 3, startLimit: 1 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 1 });
 
 		const store = new MemorySessionStore();
 		const parent = await SessionManager.create(store, cwd);
@@ -733,7 +798,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 			),
 		);
 		for (const o of outcomes) assert.equal(o.kind, "restored");
-		// With startLimit=1 and activeLimit=3, all 3 children must start concurrently once each finishes startup.
+		// With a batch of 1, each child starts alone, and all 3 run at once once each began its first turn.
 		await allStarted.promise;
 		assert.equal(started.length, 3);
 		// Remembered run schedule must NOT invoke the earlier wake's outsideWakeSlot closure on subsequent dispatches.
@@ -835,7 +900,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 	test("executor rejects oversized count before named worktree setup and subagents:* omits queued children", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-prealloc-intercom-"));
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
-		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
+		setSharedSubagentSlotPoolForTests({ batchSize: 2 });
 
 		const store = new MemorySessionStore();
 		const parent = await SessionManager.create(store, cwd);
@@ -925,7 +990,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 			/Too many parallel tasks in a single call/,
 		);
 
-		// Launch 5 children against machine activeLimit=2: 2 dispatch, 3 wait queued.
+		// Launch 5 children with a batch of 2: 2 start, 3 wait queued.
 		const launched = await executor.execute(
 			"call-queued-intercom",
 			{

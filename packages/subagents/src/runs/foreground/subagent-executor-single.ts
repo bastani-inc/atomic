@@ -297,7 +297,7 @@ export async function runSinglePath(
 		};
 		if (ctx.getAgentTaskHost) {
 			// A task-hosted child runs in the background: the launch returns once it is admitted, and the child reports
-			// by its completion notice. Single calls share the process-wide machine slot pool with parallel batches.
+			// by its completion notice. Single calls share the process-wide start batches with parallel launches.
 			let progressCleanup: Promise<void> | undefined;
 			if (isScriptSubagentCall(ctx)) signal.throwIfAborted();
 			const machineSchedule =

@@ -1499,8 +1499,8 @@ async function relaunchChild(
 	const recordChild = createSubagentChildRecordSink(deps.pi, ctx);
 	const runtime = resolveSubagentExecutorRuntimeDeps(deps.runtime);
 	// It waits for a slot in its run, as its original launch did: its own scheduler, a sibling's (#4856), or, with no
-	// child of the run holding one here, a new one under the run's recorded limit. When no explicit runningCapacity
-	// overrides machine sizing, restored and woken children share the same process-wide machine slot pool as fresh tasks.
+	// child of the run holding one here, a new one under the run's recorded limit. When no explicit runningCapacity is
+	// configured, restored and woken children share the same process-wide start batches as fresh tasks.
 	const existingRunSchedule = subagentRunSchedule(record.runId);
 	const perRunSchedule =
 		existingRunSchedule ??
