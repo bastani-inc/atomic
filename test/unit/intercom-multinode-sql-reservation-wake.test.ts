@@ -5,6 +5,7 @@ import { openNodeSqliteDatabase, type SqliteDatabase, type SqliteRow } from "@ba
 import { afterEach, describe, test } from "vitest";
 import {
 	type RestoringReservationStore,
+	type RestoringReservationTakeWakeResult,
 	reservationKeyFor,
 } from "../../packages/intercom/broker/multinode-state-store.js";
 import { borrowedDatabase } from "../../packages/intercom/broker/open-broker-state.js";
@@ -100,12 +101,27 @@ function failingAlter(
 	};
 }
 
+/** The reservations a take handed over, without the wake generation each names. */
+function requestedWakes(taken: RestoringReservationTakeWakeResult): Array<Record<string, string>> {
+	assert.equal(taken.status, "taken");
+	return taken.status === "taken"
+		? taken.requests.map(({ reservationKey, ownerSessionId, childName }) => ({
+				reservationKey,
+				ownerSessionId,
+				childName,
+			}))
+		: [];
+}
+
+/** The wake columns, in the order a table from an older broker gets them. */
+const WAKE_COLUMNS = ["wake", "wake_requested", "wake_generation", "wake_depth", "wake_chain_until", "wake_due_at"];
+
 describe("SQL reservation store wake schema (#4326)", () => {
 	test("a new table has the wake columns and both partial indexes (#4326)", async () => {
 		const database = await openDatabase();
 		await openSqlRestoringReservationStore({ database, prefix: "" });
 		const columns = await columnsOf(database);
-		for (const name of ["wake", "wake_requested", "wake_generation"]) {
+		for (const name of WAKE_COLUMNS) {
 			const column = columns.find((existing) => existing.name === name);
 			assert.deepEqual(column && { type: column.type, notnull: column.notnull, dflt: column.dflt_value }, {
 				type: "INTEGER",
@@ -130,7 +146,7 @@ describe("SQL reservation store wake schema (#4326)", () => {
 		const store = await openSqlRestoringReservationStore({ database, prefix: "" });
 		assert.deepEqual(
 			(await columnsOf(database)).map((column) => column.name).filter((name) => name.startsWith("wake")),
-			["wake", "wake_requested", "wake_generation"],
+			WAKE_COLUMNS,
 		);
 		assert.deepEqual(
 			await database.get(`SELECT wake, wake_requested FROM ${TABLE} WHERE reservation_key = 'legacy'`),
@@ -170,11 +186,10 @@ describe("SQL reservation store wake schema (#4326)", () => {
 			}),
 			prefix: "",
 		});
-		assert.deepEqual(alters, [
-			`ALTER TABLE ${TABLE} ADD COLUMN wake INTEGER NOT NULL DEFAULT 0`,
-			`ALTER TABLE ${TABLE} ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0`,
-			`ALTER TABLE ${TABLE} ADD COLUMN wake_generation INTEGER NOT NULL DEFAULT 0`,
-		]);
+		assert.deepEqual(
+			alters,
+			WAKE_COLUMNS.map((name) => `ALTER TABLE ${TABLE} ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`),
+		);
 	});
 
 	test("a column another broker added meanwhile is not an error, however the driver words it (#4326)", async () => {
@@ -188,8 +203,8 @@ describe("SQL reservation store wake schema (#4326)", () => {
 			await openSqlRestoringReservationStore({ database, prefix: "" });
 			const wrapped = failingAlter(database, wording, true);
 			await openSqlRestoringReservationStore({ database: wrapped.database, prefix: "" });
-			// The three columns go in the open's single batched transaction; duplicate-column errors are ignored per column (#6709).
-			assert.equal(wrapped.alters.length, 3);
+			// The columns go in the open's single batched transaction; duplicate-column errors are ignored per column (#6709).
+			assert.equal(wrapped.alters.length, WAKE_COLUMNS.length);
 		}
 	});
 
@@ -317,13 +332,10 @@ describe("SQL reservation store wake rows (#4326)", () => {
 			JSON.stringify("two"),
 			"second",
 		);
-		assert.deepEqual(await store.takeWakeRequests(base.ownerBrokerId), {
-			status: "taken",
-			requests: [
-				{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
-				{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
-			],
-		});
+		assert.deepEqual(requestedWakes(await store.takeWakeRequests(base.ownerBrokerId)), [
+			{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
+			{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
+		]);
 	});
 
 	test("a wake request is taken once by the owning broker and only for live wake reservations (#4326)", async () => {
@@ -343,21 +355,17 @@ describe("SQL reservation store wake rows (#4326)", () => {
 		assert.deepEqual(await store.requestWake("missing"), { status: "not-wakeable" });
 		for (const key of ["second", "first", "foreign"])
 			assert.deepEqual(await store.requestWake(key), { status: "requested" });
-		assert.deepEqual(await store.takeWakeRequests("broker-a"), {
-			status: "taken",
-			requests: [
-				{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
-				{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
-			],
-		});
+		assert.deepEqual(requestedWakes(await store.takeWakeRequests("broker-a")), [
+			{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
+			{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
+		]);
 		assert.deepEqual(await store.takeWakeRequests("broker-a"), { status: "taken", requests: [] });
 		assert.deepEqual(await database.all(`SELECT reservation_key FROM ${TABLE} WHERE wake_requested = 1`), [
 			{ reservation_key: "foreign" },
 		]);
-		assert.deepEqual(await store.takeWakeRequests("broker-b"), {
-			status: "taken",
-			requests: [{ reservationKey: "foreign", ownerSessionId: "owner", childName: "three" }],
-		});
+		assert.deepEqual(requestedWakes(await store.takeWakeRequests("broker-b")), [
+			{ reservationKey: "foreign", ownerSessionId: "owner", childName: "three" },
+		]);
 	});
 });
 

@@ -269,7 +269,15 @@ describe.skipIf(postgresSkipReason !== undefined)("Postgres storage prefix lengt
 				assert.deepEqual(await store.requestWake("reservation"), { status: "requested" });
 				assert.deepEqual(await store.takeWakeRequests("broker"), {
 					status: "taken",
-					requests: [{ reservationKey: "reservation", ownerSessionId: "owner", childName: "child" }],
+					requests: [
+						{
+							reservationKey: "reservation",
+							ownerSessionId: "owner",
+							childName: "child",
+							fencingToken: reserved.status === "reserved" ? reserved.lease.fencingToken : -1,
+							wakeGeneration: 0,
+						},
+					],
 				});
 			});
 		});

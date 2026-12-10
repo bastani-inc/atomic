@@ -309,6 +309,18 @@ export class EndedChildWakeBudget {
 		return { depth: chain.depth, expiresAtWall: Math.round(this.wallNow() + Math.min(remaining, this.windowMs)) };
 	}
 
+	/** How long captured chain evidence still counts: what another broker is told, on no shared clock. */
+	remainingMs(chain: WakeChainEvidence): number {
+		if (chain.depth <= 1 || chain.expiresAt === undefined) return 0;
+		return Math.max(0, Math.round(chain.expiresAt - this.now()));
+	}
+
+	/** Chain evidence another broker took from its registered sender: `depth`, counting for `remainingMs` more. */
+	chainFrom(depth: number, remainingMs: number): WakeChainEvidence {
+		if (!Number.isSafeInteger(depth) || depth <= 1 || !Number.isFinite(remainingMs) || remainingMs <= 0) return { depth: 1 };
+		return { depth, expiresAt: this.now() + Math.min(remainingMs, this.windowMs) };
+	}
+
 	/**
 	 * Translate persisted wall-clock chain evidence safely onto this process's monotonic clock. A backwards wall-clock
 	 * step is clamped to at most one wake window so the chain never stays active longer than a window.
@@ -362,6 +374,29 @@ export class EndedChildWakeBudget {
 	resumedByOwner(childKey: string): void {
 		if (!this.awake.delete(childKey)) return;
 		this.journal?.awake(childKey, 0, this.wallNow());
+	}
+
+	/**
+	 * A child's key changed, as when its owner comes back under a new session id: what was counted under `fromKey` now
+	 * counts under `toKey`, so the bounds do not start over.
+	 */
+	moveKey(fromKey: string, toKey: string): void {
+		if (fromKey === toKey) return;
+		const now = this.now();
+		const moved = this.recentWakes(fromKey, now);
+		if (moved.length > 0) {
+			const merged = [...this.recentWakes(toKey, now), ...moved].sort((left, right) => left - right);
+			this.wakes.delete(fromKey);
+			this.wakes.set(toKey, merged);
+			this.trim(this.wakes);
+			for (const at of moved) this.journal?.wake(toKey, this.wallNow() - (now - at), 1);
+		}
+		const awake = this.awake.get(fromKey);
+		if (awake === undefined) return;
+		this.awake.delete(fromKey);
+		this.awake.set(toKey, awake);
+		this.trim(this.awake);
+		this.journal?.awake(toKey, awake.depth, this.wallNow() - (now - awake.at));
 	}
 
 	sizes(): { readonly wakes: number; readonly awake: number } {

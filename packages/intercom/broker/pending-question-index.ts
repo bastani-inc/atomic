@@ -24,7 +24,7 @@ export class PendingQuestionIndex {
    */
   useAwayStore(store: AwayAsks, returnAddressOf?: (sessionId: string) => string | undefined): void {
     this.away = store;
-    store.onHeldForReleasedAsker((owner, childName) => this.heldForReleasedAsker(owner, childName));
+    store.onHeldForReleasedAsker((owner, childName, replier) => this.heldForReleasedAsker(owner, childName, replier));
     if (returnAddressOf !== undefined) this.returnAddressOf = returnAddressOf;
   }
 
@@ -64,15 +64,18 @@ export class PendingQuestionIndex {
   private awayAsks(): AwayAsks {
     if (this.away === undefined) {
       this.away = new AwayAsks();
-      this.away.onHeldForReleasedAsker((owner, childName) => this.heldForReleasedAsker(owner, childName));
+      this.away.onHeldForReleasedAsker((owner, childName, replier) => this.heldForReleasedAsker(owner, childName, replier));
     }
     return this.away;
   }
 
-  private heldForReleasedAsker: (ownerSessionId: string, childName: string) => void = () => {};
+  private heldForReleasedAsker: (ownerSessionId: string, childName: string, replierSessionId: string) => void = () => {};
 
-  /** #4992: told when a reply or failure is held for a released subagent, so its owner wakes it. */
-  onHeldForReleasedAsker(listener: (ownerSessionId: string, childName: string) => void): void {
+  /**
+   * #4992: told when a reply or failure is held for a released subagent, so its owner wakes it, within the wake bounds
+   * that the chain of `replierSessionId`, the session that answered, counts in.
+   */
+  onHeldForReleasedAsker(listener: (ownerSessionId: string, childName: string, replierSessionId: string) => void): void {
     this.heldForReleasedAsker = listener;
   }
 

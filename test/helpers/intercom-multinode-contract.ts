@@ -1415,6 +1415,27 @@ export function registerHeldSendStoreConformance(
 		},
 	});
 
+	check("keeps the wake chain a send was held with, while it counts", async (connect) => {
+		const [a, b] = [await connect(), await connect()];
+		const chained = { ...held("chained", "capability-chain"), chain: { depth: 3, remainingMs: 60_000 } };
+		assert.deepEqual(await a.hold(chained), { status: "held" });
+		assert.deepEqual(await a.hold(held("plain", "capability-chain")), { status: "held" });
+		assert.deepEqual(
+			await a.hold({ ...held("starts-none", "capability-chain"), chain: { depth: 1, remainingMs: 60_000 } }),
+			{ status: "held" },
+		);
+		const listed = expectStatus(await b.list("capability-chain"), "listed").sends;
+		assert.equal(listed[0]?.chain?.depth, 3);
+		assert.ok((listed[0]?.chain?.remainingMs ?? 0) > 50_000 && (listed[0]?.chain?.remainingMs ?? 0) <= 60_000);
+		// A send held without a chain, as by an older broker, has none; one from a sender that starts none says so.
+		assert.deepEqual(listed.slice(1), [
+			held("plain", "capability-chain"),
+			{ ...held("starts-none", "capability-chain"), chain: { depth: 1, remainingMs: 0 } },
+		]);
+		const taken = expectStatus(await b.take("capability-chain"), "taken").sends;
+		assert.equal(taken[0]?.chain?.depth, 3);
+	});
+
 	check("holds sends per reservation in insertion order and hands each over once", async (connect) => {
 		const [a, b] = [await connect(), await connect()];
 		const first = held("z-held", "capability-1", "  first \u0000 ünï ");
@@ -1772,7 +1793,7 @@ export function registerRestoringReservationStoreConformance(
 			const [a, b, c] = [await connect(), await connect(), await connect()];
 			const parkedKey = reservationKeyFor("capability-parked");
 			const goneKey = reservationKeyFor("capability-gone-wake");
-			await reserve(b, { wake: true });
+			const { lease } = await reserve(b, { wake: true });
 			await reserve(b, {
 				reservationKey: parkedKey,
 				childName: "parked",
@@ -1798,13 +1819,82 @@ export function registerRestoringReservationStoreConformance(
 			assert.deepEqual(await a.takeWakeRequests("broker-b"), {
 				status: "taken",
 				requests: [
-					{ reservationKey: RESERVATION_KEY, ownerSessionId: "supervisor-session", childName: " Worker " },
+					{
+						reservationKey: RESERVATION_KEY,
+						ownerSessionId: "supervisor-session",
+						childName: " Worker ",
+						fencingToken: lease.fencingToken,
+						wakeGeneration: 0,
+					},
 				],
 			});
 			assert.deepEqual(await c.takeWakeRequests("broker-b"), { status: "taken", requests: [] });
 			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
 			assert.deepEqual(await a.takeWakeRequests(""), { status: "invalid", reason: "empty-broker-id" });
 			assert.deepEqual(await a.requestWake(""), { status: "invalid", reason: "empty-reservation-key" });
+		},
+	);
+
+	check(
+		"keeps the chain of the send that asked for a wake, and a deferral only for the wake generation it was made for",
+		async (connect) => {
+			const [a, b] = [await connect(), await connect()];
+			const { lease } = await reserve(b, { wake: true });
+			const { wakeGeneration } = expectStatus(await a.read(RESERVATION_KEY), "active").reservation;
+			const epoch = { fencingToken: lease.fencingToken, wakeGeneration };
+			const claim = { ...epoch, messageId: "chained-send", chain: { depth: 3, remainingMs: 60_000 } };
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY, claim), { status: "requested" });
+			const taken = expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests;
+			assert.equal(taken.length, 1);
+			assert.deepEqual(
+				{ fencingToken: taken[0]?.fencingToken, wakeGeneration: taken[0]?.wakeGeneration },
+				epoch,
+				"a request names the wake generation it was taken for",
+			);
+			assert.equal(taken[0]?.chain?.depth, 3);
+			assert.ok((taken[0]?.chain?.remainingMs ?? 0) > 50_000 && (taken[0]?.chain?.remainingMs ?? 0) <= 60_000);
+			// A wake asked for again without a known chain, as after a broker restart, keeps the chain kept.
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
+			assert.equal(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests[0]?.chain?.depth, 3);
+			// A send that starts no chain asks with depth 1: the chain of an earlier send does not stay with the generation.
+			const root = { ...epoch, messageId: "root-send", chain: { depth: 1, remainingMs: 0 } };
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY, root), { status: "requested" });
+			assert.equal(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests[0]?.chain, undefined);
+
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs, undefined);
+			assert.deepEqual(await b.deferWake?.(RESERVATION_KEY, epoch, 30_000), { status: "deferred" });
+			const due = expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs ?? 0;
+			assert.ok(due > 20_000 && due <= 30_000, `due in ${due} ms`);
+			assert.deepEqual(
+				await b.deferWake?.(RESERVATION_KEY, { ...epoch, wakeGeneration: wakeGeneration + 1 }, 30_000),
+				{ status: "stale" },
+			);
+			assert.deepEqual(
+				await b.deferWake?.(RESERVATION_KEY, { ...epoch, fencingToken: lease.fencingToken + 1 }, 30_000),
+				{ status: "stale" },
+			);
+			assert.deepEqual(await b.deferWake?.(reservationKeyFor("capability-unknown"), epoch, 30_000), {
+				status: "stale",
+			});
+			assert.deepEqual(await b.deferWake?.("", epoch, 30_000), {
+				status: "invalid",
+				reason: "empty-reservation-key",
+			});
+
+			// Parked and made wakeable again: a new wake generation, with neither the deferral nor the chain of the last one.
+			await reserve(b, { wake: false });
+			await reserve(b, { wake: true });
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs, undefined);
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
+			assert.deepEqual(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests, [
+				{
+					reservationKey: RESERVATION_KEY,
+					ownerSessionId: "supervisor-session",
+					childName: " Worker ",
+					fencingToken: lease.fencingToken,
+					wakeGeneration: wakeGeneration + 1,
+				},
+			]);
 		},
 	);
 

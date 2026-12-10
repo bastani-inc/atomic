@@ -16,6 +16,7 @@ const { getJitiCliPath } = await import("../../packages/intercom/broker/spawn.js
 const { IntercomClient, ReleasedChildReservationError, UnknownReleasedChildError } = await import(
 	"../../packages/intercom/broker/client.js"
 );
+const { RELEASED_RECIPIENT_TARGET } = await import("../../packages/intercom/broker/restoring-recipients.js");
 
 type Client = InstanceType<typeof IntercomClient>;
 interface WakeNotice {
@@ -30,6 +31,10 @@ const REAL_BROKER_TEST_TIMEOUT_MS = 60_000;
 const BROKER_START_WAIT_MS = 90_000;
 const BROKER_START_HOOK_TIMEOUT_MS = BROKER_START_WAIT_MS + 5_000;
 const SETTLE_MS = 300;
+/** A send over the wake rate is answered at once, not after the deferred wake. */
+const ANSWERED_AT_ONCE_MS = 1_000;
+/** The third wake in a minute waits for the first to be a minute old. */
+const DEFERRED_WAKE_WAIT_MS = 75_000;
 const FRAME_OVERFLOW_CHILDREN = 1_200;
 
 let broker: ChildProcess | undefined;
@@ -532,4 +537,66 @@ test(
 		);
 	},
 	REAL_BROKER_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a send over a released child's wake rate is answered at once, and reaches the child in order after the deferred wake, also once its sender left",
+	async () => {
+		const owner = await connect("rate-owner", { ownerToken: randomUUID() });
+		const notices = recordWakes(owner);
+		const sender = await connect("rate-sender");
+		const childName = "subagent-rate-1";
+		const comeBack = async (messages?: string[]) => {
+			await owner.acknowledgeReleasedChildWake(childName);
+			return connect(childName, {
+				supervisor: await owner.authorizeSupervisorChild(childName),
+				...(messages === undefined ? {} : { messages }),
+			});
+		};
+		// Two wakes use up the minute: each releases the child, sends it a message, and lets it come back for it.
+		for (let round = 0; round < 2; round++) {
+			await owner.reserveReleasedChildren([{ childName, wake: true }]);
+			const sent = sender.send(childName, { text: `within the rate ${round}` });
+			await vi.waitFor(() => assert.equal(notices.length, round + 1), { timeout: 10_000, interval: 20 });
+			const child = await comeBack();
+			assert.equal((await sent).delivered, true);
+			const childId = child.sessionId;
+			await child.disconnect();
+			await vi.waitFor(async () =>
+				assert.equal(
+					(await owner.listSessions()).some((session) => session.id === childId),
+					false,
+				),
+			);
+		}
+
+		await owner.reserveReleasedChildren([{ childName, wake: true }]);
+		const overTheRate: string[] = [];
+		for (const text of ["over the rate 1", "over the rate 2"]) {
+			const startedAt = performance.now();
+			const result = await sender.send(childName, { text });
+			assert.ok(
+				performance.now() - startedAt < ANSWERED_AT_ONCE_MS,
+				"the sender does not wait for the deferred wake",
+			);
+			assert.deepEqual(
+				{ delivered: result.delivered, queued: result.queued, target: result.target },
+				{ delivered: false, queued: true, target: RELEASED_RECIPIENT_TARGET },
+			);
+			assert.ok((result.timeoutMs ?? 0) > 20_000, "the hold covers the deferred wake");
+			overTheRate.push(result.id);
+		}
+		assert.equal(notices.length, 2, "no wake goes out over the rate");
+		// The sender leaves after it was answered: what it sent was accepted, and still reaches the child.
+		await sender.disconnect();
+
+		const received: string[] = [];
+		await vi.waitFor(() => assert.equal(notices.length, 3), { timeout: DEFERRED_WAKE_WAIT_MS, interval: 100 });
+		await comeBack(received);
+		await vi.waitFor(() => assert.deepEqual(received, overTheRate), { timeout: 10_000, interval: 20 });
+		await sleep(SETTLE_MS);
+		assert.deepEqual(received, overTheRate, "each arrives once, in the order it was sent");
+		assert.equal(await heldSends(owner), 0);
+	},
+	DEFERRED_WAKE_WAIT_MS + REAL_BROKER_TEST_TIMEOUT_MS,
 );

@@ -453,6 +453,8 @@ export interface SendResult {
 	error?: IntercomReleasedReplyError | IntercomHostedSessionError | IntercomRecipientGoneError;
 	target?: string;
   position?: number;
+	/** How long the broker holds a `queued` message for its recipient, when it holds it only in memory. */
+	timeoutMs?: number;
 }
 
 export interface PresenceUpdates {
@@ -1262,7 +1264,7 @@ export class IntercomClient extends EventEmitter {
 			break;
 		}
       case "queued": {
-		const { messageId, attemptId, target, position } = brokerMessage;
+		const { messageId, attemptId, target, position, timeoutMs } = brokerMessage;
         if (
           typeof messageId !== "string" ||
           (attemptId !== undefined && typeof attemptId !== "string") ||
@@ -1272,7 +1274,8 @@ export class IntercomClient extends EventEmitter {
         ) {
           throw new Error("Invalid queued message");
         }
-		const result = { id: messageId, delivered: false, queued: true, target, position } as const;
+		const held = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {};
+		const result = { id: messageId, delivered: false, queued: true, target, position, ...held } as const;
         this.noteEndedQueued(messageId, target);
         if (attemptId === undefined) this.pendingSends.resolveLegacy(messageId, result);
         else this.pendingSends.resolve(messageId, attemptId, result);

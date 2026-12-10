@@ -852,13 +852,13 @@ export class AwayAsks {
 			"DELETE FROM away_questions WHERE message_id = ? AND sender_session_id = ? AND target_session_id = ? AND publishing = 0",
 		).run(question.messageId, question.senderSessionId, question.targetSessionId);
 		const released = this.releasedAsker(question.senderReturnAddress);
-		if (released !== undefined) this.heldForReleasedAsker(released.ownerSessionId, released.childName);
+		if (released !== undefined) this.heldForReleasedAsker(released.ownerSessionId, released.childName, from.id);
 	}
 
-	private heldForReleasedAsker: (ownerSessionId: string, childName: string) => void = () => {};
+	private heldForReleasedAsker: (ownerSessionId: string, childName: string, replierSessionId: string) => void = () => {};
 
 	/** #4992: told when a message is held for a released subagent, so its owner wakes it. */
-	onHeldForReleasedAsker(listener: (ownerSessionId: string, childName: string) => void): void {
+	onHeldForReleasedAsker(listener: (ownerSessionId: string, childName: string, replierSessionId: string) => void): void {
 		this.heldForReleasedAsker = listener;
 	}
 

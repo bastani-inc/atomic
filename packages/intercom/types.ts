@@ -467,7 +467,15 @@ export type BrokerMessage =
   | { type: "presence_failed"; requestId: string; reason: string }
   | { type: "error"; error: string }
   | { type: "delivered"; messageId: string; attemptId?: string }
-	| { type: "queued"; messageId: string; attemptId?: string; target: string; position: number }
+	| {
+			type: "queued";
+			messageId: string;
+			attemptId?: string;
+			target: string;
+			position: number;
+			/** How long the broker holds the message for its recipient, when it holds it only in memory. */
+			timeoutMs?: number;
+	  }
 	/** #3760: the send is held for a subagent that is being restored; wait up to `timeoutMs` for its outcome. */
 	| { type: "send_held"; messageId: string; attemptId?: string; timeoutMs: number }
 	/**

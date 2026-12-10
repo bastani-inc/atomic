@@ -501,6 +501,12 @@ export interface HeldSend {
 	readonly senderSessionId: string;
 	/** Its `message.id` identifies the held send. */
 	readonly request: HeldSendRequest;
+	/**
+	 * The wake chain of its sender, stamped by the broker that holds it from its registered sender: depth 1 for a sender
+	 * that starts none. Absent only for a send an older broker held. A wake asked for this send later, as after a
+	 * restart, carries it.
+	 */
+	readonly chain?: RestoringReservationWakeChain;
 }
 
 export type HeldSendHoldResult = { readonly status: "held" } | { readonly status: "duplicate" } | InvalidStateInput;
@@ -555,6 +561,11 @@ export interface RestoringReservation {
 	readonly wake: boolean;
 	/** Increases when this reservation is parked again or moves to another broker. */
 	readonly wakeGeneration: number;
+	/**
+	 * How long, by the database's clock, until the owner's broker sends the wake its wake bounds deferred; absent when no
+	 * wake waits. Brokers holding sends for the child answer their senders at once and hold the sends past it.
+	 */
+	readonly wakeDueInMs?: number;
 	readonly fencingToken: number;
 	/** Set once the owner reports the child gone; verbatim. */
 	readonly gone?: string;
@@ -622,12 +633,35 @@ export type RestoringReservationReleaseResult =
 	| { readonly status: "gone" }
 	| LeaseStaleResult
 	| InvalidStateInput;
+/**
+ * How far down a chain of wakes the send that asked for a wake came: the broker that admitted it stamps it from its
+ * registered sender, never from the message, and the owner's broker applies the chain limit with it.
+ */
+export interface RestoringReservationWakeChain {
+	readonly depth: number;
+	/** How long the sender's chain still counts, by the database's clock. */
+	readonly remainingMs: number;
+}
 /** A reservation whose owner's broker should wake its released child, because a send started holding for it. */
 export interface RestoringReservationWakeRequest {
 	readonly reservationKey: string;
 	readonly ownerSessionId: string;
 	readonly childName: string;
+	/** The reservation and wake generation the request was taken for. */
+	readonly fencingToken: number;
+	readonly wakeGeneration: number;
+	/** The chain of the send that asked for this wake generation's wake; absent when it starts none. */
+	readonly chain?: RestoringReservationWakeChain;
 }
+/** The wake generation a deferral is for: a deferral written for an earlier one changes nothing. */
+export interface RestoringReservationWakeEpoch {
+	readonly fencingToken: number;
+	readonly wakeGeneration: number;
+}
+export type RestoringReservationDeferWakeResult =
+	| { readonly status: "deferred" }
+	| { readonly status: "stale" }
+	| InvalidStateInput;
 export type RestoringReservationRequestWakeResult =
 	| { readonly status: "requested" }
 	| { readonly status: "not-wakeable" }
@@ -687,8 +721,27 @@ export interface RestoringReservationStore {
 	 */
 	requestWake(
 		reservationKey: string,
-		claim?: { readonly fencingToken: number; readonly wakeGeneration: number; readonly messageId: string },
+		claim?: {
+			readonly fencingToken: number;
+			readonly wakeGeneration: number;
+			readonly messageId: string;
+			/**
+			 * The chain of the send that asks, depth 1 for one that starts none: kept for the wake generation, for the
+			 * owner's broker. A request without one, for a send whose chain is not known, keeps the one kept.
+			 */
+			readonly chain?: RestoringReservationWakeChain;
+		},
 	): Promise<RestoringReservationRequestWakeResult>;
+	/**
+	 * The owner's broker deferred the wake of this active reservation's `epoch` by `deferMs`: `wakeDueInMs` says when it
+	 * is due. `stale` when the reservation ended or moved to another wake generation. Absent on custom stores; their
+	 * brokers hold sends for a deferred wake only for the usual hold.
+	 */
+	deferWake?(
+		reservationKey: string,
+		epoch: RestoringReservationWakeEpoch,
+		deferMs: number,
+	): Promise<RestoringReservationDeferWakeResult>;
 	/** Atomically remove and return the wake requests of the active reservations owned by this broker, once each. */
 	takeWakeRequests(ownerBrokerId: string): Promise<RestoringReservationTakeWakeResult>;
 	/**

@@ -19,6 +19,7 @@ import {
   PAUSED_RECIPIENT_TARGET,
   RESUMING_RECIPIENT_TARGET,
 } from "./broker/ended-child-wakes.js";
+import { RELEASED_RECIPIENT_TARGET } from "./broker/restoring-recipients.js";
 import {
   createIntercomToolParameters,
   INTERCOM_TOOL_DESCRIPTION,
@@ -73,11 +74,13 @@ const PATTERN_SEND_CONCURRENCY = 16;
 
 /**
  * #5999: whether a `queued` answer names a subagent that ended: one being resumed for the message (`resuming subagent`),
- * or one paused that gets it when it is continued (`paused subagent`).
+ * or one paused that gets it when it is continued (`paused subagent`). Or one that is released and is woken for it once
+ * the wake bounds allow (`released subagent`).
  */
-function endedRecipientQueue(target: string | undefined): "resuming" | "paused" | undefined {
+function endedRecipientQueue(target: string | undefined): "resuming" | "paused" | "released" | undefined {
   if (target === RESUMING_RECIPIENT_TARGET) return "resuming";
   if (target === PAUSED_RECIPIENT_TARGET || target === PAUSED_LIVE_RECIPIENT_TARGET) return "paused";
+  if (target === RELEASED_RECIPIENT_TARGET) return "released";
   return undefined;
 }
 
@@ -86,12 +89,14 @@ function endedRecipientQueue(target: string | undefined): "resuming" | "paused" 
  * prompt once it is resumed, or, for one that was paused, once the session that launched it continues it. A reply, or a
  * failure, arrives later as a message.
  */
-function resumingRecipientText(to: string, queue: "resuming" | "paused", ask: boolean, askId?: string): string {
+function resumingRecipientText(to: string, queue: "resuming" | "paused" | "released", ask: boolean, askId?: string): string {
   const what = ask ? "Ask" : "Message";
   const queued =
     queue === "resuming"
       ? `${what} queued for ${to}: it had finished, so the session that launched it is resuming it, and it gets this message as its next prompt.`
-      : `${what} queued for ${to}: it is paused, so it is not resumed for this message; it gets it when the session that launched it continues it, after what it is continued with.`;
+      : queue === "released"
+        ? `${what} queued for ${to}: it is released, and Intercom wakes a subagent for messages at most 2 times a minute and 6 times in 10 minutes, so it gets this message, in order, at its next allowed wake.`
+        : `${what} queued for ${to}: it is paused, so it is not resumed for this message; it gets it when the session that launched it continues it, after what it is continued with.`;
   return ask
     ? `${queued} This call does not wait: the reply arrives later as a message ("Reply to your ask ${askId} from ${to}"), or as a failed ask if the message cannot reach it.`
     : `${queued} If the message cannot reach it you are told it was not delivered.`;
@@ -979,6 +984,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                   target: result.target,
                   position: result.position,
                   ...(endedQueue === undefined ? {} : { [endedQueue]: true as const }),
+                  ...(result.timeoutMs === undefined ? {} : { timeoutMs: result.timeoutMs }),
                 },
               };
             }
@@ -1261,7 +1267,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               askDelivered = true;
               retryIdentities.release(retryIdentity);
               retryIdentity = undefined;
-              wait?.cancel(new Error(`Ask queued for ${to}, which had ended`));
+              wait?.cancel(new Error(`Ask queued for ${to}`));
               wait = null;
               await outboundAsks().persist(questionId);
               await atomic.appendEntry("intercom_sent", {
@@ -1281,6 +1287,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                   askId: questionId,
                   target: sendResult.target,
                   position: sendResult.position,
+                  ...(sendResult.timeoutMs === undefined ? {} : { timeoutMs: sendResult.timeoutMs }),
                 },
               };
             }
