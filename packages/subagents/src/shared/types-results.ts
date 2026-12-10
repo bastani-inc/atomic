@@ -298,6 +298,8 @@ export interface Details {
 	rejectedWorktrees?: readonly ({ readonly runId: string; readonly index: number } | null)[];
 	/** The session that launched these children and holds their records, so a replayed card can find them. */
 	ownerSessionId?: string;
+	/** A message moved this launch to the background before its children were admitted; a message gives its outcome. */
+	movedLaunch?: true;
 	taskError?: string;
 	statusGroups?: SubagentStatusGroup[];
 	mode: SubagentRunMode | "management";

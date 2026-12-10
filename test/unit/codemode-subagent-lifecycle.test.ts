@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { test, vi } from "vitest";
@@ -10,8 +11,11 @@ import { SessionManager } from "../../packages/coding-agent/src/core/session-man
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
 import { completionNoticeFromDetails } from "../../packages/coding-agent/src/modes/interactive/components/task-completion-message.js";
+import { theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
 import { createHarness, getMessageText, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
 import registerSubagentExtension, { readSubagentChildRecords } from "../../packages/subagents/src/extension/index.js";
+import { renderSubagentToolResult } from "../../packages/subagents/src/extension/tool-rendering.js";
+import type { SubagentToolResult } from "../../packages/subagents/src/shared/types.js";
 
 // Only the child's model turn is held. Admission, owner records, session storage and notice delivery run normally.
 let release = Promise.withResolvers<void>();
@@ -582,7 +586,30 @@ test("a message for the session moves a launch to the background, and its task I
 		await vi.waitFor(() => assert.equal(outcomes().length, 1, "the launch's outcome arrives"), { timeout: 10_000 });
 		const [outcome] = outcomes();
 		assert.ok(outcome?.type === "custom_message");
-		assert.match(String(outcome.content), /task-\S+/, "it names the task the child runs as");
+		assert.match(String(outcome.content), /started 1 subagent as task-\S+/, "it names the task the child runs as");
+		const taskIds = (outcome.details as { taskIds: string[] }).taskIds;
+		assert.equal(taskIds.length, 1);
+		// The call's card shows the launch's own card once the launch ended, not a stopped one.
+		const host = h.session.getAgentTaskHost();
+		const card = (toolCallId: string) =>
+			stripVTControlCharacters(
+				renderSubagentToolResult(launched as SubagentToolResult, { expanded: false, isPartial: false }, theme, {
+					state: {},
+					toolCallId,
+					invalidate() {},
+					args: { agent: "worker", task: "moved launch" },
+					getTaskRecord: (taskId) => host.taskRecords().find((task) => task.ref.taskId === taskId),
+				})
+					.render(120)
+					.join("\n"),
+			);
+		assert.doesNotMatch(card("moved-launch"), /Stopped|Preparing/);
+		assert.match(card("moved-launch"), /worker/);
+		assert.match(
+			card("a-call-this-process-did-not-run"),
+			/Went on in the background · a later message gives its outcome/,
+			"a reopened transcript says where the outcome is",
+		);
 		release.resolve();
 		const notices = () =>
 			h.sessionManager
@@ -640,7 +667,7 @@ test("a launch that a message moved and that fails reports why, once", async () 
 		const [outcome] = outcomes();
 		assert.ok(outcome?.type === "custom_message");
 		assert.match(String(outcome.content), /no-such-agent/);
-		assert.deepEqual(outcome.details, { error: true });
+		assert.deepEqual(outcome.details, { taskIds: [], error: true });
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		assert.equal(outcomes().length, 1, "the failure is reported once");
 	} finally {

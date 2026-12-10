@@ -36,6 +36,7 @@ import {
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
 import type { TaskResult, WaitOutcome } from "../../../coding-agent/src/core/tasks/contracts.js";
+import { movedLaunchState } from "../runs/foreground/moved-launch.js";
 import { currentChildWorktreeNote } from "../runs/foreground/run-worktrees.js";
 import {
 	clearSubagentChildTranscriptCache,
@@ -1449,6 +1450,46 @@ export function renderSubagentToolCall(args: SubagentParamsLike, theme: Theme, c
 	});
 }
 
+/**
+ * The card of a launch that a message moved to the background: preparing while it prepares, then the card of its own
+ * result, whose subagents it shows as they run. A reopened transcript, whose launch this process did not run, says
+ * where its outcome is.
+ */
+function renderMovedLaunch(
+	options: { expanded: boolean; isPartial: boolean },
+	theme: Theme,
+	context: RenderContext,
+): Component {
+	const request = renderRequests.get(context.state) ?? (context.args as SubagentParamsLike | undefined);
+	let ended: Component | undefined;
+	return {
+		invalidate() {
+			ended?.invalidate();
+		},
+		render(width) {
+			const launch = movedLaunchState(context.toolCallId);
+			if (launch?.kind === "ended") {
+				ended ??= renderSubagentToolResult(launch.result, options, theme, context);
+				return ended.render(width);
+			}
+			return new ToolBlock({
+				status: launch === undefined ? "info" : "running",
+				title: "Agent",
+				args: formatAgentBlockArgs(request?.agent, request?.task),
+				details: new OneLine(
+					theme.fg(
+						"muted",
+						launch === undefined
+							? "Went on in the background · a later message gives its outcome"
+							: "Preparing · continues in the background",
+					),
+				),
+				outputPad: context.outputPad,
+			}).render(width);
+		},
+	};
+}
+
 export function renderSubagentToolResult(
 	result: AgentToolResult<Details>,
 	options: { expanded: boolean; isPartial: boolean },
@@ -1460,6 +1501,7 @@ export function renderSubagentToolResult(
 		clearSubagentChildTranscriptCache(context.state);
 		expandedSectionCaches.delete(context.state);
 	}
+	if (result.details?.movedLaunch === true) return renderMovedLaunch(options, theme, context);
 	const burst = getBurstDisplay(context.toolCallId);
 	if (burst && !burst.owner) return new ToolBlockGroup([]);
 	result = burst?.result ?? result;

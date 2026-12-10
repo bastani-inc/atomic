@@ -41,7 +41,11 @@ import {
 	SUBAGENT_LATE_TOOL_RESULT_TYPE,
 } from "../runs/foreground/late-tool-result-notice.js";
 import { bindModelWaitYield } from "../runs/foreground/model-wait-yield.js";
-import { launchUntilMessage } from "../runs/foreground/moved-launch.js";
+import {
+	launchUntilMessage,
+	renderLaunchOutcome,
+	SUBAGENT_LAUNCH_OUTCOME_TYPE,
+} from "../runs/foreground/moved-launch.js";
 import registerSubagentNotify, { type SubagentNotifyDetails } from "../runs/foreground/notify.js";
 import { bindTaskOwnerIdentity } from "../runs/foreground/released-child-resume.js";
 import { bindReleasedChildWakes } from "../runs/foreground/released-child-wakes.js";
@@ -330,6 +334,9 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 		atomic.registerMessageRenderer(SUBAGENT_ATTEMPT_NOTICE_TYPE, (message, options) =>
 			renderSubagentAttemptNotice(message, options),
 		);
+		atomic.registerMessageRenderer(SUBAGENT_LAUNCH_OUTCOME_TYPE, (message, options) =>
+			renderLaunchOutcome(message, options),
+		);
 		atomic.registerMessageRenderer<SubagentControlMessageDetails>(
 			SUBAGENT_CONTROL_MESSAGE_TYPE,
 			(message, _options, theme) => {
@@ -424,6 +431,7 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 					return launchUntilMessage(
 						atomic,
 						ctx,
+						id,
 						executionSignal,
 						onUpdate,
 						(args.tasks?.length ?? 0) > 0 ? "parallel" : "single",
