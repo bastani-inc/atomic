@@ -657,7 +657,7 @@ export class DurableEndedQueue {
 			const sender = this.senderOf(held);
 			// Never answered `queued` from memory while the store is what this broker says keeps it.
 			if (sender === undefined) return Promise.reject(new Error("its sender is not known"));
-			this.early.set(held.messageId, undefined);
+			if (!this.early.has(held.messageId)) this.early.set(held.messageId, undefined);
 			return store.add(this.entryOf(held, departure, sender), undefined, deadlineAt);
 		},
 		wake: (departure, wake) => {
@@ -755,6 +755,19 @@ export class DurableEndedQueue {
 		void promise?.catch((error: Error) =>
 			this.host.log(`Intercom broker could not update a message kept for a subagent that ended: ${error.message}`),
 		);
+	}
+
+	/**
+	 * `messageId`'s `queued` answer waits for its row, which is not written yet: an outcome that comes meanwhile is kept
+	 * as its answer (see {@link settleEarly}).
+	 */
+	awaitAnswer(messageId: string): void {
+		if (this.store !== undefined && !this.early.has(messageId)) this.early.set(messageId, undefined);
+	}
+
+	/** Whether an outcome already came for `messageId` while its `queued` answer waited. */
+	hasEarly(messageId: string): boolean {
+		return this.early.get(messageId) !== undefined;
 	}
 
 	/** Whether `messageId`'s `queued` answer still waits for its row to be written. */
@@ -883,6 +896,7 @@ export class DurableEndedQueue {
 					...(row.child.childId === undefined ? {} : { childId: row.child.childId }),
 					outcome: row.child.outcome as SubagentEndedOutcome,
 					messages: row.child.messages as EndedChildMessages,
+					...(row.child.released === true ? { released: true as const } : {}),
 					sends,
 					...(row.wake === undefined ? (queue?.wake === undefined ? {} : { wake: queue.wake }) : { wake: row.wake }),
 					...((queue?.awaySince ?? row.ownerAwaySince) === undefined

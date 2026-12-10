@@ -1281,7 +1281,13 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       for (const kept of lost) {
         // Durable wake queue: only a broker that kept the queue in memory, or an older one, loses it; the message may have
         // reached its subagent just before, which this session cannot know.
-        const reason = `Intercom restarted before ${kept.logicalTarget} ${kept.queue === "resuming" ? "was resumed for this message" : "was continued"}, and the message queued for it was lost, unless it had just reached it. Send it again if it is still needed.`;
+        const before =
+          kept.queue === "resuming"
+            ? "was resumed for this message"
+            : kept.queue === "released"
+              ? "was woken for this message"
+              : "was continued";
+        const reason = `Intercom restarted before ${kept.logicalTarget} ${before}, and the message queued for it was lost, unless it had just reached it. Send it again if it is still needed.`;
         const now = Date.now();
         receiveIncomingMessage(
           nextClient,

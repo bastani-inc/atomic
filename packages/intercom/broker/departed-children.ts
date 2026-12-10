@@ -197,6 +197,8 @@ export interface JournalDeparture {
 		readonly childId?: string;
 		readonly outcome: SubagentEndedOutcome;
 		readonly messages: EndedChildMessages;
+		/** The child is released: its owner's next reservation of it takes its messages over. */
+		readonly released?: true;
 	};
 	/** The wake asked of the owner for these messages, if one is. */
 	readonly wake?: JournalWake;
@@ -232,6 +234,8 @@ export interface RestoredEndedQueue {
 	readonly childId?: string;
 	readonly outcome: SubagentEndedOutcome;
 	readonly messages: EndedChildMessages;
+	/** The child was released, not ended, when its messages were kept. */
+	readonly released?: true;
 	/** Each message with its sender, its stored bytes, and its restored broker-derived wake chain evidence. */
 	readonly sends: ReadonlyArray<{
 		readonly held: HeldSend;
@@ -352,7 +356,13 @@ interface Departure {
 	 * Durable wake queue: restored by a broker that does not know the verdict yet. Messages to it are queued, never
 	 * waking it, until its owner reports it again; the restored outcome names its refusals meanwhile.
 	 */
-	restored?: { readonly messages: EndedChildMessages; readonly outcome: SubagentEndedOutcome; readonly childId?: string };
+	restored?: {
+		readonly messages: EndedChildMessages;
+		readonly outcome: SubagentEndedOutcome;
+		readonly childId?: string;
+		/** It was released: its owner's next reservation of it takes its queued messages over. */
+		readonly released?: true;
+	};
 	/** Durable wake queue: while its owner is away, when (wall clock) it left, and when its messages fail if it is not back. */
 	awaySince?: number;
 	awayTimer?: ReturnType<typeof setTimeout>;
@@ -726,6 +736,26 @@ export class DepartedChildren {
 			return held;
 		}
 		return this.forget(departure);
+	}
+
+	/**
+	 * Durable wake queue: the owner reserves a released child whose messages a restarted broker took up again. They are
+	 * no longer kept here: they are returned, in the order they were sent, for the reservation to hold. Empty for a child
+	 * that ended, or one its owner reported since.
+	 */
+	takeRestoredReleased(ownerSessionId: string, childName: string): HeldSend[] {
+		const departure = this.byKey.get(keyOf(ownerSessionId, childName));
+		if (departure === undefined || departure.verdict !== undefined || departure.restored?.released !== true) return [];
+		return this.takeQueued(departure);
+	}
+
+	/** Durable wake queue: the released children whose messages a restarted broker took up again, with their owners. */
+	restoredReleased(): Array<{ readonly ownerSessionId: string; readonly childName: string }> {
+		const children: Array<{ readonly ownerSessionId: string; readonly childName: string }> = [];
+		for (const departure of this.byKey.values())
+			if (departure.verdict === undefined && departure.restored?.released === true && departure.queued.length > 0)
+				children.push({ ownerSessionId: departure.ownerSessionId, childName: departure.childName });
+		return children;
 	}
 
 	/**
@@ -1207,7 +1237,12 @@ export class DepartedChildren {
 			this.dispatchEvicted(evicted);
 			departure.ownerHost = restored.ownerHost;
 			if (departure.verdict === undefined)
-				departure.restored = { messages: restored.messages, outcome: restored.outcome, childId: restored.childId };
+				departure.restored = {
+					messages: restored.messages,
+					outcome: restored.outcome,
+					childId: restored.childId,
+					...(restored.released === true ? { released: true as const } : {}),
+				};
 			const messages =
 				departure.verdict?.kind === "ended" && departure.verdict.messages !== undefined
 					? departure.verdict.messages
@@ -1389,6 +1424,7 @@ export class DepartedChildren {
 				...(childId === undefined ? {} : { childId }),
 				outcome,
 				messages: verdict?.messages ?? departure.restored?.messages ?? "wake",
+				...(verdict === undefined && departure.restored?.released === true ? { released: true as const } : {}),
 			},
 			...(departure.wake === undefined ? {} : { wake: { id: departure.wake.id, depth: departure.wake.depth } }),
 		};

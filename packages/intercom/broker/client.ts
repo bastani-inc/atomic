@@ -88,6 +88,7 @@ import {
 	PAUSED_RECIPIENT_TARGET,
 	RESUMING_RECIPIENT_TARGET,
 } from "./ended-child-wakes.js";
+import { RELEASED_RECIPIENT_TARGET } from "./restoring-recipients.js";
 
 /**
  * #5999: how long a message queued to resume a subagent is kept here as queued, at most: its broker's bound. One kept for
@@ -99,12 +100,14 @@ const ENDED_QUEUED_KEPT_MS = ENDED_CHILD_WAKE_ANSWER_MS + ENDED_CHILD_WAKE_START
  * resume the subagent: such a message is kept here as long.
  */
 const ENDED_QUEUED_KEPT_DURABLE_MS = ENDED_CHILD_OWNER_AWAY_MAX_MS + ENDED_QUEUED_KEPT_MS;
-/** #5999: whether the broker has given up a message queued to resume a subagent by now, so it is not kept here. */
+/**
+ * #5999: whether the broker has given up a message queued to resume or wake a subagent by now, so it is not kept here.
+ */
 function expiredHere(
-  kept: { readonly queue: "resuming" | "paused"; readonly at: number; readonly durable?: true },
+  kept: { readonly queue: LostEndedQueuedMessage["queue"]; readonly at: number; readonly durable?: true },
   now: number,
 ): boolean {
-  return kept.queue === "resuming" && now - kept.at > (kept.durable === true ? ENDED_QUEUED_KEPT_DURABLE_MS : ENDED_QUEUED_KEPT_MS);
+  return kept.queue !== "paused" && now - kept.at > (kept.durable === true ? ENDED_QUEUED_KEPT_DURABLE_MS : ENDED_QUEUED_KEPT_MS);
 }
 
 /** #5999: the most messages kept here as queued for subagents that ended; the oldest is forgotten first. */
@@ -339,8 +342,8 @@ export interface LostEndedQueuedMessage {
 	readonly to: string;
 	readonly logicalTarget: string;
 	readonly expectsReply: boolean;
-	/** Why it was queued: the subagent was being resumed for it, or was paused. */
-	readonly queue: "resuming" | "paused";
+	/** Why it was queued: the subagent was being resumed for it, was paused, or was released and its wake deferred. */
+	readonly queue: "resuming" | "paused" | "released";
 }
 
 /**
@@ -2060,7 +2063,14 @@ export class IntercomClient extends EventEmitter {
 
   /** #5999: keep a message the broker queued for a subagent that ended, until it reaches it or fails. */
   private noteEndedQueued(messageId: string, target: string): void {
-    const queue = target === RESUMING_RECIPIENT_TARGET ? "resuming" : target === PAUSED_RECIPIENT_TARGET ? "paused" : undefined;
+    const queue =
+      target === RESUMING_RECIPIENT_TARGET
+        ? "resuming"
+        : target === PAUSED_RECIPIENT_TARGET
+          ? "paused"
+          : target === RELEASED_RECIPIENT_TARGET
+            ? "released"
+            : undefined;
     const sent = this.wakeSends.get(messageId);
     if (queue === undefined || sent === undefined) return;
     const now = Date.now();

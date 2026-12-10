@@ -104,6 +104,8 @@ interface HeldEntry {
 	readonly chain?: WakeChainEvidence;
 	/** Its sender was answered when its wake was deferred, so it no longer waits for it: it is held without it. */
 	answered?: true;
+	/** Taken up again after a restart without its sender's wake chain: it never starts a wake on its own. */
+	noWake?: true;
 }
 
 interface Reservation {
@@ -554,7 +556,9 @@ export class RestoringRecipients {
 			};
 		}
 		const first = reservation.held.size === 0;
-		const wakes = reservation.wake && !orphaned && first && reservation.deferredWake === undefined;
+		// Only a send that can wake the child counts: one taken up after a restart without its sender's chain never does.
+		const wakes =
+			reservation.wake && !orphaned && !this.holdsWaker(reservation) && reservation.deferredWake === undefined;
 		const now = performance.now();
 		const chain = this.wakes?.budget.captureChain(chainKey);
 		const entry: HeldEntry = { timer: undefined, admittedAt: now, reservation, ...(chain === undefined ? {} : { chain }) };
@@ -575,6 +579,12 @@ export class RestoringRecipients {
 		return { kind: "held", timeoutMs, ...(wake === undefined ? {} : { wake }) };
 	}
 
+	/** Whether a send held for `reservation` can wake the child, so a wake was asked for it or is deferred. */
+	private holdsWaker(reservation: Reservation): boolean {
+		for (const entry of reservation.held.values()) if (entry.noWake !== true) return true;
+		return false;
+	}
+
 	/** How long a send held for `reservation` now waits: for a deferred wake, and then the hold every send gets. */
 	private holdTimeout(reservation: Reservation): number {
 		const due = reservation.deferredWake?.dueAt;
@@ -589,6 +599,7 @@ export class RestoringRecipients {
 	private wakeWithinBounds(reservation: Reservation, fresh?: HeldSend): RestoringRecipientWake | undefined {
 		this.lastRefusal = undefined;
 		for (const [held, entry] of reservation.held) {
+			if (entry.noWake === true) continue;
 			const verdict = this.wakes?.budget.check(reservation.ownerSessionId, reservation.childName, entry.chain);
 			if (verdict === undefined) return this.sendWake(reservation, 1);
 			if (!verdict.ok) {
@@ -826,6 +837,88 @@ export class RestoringRecipients {
 			released.push(...this.take(oldest));
 		}
 		return released;
+	}
+
+	/**
+	 * Durable wake queue: sends a restarted broker took up again for the released child `childName`, now that
+	 * `ownerSessionId` reserves it again. Their senders were answered already. They were sent before anything held since,
+	 * so they go first, in their order. A send without its sender's wake chain (`chain` undefined) never starts a wake.
+	 * Undefined when this owner holds no reservation of the child that can take them; otherwise the wake to ask of the
+	 * owner, if they make the child wakeable now.
+	 */
+	adoptQueued(
+		childName: string,
+		ownerSessionId: string,
+		sends: ReadonlyArray<{ readonly held: HeldSend; readonly chain?: WakeChainEvidence }>,
+	): { readonly wake?: RestoringRecipientWake } | undefined {
+		const reservation = this.reservations.get(releasedReservationKey(childName));
+		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId || reservation.gone !== undefined)
+			return undefined;
+		if (sends.length === 0) return {};
+		const hadWaker = this.holdsWaker(reservation);
+		const later = [...reservation.held];
+		reservation.held.clear();
+		const now = performance.now();
+		for (const { held, chain } of sends) {
+			const entry: HeldEntry = {
+				timer: undefined,
+				admittedAt: now,
+				reservation,
+				answered: true,
+				...(chain === undefined ? { noWake: true as const } : { chain }),
+			};
+			reservation.held.set(held, entry);
+			this.heldTotal += 1;
+		}
+		for (const [held, entry] of later) reservation.held.set(held, entry);
+		this.withHeld.add(reservation);
+		const timeoutMs = this.holdTimeout(reservation);
+		for (const { held } of sends) this.arm(held, reservation.held.get(held) as HeldEntry, timeoutMs);
+		const wakeable =
+			!hadWaker && reservation.wake && !this.orphans.has(reservation) && reservation.deferredWake === undefined;
+		const wake = wakeable ? this.wakeWithinBounds(reservation) : undefined;
+		return wake === undefined ? {} : { wake };
+	}
+
+	/** The wake chain `held` was admitted with, while it is held. */
+	chainOf(held: HeldSend): WakeChainEvidence | undefined {
+		for (const reservation of this.withHeld) {
+			const entry = reservation.held.get(held);
+			if (entry !== undefined) return entry.chain;
+		}
+		return undefined;
+	}
+
+	/** Stop holding `held`, whose outcome is now decided elsewhere. False when it is not held. */
+	drop(held: HeldSend): boolean {
+		for (const reservation of this.withHeld) {
+			if (!reservation.held.has(held)) continue;
+			this.detach(reservation, held);
+			return true;
+		}
+		return false;
+	}
+
+	/** The released child a send is held for, as its owner reserved it: undefined unless `held` waits for one. */
+	releasedChildOf(held: HeldSend):
+		| {
+				readonly ownerSessionId: string;
+				readonly childName: string;
+				readonly group: string;
+				readonly aliases: readonly string[];
+		  }
+		| undefined {
+		for (const reservation of this.withHeld) {
+			if (!reservation.held.has(held) || !isReleasedReservationKey(reservation.key)) continue;
+			const childTarget = normalizeTarget(reservation.childName);
+			return {
+				ownerSessionId: reservation.ownerSessionId,
+				childName: reservation.childName,
+				group: reservation.group,
+				aliases: [...reservation.targets].filter((target) => target !== childTarget),
+			};
+		}
+		return undefined;
 	}
 
 	/**
