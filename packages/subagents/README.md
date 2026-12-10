@@ -564,7 +564,7 @@ The `parallel` object supports the following optional fields:
 
 - `maxTasks`: Unbounded by default; set a positive integer to enforce a per-call cap after `count` expansion (a single call still caps eager expansion at 10,000 tasks and `worktree: true` or distinct named worktrees at 64; split larger swarms across multiple calls).
 - `concurrency`: No separate per-launch cap by default; set a positive integer to cap simultaneous dispatches per parallel set (per-call `concurrency` overrides it).
-- `runningCapacity`: Unset by default, so running subagents have no limit. Queued subagents start in batches sized from the machine's CPU, memory, V8 heap, and (on Linux) open-file limits. They start in FIFO order within a session, and sessions take turns. A queued subagent starts after one ahead of it begins its first turn. It never waits for a running subagent to finish. Under heavy load, subagents start one at a time. Set a positive integer to cap how many subagents run at once; subagents still start in batches.
+- `runningCapacity`: Unset by default, so running subagents have no limit. Queued subagents start in batches sized from the machine's CPU, memory, V8 heap, and (on Linux) open-file limits. They start in FIFO order within a session, and sessions take turns. A queued subagent starts after one ahead of it begins its first turn. It never waits for a running subagent to finish. Under heavy load, subagents start one at a time. Set a positive integer to cap how many subagents of one call run at once: past it, a subagent waits until one of them finishes. Subagents still start in batches.
 
 ### `control`
 

@@ -73,7 +73,6 @@ export function resolveTempScopeId(options?: {
 
 export const MAX_PARALLEL_TASKS = 1000;
 export const MAX_CONCURRENCY = 1000;
-export const DEFAULT_RUNNING_CAPACITY = 1000;
 /**
  * Fixed-name root earlier versions created directly in the shared temp
  * directory. Only read by the guarded startup cleanup of their leftovers.
@@ -123,10 +122,6 @@ export function resolveTopLevelParallelConcurrency(override: unknown, configValu
 		normalizeTopLevelParallelValue(configValue) ??
 		Number.POSITIVE_INFINITY
 	);
-}
-
-export function resolveTopLevelParallelRunningCapacity(value: unknown): number {
-	return normalizeTopLevelParallelValue(value) ?? DEFAULT_RUNNING_CAPACITY;
 }
 
 /** Explicit `parallel.runningCapacity` when configured; undefined starts subagents in machine-sized batches. */

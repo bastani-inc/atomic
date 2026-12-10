@@ -29,13 +29,13 @@ import {
 } from "../../packages/subagents/src/runs/inprocess/control-registry.ts";
 import { type ChildSpec, SubagentControlRuntime } from "../../packages/subagents/src/runs/inprocess/runner.ts";
 import { DEFAULT_ARTIFACT_CONFIG, type TaskExecutionHooks } from "../../packages/subagents/src/shared/types.ts";
-import { DEFAULT_RUNNING_CAPACITY } from "../../packages/subagents/src/shared/types-runtime.ts";
 import { resultStatusLine } from "../../packages/subagents/src/tui/render-status-progress.js";
 import { sleep } from "../helpers/runtime.js";
 
 type BoundTranscriptSource = Parameters<NonNullable<TaskExecutionHooks["bindTranscript"]>>[0];
 
 const LIVE_CHILD_RESOURCE_RELOAD_TIMEOUT_MS = 120_000;
+const RESIDENT_CHILD_RUNTIMES = 1000;
 
 function sampleAgent(): AgentConfig {
 	return {
@@ -54,37 +54,74 @@ function sampleSpec(cwd: string): ChildSpec {
 	return { taskName: "analysis", task: "inspect the fixture", agent: sampleAgent(), cwd };
 }
 
-test("configured running capacity admits that many concurrent child turns and defaults to 1000", async () => {
+test("a configured running capacity admits that many concurrent child turns of a run", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-capacity-"));
 	clearSubagentControls();
 	try {
-		for (const capacity of [undefined, 6]) {
-			const runId = `capacity-parent-${capacity ?? DEFAULT_RUNNING_CAPACITY}`;
-			const seeded = await runSingleInProcess(root, sampleAgent(), "inspect fixture", {
-				runId,
-				runningCapacity: capacity,
-				sessionDir: root,
-				testSession: { output: "seeded" },
-			});
-			assert.equal(seeded.status, "ok");
-			const control = findSubagentControl(runId);
-			assert.ok(control);
-			const tokens: number[] = [];
-			for (let index = 0; index <= (capacity ?? DEFAULT_RUNNING_CAPACITY); index++) {
-				const admitted = await control.admitChildSession(sampleSpec(root));
-				assert.ok(admitted.admitted);
-				const attempt: ReturnType<NativeSubagentControl["beginChildAttempt"]> = control.native.beginChildAttempt(
-					admitted.admitted.identity.path,
-				);
-				if (index < (capacity ?? DEFAULT_RUNNING_CAPACITY)) {
-					assert.ok(attempt.token);
-					tokens.push(attempt.token);
-				} else {
-					assert.equal(attempt.refusal?.kind, "capacityExhausted");
-				}
+		const capacity = 6;
+		const runId = "capacity-parent-configured";
+		const seeded = await runSingleInProcess(root, sampleAgent(), "inspect fixture", {
+			runId,
+			runningCapacity: capacity,
+			sessionDir: root,
+			testSession: { output: "seeded" },
+		});
+		assert.equal(seeded.status, "ok");
+		const control = findSubagentControl(runId);
+		assert.ok(control);
+		const tokens: number[] = [];
+		for (let index = 0; index <= capacity; index++) {
+			const admitted = await control.admitChildSession(sampleSpec(root));
+			assert.ok(admitted.admitted);
+			const attempt: ReturnType<NativeSubagentControl["beginChildAttempt"]> = control.native.beginChildAttempt(
+				admitted.admitted.identity.path,
+			);
+			if (index < capacity) {
+				assert.ok(attempt.token);
+				tokens.push(attempt.token);
+			} else {
+				assert.equal(attempt.refusal?.kind, "capacityExhausted");
 			}
-			for (const token of tokens) control.native.finishChildAttempt(token, "ok");
 		}
+		for (const token of tokens) control.native.finishChildAttempt(token, "ok");
+	} finally {
+		clearSubagentControls();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("without a configured running capacity, a run's child turns past 1000 start at once and idle children past 1000 show as cold", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-capacity-"));
+	clearSubagentControls();
+	try {
+		const runId = "capacity-parent-default";
+		const seeded = await runSingleInProcess(root, sampleAgent(), "inspect fixture", {
+			runId,
+			sessionDir: root,
+			testSession: { output: "seeded" },
+		});
+		assert.equal(seeded.status, "ok");
+		const control = findSubagentControl(runId);
+		assert.ok(control);
+		const paths: string[] = [];
+		const tokens: number[] = [];
+		for (let index = 0; index < RESIDENT_CHILD_RUNTIMES + 2; index++) {
+			const admitted = await control.admitChildSession(sampleSpec(root));
+			assert.ok(admitted.admitted);
+			const attempt = control.native.beginChildAttempt(admitted.admitted.identity.path);
+			assert.equal(attempt.refusal, undefined, `turn ${index + 1} starts at once`);
+			assert.ok(attempt.token);
+			paths.push(admitted.admitted.identity.path);
+			tokens.push(attempt.token);
+		}
+		const loaded = () => control.native.listChildren().filter((child) => child.loaded);
+		assert.equal(loaded().length, RESIDENT_CHILD_RUNTIMES + 2, "every running child stays loaded");
+
+		for (const token of tokens) control.native.finishChildAttempt(token, "ok");
+		assert.equal(loaded().length, RESIDENT_CHILD_RUNTIMES, "idle children past 1000 show as cold");
+		const loadedPaths = new Set(loaded().map((child) => child.path));
+		assert.equal(loadedPaths.has(paths[0]!), false, "the least recently used idle child turns cold first");
+		assert.equal(loadedPaths.has(paths.at(-1)!), true);
 	} finally {
 		clearSubagentControls();
 		rmSync(root, { recursive: true, force: true });

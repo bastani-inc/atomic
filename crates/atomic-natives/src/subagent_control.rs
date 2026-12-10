@@ -98,8 +98,8 @@ fn native_refusal(refusal: AdmissionRefusal) -> NativeAdmissionRefusal {
 		},
 	}
 }
-fn resolve_execution_capacity(capacity: Option<u32>) -> usize {
-	capacity.filter(|value| *value > 0).map_or(DEFAULT_EXECUTION_CAPACITY, |value| value as usize)
+fn resolve_running_capacity(capacity: Option<u32>) -> Option<usize> {
+	capacity.filter(|value| *value > 0).map(|value| value as usize)
 }
 
 /// N-API wrapper around the root-scoped Rust control plane. The host marker is
@@ -114,15 +114,12 @@ pub struct NapiSubagentControl {
 #[napi]
 impl NapiSubagentControl {
 	#[napi(constructor)]
-	pub fn new(parent_path: String, execution_capacity: Option<u32>) -> Self {
+	pub fn new(parent_path: String, running_capacity: Option<u32>) -> Self {
 		let parent_path = ChildPath::new(&parent_path)
 			.unwrap_or_else(|reason| panic!("invalid parent path: {reason}"));
 		let host = Arc::new(HostMarker);
-		let inner = SubagentControl::with_host(
-			parent_path,
-			&host,
-			resolve_execution_capacity(execution_capacity),
-		);
+		let inner =
+			SubagentControl::with_host(parent_path, &host, resolve_running_capacity(running_capacity));
 		Self { inner, _host: host }
 	}
 
@@ -270,8 +267,9 @@ impl NapiSubagentControl {
 /// a top-level session admits a depth-1 child, and that child admits nothing.
 /// Not configurable.
 pub const MAX_DEPTH: u8 = 1;
-/// Default maximum number of active child turns for one root control plane.
-pub const DEFAULT_EXECUTION_CAPACITY: usize = 4;
+/// Idle child runtimes one root control plane keeps loaded when no running
+/// capacity is configured. Active child turns are never limited by it.
+pub const DEFAULT_RESIDENT_RUNTIMES: usize = 1000;
 /// Codex's literal cooperative-interruption grace period.
 pub const GRACEFUL_INTERRUPTION_TIMEOUT_MS: u64 = 100;
 
