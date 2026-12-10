@@ -559,6 +559,59 @@ const OPENAI_IMAGE_MODELS: ImageModel<"openai-images">[] = [
 	}),
 );
 
+// Gemini API image models (Nano Banana), served by the google-images provider over the Interactions API.
+// Paid-tier standard prices from https://ai.google.dev/gemini-api/docs/pricing (read 2026-12-10): `input` is the
+// text and image input rate and `output` the image output rate. ModelCost has no separate text output rate, so
+// text and thinking tokens are priced at the image output rate and the estimate can run high. No cache-read rate
+// is published for these models, so cached input is priced as input. `complexity` maps to the documented
+// `thinking_level` control and `svg` to layered SVG output (https://ai.google.dev/gemini-api/docs/image-generation).
+const GOOGLE_IMAGES_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+const GOOGLE_IMAGE_MODELS: ImageModel<"google-images">[] = [
+	{
+		id: "gemini-nano-banana-3",
+		name: "Gemini Nano Banana 3",
+		input: 1.5,
+		output: 30,
+		capabilities: { complexity: true, svg: true },
+	},
+	{
+		id: "gemini-nano-banana-2.1",
+		name: "Gemini Nano Banana 2.1",
+		input: 1.5,
+		output: 30,
+		capabilities: { complexity: true },
+	},
+	{
+		id: "gemini-3.1-flash-image",
+		name: "Gemini 3.1 Flash Image (Nano Banana 2)",
+		input: 0.5,
+		output: 60,
+		capabilities: { complexity: true },
+	},
+	{
+		id: "gemini-3.1-flash-lite-image",
+		name: "Gemini 3.1 Flash Lite Image (Nano Banana 2 Lite)",
+		input: 0.25,
+		output: 30,
+		capabilities: { complexity: true },
+	},
+	{ id: "gemini-3-pro-image", name: "Gemini 3 Pro Image (Nano Banana Pro)", input: 2, output: 120 },
+	{ id: "gemini-2.5-flash-image", name: "Gemini 2.5 Flash Image (Nano Banana)", input: 0.3, output: 30 },
+].map(
+	({ id, name, input, output, capabilities }): ImageModel<"google-images"> => ({
+		type: "image",
+		id,
+		name,
+		api: "google-images",
+		provider: "google-images",
+		baseUrl: GOOGLE_IMAGES_BASE_URL,
+		input: ["text", "image"],
+		output: ["image", "text"],
+		...(capabilities ? { capabilities } : {}),
+		cost: { input, output, cacheRead: input, cacheWrite: 0 },
+	}),
+);
+
 async function generateModels() {
 	// Fetch models from all upstream catalogs.
 	// models.dev: Anthropic, Google, OpenAI, Groq, Cerebras, and others
@@ -585,7 +638,7 @@ async function generateModels() {
 		// Only add if not already present (models.dev takes priority over OpenRouter).
 		providers[model.provider].chat[model.id] ??= { ...model, type: "chat" };
 	}
-	for (const model of [...openRouterCatalog.images, ...OPENAI_IMAGE_MODELS]) {
+	for (const model of [...openRouterCatalog.images, ...OPENAI_IMAGE_MODELS, ...GOOGLE_IMAGE_MODELS]) {
 		applyImageInputMetadata(model);
 		providers[model.provider] ??= { chat: {}, image: {}, classifier: {} };
 		providers[model.provider].image[model.id] ??= model;

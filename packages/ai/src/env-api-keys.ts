@@ -140,6 +140,7 @@ const apiKeyEnvMap: Record<string, string | readonly string[]> = {
 	deepseek: "DEEPSEEK_API_KEY",
 	google: "GEMINI_API_KEY",
 	"google-decisions": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+	"google-images": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
 	"google-vertex": "GOOGLE_CLOUD_API_KEY",
 	groq: "GROQ_API_KEY",
 	cerebras: "CEREBRAS_API_KEY",

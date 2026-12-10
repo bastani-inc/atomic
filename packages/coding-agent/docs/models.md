@@ -324,7 +324,7 @@ For a custom proxy to a different classifier service, set `imageInput` and `send
 
 Image models generate and edit images instead of chatting and never appear in `/model`. Call them from [codemode](/codemode#generate-images) with `models.getAvailableOfType("image")` and `models.generateImages()`, or from an extension with `ctx.modelRegistry.generateImages()`.
 
-Atomic includes two built-in image providers:
+Atomic includes three built-in image providers:
 
 - **OpenAI Images (`openai-images`):**
   - **Models:** `gpt-image-1`, `gpt-image-1-mini`, `gpt-image-1.5`, `gpt-image-2`, `gpt-image-2.5-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.6-flare`, and `gpt-image-2.6-sunburst`.
@@ -337,6 +337,18 @@ Atomic includes two built-in image providers:
     - `complexity`: `"low"`, `"medium"`, or `"high"` on GPT Image 2.6.
     - `safetyIdentifier`: a maximum of 128 characters.
   - **SVG and animated GIF (GPT Image 2.6):** `outputFormat: "svg"` needs `n: 1`, or no `n`. If your account needs `svg.model`, keep `svg` unset. Then Atomic automatically retries with `gpt-6.1-sol`. To use a specific authoring model, give `svg: { model, reasoning }`. `outputFormat: "gif"` accepts `frameCount` (`2`–`16`, default `9`) and `frameDurationMs` (`20`–`2000`, default `200`, rounded to 10 ms).
+- **Gemini Images (`google-images`):** Google's Nano Banana models, through the Gemini API.
+  - **Models:** `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image`, and `gemini-2.5-flash-image`.
+  - **Authentication:** No separate `/login` entry. Reuses your Gemini API key: a key saved with `/login google`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`.
+  - **Editing:** Give text and image blocks in `input`, in order. The model edits the first image and uses the rest as references; Google documents up to 14. Image roles (`markup`, `mask`) are not supported.
+  - **Options:** Each model returns one image per request, sometimes with text. These options are supported:
+    - `size`: `"auto"` or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), for example `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and resolution; the model decides the exact pixels.
+    - `outputFormat`: `"png"` or `"jpeg"`, and `"svg"` on `gemini-nano-banana-3`, which returns a layered SVG and a PNG preview.
+    - `background`: `"transparent"` (needs `"png"`), `"opaque"`, or `"auto"`, on `gemini-nano-banana-3`.
+    - `complexity`: how long the model thinks before it draws: `"low"`, `"medium"`, or `"high"`. Supported on `gemini-nano-banana-3`, `gemini-nano-banana-2.1`, `gemini-3.1-flash-image`, and `gemini-3.1-flash-lite-image`. The two 3.1 models take `"low"` or `"high"`.
+    - `n`: `1` only.
+  - Atomic refuses `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, and `safetyIdentifier` before it sends the request. Google doesn't store the requests.
+  - A blocked prompt or image returns a moderation error, and Atomic doesn't retry it.
 - **OpenRouter (`openrouter`):**
   - Reuses your OpenRouter credential (`/login openrouter` or `OPENROUTER_API_KEY`).
   - Exposes multi-vendor image models through OpenRouter's image generation API—such as `google/gemini-2.5-flash-image`, `google/gemini-3-pro-image`, `black-forest-labs/flux.2-pro`, `black-forest-labs/flux-3-image`, `openai/gpt-image-2.6-flare`, and `recraft/recraft-v4-pro-vector`. OpenRouter image models ignore OpenAI-specific `ImagesOptions`.
@@ -395,6 +407,7 @@ Use these checks when a custom provider or model does not behave as expected:
   - You edited `~/.atomic/agent/models.json`, not a project-local `.atomic/models.json`.
 - **A local OpenAI-compatible server returns `HTTP 400`:** Set `"supportsDeveloperRole": false` and `"supportsReasoningEffort": false` under `compat`, then run `/reload`.
 - **Image generation fails with ChatGPT sign-in:** `openai-images` and `openai-decisions` skip ChatGPT sign-in and require an OpenAI API key. Save one with `/login openai-api` or export `OPENAI_API_KEY`.
+- **Gemini image models are missing from `models.getAvailableOfType("image")`:** `google-images` needs a Gemini API key. Save one with `/login google`, or export `GEMINI_API_KEY`.
 
 ## Next steps
 

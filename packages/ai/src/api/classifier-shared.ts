@@ -3,9 +3,11 @@ import { calculateCost } from "../models.ts";
 import type {
 	ClassifierApi,
 	ClassifierModel,
-	ClassifierOptions,
 	ClassifierResult,
+	ImageApi,
+	ImageModel,
 	ProviderHeaders,
+	ProviderRequestOptions,
 	Usage,
 } from "../types.ts";
 import { formatDurationText } from "../utils/durations/text.ts";
@@ -96,17 +98,22 @@ export function requiredNumber(label: string, value: unknown, field: string): nu
 
 interface ClassifierRequestRules {
 	apiKeyHeader?: string;
+	/** Sent after the content type and credential and before the model's and the caller's headers, which override them. */
+	headers?: ProviderHeaders;
 	noRetryStatuses?: readonly number[];
 	maxRequestBytes?: number;
 	noRetry?: (error: Error) => boolean;
 }
 
+type JsonRequestModel = ClassifierModel<ClassifierApi> | ImageModel<ImageApi>;
+
 function requestHeaders(
-	model: ClassifierModel<ClassifierApi>,
+	model: JsonRequestModel,
 	apiKey: string,
 	optionsHeaders?: ProviderHeaders,
 	identity?: ClientIdentity,
 	apiKeyHeader?: string,
+	ruleHeaders?: ProviderHeaders,
 ): Record<string, string> {
 	return (
 		providerHeadersToRecord(
@@ -115,18 +122,19 @@ function requestHeaders(
 				"content-type": "application/json",
 				...(apiKeyHeader ? { [apiKeyHeader]: apiKey } : { authorization: `Bearer ${apiKey}` }),
 			},
+			ruleHeaders,
 			model.headers,
 			optionsHeaders,
 		) ?? {}
 	);
 }
 
-export async function postClassifierRequest(
+export async function postClassifierRequest<TModel extends JsonRequestModel>(
 	label: string,
 	url: URL,
-	model: ClassifierModel<ClassifierApi>,
+	model: TModel,
 	body: unknown,
-	options: ClassifierOptions | undefined,
+	options: ProviderRequestOptions<TModel> | undefined,
 	rules?: ClassifierRequestRules,
 ): Promise<unknown> {
 	if (!options?.apiKey) throw new Error(`No API key for provider: ${model.provider}`);
@@ -157,7 +165,14 @@ export async function postClassifierRequest(
 			try {
 				const next = await requestFetch(url, {
 					method: "POST",
-					headers: requestHeaders(model, apiKey, options.headers, options.identity, rules?.apiKeyHeader),
+					headers: requestHeaders(
+						model,
+						apiKey,
+						options.headers,
+						options.identity,
+						rules?.apiKeyHeader,
+						rules?.headers,
+					),
 					body: serialized,
 					signal,
 				});

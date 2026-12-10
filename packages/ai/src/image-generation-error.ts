@@ -268,7 +268,7 @@ export interface ImageGenerationApiErrorInit {
 
 const API_ERROR_HINTS = {
 	"api-error": "Check the status and provider code, then correct the request or credentials.",
-	"quota-exceeded": "Add credit or raise the usage limit on the OpenAI account. Retrying will not help.",
+	"quota-exceeded": "Add credit or raise the usage limit on the provider account. Retrying will not help.",
 	"rate-limited": "Wait and retry, or set maxRetries to retry automatically.",
 	"server-error": "The provider failed. Retry later, or set maxRetries to retry automatically.",
 	"user-error": "Change the prompt or the input images before sending the request again.",

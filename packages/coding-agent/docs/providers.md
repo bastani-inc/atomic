@@ -722,6 +722,16 @@ The following table shows frequent Gemini Decisions errors, and what to do:
 
 When fallback is allowed, structured decisions try the next applicable candidate or the current chat model. A chat fallback does not return probabilities. Direct codemode calls report the failure, and they do not select a different model. See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
 
+### Gemini Images {#gemini-images}
+
+`google-images` gives Google's Nano Banana image models, such as `gemini-nano-banana-3` and `gemini-3-pro-image`, through the [Gemini API](https://ai.google.dev/gemini-api/docs/image-generation). Call them from [codemode](/codemode#gemini-image-options-and-constraints) or an extension. They never show in `/model`.
+
+- **Key:** They use your Gemini API key, in this order: the key saved with `/login google`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`. There is no `/login google-images` entry, and a Vertex credential doesn't work.
+- **Privacy:** Atomic asks Google not to store the requests.
+- **Errors:** A blocked prompt or image returns a `moderation-blocked` error, and an exhausted daily quota returns `quota-exceeded`. Atomic doesn't retry either one.
+
+For the models and options, see [Use image models](/models#use-image-models).
+
 ### TypeSafe Jev {#typesafe-jev}
 
 `typesafe/jev-latest` and `typesafe/jev-1.14.0` are the direct TypeSafe classifiers of Atomic. Save your key with `/login typesafe`, or set `TYPESAFE_API_KEY`. Stored credentials have priority.
@@ -738,7 +748,7 @@ Know these rules when you use TypeSafe Jev:
   - **OpenCode Zen:** `opencode/jev-1.13`, `jev-1.13-free`. 32K, text only.
 - **Failures and fallback:** Atomic skips classifier candidates when a schema is not a finite Choice. For missing credentials, size refusals, refusals, or malformed classifier output, Atomic uses your chat model or the next candidate. `HTTP 401` shows a key that is not valid, `HTTP 422` a contract error, and `HTTP 429` or `529` a rate limit or an overload. See [Structured decision limits](/sdk/structured-decisions#provider-behavior-and-limits).
 
-For all built-in classifiers and image models, see [Use classifier models](/models#use-classifier-models) and [Use image models](/models#use-image-models). The classifiers include Gemini Decisions, OpenAI Decisions, Cloudflare Clef, OpenRouter, Vercel AI Gateway, and local `llama.cpp`. The image models are `openai-images` and `openrouter`.
+For all built-in classifiers and image models, see [Use classifier models](/models#use-classifier-models) and [Use image models](/models#use-image-models). The classifiers include Gemini Decisions, OpenAI Decisions, Cloudflare Clef, OpenRouter, Vercel AI Gateway, and local `llama.cpp`. The image models are `openai-images`, `google-images`, and `openrouter`.
 
 ### Morph compaction {#morph-compaction}
 

@@ -154,7 +154,7 @@ Keep the following persistence rules and size limits in mind:
 `models` accesses the model catalog and calls classifier and image models (models other than chat LLMs) with the session's credentials:
 
 - **Classifiers:** Answer typed questions about JSON state (and images when supported). Examples include [TypeSafe Jev](/providers#typesafe-jev), [Gemini Decision 1](/providers#gemini-decisions), [OpenAI GPT-6 Luna](/models#use-classifier-models), and [local `llama.cpp` models](/llama-cpp).
-- **Image models:** Generate or edit images. Examples include OpenRouter (`provider: "openrouter"`, IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`, reusing your OpenRouter credential) and OpenAI (`provider: "openai-images"`, such as `gpt-image-2.6-flare`, reusing your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time)).
+- **Image models:** Generate or edit images. Examples include OpenRouter (`provider: "openrouter"`, IDs such as `google/gemini-2.5-flash-image` and `black-forest-labs/flux.2-pro`, reusing your OpenRouter credential) OpenAI (`provider: "openai-images"`, such as `gpt-image-2.6-flare`, reusing your [OpenAI API key](/providers#subscription-and-api-key-at-the-same-time)), and Google's Nano Banana models (`provider: "google-images"`, such as `gemini-nano-banana-3`, reusing your Gemini API key).
 
 Chat models appear in the catalog (with active service-tier pricing) but cannot be called from scripts. Neither classifiers nor image models appear in `/model`.
 
@@ -396,7 +396,7 @@ type ImageBlock = {
 
 #### OpenAI image options and constraints
 
-`ImagesOptions` is for the `openai-images` models of OpenAI. OpenRouter models ignore them. For image editing, these rules apply:
+This section covers the `openai-images` models of OpenAI. OpenRouter models ignore `ImagesOptions`. For Google's models, see [Gemini image options and constraints](#gemini-image-options-and-constraints). For image editing, these rules apply:
 
 - The first untagged image in `input` is the base image. Additional untagged images are references.
 - `role: "markup"` is a transparent PNG overlay with the same size. `role: "mask"` is an alpha mask. You can use only one of them. Both need an untagged base image earlier in `input`.
@@ -413,6 +413,35 @@ The following table lists validation constraints for OpenAI image options:
 | `outputFormat: "svg"` | Requires GPT Image 2.6 and text-only input; `n` must be `1` or omitted; `svg` is valid only with `"svg"`. Allow at least `timeout_ms: 180000` (Atomic's own request timeout is at least 10 minutes). |
 
 `{ outputFormat: "svg" }` works without extra options. An account can need `svg.model` when you did not give `svg`. Then Atomic tries again one time with `gpt-6.1-sol`, and reports it in `result.svgModel`. If the provider refuses that as not supported, Atomic tries again one time without `svg`. Atomic sends an explicit `svg: { model, reasoning }` verbatim without automatic fallback.
+
+#### Gemini image options and constraints
+
+The `google-images` models take text and image blocks in order. The model edits the first image and uses the rest as references. They don't support image roles. Each request returns one image, sometimes with text. Atomic checks these options before it sends a request:
+
+| Option | Constraints |
+| --- | --- |
+| `size` | `"auto"`, or a size from [Google's size table](https://ai.google.dev/gemini-api/docs/image-generation#aspect-ratios-and-image-size), such as `"1024x1024"`, `"1344x756"` (16:9), or `"2048x2048"` (2K). The size chooses the aspect ratio and resolution, and the model decides the exact pixels. |
+| `outputFormat` | `"png"` or `"jpeg"`. `"svg"` needs `gemini-nano-banana-3`, and returns a layered SVG and a PNG preview. |
+| `background` | `"transparent"` needs `"png"` or no `outputFormat`. Google supports `background` on `gemini-nano-banana-3`. |
+| `complexity` | How long the model thinks before it draws. `"low"`, `"medium"`, or `"high"`. Not supported on `gemini-3-pro-image` or `gemini-2.5-flash-image`. |
+| `n` | `1` or omitted. |
+| `quality`, `moderation`, `outputCompression`, `frameCount`, `frameDurationMs`, `svg`, `safetyIdentifier` | Not supported. |
+
+Large outputs, such as 4K and 8K, can take several minutes. Allow at least `timeout_ms: 300000`.
+
+The following script generates a transparent 2K icon with Nano Banana 3:
+
+```javascript
+// @options: {"timeout_ms": 300000}
+const banana = await models.getModelOfType("image", "google-images", "gemini-nano-banana-3");
+const result = await models.generateImages(
+  banana,
+  { input: [{ type: "text", text: "A brass steampunk compass game icon" }] },
+  { size: "2048x2048", outputFormat: "png", background: "transparent" },
+);
+if (result.stopReason !== "stop") return result.error ?? result.errorMessage;
+for (const block of result.output) if (block.type === "image") image(block);
+```
 
 #### Structured errors
 

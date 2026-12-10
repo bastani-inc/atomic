@@ -3,6 +3,7 @@ import type { AnthropicOptions, AnthropicThinkingDisplay } from "./api/anthropic
 import type { AzureOpenAIResponsesOptions } from "./api/azure-openai-responses.ts";
 import type { BedrockOptions } from "./api/bedrock-converse-stream.ts";
 import type { GoogleOptions } from "./api/google-generative-ai.ts";
+import type { GoogleImagesOptions } from "./api/google-images-options.ts";
 import type { GoogleVertexOptions } from "./api/google-vertex.ts";
 import type { MistralOptions } from "./api/mistral-conversations.ts";
 import type { OpenAICodexResponsesOptions } from "./api/openai-codex-responses.ts";
@@ -77,7 +78,7 @@ export type KnownApi =
 
 export type Api = KnownApi | (string & {});
 
-export type KnownImageApi = "openrouter-images" | "openai-images";
+export type KnownImageApi = "openrouter-images" | "openai-images" | "google-images";
 
 export type ImageApi = KnownImageApi | (string & {});
 
@@ -99,6 +100,7 @@ export type KnownProvider =
 	| "anthropic-api"
 	| "google"
 	| "google-decisions"
+	| "google-images"
 	| "google-vertex"
 	| "openai"
 	| "openai-api"
@@ -420,6 +422,7 @@ export type ProviderImagesOptions = ImagesOptions & Record<string, unknown>;
 export interface ImageApiOptionsMap {
 	"openrouter-images": ImagesOptions;
 	"openai-images": OpenAIImagesOptions;
+	"google-images": GoogleImagesOptions;
 }
 
 /**
