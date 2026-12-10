@@ -12,13 +12,13 @@ description: "What's new in Atomic"
 
 <Update label="December 10, 2026" description="0.12.3-alpha.1">
 
-Atomic 0.12.3-alpha.1 is the prerelease for 0.12.3. It adds Google's Nano Banana image models and starts queued subagents in batches.
+Atomic 0.12.3-alpha.1 adds Google's Nano Banana image models and starts queued subagents in batches.
 
-This prerelease includes these updates:
+It includes these updates:
 
 - **Google's Nano Banana image models.** Codemode `models.generateImages()` and `ctx.modelRegistry.generateImages()` can use six `google-images` models with your Gemini API key, from `gemini-nano-banana-3` to `gemini-2.5-flash-image`. Each model accepts `size`, `outputFormat`, `background`, and `complexity` within its own limits. Atomic refuses an unsupported option before it sends the request ([#8124](https://github.com/bastani-inc/atomic/pull/8124))
 - **Gemini API key requests do not follow redirects.** Gemini Decisions and Gemini Images requests send the API key in the `x-goog-api-key` header. These requests no longer follow redirects, so a redirect cannot send the key to another origin ([#8124](https://github.com/bastani-inc/atomic/pull/8124))
-- **Queued subagents start in batches.** Queued subagents no longer wait until other subagents finish. Atomic starts them in batches sized for the machine, in first-in, first-out (FIFO) order. The number of subagents that run at the same time has no limit unless you set `parallel.runningCapacity` ([#8125](https://github.com/bastani-inc/atomic/pull/8125))
+- **Queued subagents start in batches.** Queued subagents no longer wait until other subagents finish. Atomic starts them in batches sized for the machine, in first-in, first-out (FIFO) order within each session. The number of subagents that run at the same time has no limit unless you set `parallel.runningCapacity` ([#8125](https://github.com/bastani-inc/atomic/pull/8125))
 
 </Update>
 
