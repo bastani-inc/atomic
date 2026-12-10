@@ -548,10 +548,19 @@ function watchCommandStarts(): void {
  */
 const COMMAND_START_POLL_MS = 100;
 /**
- * The longest a command holds its slot once it was let go to run, when it shows no output first: as long as a
- * foreground wait for a command takes to yield by default.
+ * The longest a command holds its slot once it was let go to run, when it shows no output first, by default: as long
+ * as a foreground wait for a command takes to yield by default.
  */
 export const COMMAND_START_HOLD_MS = COMMAND_FOREGROUND_BUDGET_MS;
+
+/**
+ * How long a command of the owner `state` holds its slot once let go to run, when it shows no output first: as long
+ * as a foreground wait for a command of its host takes to yield, or {@link COMMAND_START_HOLD_MS} for a host whose
+ * waits never yield (`until-settled`).
+ */
+function commandStartHoldMs(state: OwnerState): number {
+	return automaticWaitBudgetMs(state.host.binding.tasks?.wait, true) ?? COMMAND_START_HOLD_MS;
+}
 
 /**
  * Hands out the slots the limits in force leave free. A launch and a command's end do so already; this covers the
@@ -2074,14 +2083,15 @@ export class TaskSupervisor {
 		}
 	}
 	/**
-	 * The claim's command was let go to run: it holds its slot until its first output, or `COMMAND_START_HOLD_MS` from
-	 * now when it shows none (a silent command, or one that waits for input), whichever comes first, or until it ends.
+	 * The claim's command was let go to run: it holds its slot until its first output, or for as long as a foreground
+	 * wait for its host's commands takes to yield when it shows none (a silent command, or one that waits for input),
+	 * whichever comes first, or until it ends.
 	 * Its output is read straight from the native task, never through `readTaskOutput`, whose readers keep cursors.
 	 */
 	#watchCommandStart(claim: SlotClaim, task: TaskLease): void {
 		const native = this.#task(task).native;
 		claim.startWatch = {
-			holdEndsAt: performance.now() + COMMAND_START_HOLD_MS,
+			holdEndsAt: performance.now() + commandStartHoldMs(claim.state),
 			reading: false,
 			printed: async () => {
 				const page = await this.#native.readTaskOutput(native, { start: "0", maximumBytes: 1 });

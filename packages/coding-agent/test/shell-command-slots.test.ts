@@ -25,13 +25,17 @@ async function until(check: () => boolean, ms = 15_000): Promise<boolean> {
 	return check();
 }
 
-function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmission) {
+/**
+ * A host with these slot limits. Its commands' foreground waits yield after `holdMs` (by default as by Atomic's), which
+ * is also how long a starting command holds its slot when it prints nothing.
+ */
+function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmission, holdMs = COMMAND_START_HOLD_MS) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-command-slots-"));
 	const settledAfterMs = new Map<string, number>();
 	const notified = new Set<string>();
 	const host = new AgentTaskHost({
 		scope: { kind: "session", sessionId: crypto.randomUUID() },
-		tasks: { wait: { kind: "automatic", commandBudgetMs: 0 } },
+		tasks: { wait: { kind: "automatic", commandBudgetMs: holdMs } },
 		authorizeLaunch() {},
 		commandSlots: () => slots,
 		onTaskSettled(ref, _receipt, timing) {
@@ -147,6 +151,26 @@ test.runIf(posix)(
 		}
 	},
 	COMMAND_START_HOLD_MS + 20_000,
+);
+
+test.runIf(posix)(
+	"a host whose command waits yield sooner has its silent starting commands hold their slots that much shorter",
+	async () => {
+		const run = harness({ maxShellCommands: 1 }, undefined, 1_000);
+		try {
+			const silent = await run.launch("silent");
+			const queued = await run.launch("queued");
+			assert.ok(await until(() => run.ran("silent")));
+			assert.ok(
+				await until(() => run.ran("queued"), 5_000),
+				"the queued command starts once the silent one held its slot for the host's wait",
+			);
+			await run.stop(silent);
+			await run.stop(queued);
+		} finally {
+			await run.close();
+		}
+	},
 );
 
 test.runIf(posix)(
