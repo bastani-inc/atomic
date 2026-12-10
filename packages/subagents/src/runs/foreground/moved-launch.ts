@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
+import type { AgentTaskHost, ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import type { SubagentToolResult } from "../../shared/types.js";
 import { messageForSession } from "./model-wait-yield.js";
 
@@ -22,15 +22,29 @@ export async function launchUntilMessage(
 	mode: "single" | "parallel",
 	launch: (signal: AbortSignal, onUpdate: LaunchUpdate) => Promise<SubagentToolResult>,
 ): Promise<SubagentToolResult> {
+	let host: AgentTaskHost | undefined;
+	try {
+		host = ctx.getAgentTaskHost?.();
+	} catch {
+		// A session whose task owner is closed has no calls to move: the launch reports that itself.
+		host = undefined;
+	}
 	const own = new AbortController();
 	const stopWithCall = () => own.abort(callSignal.reason);
 	if (callSignal.aborted) stopWithCall();
 	else callSignal.addEventListener("abort", stopWithCall, { once: true });
 	let attached = true;
-	const arrival = messageForSession(ctx.getAgentTaskHost?.());
-	const run = launch(own.signal, (result) => {
-		if (attached) onUpdate?.(result);
-	});
+	const arrival = messageForSession(host);
+	let run: Promise<SubagentToolResult>;
+	try {
+		run = launch(own.signal, (result) => {
+			if (attached) onUpdate?.(result);
+		});
+	} catch (error) {
+		arrival.stop();
+		callSignal.removeEventListener("abort", stopWithCall);
+		throw error;
+	}
 	let first: { readonly kind: "done"; readonly result: SubagentToolResult } | { readonly kind: "moved" };
 	try {
 		first = await Promise.race([
