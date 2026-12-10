@@ -1112,3 +1112,89 @@ describe("Amazon Bedrock through a proxy on a busy event loop", () => {
 		NODE_CA_CHILD_TIMEOUT_MS + BUN_CHILD_TIMEOUT_MS,
 	);
 });
+
+/** How long a stalled proxy connection may stay open after its request is aborted, under load. */
+const CLOSE_AFTER_ABORT_MS = 10_000;
+
+describe("Amazon Bedrock through a proxy that stops answering", () => {
+	it("closes the connection being set up when the request is aborted", async () => {
+		const stalls = [
+			{
+				name: "https:// proxy that never finishes its TLS handshake",
+				baseUrl: "http://127.0.0.1:9",
+				proxy: "https://localhost",
+				stall: (socket: Socket, stalled: () => void) => socket.once("data", stalled),
+			},
+			{
+				name: "tunnel whose endpoint never finishes its TLS handshake",
+				baseUrl: "https://localhost:9",
+				proxy: "http://127.0.0.1",
+				stall: (socket: Socket, stalled: () => void) =>
+					socket.once("data", () => {
+						socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+						socket.once("data", stalled);
+					}),
+			},
+			{
+				name: "http:// proxy that never answers CONNECT",
+				baseUrl: "https://localhost:9",
+				proxy: "http://127.0.0.1",
+				stall: (socket: Socket, stalled: () => void) => socket.once("data", stalled),
+			},
+		];
+		for (const { name, baseUrl, proxy, stall } of stalls) {
+			let proxySocket: Socket | undefined;
+			let stalled!: () => void;
+			const reached = new Promise<void>((resolve) => {
+				stalled = resolve;
+			});
+			const server = createNetServer((socket: Socket) => {
+				proxySocket = socket;
+				socket.on("error", () => {});
+				stall(socket, stalled);
+			});
+			const proxyUrl = `${proxy}:${await listen(server)}`;
+			const controller = new AbortController();
+			const turn = streamBedrock(
+				{
+					...(getFixtureModel(
+						"amazon-bedrock",
+						"us.anthropic.claude-haiku-4-5-20251001-v1:0",
+					) as Model<"bedrock-converse-stream">),
+					baseUrl,
+				},
+				context,
+				{
+					cacheRetention: "none",
+					maxRetries: 0,
+					signal: controller.signal,
+					env: {
+						AWS_BEDROCK_SKIP_AUTH: "1",
+						AWS_REGION: "us-east-1",
+						HTTPS_PROXY: proxyUrl,
+						HTTP_PROXY: proxyUrl,
+						NO_PROXY: "none.invalid",
+					},
+				},
+			).result();
+			await reached;
+			const socket = proxySocket;
+			assert.ok(socket);
+			const closed = new Promise<boolean>((resolve) => {
+				const timer = setTimeout(() => resolve(false), CLOSE_AFTER_ABORT_MS);
+				socket.once("close", () => {
+					clearTimeout(timer);
+					resolve(true);
+				});
+			});
+			controller.abort();
+			const message = await turn;
+			try {
+				assert.equal(message.stopReason, "aborted", `${name}: ${message.errorMessage}`);
+				assert.equal(await closed, true, `${name}: the connection stayed open after the abort`);
+			} finally {
+				socket.destroy();
+			}
+		}
+	});
+});
