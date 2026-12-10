@@ -1347,10 +1347,11 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
             if (wait === null) return pendingResult();
             const activeWait: ReplyWait = wait;
             if (budgetMs !== undefined) {
+              // The handoff is the call's own, by its own signal; the operation's signal only stops the wait.
               await prepareReleasedReplyWait(
                 atomic,
                 activeWait,
-                operationSignal,
+                signal,
                 { toolCallId, questionId, from: replyFrom, retryCount: retries },
                 () => deps.mayDetachReplyWait?.() === true,
               );
