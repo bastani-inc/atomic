@@ -8,7 +8,12 @@ import type { ResourceAdmission, ResourcePermit, ResourceProcessIdentity } from 
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { type CommandSlotSettings, MAX_QUEUED_COMMANDS_PER_SESSION } from "../src/core/tasks/command-slots.js";
 import type { CommandIntent, OperationId, TaskId } from "../src/core/tasks/contracts.js";
-import { dispatchCommandSlots, type TaskLease, taskHostStateSizesForTesting } from "../src/core/tasks/supervisor.js";
+import {
+	COMMAND_START_HOLD_MS,
+	dispatchCommandSlots,
+	type TaskLease,
+	taskHostStateSizesForTesting,
+} from "../src/core/tasks/supervisor.js";
 import { type BashToolDetails, createBashToolDefinition, queuedReceipt } from "../src/core/tools/bash.js";
 import { createHarness } from "./suite/harness.js";
 
@@ -36,13 +41,16 @@ function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmissi
 		...(resourceAdmission ? { resourceAdmission } : {}),
 	});
 	const { supervisor, owner } = host.ownerBinding;
-	/** Starts a command that marks `name` when it runs, then runs on, as a dev server would. */
-	const launch = async (name: string, launchedBy?: string): Promise<TaskLease> => {
+	/**
+	 * Starts a command that marks `name` when it runs, then runs on, as a dev server would; with `output`, it prints a
+	 * line first, as a server does when it is up.
+	 */
+	const launch = async (name: string, launchedBy?: string, output = false): Promise<TaskLease> => {
 		const started = await supervisor.startCommandTask(
 			owner,
 			{
 				kind: "command",
-				command: `touch '${join(dir, name)}'; sleep 600`,
+				command: `touch '${join(dir, name)}';${output ? " echo up;" : ""} sleep 600`,
 				terminal: { kind: "pipe" },
 				...(launchedBy ? { launchedBy } : {}),
 			},
@@ -96,6 +104,77 @@ test.runIf(posix)(
 			await run.close();
 		}
 	},
+);
+
+test.runIf(posix)(
+	"commands that never end hold their slots only while they start: a command queued behind them starts without any of them ending",
+	async () => {
+		const run = harness({ maxShellCommands: 2, maxShellCommandsPerSession: 2 });
+		try {
+			const servers = [await run.launch("server-1", undefined, true), await run.launch("server-2", undefined, true)];
+			const queued = await run.launch("queued", undefined, true);
+			assert.ok(
+				await until(() => run.ran("queued"), 5_000),
+				"the queued command starts once the two before it have started, though they run on",
+			);
+			assert.ok(run.ran("server-1") && run.ran("server-2"));
+			assert.equal(run.supervisor.commandSlotPlace(queued), undefined);
+			for (const task of [...servers, queued]) await run.stop(task);
+		} finally {
+			await run.close();
+		}
+	},
+);
+
+test.runIf(posix)(
+	"silent commands that never end give their slots back once their start hold runs out, and a queued command starts",
+	async () => {
+		const run = harness({ maxShellCommands: 1 });
+		try {
+			const silent = await run.launch("silent");
+			const queued = await run.launch("queued");
+			assert.ok(await until(() => run.ran("silent")));
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(run.ran("queued"), false, "while the silent command starts, the queued one waits");
+			assert.ok(
+				await until(() => run.ran("queued"), COMMAND_START_HOLD_MS + 5_000),
+				"the queued command starts once the silent one's start hold ran out, though it runs on",
+			);
+			await run.stop(silent);
+			await run.stop(queued);
+		} finally {
+			await run.close();
+		}
+	},
+	COMMAND_START_HOLD_MS + 20_000,
+);
+
+test.runIf(posix)(
+	"a command whose output cannot be read gives its slot back once its start hold runs out, and a queued command starts",
+	async () => {
+		const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+			TaskSupervisor: { prototype: { readTaskOutput: (...args: unknown[]) => unknown } };
+		};
+		const read = natives.TaskSupervisor.prototype.readTaskOutput;
+		const run = harness({ maxShellCommands: 1 });
+		// Every native read of a command's output stalls, as when the reads' workers or the spool are stuck.
+		natives.TaskSupervisor.prototype.readTaskOutput = () => new Promise(() => {});
+		try {
+			const stalled = await run.launch("stalled", undefined, true);
+			const queued = await run.launch("queued", undefined, true);
+			assert.ok(await until(() => run.ran("stalled")));
+			assert.ok(
+				await until(() => run.ran("queued"), COMMAND_START_HOLD_MS + 5_000),
+				"the queued command starts once the start hold ran out, though no read of the first command's output returned",
+			);
+			await run.stop(stalled);
+			await run.stop(queued);
+		} finally {
+			natives.TaskSupervisor.prototype.readTaskOutput = read;
+			await run.close();
+		}
+	},
+	COMMAND_START_HOLD_MS + 20_000,
 );
 
 test.runIf(posix)("a queued command that is cancelled never runs and leaves the queue (#7111)", async () => {
@@ -352,7 +431,7 @@ test.runIf(posix)("the bash tool says a launch is queued, and wait and kill work
 		assert.match(
 			text,
 			new RegExp(
-				`Command is queued \\(task ${taskId}\\): 1 shell command is running, the most Atomic runs at once \\(set by tasks\\.maxShellCommands\\)\\. It starts by itself when one ends; kill stops it before it starts\\.$`,
+				`Command is queued \\(task ${taskId}\\): 1 shell command is starting, the most Atomic starts at once \\(set by tasks\\.maxShellCommands\\)\\. It starts by itself as soon as one of them has started; kill stops it before it starts\\.$`,
 			),
 		);
 		assert.ok(launched.details?.queued);

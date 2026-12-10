@@ -18,7 +18,7 @@ import { makeTestTui } from "../support/fake-tui.js";
 const ENTER = "\r";
 const SPACE = " ";
 const REASON =
-	"1 shell command is running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.";
+	"1 shell command is starting, the most Atomic starts at once (set by tasks.maxShellCommands). It starts by itself as soon as one of them has started; kill stops it before it starts.";
 
 let previousKeys: ReturnType<typeof getKeybindings>;
 beforeEach(() => {

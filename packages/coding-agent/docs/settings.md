@@ -565,14 +565,14 @@ Or escape each backslash:
 
 ## Tasks
 
-The following settings control background tasks and how many shell commands run at once:
+The following settings control background tasks and how many shell commands start at once:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `tasks.heartbeatMs` | number | `900000` | Task heartbeat interval in ms (`0` disables; minimum `60000`; invalid values fall back to default; per-call `heartbeatMs` overrides). See [Heartbeat sampling and batching](/background-tasks/reference#heartbeat-sampling-and-batching) |
 | `tasks.heartbeatWakesIdleSession` | boolean | `true` | Wake an Esc-interrupted idle session immediately on heartbeat (`false` waits for your next message) |
-| `tasks.maxShellCommands` | integer | four per CPU, at least 32 | Shell commands Atomic runs at once across its sessions and subagents (at least `1`). A command launched past the limit waits in a queue and starts by itself when one ends. Unset, the default also stays within one-eighth of the open-file limit and one-quarter of the process limit on Linux. When sessions that share one Atomic process set different values, the smallest applies. See [Shell command slots](/background-tasks#shell-command-slots) |
-| `tasks.maxShellCommandsPerSession` | integer | half of `tasks.maxShellCommands` | Shell commands one session, or one subagent, runs at once (at least `1`, at most `tasks.maxShellCommands`), so commands that never end cannot hold every slot |
+| `tasks.maxShellCommands` | integer | four per CPU, at least 32 | Shell commands Atomic starts at once across its sessions and subagents (at least `1`). A command holds its slot only while it starts: until its first output, or 10 seconds without output. A command launched past the limit waits in a queue and starts by itself as soon as one of them has started. Unset, the default also stays within one-eighth of the open-file limit and one-quarter of the process limit on Linux. When sessions that share one Atomic process set different values, the smallest applies. See [Shell command slots](/background-tasks#shell-command-slots) |
+| `tasks.maxShellCommandsPerSession` | integer | half of `tasks.maxShellCommands` | Shell commands one session, or one subagent, starts at once (at least `1`, at most `tasks.maxShellCommands`), so one session's burst of launches cannot hold every slot |
 
 For example, to send task heartbeats every 30 minutes:
 
