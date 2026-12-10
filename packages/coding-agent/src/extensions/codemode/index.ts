@@ -30,6 +30,7 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 			createCodemodeToolDefinition({
 				models: options.models ?? true,
 				appendEntry: (type, data) => atomic.appendEntry(type, data),
+				notify: (message) => atomic.sendMessage(message, { triggerTurn: true, persistWhenStreaming: true }),
 				getToolNamespace: (name) => atomic.getAllTools().find((tool) => tool.name === name)?.namespace,
 				getToolGuidelines: () =>
 					new Map(atomic.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),

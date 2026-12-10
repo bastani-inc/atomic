@@ -3,6 +3,7 @@ import { asyncScope } from "../async-scope.ts";
 import { TaskCleanupError, type TaskCleanupPhase } from "./cleanup-error.js";
 import type * as C from "./contracts.js";
 import { trackAdmittedAgentTask } from "./execution-scope.js";
+import type { ForegroundCalls } from "./foreground-calls.ts";
 import { defaultTaskHeartbeatMs, type TaskHeartbeatDelivery, TaskHeartbeatMonitor } from "./heartbeat.js";
 import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity, taskOwnerOfView } from "./owner-identity.ts";
 import { cancelPausedOwnerTasks } from "./pause.js";
@@ -43,12 +44,28 @@ export function trackForegroundWait(host: AgentTaskHost, wait: WaitLease): void 
 	messageWaitTrackers.get(taskOwnerOfView(host) ?? host)?.(wait);
 }
 
-/** Per owner, why a model's wait that starts now goes to the background at once: a message waits for its session. */
-const waitingMessages = new WeakMap<object, () => C.YieldReason | undefined>();
+/** Per owner, its session's foreground calls: a message for the session moves them to the background. */
+const sessionForegroundCalls = new WeakMap<object, ForegroundCalls>();
 
-/** The model's waits through `host` go to the background as they start while `waiting` names a waiting message. */
-export function yieldWaitsWhileMessagesWait(host: AgentTaskHost, waiting: () => C.YieldReason | undefined): void {
-	waitingMessages.set(host, waiting);
+/** Binds `host` to its session's foreground calls, which a message for the session moves to the background. */
+export function bindForegroundCalls(host: AgentTaskHost, calls: ForegroundCalls): void {
+	sessionForegroundCalls.set(host, calls);
+}
+
+/** The foreground calls of the session `host`, or an extension generation's view of it, acts for. */
+export function foregroundCallsOf(host: AgentTaskHost | undefined): ForegroundCalls | undefined {
+	return host === undefined ? undefined : sessionForegroundCalls.get(taskOwnerOfView(host) ?? host);
+}
+
+/**
+ * Watches a model's foreground call through `host` or a view of it: `release` runs once, when a message for the
+ * session arrives, or at once while one waits for the next turn. Returns what stops watching.
+ */
+export function watchForegroundCall(
+	host: AgentTaskHost | undefined,
+	release: (reason: C.YieldReason) => void,
+): () => void {
+	return foregroundCallsOf(host)?.watch(release) ?? (() => {});
 }
 
 /**
@@ -57,7 +74,7 @@ export function yieldWaitsWhileMessagesWait(host: AgentTaskHost, waiting: () => 
  */
 export function yieldModelWaitWhileMessagesWait(host: AgentTaskHost, wait: WaitLease): void {
 	const owner = (taskOwnerOfView(host) ?? host) as AgentTaskHost;
-	const reason = waitingMessages.get(owner)?.();
+	const reason = sessionForegroundCalls.get(owner)?.waiting();
 	if (reason !== undefined) owner.ownerBinding.supervisor.yieldTaskWait(wait, reason);
 }
 

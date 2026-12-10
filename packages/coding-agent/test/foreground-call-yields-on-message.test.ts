@@ -7,6 +7,7 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import { yieldModelWaitWhileMessagesWait } from "../src/core/tasks/agent-adapter.js";
 import type { OperationId, TaskResult } from "../src/core/tasks/contracts.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { createCodemodeExtension } from "../src/extensions/codemode/index.js";
 import { shellGate } from "./helpers/shell-gate.js";
 import { createHarness, getMessageText } from "./suite/harness.js";
 
@@ -14,6 +15,13 @@ const shell = process.platform === "win32" ? "powershell" : "bash";
 const exitSeven = shell === "powershell" ? "Write-Output 'finished'; exit 7" : "printf 'finished'; exit 7";
 const LONG_BUDGET_MS = 120_000;
 const PROMPT_YIELD_MS = 15_000;
+
+/** The messages the model reads, without the copies kept only for the transcript. */
+function modelMessages(session: AgentSession) {
+	return session.messages.filter(
+		(message) => !("excludeFromContext" in message && message.excludeFromContext === true),
+	);
+}
 
 function shellTool(session: AgentSession) {
 	const registered = session.agent.state.tools.find((item) => item.name === shell);
@@ -217,6 +225,58 @@ test("a model's subagent wait started while a message waits for the next turn go
 		session.agent.clearSteeringQueue();
 		result.resolve({ kind: "cancelled", cause: "user" });
 		await host.close("session-close");
+		harness.cleanup();
+	}
+});
+
+test("a codemode script goes to the background with the call it awaits when a message arrives, and its result arrives once", async () => {
+	const harness = await createHarness({
+		settings: {},
+		extensionFactories: [createCodemodeExtension()],
+		initialActiveToolNames: ["codemode", shell],
+	});
+	const { session } = harness;
+	const host = session.getAgentTaskHost();
+	const long = shellGate(shell, exitSeven);
+	const code = `const run = await tools.${shell}({ command: ${JSON.stringify(long.command)}, wait: { budgetMs: ${LONG_BUDGET_MS} }, timeout: 60 });
+return "script went on: " + run.output;`;
+	harness.setResponses([
+		fauxAssistantMessage(fauxToolCall("codemode", { code }), { stopReason: "toolUse" }),
+		fauxAssistantMessage("Read the message"),
+		fauxAssistantMessage("Read the notice"),
+		fauxAssistantMessage("Read the notice"),
+	]);
+	const turn = session.prompt("Run the script");
+	try {
+		await vi.waitFor(
+			() =>
+				assert.ok(host.taskRecords().some((task) => task.kind === "command" && task.execution.kind === "running")),
+			{ timeout: PROMPT_YIELD_MS },
+		);
+		await session.steer("Change direction now");
+		await vi.waitFor(
+			() => {
+				const result = session.messages.find(
+					(message) => message.role === "toolResult" && message.toolName === "codemode",
+				);
+				assert.ok(result);
+				assert.match(getMessageText(result), /continues in the background as codemode-\d+/);
+			},
+			{ timeout: PROMPT_YIELD_MS },
+		);
+		long.open();
+		const notices = () =>
+			modelMessages(session).filter((message) => getMessageText(message).includes("Background codemode script"));
+		await vi.waitFor(() => assert.equal(notices().length, 1, JSON.stringify(notices())), {
+			timeout: PROMPT_YIELD_MS,
+		});
+		assert.match(getMessageText(notices()[0]), /script went on/);
+		await settled(turn, PROMPT_YIELD_MS);
+	} finally {
+		session.pauseQueuedMessages();
+		long.open();
+		await turn.catch(() => {});
+		await session.closeSessionTasks();
 		harness.cleanup();
 	}
 });

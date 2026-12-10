@@ -10,6 +10,7 @@ import type { ToolDefinition, ToolInfo, ToolLoadout, ToolNamespace } from "../..
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
+import type { TASK_COMPLETION_MESSAGE_TYPE, TaskCompletionNotice } from "../../core/tasks/completion.ts";
 import { str } from "../../core/tools/render-utils.ts";
 import { wrapToolDefinition } from "../../core/tools/tool-definition-wrapper.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";
@@ -39,6 +40,16 @@ export interface CodemodeToolOptions {
 	getInlineBudget?: () => number | undefined;
 	/** Active model-only tools. Scripts cannot call them, so discovery answers an exact name with a hint. */
 	getModelOnlyTools?: () => readonly string[];
+	/** Delivers the notice of a script that went on in the background, starting a turn as a task completion does. */
+	notify?: (message: CodemodeCompletionMessage) => Promise<void> | void;
+}
+
+/** The notice a script that went on in the background delivers to its session once it ends. */
+export interface CodemodeCompletionMessage {
+	readonly customType: typeof TASK_COMPLETION_MESSAGE_TYPE;
+	readonly content: string;
+	readonly display: true;
+	readonly details: { readonly completionId: string; readonly taskId: string; notification: TaskCompletionNotice };
 }
 export const codemodeSchema = Type.Object({
 	code: Type.String({

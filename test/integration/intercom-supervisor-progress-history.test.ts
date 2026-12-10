@@ -147,8 +147,8 @@ test("supervisor updates retain raw identity and render as historical send-time 
 	}
 });
 
-// #3039: accepted queued updates precede completion; unavailable transport never holds it open.
-test("queued hypothesis and correction precede completion, unavailable late progress remains historical and deduplicated", async () => {
+// #3039: accepted updates precede completion; unavailable transport never holds it open.
+test("hypothesis and correction precede completion, unavailable late progress remains historical and deduplicated", async () => {
 	const current = fixture();
 	await current.emit("session_start");
 	current.state.idle = false;
@@ -161,10 +161,12 @@ test("queued hypothesis and correction precede completion, unavailable late prog
 	try {
 		await current.deliver(update("hypothesis", "Original hypothesis"), "supervisor");
 		await current.deliver(update("correction", "Correction: original hypothesis was wrong"), "supervisor");
-		assert.equal(current.admitted.length, 0);
-		// The third send is unavailable at the parent until after terminal dispatch resolves.
+		// A busy parent admits each update at once, to be read at its next step.
+		assert.equal(current.admitted.length, 2);
+		// The third send is unavailable at the parent until after terminal dispatch resolves. Both updates were admitted
+		// before it, so the terminal notice has nothing left to put first.
 		await current.terminal();
-		assert.deepEqual(current.order, ["hypothesis", "correction", "terminal"]);
+		assert.deepEqual(current.order, ["terminal"]);
 		const late = update("late", "Earlier investigation still in progress");
 		await current.deliver(late, "supervisor");
 		await current.deliver(late, "supervisor");
@@ -185,13 +187,18 @@ test("queued hypothesis and correction precede completion, unavailable late prog
 	}
 });
 
-// #3039: adding presentation must not leak queued work into a replacement session.
-test("session replacement retires queued supervisor progress and frames new-session input", async () => {
+// #3039: adding presentation must not carry earlier work into a replacement session.
+test("session replacement shows earlier supervisor progress only in its own session and frames new-session input", async () => {
 	const current = fixture();
 	await current.emit("session_start");
 	current.state.idle = false;
 	try {
 		await current.deliver({ id: "old", timestamp: 1, content: { text: "old session" } }, "supervisor");
+		// The busy session admitted it at once, before it was replaced.
+		assert.deepEqual(
+			current.admitted.map((entry) => entry.details.message.id),
+			["old"],
+		);
 		current.state.sessionId = "replacement";
 		await current.emit("session_start");
 		current.state.idle = true;
@@ -199,9 +206,9 @@ test("session replacement retires queued supervisor progress and frames new-sess
 		await current.deliver({ id: "new", timestamp: 2, content: { text: "new session" } }, "supervisor");
 		assert.deepEqual(
 			current.admitted.map((entry) => entry.details.message.id),
-			["new"],
+			["old", "new"],
 		);
-		assert.match(current.admitted[0]!.content, /Historical supervisor update/);
+		assert.match(current.admitted[1]!.content, /Historical supervisor update/);
 	} finally {
 		await current.emit("session_shutdown");
 	}

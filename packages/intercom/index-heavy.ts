@@ -85,6 +85,7 @@ import { registerIntercomTool } from "./intercom-tool.js";
 import { registerIntercomOverlay } from "./overlay.js";
 import { registerIntercomLifecycle } from "./lifecycle.js";
 import { registerSubagentRelay } from "./subagent-relay.js";
+import { bindForegroundCalls } from "./foreground-calls.js";
 import { ForegroundDetachHandoff } from "./foreground-detach-handoff.js";
 import { routeIncomingReply } from "./reply-routing.js";
 import { routePeerDisconnect, type PeerDisconnectNotice } from "./peer-disconnect-routing.js";
@@ -185,6 +186,7 @@ function readIntercomPolicy(ctx: ExtensionContext): IntercomPolicyView | undefin
 }
 
 export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides: IntercomExtensionTestOverrides = {}) {
+  bindForegroundCalls(atomic);
   const inheritedIntercomSessionId = process.env[INTERCOM_SESSION_ID_ENV];
   const restoreIntercomSessionIdEnv = (): void => {
     if (inheritedIntercomSessionId === undefined) delete process.env[INTERCOM_SESSION_ID_ENV];
@@ -1189,21 +1191,21 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
         commit();
         return {};
       }
-      // A busy session saves the message now and reads it at its next step. With no task wait under way, no foreground
-      // owner can claim it, so it skips that handshake.
-      if (!activeContext.isIdle() && !activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
-        await admitEarlierFromSender(from, messageGeneration);
-        await deliverToBusySession([entry], activeContext, messageGeneration);
-        commit();
-        return {};
-      }
-      // An observing parent still offers the exact child's foreground owner the message: its commit releases
-      // parallel/queued sibling observations as well as its own wait. The offer runs beside the delivery, so a probe
-      // nothing answers never holds this message or a later one; the delivery itself moves every tracked wait.
-      if (!activeContext.isIdle())
+      if (!activeContext.isIdle()) {
+        // A busy session's foreground owner of the exact child, such as a parallel launch observing it, is offered the
+        // message: its commit releases that observation and its queued siblings'. The offer runs beside the delivery,
+        // so a probe nothing answers never holds this message or a later one.
         void foregroundDetachHandoff
           .claim(from, message, messageGeneration, () => Boolean(getLiveContext(liveContext, messageGeneration)))
           .catch(() => {});
+        // With no task wait under way, the session saves the message now and reads it at its next step.
+        if (!activeContext.getAgentTaskHost?.().hasActiveTaskWaits) {
+          await admitEarlierFromSender(from, messageGeneration);
+          await deliverToBusySession([entry], activeContext, messageGeneration);
+          commit();
+          return {};
+        }
+      }
       await admitEarlierFromSender(from, messageGeneration);
       replyTracker.queueTurnContext(replyContext);
       await retryStableDelivery({ deliver: () => sendIncomingMessage(entry, "trigger", messageGeneration, false), isCurrent: () => Boolean(getLiveContext(liveContext, messageGeneration)) });

@@ -21,7 +21,11 @@ import { agentSessionDetachedToolMethods } from "./agent-session-detached-tools.
 import { agentSessionEventsMethods } from "./agent-session-events.ts";
 import { agentSessionExportMethods } from "./agent-session-export.ts";
 import { agentSessionExtensionBindingsMethods } from "./agent-session-extension-bindings.ts";
-import { agentSessionMessageQueueMethods, installQueuedMessageTaking } from "./agent-session-message-queue.ts";
+import {
+	agentSessionMessageQueueMethods,
+	installQueuedMessageTaking,
+	waitingMessageYieldReason,
+} from "./agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface, AgentSessionPublicSurface, TurnPause } from "./agent-session-methods.ts";
 import { agentSessionModelsMethods } from "./agent-session-models.ts";
 import { agentSessionPersistenceFailureMethods } from "./agent-session-persistence-failures.ts";
@@ -79,6 +83,7 @@ import { applyToolModifiers } from "./settings-merge.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "./structured-output/resolver.js";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
 import { ChildTaskWaits } from "./tasks/child-command-owner.js";
+import { ForegroundCalls } from "./tasks/foreground-calls.js";
 import { createToolNameMatcher } from "./tool-selection.ts";
 import type { ToolStatusReport } from "./tool-status.js";
 import { defaultToolSelectionFor } from "./tools/index.js";
@@ -338,6 +343,9 @@ class AgentSessionBase {
 	protected _inheritedHistory: import("./tools/history-protocol.ts").ProjectHistory | undefined;
 	protected _resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	protected _childTaskWaits = new ChildTaskWaits();
+	protected _foregroundCalls = new ForegroundCalls(() =>
+		waitingMessageYieldReason(this as unknown as AgentSessionInternalSurface),
+	);
 	protected _taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
 	protected _settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
 	protected _historyTasks: import("./tools/history-tasks.ts").HistoryTaskRegistry | undefined;

@@ -66,6 +66,7 @@ import {
   patternSendResult,
   type SendPatternTarget,
 } from "./send-pattern-targets.js";
+import { watchForegroundCall } from "./foreground-calls.js";
 
 /** The most direct sends one pattern send runs at once; its other recipients wait their turn. */
 const PATTERN_SEND_CONCURRENCY = 16;
@@ -1248,6 +1249,13 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               );
             }
             let replyMessage: Message;
+            // A message for this session moves the wait to the background: the ask stays pending, and its reply
+            // arrives later as a message.
+            let messageArrived = false;
+            const stopWatching = watchForegroundCall(ctx, () => {
+              messageArrived = true;
+              activeWait.cancel(new Error("A message for this session arrived"));
+            });
             try {
               replyMessage = await activeWait.promise;
             } catch (waitError) {
@@ -1260,9 +1268,15 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                   details: { error: true, askId: questionId },
                 };
               }
-              // The wait budget ended, the call was interrupted, or the connection dropped: the ask stays pending
-              // and its reply arrives later as a message.
-              return pendingResult(signal?.aborted === true ? "stopped waiting" : "the wait budget ended");
+              // The wait budget ended, a message arrived, the call was interrupted, or the connection dropped: the ask
+              // stays pending and its reply arrives later as a message.
+              return pendingResult(
+                messageArrived
+                  ? "a message for this session arrived"
+                  : signal?.aborted === true ? "stopped waiting" : "the wait budget ended",
+              );
+            } finally {
+              stopWatching();
             }
             await outboundAsks().settle(questionId, replyMessage.replyError === undefined ? "answered" : "failed");
             const replyText = replyMessage.content.text;

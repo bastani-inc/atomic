@@ -859,6 +859,7 @@ export function _queueAgentMessage(
 	const yieldReason = messageYieldReason(message);
 	this._agentTaskHost?.yieldTaskWaits(yieldReason);
 	this._childTaskWaits.yieldAll(yieldReason);
+	this._foregroundCalls.release(yieldReason);
 }
 
 function messageYieldReason(message: AgentMessage): YieldReason {

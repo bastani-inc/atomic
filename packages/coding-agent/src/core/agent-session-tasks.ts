@@ -6,7 +6,7 @@ import {
 	isResumingDetachedTurn,
 	waitsOnDetachedResults,
 } from "./agent-session-detached-tools.ts";
-import { pendingCustomMessageSaved, waitingMessageYieldReason } from "./agent-session-message-queue.ts";
+import { pendingCustomMessageSaved } from "./agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { hasUnreadProtectedCustomMessage } from "./agent-session-persistent-custom-messages.ts";
 import type { DeliveryReportItem } from "./agent-session-types.js";
@@ -17,9 +17,9 @@ import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
 import {
 	AgentTaskHost,
+	bindForegroundCalls,
 	type CommandInBackground,
 	trackForegroundWait,
-	yieldWaitsWhileMessagesWait,
 } from "./tasks/agent-adapter.js";
 import {
 	adoptChildNoticeRecords,
@@ -479,7 +479,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		},
 	});
 	this._agentTaskHost = host;
-	yieldWaitsWhileMessagesWait(host, () => waitingMessageYieldReason(this));
+	bindForegroundCalls(host, this._foregroundCalls);
 	// A subagent that runs again takes the notices of its shells that an earlier process left unacknowledged.
 	adoptChildNoticeRecords(host, (childId, records) => {
 		outbox.adoptLaunchedIntents(childId, records);
@@ -626,7 +626,7 @@ function releaseDeliveredTaskRecord(
  * so they appear in the parent's `/tasks` and outlive the child.
  */
 export function _getCommandTaskOwner(this: AgentSession): SupervisedCommandOwner | undefined {
-	const waiting = () => waitingMessageYieldReason(this);
+	const waiting = this._foregroundCalls.waiting;
 	if (!isSubagentChildSession(this)) {
 		const host = this.getAgentTaskHost();
 		return waitingUntilSettled(
@@ -775,6 +775,7 @@ export function _getHistoryTasks(this: AgentSession): HistoryTaskRegistry | unde
 		notify: (message) => this.sendCustomMessage(message, { triggerTurn: true, persistWhenStreaming: true }),
 		automaticBudgetMs: () =>
 			this._agentTaskHost === undefined ? COMMAND_FOREGROUND_BUDGET_MS : this._agentTaskHost.commandWaitBudgetMs,
+		foregroundCalls: () => this._foregroundCalls,
 	});
 	return this._historyTasks;
 }

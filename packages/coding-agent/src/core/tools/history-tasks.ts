@@ -9,6 +9,7 @@ import {
 	type TaskNoticeLine,
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
+import { type ForegroundCalls, foregroundRelease } from "../tasks/foreground-calls.ts";
 import { runAsHistorySearch } from "./history-admission.js";
 import { DEFAULT_HISTORY_BUDGET, historyTaskDeadline } from "./history-session.js";
 import {
@@ -65,6 +66,8 @@ interface HistoryTask {
 	elapsedMs?: number;
 	/** Waits observing the task; a task that settles while one observes it returns its result there, with no notice. */
 	waiters: number;
+	/** The task settled while waits observed it, and none has returned its result yet: the last to leave sends the notice. */
+	noticeHeld?: boolean;
 }
 
 /** The custom message a finished background history task delivers to its session. */
@@ -80,6 +83,8 @@ export interface HistoryTaskRegistryOptions {
 	readonly notify: (message: HistoryTaskCompletionMessage) => Promise<void> | void;
 	/** The owner's automatic foreground budget, as for a shell command; `undefined` waits until the call settles. */
 	readonly automaticBudgetMs?: () => number | undefined;
+	/** The session's foreground calls: a message for the session moves a watched call or wait to the background. */
+	readonly foregroundCalls?: () => ForegroundCalls | undefined;
 }
 
 /** What one history-aware call of `read` or `search` asks for. */
@@ -257,14 +262,22 @@ export class HistoryTaskRegistry {
 		void task.settled.then(() => this.unsettled.delete(task));
 		this.observing++;
 		let observed: Outcome | "elapsed" | "aborted";
+		const message = foregroundRelease(this.options.foregroundCalls?.());
+		const timer = new AbortController();
 		try {
 			observed =
 				call.wait?.kind === "background"
 					? "elapsed"
-					: budgetMs === undefined
-						? await task.settled
-						: await Promise.race([task.settled, delay(budgetMs, call.signal)]);
+					: await Promise.race([
+							task.settled,
+							message.released.then(() => "elapsed" as const),
+							...(budgetMs === undefined
+								? []
+								: [delay(budgetMs, call.signal ? AbortSignal.any([call.signal, timer.signal]) : timer.signal)]),
+						]);
 		} finally {
+			timer.abort();
+			message.stop();
 			this.observing--;
 			call.signal?.removeEventListener("abort", stopWithCall);
 		}
@@ -292,8 +305,17 @@ export class HistoryTaskRegistry {
 			if (this.finished.size <= SETTLED_HISTORY_TASKS_KEPT) break;
 			this.finished.delete(id);
 		}
-		// A wait that observes the end returns the result itself; a stop the agent asked for is reported by `kill`.
-		if (task.waiters > 0 || outcome.kind === "cancelled") return;
+		// A stop the agent asked for is reported by `kill`. A wait that observes the end returns the result itself; one
+		// that stopped observing first leaves the notice to be sent.
+		if (outcome.kind === "cancelled") return;
+		if (task.waiters > 0) {
+			task.noticeHeld = true;
+			return;
+		}
+		this.notify(task, outcome);
+	}
+
+	private notify(task: HistoryTask, outcome: Outcome): void {
 		void Promise.resolve()
 			.then(() => this.options.notify(completionMessage(task, outcome)))
 			.catch(() => {});
@@ -342,14 +364,32 @@ export class HistoryTaskRegistry {
 		if (task.outcome) return settledResult(task, task.outcome);
 		const budget = budgetMs ?? this.automaticBudgetMs();
 		task.waiters++;
+		const message = foregroundRelease(this.options.foregroundCalls?.());
+		const timer = new AbortController();
+		let returnedOutcome = false;
 		try {
-			const observed =
-				budget === undefined ? await task.settled : await Promise.race([task.settled, delay(budget, signal)]);
+			const observed = await Promise.race([
+				task.settled,
+				message.released.then(() => "elapsed" as const),
+				...(budget === undefined
+					? []
+					: [delay(budget, signal ? AbortSignal.any([signal, timer.signal]) : timer.signal)]),
+			]);
 			if (observed === "aborted") throw signal?.reason ?? new Error("aborted");
-			if (observed === "elapsed") return stillRunning(task);
-			return settledResult(task, observed);
+			// The task may have settled while this wait was ending: then this wait returns its result.
+			const outcome = task.outcome ?? (observed === "elapsed" ? undefined : observed);
+			if (outcome === undefined) return stillRunning(task);
+			returnedOutcome = true;
+			task.noticeHeld = false;
+			return settledResult(task, outcome);
 		} finally {
+			timer.abort();
+			message.stop();
 			task.waiters--;
+			if (!returnedOutcome && task.waiters === 0 && task.noticeHeld === true && task.outcome !== undefined) {
+				task.noticeHeld = false;
+				this.notify(task, task.outcome);
+			}
 		}
 	}
 

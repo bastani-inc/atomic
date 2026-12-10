@@ -63,6 +63,8 @@ function session(options: {
 	readonly saved?: boolean;
 	/** An admitted subagent child's policy, as its launcher gives its session. */
 	readonly subagentPolicy?: object;
+	/** The session's foreground calls: each watcher in it moves its call to the background when run. */
+	readonly foregroundWatchers?: Set<() => void>;
 }) {
 	const sessionId = options.sessionId ?? randomUUID();
 	const entries: Entry[] = options.entries ?? [];
@@ -85,9 +87,15 @@ function session(options: {
 		},
 		ui: { confirm: async () => true, notify() {} },
 		...(options.subagentPolicy === undefined ? {} : { subagentPolicy: options.subagentPolicy }),
-		...(options.automaticBudgetMs === undefined
+		...(options.automaticBudgetMs === undefined && options.foregroundWatchers === undefined
 			? {}
-			: { getAgentTaskHost: () => ({ commandWaitBudgetMs: options.automaticBudgetMs, hasActiveTaskWaits: false }) }),
+			: {
+					getAgentTaskHost: () => ({
+						commandWaitBudgetMs: options.automaticBudgetMs,
+						hasActiveTaskWaits: false,
+						foregroundWatchers: options.foregroundWatchers,
+					}),
+				}),
 	};
 	const deliver = (message: { customType?: string; content?: string; details?: unknown }, sendOptions?: object) => {
 		injected.push({ customType: message.customType, content: message.content, options: sendOptions });
@@ -100,6 +108,16 @@ function session(options: {
 		});
 	};
 	const pi = {
+		// As Atomic gives the shipped Intercom extension: how to move a model's foreground call to the background.
+		[Symbol.for("atomic.intercom/foreground-calls@1")]: (
+			host: { readonly foregroundWatchers?: Set<() => void> } | undefined,
+			release: () => void,
+		) => {
+			const watchers = host?.foregroundWatchers;
+			if (watchers === undefined) return () => {};
+			watchers.add(release);
+			return () => watchers.delete(release);
+		},
 		on(name: string, handler: LifecycleHandler) {
 			lifecycle.set(name, [...(lifecycle.get(name) ?? []), handler]);
 		},
@@ -301,6 +319,38 @@ test("an omitted wait uses the owner's automatic yield, and a foreground budget 
 		assert.equal(asked.details.pending, true);
 	}
 	assert.equal(asker.cards(/^Reply to your ask/).length, 0);
+});
+
+test("a message for the asker moves its wait for a reply to the background, and the reply arrives once as a message", async () => {
+	const foregroundWatchers = new Set<() => void>();
+	const asker = await started({ name: "asker-moved", foregroundWatchers });
+	const recipient = await started({ name: "recipient-moved" });
+
+	const asking = asker.call({
+		action: "ask",
+		to: "recipient-moved",
+		message: "long question?",
+		wait: { kind: "foreground", budgetMs: POLL_TIMEOUT_MS * 10 },
+	});
+	await questionArrives(recipient, "long question\\?");
+	await until(() => foregroundWatchers.size > 0, "the ask watches for a message for its session");
+	const movedAt = Date.now();
+	for (const release of [...foregroundWatchers]) release();
+	const asked = await asking;
+	assert.ok(Date.now() - movedAt < POLL_TIMEOUT_MS, "the call returned when the message arrived");
+	assert.equal(asked.isError, false, asked.content[0]?.text);
+	assert.match(
+		asked.content[0]?.text ?? "",
+		/^No reply yet; a message for this session arrived\. Ask .* stays pending/,
+	);
+	assert.equal(asked.details.pending, true);
+	assert.equal(foregroundWatchers.size, 0, "the call stopped watching");
+
+	const replied = await recipient.call({ action: "reply", to: "asker-moved", message: "late answer" });
+	assert.equal(replied.isError, false, replied.content[0]?.text);
+	await until(() => asker.cards(/late answer/).length > 0, "the reply arrives as a message");
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, SHORT_BUDGET_MS));
+	assert.equal(asker.cards(/late answer/).length, 1, "the reply arrives once");
 });
 
 test("a reply within the foreground budget is returned inline and never repeated as a message (#4751)", async () => {

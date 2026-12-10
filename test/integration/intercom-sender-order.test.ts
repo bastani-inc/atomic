@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { ExtensionContext } from "@bastani/atomic";
-import { test, vi } from "vitest";
+import { test } from "vitest";
 import intercomHeavy from "../../packages/intercom/index-heavy.js";
 import type { InboundMessageEntry } from "../../packages/intercom/intercom-utils.js";
 import type { Message, SessionInfo } from "../../packages/intercom/types.js";
@@ -79,37 +79,37 @@ function parent() {
 const child = session("worker");
 const peer = session("peer");
 
-test("a later message from a sender is never admitted before its earlier one that waited for idle", async () => {
+test("a busy parent admits each message at once, in each sender's order, and shows none twice", async () => {
 	const current = parent();
 	await current.emit("session_start");
 	try {
-		// Busy with no task wait: the first message waits for the parent to go idle.
+		// Busy with no task wait: each message is admitted at once, to be read at the parent's next step.
 		current.state.idle = false;
 		await current.deliver(child, "report");
 		await current.deliver(peer, "unrelated");
-		assert.deepEqual(current.admittedIds(), []);
-		// The parent now waits on a task, so the sender's next message is admitted at once; its earlier one goes first.
+		assert.deepEqual(current.admittedIds(), ["report", "unrelated"]);
+		// The parent now waits on a task: the sender's next message is admitted at once too, after its earlier one.
 		current.state.waiting = true;
 		await current.deliver(child, "progress", "supervisor");
-		assert.deepEqual(current.admittedIds(), ["report", "progress"]);
-		// The other sender's message keeps its place until the parent is idle, and nothing is shown twice.
+		assert.deepEqual(current.admittedIds(), ["report", "unrelated", "progress"]);
+		// Going idle shows nothing again.
 		current.state.waiting = false;
 		current.state.idle = true;
 		await current.emit("agent_end");
-		await vi.waitFor(() => assert.deepEqual(current.admittedIds(), ["report", "progress", "unrelated"]));
+		await new Promise((resolveDelay) => setTimeout(resolveDelay, 300));
+		assert.deepEqual(current.admittedIds(), ["report", "unrelated", "progress"]);
 	} finally {
 		await current.emit("session_shutdown");
 	}
 });
 
-test("a message that arrives just after the parent went idle does not overtake the sender's queued one", async () => {
+test("a message that arrives just after the parent went idle follows the sender's earlier one", async () => {
 	const current = parent();
 	await current.emit("session_start");
 	try {
 		current.state.idle = false;
 		await current.deliver(child, "first");
-		assert.deepEqual(current.admittedIds(), []);
-		// Idle again, before the queued message's flush runs: the next one from the same sender starts the turn.
+		assert.deepEqual(current.admittedIds(), ["first"]);
 		current.state.idle = true;
 		await current.deliver(child, "second");
 		assert.deepEqual(current.admittedIds(), ["first", "second"]);
