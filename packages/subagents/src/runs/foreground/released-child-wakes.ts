@@ -10,7 +10,7 @@ import {
 	type TaskId,
 } from "@bastani/atomic";
 import { type IntercomEventBus, resolveExplicitTopLevelParallelRunningCapacity } from "../../shared/types.js";
-import { thisMachineSubagentLimit } from "../shared/subagent-slots.js";
+import { sharedSubagentSlotPool } from "../shared/subagent-slots.js";
 import { deliverLocalCompletionNotification } from "./completion-notification.js";
 import { awaitAutomaticRecoveryGuard, isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import { bindEndedChildWakes } from "./ended-child-wakes.js";
@@ -107,11 +107,11 @@ function noticeOf(record: SubagentChildRecord): Record<string, string | number> 
 }
 
 /**
- * Wake this owner session's released children (#4326): one dispatcher handler for all of them, at most
- * `parallel.runningCapacity` at a time, and one listener for the broker's notices that a send waits for one. A woken
- * child is restored from its own session and the handler waits until that run settles, so wakes for one child are
- * taken one run at a time, in order. A wake that fails keeps what it carried in the child's record with the failure,
- * and the owner is told once. Children an earlier process released start their calls again. Returns the function
+ * Wake this owner session's released children (#4326): one dispatcher handler for all of them, and one listener for
+ * the broker's notices that a send waits for one. At most a start batch of wakes restore at once; a configured
+ * `parallel.runningCapacity` instead caps how many woken children run. A woken child is restored from its own session
+ * and the handler waits until that run settles, so wakes for one child are taken one run at a time, in order. A wake
+ * that fails keeps what it carried in the child's record with the failure, and the owner is told once. Children an earlier process released start their calls again. Returns the function
  * that stops all of it.
  */
 export function bindReleasedChildWakes(
@@ -128,6 +128,10 @@ export function bindReleasedChildWakes(
 	deps = { ...deps, pi: owner.pi };
 	const ownerSessionId = subagentChildOwner(ctx).sessionId;
 	const namespace = subagentWakeNamespace(ownerSessionId);
+	const explicitRunningCapacity = resolveExplicitTopLevelParallelRunningCapacity(
+		deps.config?.parallel?.runningCapacity,
+	);
+	const capsRunningWakes = explicitRunningCapacity !== undefined;
 	/**
 	 * #5551: the children whose reservation failure the owner was told of and whose reservation has not succeeded since,
 	 * each with the task of the release it failed for. A pending check shares that episode until recovery starts a new one.
@@ -250,7 +254,10 @@ export function bindReleasedChildWakes(
 		// Relaunched with its new run's record written, or not relaunched: what the wake carried stays held for resume.
 		settleReleasedChildRelaunch(key);
 		if (outcome.kind !== "restored" || host === undefined) return;
-		await awaitTaskSettlement(host, outcome.taskId);
+		// Only a configured parallel.runningCapacity holds the wake slot while the child runs; otherwise other children's
+		// wakes start meanwhile, and this one takes its slot back, in turn, once the child's run settles.
+		const settled = awaitTaskSettlement(host, outcome.taskId);
+		await (slot === undefined || capsRunningWakes ? settled : slot.outside(settled));
 		openReleasedChildRelaunch(key);
 	};
 	const holdResults = holdToolResultsInRecord(deps.pi);
@@ -342,8 +349,7 @@ export function bindReleasedChildWakes(
 				recordSubagentChildWakeFailure(deps.pi, ownerSessionId, record.childId, toolResults, failure),
 		},
 		dispatcher,
-		resolveExplicitTopLevelParallelRunningCapacity(deps.config?.parallel?.runningCapacity) ??
-			thisMachineSubagentLimit(),
+		explicitRunningCapacity ?? sharedSubagentSlotPool().batchSize,
 	);
 	const unbindResume = bindResumeDispatcher(ownerSessionId, dispatcher);
 	// #5999: a child that ended but can be resumed is resumed here for an Intercom message the broker queued for it.

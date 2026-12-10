@@ -182,7 +182,7 @@ The following table lists the status marks shared across the agent panel, `/task
 | `◯` (grey) or `●` (bold) | Running (`●` marks the chat on screen). |
 | `◆` | Needs input (displays the subagent's question). |
 | `‖` (yellow) | Active turn paused with `Esc`. |
-| `○` | Queued for a concurrency slot. |
+| `○` | Queued to start. |
 | `◌` (dim) | [Released while waiting](/subagents#released-subagents) on a long-running call or shell. |
 | `●` (green) or `✗` | Completed or failed. |
 | `◼` or `◯` (red) | Stopping or stopped (user stop, timeout, or `pause`/`quit` awaiting resume). |

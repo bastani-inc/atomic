@@ -807,8 +807,10 @@ export async function runAgentTask(input: {
 	};
 	let dispatched = false;
 	let admittedTaskId: TaskId | undefined;
-	const ticket = isExecutionTicket(input.schedule) ? input.schedule : undefined;
-	const runSchedule = ticket ? ticket.scheduler : input.schedule;
+	const passedTicket = isExecutionTicket(input.schedule) ? input.schedule : undefined;
+	const runSchedule = passedTicket ? passedTicket.scheduler : input.schedule;
+	// A bare scheduler, as a resume passes, starts the child on a ticket of its own, so its first turn frees its start slot.
+	const ticket = passedTicket ?? input.schedule?.reserve?.();
 	const runId = input.options.runId;
 	const index = input.options.index ?? 0;
 	if (runSchedule) rememberSubagentChildSchedule(runId, index, runSchedule);
@@ -856,7 +858,7 @@ export async function runAgentTask(input: {
 			return;
 		}
 		scheduled = true;
-		input.schedule(() =>
+		(ticket ?? input.schedule)(() =>
 			dispatch().finally(() => {
 				if (!dispatched) ticket?.onEntered();
 				if (!dispatched && admittedTaskId !== undefined) void settleSkipped(admittedTaskId);
@@ -1330,7 +1332,7 @@ export async function runAgentTask(input: {
 	const observation = input.host.observeAgentLaunch(started.value.taskId, undefined, register);
 	register();
 	ticket?.onObserved();
-	if (ticket && input.awaitTicketAdmission !== false) await ticket.admitted;
+	if (passedTicket && input.awaitTicketAdmission !== false) await passedTicket.admitted;
 	const observed = await observation;
 	if (!observed.ok) throw new Error(`${observed.error.code}: ${observed.error.message}`);
 	// The child's durable id, and the one Intercom target and group it registers under, so neither has to be guessed.

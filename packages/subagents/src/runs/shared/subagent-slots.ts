@@ -5,16 +5,14 @@ import v8 from "node:v8";
 import { type ExecutionScheduler, type ExecutionTicket, markMachineSlotScheduler } from "./parallel-utils.js";
 
 /**
- * Process-wide machine-bounded admission for in-process subagents.
+ * Process-wide start batching for in-process subagents.
  *
- * Launching any number of subagents (in one parallel call or across concurrent calls) never refuses by count:
- * excess tasks stay admitted as `queued` in TaskSupervisor and start automatically in FIFO order per session,
- * fair round-robin across sessions, as slots free.
- *
- * A smaller startup-wave cap limits simultaneous session initializations (loading resources, opening SQLite
- * sessions, registering on Intercom) so large launch bursts do not peg the single engine event loop. Overload
- * back-pressure pauses new dispatches while at least one subagent is active and event-loop lag or V8 heap usage
- * is elevated, and never blocks at zero active subagents so the queue always drains.
+ * Launching any number of subagents (in one parallel call or across concurrent calls) never refuses by count and never
+ * waits for running subagents to finish: queued launches stay admitted as `queued` in TaskSupervisor and start in
+ * batches, first in, first out within each session and round-robin across sessions. At most one batch of launches is
+ * starting at a time: a queued launch starts as soon as a launch ahead of it finished starting (its first turn began)
+ * or failed to start. The batch size comes from the machine. While event-loop lag or V8 heap usage is high the batch
+ * holds one launch, never none, so the queue always drains.
  */
 
 const MIN_MACHINE_SUBAGENTS = 8;
@@ -23,12 +21,12 @@ const SUBAGENTS_PER_CPU = 2;
 const RAM_BYTES_PER_SUBAGENT = 64 * 1024 * 1024;
 const HEAP_BYTES_PER_SUBAGENT = 32 * 1024 * 1024;
 const OPEN_FILES_PER_SUBAGENT = 16;
-const MAX_START_CONCURRENCY = 8;
+const MAX_START_BATCH = 8;
 
 const EVENT_LOOP_LAG_THRESHOLD_MS = 150;
+const EVENT_LOOP_LAG_WINDOW_MS = 100;
 const HEAP_PRESSURE_HIGH = 0.78;
 const HEAP_PRESSURE_LOW = 0.72;
-const BACKPRESSURE_POLL_MS = 100;
 
 export interface SubagentMachineFacts {
 	readonly cpus: number;
@@ -58,8 +56,9 @@ if (process.platform === "linux") {
 }
 
 /**
- * Default active subagent slots for a machine: scales with CPUs up to a single-event-loop ceiling (48),
- * bounded by physical memory, V8 heap headroom, and Linux soft open-file limits.
+ * How many subagents the machine supports working at once: scales with CPUs up to a single-event-loop ceiling (48),
+ * bounded by physical memory, V8 heap headroom, and Linux soft open-file limits. It sizes start batches and wake
+ * handling; it never limits how many subagents run.
  */
 export function machineSubagentLimit(
 	facts: SubagentMachineFacts = {
@@ -88,49 +87,36 @@ export function thisMachineSubagentLimit(): number {
 	return cachedMachineLimit;
 }
 
-/** Maximum simultaneous session initializations for an active slot ceiling. */
-export function machineSubagentStartLimit(activeLimit: number): number {
-	const safe = Number.isFinite(activeLimit) && activeLimit >= 1 ? Math.floor(activeLimit) : MIN_MACHINE_SUBAGENTS;
-	return Math.max(1, Math.min(safe, MAX_START_CONCURRENCY));
+/** How many queued launches start together for a machine of `machineLimit`: at most 8, at least 1. */
+export function subagentStartBatchSize(machineLimit: number): number {
+	const safe = Number.isFinite(machineLimit) && machineLimit >= 1 ? Math.floor(machineLimit) : MIN_MACHINE_SUBAGENTS;
+	return Math.max(1, Math.min(safe, MAX_START_BATCH));
 }
 
 export interface SubagentSlotQueueOptions {
-	readonly activeLimit: number | (() => number);
-	readonly startLimit?: number | (() => number);
-	/** True when event-loop lag or heap usage advises deferring new dispatches; never blocks when `active === 0`. */
+	/** How many queued launches start together in one batch. */
+	readonly batchSize: number | (() => number);
+	/** True when event-loop lag or heap usage advises starting one launch at a time. */
 	readonly underPressure?: () => boolean;
 }
 
 /**
- * Pure process-wide subagent slot scheduler (no I/O, no timers): fair round-robin across waiting sessions,
- * strict FIFO within each session, bounded active slots + startup-wave concurrency, and overload back-pressure
- * with guaranteed progress when `active === 0`.
+ * Pure process-wide start batching (no I/O, no timers): fair round-robin across waiting sessions, strict FIFO within
+ * each session, at most one batch of launches starting at once, and a batch of one under pressure. Nothing waits for a
+ * running launch to end, so whenever no launch is starting, the queue is empty.
  */
 export class SubagentSlotQueue<T> {
-	readonly #activeLimit: () => number;
-	readonly #startLimit: () => number;
+	readonly #batchSize: () => number;
 	readonly #underPressure: () => boolean;
 	readonly #queues = new Map<string, T[]>();
 	#ring: string[] = [];
 	#cursor = 0;
 	readonly #sessionOf = new Map<T, string>();
-	readonly #active = new Set<T>();
 	readonly #starting = new Set<T>();
 
 	constructor(options: SubagentSlotQueueOptions) {
-		this.#activeLimit =
-			typeof options.activeLimit === "function" ? options.activeLimit : () => options.activeLimit as number;
-		this.#startLimit =
-			options.startLimit === undefined
-				? () => machineSubagentStartLimit(this.#activeLimit())
-				: typeof options.startLimit === "function"
-					? options.startLimit
-					: () => options.startLimit as number;
+		this.#batchSize = typeof options.batchSize === "function" ? options.batchSize : () => options.batchSize as number;
 		this.#underPressure = options.underPressure ?? (() => false);
-	}
-
-	get active(): number {
-		return this.#active.size;
 	}
 
 	get starting(): number {
@@ -141,8 +127,9 @@ export class SubagentSlotQueue<T> {
 		return this.#sessionOf.size;
 	}
 
-	get activeLimit(): number {
-		return Math.max(1, Math.floor(this.#activeLimit()));
+	get batchSize(): number {
+		const size = this.#batchSize();
+		return Number.isFinite(size) && size >= 1 ? Math.floor(size) : 1;
 	}
 
 	has(item: T): boolean {
@@ -150,7 +137,7 @@ export class SubagentSlotQueue<T> {
 	}
 
 	enqueue(session: string, item: T): T[] {
-		if (this.#sessionOf.has(item) || this.#active.has(item)) throw new Error("A subagent launch is queued once");
+		if (this.#sessionOf.has(item) || this.#starting.has(item)) throw new Error("A subagent launch is queued once");
 		const queue = this.#queues.get(session);
 		if (queue) queue.push(item);
 		else {
@@ -174,31 +161,22 @@ export class SubagentSlotQueue<T> {
 		return true;
 	}
 
-	/** Startup finished (first turn dispatched or start failed): frees startup wave token while keeping active slot. */
+	/** The launch finished starting (its first turn began), failed to start, or ended: the next batch may start. */
 	finishStart(item: T): T[] {
 		if (!this.#starting.delete(item)) return [];
 		return this.dispatch();
 	}
 
-	/** Active execution ended (settled or released while waiting): frees both active and startup tokens. */
-	release(item: T): T[] {
-		const hadStart = this.#starting.delete(item);
-		const hadActive = this.#active.delete(item);
-		if (!hadStart && !hadActive) return [];
-		return this.dispatch();
-	}
-
+	/** Start waiting launches while fewer than a batch are starting. */
 	dispatch(): T[] {
+		if (this.#ring.length === 0 || this.#starting.size >= this.batchSize) return [];
+		const room = (this.#underPressure() ? 1 : this.batchSize) - this.#starting.size;
 		const granted: T[] = [];
-		const activeCap = Math.max(1, Math.floor(this.#activeLimit()));
-		const startCap = Math.max(1, Math.min(activeCap, Math.floor(this.#startLimit())));
-		while (this.#active.size < activeCap && this.#starting.size < startCap && this.#ring.length > 0) {
-			if (this.#active.size > 0 && this.#underPressure()) break;
+		while (granted.length < room && this.#ring.length > 0) {
 			const session = this.#ring[this.#cursor]!;
 			const queue = this.#queues.get(session)!;
 			const item = queue.shift()!;
 			this.#sessionOf.delete(item);
-			this.#active.add(item);
 			this.#starting.add(item);
 			granted.push(item);
 			if (queue.length === 0) {
@@ -210,16 +188,6 @@ export class SubagentSlotQueue<T> {
 			}
 		}
 		return granted;
-	}
-
-	place(item: T): { readonly ahead: number; readonly active: number; readonly limit: number } | undefined {
-		const session = this.#sessionOf.get(item);
-		if (session === undefined) return undefined;
-		return {
-			ahead: (this.#queues.get(session) ?? []).indexOf(item),
-			active: this.#active.size,
-			limit: this.activeLimit,
-		};
 	}
 
 	#join(session: string): void {
@@ -249,52 +217,48 @@ interface PoolDispatchItem {
 	cancelled: boolean;
 	dispatched: boolean;
 	startFinished: boolean;
-	released: boolean;
 }
 
 /**
- * Live runtime wrapper over {@link SubagentSlotQueue} with lightweight event-loop lag + V8 heap back-pressure
- * that activates only while items wait in the queue (zero idle timers).
+ * Live runtime wrapper over {@link SubagentSlotQueue} with lightweight event-loop lag + V8 heap readings, taken only
+ * while launches wait in the queue (zero idle timers).
  */
 export class ProcessSubagentSlotPool {
 	readonly #queue: SubagentSlotQueue<PoolDispatchItem>;
 	readonly #useRuntimeBackpressure: boolean;
 	#loopMonitor: IntervalHistogram | undefined;
-	#pollTimer: ReturnType<typeof setTimeout> | undefined;
+	#loopWindowStart = 0;
 	#heapHigh = false;
 	#monitoring = false;
 
 	constructor(options?: {
-		readonly activeLimit?: number | (() => number);
-		readonly startLimit?: number | (() => number);
+		readonly batchSize?: number | (() => number);
 		readonly underPressure?: () => boolean;
 		readonly disableRuntimeBackpressure?: boolean;
 	}) {
-		const activeLimit = options?.activeLimit ?? thisMachineSubagentLimit;
 		this.#useRuntimeBackpressure =
 			options?.disableRuntimeBackpressure !== true && options?.underPressure === undefined;
 		this.#queue = new SubagentSlotQueue<PoolDispatchItem>({
-			activeLimit,
-			...(options?.startLimit === undefined ? {} : { startLimit: options.startLimit }),
+			batchSize: options?.batchSize ?? (() => subagentStartBatchSize(thisMachineSubagentLimit())),
 			underPressure: options?.underPressure ?? (() => this.#isUnderRuntimePressure()),
 		});
 	}
 
-	get active(): number {
-		return this.#queue.active;
+	get starting(): number {
+		return this.#queue.starting;
 	}
 
 	get waiting(): number {
 		return this.#queue.waiting;
 	}
 
-	get activeLimit(): number {
-		return this.#queue.activeLimit;
+	get batchSize(): number {
+		return this.#queue.batchSize;
 	}
 
 	/**
 	 * Returns an {@link ExecutionScheduler} bound to `sessionKey` that shares this process-wide pool.
-	 * Preserves `reserve()` FIFO admission tickets (in O(N) time), startup-slot release, and immediate cancel eviction.
+	 * Preserves `reserve()` FIFO admission tickets (in O(N) time), start completion, and immediate cancel eviction.
 	 */
 	forSession(sessionKey: string): ExecutionScheduler {
 		let previousAdmission: Promise<void> = Promise.resolve();
@@ -310,13 +274,12 @@ export class ProcessSubagentSlotPool {
 					try {
 						await dispatch();
 					} finally {
-						this.#releaseItem(item);
+						this.#finishItemStart(item);
 					}
 				},
 				cancelled: false,
 				dispatched: false,
 				startFinished: false,
-				released: false,
 			};
 			const granted = this.#queue.enqueue(sessionKey, item);
 			this.#startGranted(granted);
@@ -330,15 +293,11 @@ export class ProcessSubagentSlotPool {
 					return removed;
 				},
 				finishStart: () => {
-					if (item.startFinished || item.released || !item.dispatched) return;
-					item.startFinished = true;
-					const next = this.#queue.finishStart(item);
-					this.#startGranted(next);
-					this.#syncBackpressureMonitor();
+					if (!item.dispatched) return;
+					this.#finishItemStart(item);
 				},
 			};
 		};
-
 		const schedule = (dispatch: () => Promise<void>): void => {
 			scheduleDirect(dispatch);
 		};
@@ -388,7 +347,12 @@ export class ProcessSubagentSlotPool {
 				onEntered();
 			};
 			const cancel = (): boolean => handle?.cancel() ?? false;
-			const finishStart = (): void => handle?.finishStart();
+			// A dispatch that starts at once can finish its start before `scheduleDirect` returns its handle.
+			let finishedEarly = false;
+			const finishStart = (): void => {
+				if (handle === undefined) finishedEarly = true;
+				else handle.finishStart();
+			};
 			const ticket = (dispatch: () => Promise<void>): void => {
 				if (state === "reserved") {
 					state = "ready";
@@ -396,10 +360,12 @@ export class ProcessSubagentSlotPool {
 						state = "dispatched";
 						if (entered) resolveAdmission();
 					});
+					if (finishedEarly) handle.finishStart();
 					maybeResolve();
 					return;
 				}
 				handle = scheduleDirect(dispatch);
+				if (finishedEarly) handle.finishStart();
 			};
 			return Object.assign(ticket, {
 				limit: Number.POSITIVE_INFINITY,
@@ -428,33 +394,40 @@ export class ProcessSubagentSlotPool {
 
 	#startGranted(granted: readonly PoolDispatchItem[]): void {
 		for (const item of granted) {
-			if (item.cancelled || item.dispatched) continue;
+			if (item.dispatched) continue;
+			if (item.cancelled) {
+				this.#finishItemStart(item);
+				continue;
+			}
 			item.dispatched = true;
 			void item.run();
 		}
 	}
 
-	#releaseItem(item: PoolDispatchItem): void {
-		if (item.released) return;
-		item.released = true;
+	#finishItemStart(item: PoolDispatchItem): void {
+		if (item.startFinished) return;
 		item.startFinished = true;
-		const next = this.#queue.release(item);
+		const next = this.#queue.finishStart(item);
 		this.#startGranted(next);
 		this.#syncBackpressureMonitor();
 	}
 
+	/** Heap usage, or event-loop lag over the latest window of about 100 ms. */
 	#isUnderRuntimePressure(): boolean {
 		if (!this.#useRuntimeBackpressure) return false;
 		const stats = v8.getHeapStatistics();
 		const ratio = stats.heap_size_limit > 0 ? stats.used_heap_size / stats.heap_size_limit : 0;
 		if (ratio >= HEAP_PRESSURE_HIGH) this.#heapHigh = true;
 		else if (ratio <= HEAP_PRESSURE_LOW) this.#heapHigh = false;
-		if (this.#heapHigh) return true;
-		if (this.#loopMonitor) {
-			const p99Ms = this.#loopMonitor.percentile(99) / 1e6;
-			if (Number.isFinite(p99Ms) && p99Ms >= EVENT_LOOP_LAG_THRESHOLD_MS) return true;
+		const monitor = this.#loopMonitor;
+		if (monitor === undefined) return this.#heapHigh;
+		const p99Ms = monitor.percentile(99) / 1e6;
+		const now = performance.now();
+		if (now - this.#loopWindowStart >= EVENT_LOOP_LAG_WINDOW_MS) {
+			monitor.reset();
+			this.#loopWindowStart = now;
 		}
-		return false;
+		return this.#heapHigh || (Number.isFinite(p99Ms) && p99Ms >= EVENT_LOOP_LAG_THRESHOLD_MS);
 	}
 
 	#syncBackpressureMonitor(): void {
@@ -463,33 +436,18 @@ export class ProcessSubagentSlotPool {
 			this.#stopBackpressureMonitor();
 			return;
 		}
-		if (!this.#monitoring) {
-			this.#monitoring = true;
-			try {
-				this.#loopMonitor = monitorEventLoopDelay({ resolution: 20 });
-				this.#loopMonitor.enable();
-			} catch {
-				this.#loopMonitor = undefined;
-			}
-		}
-		// Only arm the re-pump timer while waiting items could be held by pressure (free capacity exists).
-		if (this.#queue.active < this.#queue.activeLimit && this.#pollTimer === undefined) {
-			this.#pollTimer = setTimeout(() => {
-				this.#pollTimer = undefined;
-				this.#loopMonitor?.reset();
-				const granted = this.#queue.dispatch();
-				this.#startGranted(granted);
-				this.#syncBackpressureMonitor();
-			}, BACKPRESSURE_POLL_MS);
-			this.#pollTimer.unref?.();
+		if (this.#monitoring) return;
+		this.#monitoring = true;
+		try {
+			this.#loopMonitor = monitorEventLoopDelay({ resolution: 20 });
+			this.#loopMonitor.enable();
+			this.#loopWindowStart = performance.now();
+		} catch {
+			this.#loopMonitor = undefined;
 		}
 	}
 
 	#stopBackpressureMonitor(): void {
-		if (this.#pollTimer !== undefined) {
-			clearTimeout(this.#pollTimer);
-			this.#pollTimer = undefined;
-		}
 		if (this.#loopMonitor !== undefined) {
 			try {
 				this.#loopMonitor.disable();
@@ -508,16 +466,14 @@ export function sharedSubagentSlotPool(): ProcessSubagentSlotPool {
 	return sharedPool;
 }
 
-/** Test-only override for deterministic pool sizing without touching process limits. */
+/** Test-only override for deterministic batch sizing without touching process limits. */
 export function setSharedSubagentSlotPoolForTests(options: {
-	readonly activeLimit: number;
-	readonly startLimit?: number;
+	readonly batchSize: number;
 	readonly underPressure?: () => boolean;
 }): void {
 	sharedPool?.dispose();
 	sharedPool = new ProcessSubagentSlotPool({
-		activeLimit: options.activeLimit,
-		startLimit: options.startLimit ?? machineSubagentStartLimit(options.activeLimit),
+		batchSize: options.batchSize,
 		underPressure: options.underPressure,
 		disableRuntimeBackpressure: options.underPressure === undefined,
 	});

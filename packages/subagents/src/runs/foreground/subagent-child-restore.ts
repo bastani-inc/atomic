@@ -39,12 +39,7 @@ import { childSessionStore } from "../../shared/child-session-store.js";
 import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
-import {
-	getCurrentSubagentDepth,
-	type IntercomEventBus,
-	type RunSyncOptions,
-	resolveExplicitTopLevelParallelRunningCapacity,
-} from "../../shared/types.js";
+import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
 import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
@@ -1499,17 +1494,15 @@ async function relaunchChild(
 	const recordChild = createSubagentChildRecordSink(deps.pi, ctx);
 	const runtime = resolveSubagentExecutorRuntimeDeps(deps.runtime);
 	// It waits for a slot in its run, as its original launch did: its own scheduler, a sibling's (#4856), or, with no
-	// child of the run holding one here, a new one under the run's recorded limit. When no explicit runningCapacity
-	// overrides machine sizing, restored and woken children share the same process-wide machine slot pool as fresh tasks.
+	// child of the run holding one here, a new one under the run's recorded limit. Restored and woken children share the
+	// same process-wide start batches as fresh tasks.
 	const existingRunSchedule = subagentRunSchedule(record.runId);
 	const perRunSchedule =
 		existingRunSchedule ??
 		(record.runConcurrency === undefined ? undefined : createExecutionScheduler(record.runConcurrency));
-	const explicitCapacity = resolveExplicitTopLevelParallelRunningCapacity(deps.config.parallel?.runningCapacity);
-	const machineSchedule =
-		explicitCapacity === undefined && !hasMachineSlotPool(perRunSchedule)
-			? sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId)
-			: undefined;
+	const machineSchedule = hasMachineSlotPool(perRunSchedule)
+		? undefined
+		: sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId);
 	const runSchedule =
 		perRunSchedule && machineSchedule
 			? composeExecutionSchedulers(perRunSchedule, machineSchedule)

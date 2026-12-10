@@ -298,16 +298,22 @@ describe("recent upstream subagent syncs", () => {
 			let runCount = 0;
 			let active = 0;
 			let peak = 0;
+			// Every child begins its first turn, then runs until all the children of its phase run at once.
+			let allRunning = Promise.withResolvers<void>();
+			let phaseSize = 100;
 			const executor = makeExecutor({
 				cwd,
 				parallel: { maxTasks: 100, concurrency: 100, runningCapacity: 100 },
 				agents: [makeAgent("worker")],
 				runSync: async (_parentCwd, _agents, agentName, task, options) => {
 					assert.equal(options?.runningCapacity, 100);
+					options?.onFirstTurn?.();
+					options?.taskExecution?.reportStart?.(undefined);
 					runCount += 1;
 					active += 1;
 					peak = Math.max(peak, active);
-					await Promise.resolve();
+					if (active === phaseSize) allRunning.resolve();
+					await allRunning.promise;
 					active -= 1;
 					return result(agentName, task);
 				},
@@ -324,6 +330,8 @@ describe("recent upstream subagent syncs", () => {
 			assert.equal(explicit.isError, undefined);
 			assert.equal(explicit.details?.results.length, 100);
 			assert.equal(peak, 100);
+			allRunning = Promise.withResolvers<void>();
+			phaseSize = 60;
 			const siblings = await Promise.all([execute("sibling-one", 30), execute("sibling-two", 30)]);
 			for (const sibling of siblings) {
 				assert.equal(sibling.isError, undefined);

@@ -299,7 +299,7 @@ Run control follows these rules:
 - **`pause`.** Stops the active turn and keeps queued steering or follow-up messages to deliver once in order before `resume`'s `message`. Intercom messages to a paused subagent do not resume it; they wait without expiry and arrive after `resume`'s `message`.
 - **`quit`.** Stops the subagent gracefully, including already-paused subagents, while keeping it resumable.
 - **Awaiting resume.** Completion notices show `paused · awaiting resume` or `quit · awaiting resume` with `Stop reason: pause` or `quit` and the exact `resume` call. `subagent({ action: "status" })` lists them under **Awaiting resume** across restarts without auto-relaunching.
-- **Queued parallel subagents.** You can `pause` or `quit` a subagent still waiting for a concurrency slot. `resume` starts it with its original task, optional `message`, model, thinking level, worktree, and fork copy. It goes into the concurrency queue again. If its model or fork copy no longer exists, `resume` reports that it is gone.
+- **Queued parallel subagents.** You can `pause` or `quit` a subagent still queued to start. `resume` starts it with its original task, optional `message`, model, thinking level, worktree, and fork copy. It goes into the queue again. If its model or fork copy no longer exists, `resume` reports that it is gone.
 - **`resume`.** Continues the subagent's saved session under the same child ID, Intercom name, and group (`all: true` is not supported). For paused, quit, or interrupted subagents, `message` runs before continuing; for completed or failed subagents, `message` starts a fresh turn. Omitting `message` prompts the subagent to continue or stop if done.
 - **Resumable versus terminal.** Paused, quit, interrupted, completed, failed, and session-closed subagents are resumable. **Killed** (explicit cancellation) and **Gone** (unrestorable after restart) subagents are terminal and reject `resume`. Running subagents reject `resume`—pause or quit them first, or message them through Intercom. Failed resumes keep `worktree: true` checkouts intact.
 - **Interrupting control calls.** Pressing `Esc` stops waiting on `pause`, `quit`, or `resume`. Already-requested stops finish, and unstarted resumes cancel cleanly.
@@ -340,7 +340,7 @@ The operation continues to run. The subagent releases its session resources, and
   - Something different can wake the subagent first. Then the waited call returns as still running. Its late result arrives as a notice card in the chat of the subagent. An unanswered question instead returns `This question is still waiting for its answer (pending ask ID ASK_ID). Do not ask it again: the answer arrives later as a message.`
   - Atomic saves queued messages before the wake, so that crashes do not lose them.
   - When you open the session again after a restart, interrupted detached tool calls that are not questions never run again automatically. Each one gets one interrupted-by-restart tool result. As a result, the subagent can decide what to start again. Local Intercom asks still time out, but multi-node database asks stay open.
-  - Released subagents that wake share the automatic slot pool that Atomic sizes for the machine, or `parallel.runningCapacity` when it is configured. The exception is when the crash-loop guard holds results and pauses them.
+  - Released subagents that wake start in the same machine-sized batches as new subagents, unless the crash-loop guard holds their results and pauses them. When `parallel.runningCapacity` is configured, it also caps how many woken subagents run at once.
 
 For error codes reported when tracking or waking a released subagent fails, see [Released subagent error codes](/subagents/reference#sdk-integration-and-errors).
 
@@ -423,8 +423,8 @@ Tune parallel limits and group boundaries when running large subagent batches:
   - By default, these values apply:
     - `parallel.maxTasks` has no limit. But a single call limits eager expansion to 10,000 tasks, and to 64 `worktree: true` or different named worktrees. Split larger swarms across many calls.
     - `parallel.concurrency` adds no separate limit for each launch.
-    - `parallel.runningCapacity` uses a process-wide slot pool that Atomic sizes for the machine, from the host CPU, memory, heap, and Linux open-file limits.
-  - Sessions share the slots, with first-in, first-out (FIFO) order in each session. Extra subagents wait as queued (`○` in `/tasks` and the agent panel). They start automatically when slots become free. When the event loop or heap has a high load, Atomic applies back-pressure automatically.
+    - `parallel.runningCapacity` sets no limit on running subagents.
+  - Subagents start in batches that Atomic sizes for the machine, from the host CPU, memory, heap, and Linux open-file limits. Sessions take turns, with first-in, first-out (FIFO) order in each session. Extra subagents wait as queued (`○` in `/tasks` and the agent panel). A queued subagent starts after a subagent ahead of it begins its first turn. It never waits for running subagents to finish. When the event loop or heap has a high load, Atomic starts one subagent at a time.
   - To set an explicit limit, set `parallel.maxTasks`, `parallel.concurrency`, or `parallel.runningCapacity` in `config.json`. Or give `concurrency` in each call.
 - **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the supervisor through `contact_supervisor`. The supervisor is not a member of a team's group unless it joins the team's `intercomGroup`.
 
@@ -464,7 +464,7 @@ Configure subagent runtime defaults in `~/.atomic/agent/extensions/subagent/conf
 
 ### Subagent start timeouts {#subagent-start-timeouts}
 
-Subagents have a five-minute (`300000` ms) startup budget covering session open, resource load, agent session creation (including slot wait), and task dispatch. Queue wait under `parallel.runningCapacity` does not count.
+Subagents have a five-minute (`300000` ms) startup budget covering session open, resource load, agent session creation, and task dispatch. Time spent queued before the start does not count.
 
 To raise the startup budget, set `sessionStartTimeoutMs` (`1` to `2147483647` ms) in `~/.atomic/agent/extensions/subagent/config.json`:
 
