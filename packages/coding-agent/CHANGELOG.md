@@ -4,11 +4,11 @@
 
 ## [0.12.3-alpha.3] - 2026-12-10
 
-Atomic 0.12.3-alpha.3 keeps queued messages for released subagents across a broker restart. It also moves a subagent launch to the background when a message arrives, and it matches the shell start hold to the host's command wait.
+Atomic 0.12.3-alpha.3 keeps queued messages for released subagents when the broker of their parent session restarts. It also moves a subagent launch to the background when a message arrives, and it matches the shell start hold to the host's command wait.
 
 It includes these updates:
 
-- **Queued messages survive a broker restart.** Intercom messages that wait for a released subagent over its wake limit now survive an Intercom broker restart. The subagent gets each message one time, in order, at its next allowed wake ([#8134](https://github.com/bastani-inc/atomic/pull/8134))
+- **Queued messages survive a restart of the parent session's broker.** Some Intercom messages wait for a released subagent over its wake limit. They now survive a restart of the Intercom broker of the session that started the subagent. A broker on another computer still keeps its queued messages in memory only. The subagent gets the kept messages one time, in order, at its next allowed wake ([#8134](https://github.com/bastani-inc/atomic/pull/8134))
 - **Subagent launches move to the background.** A message for a session now also moves a `subagent` launch that still prepares its subagents, for example while it creates a worktree. The launch continues, and a message gives its task IDs or the reason that it failed ([#8135](https://github.com/bastani-inc/atomic/pull/8135))
 - **Shell start hold follows the host.** A shell command that prints nothing holds its slot for as long as the host's automatic command wait, instead of always 10 seconds. The default stays 10 seconds ([#8141](https://github.com/bastani-inc/atomic/pull/8141))
 
