@@ -114,6 +114,20 @@ export interface RestoredEndedQueues {
 	readonly delivered: ReadonlyArray<{ readonly held: HeldSend; readonly sender: BrokerConnectedSession }>;
 	/** Messages whose launching session had no host session to come back as. */
 	readonly ownerless: ReadonlyArray<{ readonly held: HeldSend; readonly childName: string }>;
+	/**
+	 * Messages this broker kept as their sender's broker for a released child's reservation `reservationKey`, held on
+	 * another broker by `ownerSessionId` (multi-node routing), in order, with the wake chain their held row was stamped
+	 * with (absent when not known).
+	 */
+	readonly routed: ReadonlyArray<{
+		readonly held: HeldSend;
+		readonly childName: string;
+		readonly reservationKey: string;
+		readonly ownerSessionId: string;
+		/** The child's ids the reservation named: it reaches only a session registered with one of them. */
+		readonly recipients: readonly string[];
+		readonly chain?: WakeChainEvidence;
+	}>;
 	readonly budget: readonly EndedWakeBudgetEvent[];
 }
 
@@ -862,6 +876,7 @@ export class DurableEndedQueue {
 		>();
 		const delivered: Array<{ readonly held: HeldSend; readonly sender: BrokerConnectedSession }> = [];
 		const ownerless: Array<{ readonly held: HeldSend; readonly childName: string }> = [];
+		const routed: Array<RestoredEndedQueues["routed"][number]> = [];
 		const add = (rows: readonly EndedQueueRow[]): void => {
 			for (const row of rows) {
 				const { session: sender, wakeChain } = restoredSender(row);
@@ -876,6 +891,17 @@ export class DurableEndedQueue {
 					continue;
 				}
 				if (known === "uncertain" || row.dispatched === true) markMaybeDelivered(held);
+				if (row.child.routed !== undefined) {
+					routed.push({
+						held,
+						childName: row.child.childName,
+						reservationKey: row.child.routed.reservationKey,
+						ownerSessionId: row.ownerSessionId,
+						recipients: row.child.aliases,
+						...(wakeChain === undefined ? {} : { chain: this.host.budget.restoreChain(wakeChain) }),
+					});
+					continue;
+				}
 				if (row.ownerHost === undefined) {
 					ownerless.push({ held, childName: row.child.childName });
 					continue;
@@ -905,7 +931,7 @@ export class DurableEndedQueue {
 				});
 			}
 		};
-		return { add, result: () => ({ queues: [...queues.values()], delivered, ownerless }) };
+		return { add, result: () => ({ queues: [...queues.values()], delivered, ownerless, routed }) };
 	}
 
 	private keepRestoredFailure(held: HeldSend, row: EndedQueueRow): void {

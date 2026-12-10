@@ -28,6 +28,7 @@ import type {
 	RestoringReservationWakeChain,
 	StateStoreInvalidReason,
 } from "./multinode-state-store.js";
+import { consumedEnd } from "./multinode-state-store.js";
 import { reservationAdmitsSender } from "./group-membership.js";
 import { isReleasedReservationKey } from "./released-children.js";
 import { addMissingColumns } from "./sql-add-column.js";
@@ -135,7 +136,15 @@ function validChain(chain: RestoringReservationWakeChain): boolean {
 
 function endOf(endJson: string): RestoringReservationEnd {
 	const end = JSON.parse(endJson) as RestoringReservationEnd;
-	if (end.outcome === "consumed") return { outcome: "consumed" };
+	if (end.outcome === "consumed") {
+		if (typeof end.sessionId !== "string" || typeof end.childTarget !== "string") return { outcome: "consumed" };
+		return {
+			outcome: "consumed",
+			sessionId: end.sessionId,
+			childTarget: end.childTarget,
+			...(typeof end.authorizedBy === "string" ? { authorizedBy: end.authorizedBy } : {}),
+		};
+	}
 	if (end.outcome === "superseded") return { outcome: "superseded", by: end.by };
 	return end.refusal === undefined ? { outcome: "released" } : { outcome: "released", refusal: end.refusal };
 }
@@ -809,7 +818,7 @@ async function openRestoringReservationStoreInCatalog({
 					if (!own && !dormantChild) continue;
 					ended.push(row.reservation_key);
 				}
-				await endMany(tx, ended, { outcome: "consumed" });
+				await endMany(tx, ended, consumedEnd(registered));
 				return { status: "consumed", reservationKeys: ended };
 			}, serial);
 		},

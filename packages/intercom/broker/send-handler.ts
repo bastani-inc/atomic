@@ -326,6 +326,11 @@ export interface RemoteSendRequest {
   readonly localTarget?: BrokerConnectedSession;
   /** Without `localTarget`, nothing on any node: answer exactly as a single-node broker does. */
   readonly notFound: () => void;
+  /**
+   * Retargeted to a session id by its broker: it reaches only a session live with that id now, never one the id names
+   * as an alias or a name; otherwise `notFound`.
+   */
+  readonly exactTarget?: true;
 }
 
 /**
@@ -740,14 +745,11 @@ export function handleBrokerSend(
   const nonAgentVisible = visibleCandidates.some(
     (info) => !isAgentRecipient(info) && info.name?.toLowerCase() === trimmedTo.toLowerCase(),
   );
-  if (
-    retargetedSessionId === undefined &&
-    routeRemote !== undefined &&
-    resolution.kind === "not_found" &&
-    !nonAgentVisible
-  ) {
+  // A send the broker retargeted to a session id goes on to that id alone, on another node.
+  if (routeRemote !== undefined && resolution.kind === "not_found" && !nonAgentVisible) {
     const send = clientMessage as SendClientMessage & { readonly to: string };
     if (
+      retargetedSessionId === undefined &&
       !supervisorSend &&
       !requirePendingReply &&
       expectedRecipientId === undefined &&
@@ -775,6 +777,7 @@ export function handleBrokerSend(
       ...(expectedRecipientId === undefined ? {} : { expectedRecipientId }),
       resolveReplyTarget: clientMessage.resolveReplyTarget === true,
       awaitRestoringRecipient: clientMessage.awaitRestoringRecipient === true,
+      ...(retargetedSessionId === undefined ? {} : { exactTarget: true as const }),
       ...(waitState === undefined
         ? {}
         : { returnPathArrivalSeq: waitState.arrivalSeq, returnPathDeadlineAt: waitState.deadlineAt }),

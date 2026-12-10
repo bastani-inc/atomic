@@ -12,6 +12,15 @@ const MEBIBYTE = 1024 * 1024;
 
 const mebibytes = (bytes: number): string => `${Math.ceil(bytes / MEBIBYTE)} MiB`;
 
+/**
+ * Why a message the sender's broker kept for a released child another broker's owner reserved is not delivered after
+ * that broker restarted: the child it was kept for no longer waits for it there (it came back, or its owner gave it up,
+ * meanwhile), or is not the session that has its name now.
+ */
+export function notHeldAgainReason(childName: string): string {
+	return `Intercom restarted before this message reached subagent ${JSON.stringify(childName)}, and the subagent it was kept for no longer waits for it. The message was not delivered.`;
+}
+
 /** Why a message for a released child cannot be kept, in the words of its refusal. */
 export function notKeptReason(target: string, why: string): string {
 	return `Intercom could not keep this message for ${target} until it is woken (${why}); it was not queued. Send it again.`;

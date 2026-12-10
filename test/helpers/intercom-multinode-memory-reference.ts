@@ -38,7 +38,7 @@ import type {
 	SentQuestionRoute,
 	StateStoreInvalidReason,
 } from "../../packages/intercom/broker/multinode-state-store.js";
-import { replyClaimValue, returnAddressOf } from "../../packages/intercom/broker/multinode-state-store.js";
+import { consumedEnd, replyClaimValue, returnAddressOf } from "../../packages/intercom/broker/multinode-state-store.js";
 import { isReleasedReservationKey } from "../../packages/intercom/broker/released-children.js";
 import type { WakeUpBus, WakeUpEvent, WakeUpListener } from "../../packages/intercom/broker/wake-up-bus.js";
 import type { SharedStoreFixture, WakeUpBusFixture } from "./intercom-multinode-contract.js";
@@ -783,7 +783,7 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 							registered.groups.includes(record.group))),
 			);
 			for (const record of candidates) {
-				end(record, { outcome: "consumed" });
+				end(record, consumedEnd(registered));
 				ended.push(record.reservationKey);
 			}
 			return { status: "consumed", reservationKeys: ended };
