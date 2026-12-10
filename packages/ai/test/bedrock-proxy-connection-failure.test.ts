@@ -753,8 +753,14 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 			writeFileSync(caPath, ca.cert);
 
 			const streamBody = bedrockEventStream("sni-ok");
+			const diag: string[] = [];
 			const answerRequest = (socket: Socket) => {
-				socket.on("error", () => {});
+				const tag = `${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`;
+				diag.push(`${Date.now()} secure ${tag}`);
+				socket.on("close", (hadError: boolean) => diag.push(`${Date.now()} close ${tag} hadError=${hadError}`));
+				socket.on("error", (error: Error & { code?: string }) =>
+					diag.push(`${Date.now()} error ${tag} ${error.code ?? error.message}`),
+				);
 				let received = Buffer.alloc(0);
 				let responded = false;
 				socket.on("data", (chunk: Buffer) => {
@@ -767,6 +773,7 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 					const contentLength = lengthMatch ? Number(lengthMatch[1]) : 0;
 					if (received.length < headerEnd + 4 + contentLength) return;
 					responded = true;
+					diag.push(`${Date.now()} respond ${tag}`);
 					socket.end(
 						Buffer.concat([
 							Buffer.from(
@@ -792,7 +799,14 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 				},
 				answerRequest,
 			);
-			sniSwitchProxy.on("tlsClientError", () => {});
+			sniSwitchProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} sniSwitchProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			sniSwitchProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} sniSwitchProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const switchPort = await listen(sniSwitchProxy);
 
 			// 2. SNI-only proxy: no default cert; rejects any handshake without matching SNI.
@@ -807,12 +821,26 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 				},
 				answerRequest,
 			);
-			sniOnlyProxy.on("tlsClientError", () => {});
+			sniOnlyProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} sniOnlyProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			sniOnlyProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} sniOnlyProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const onlyPort = await listen(sniOnlyProxy);
 
 			// 3. Wrong-host proxy: valid CA-signed cert for other.example only (must still reject for localhost).
 			const wrongHostProxy = createTlsServer({ cert: certOther.cert, key: certOther.key }, answerRequest);
-			wrongHostProxy.on("tlsClientError", () => {});
+			wrongHostProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} wrongHostProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			wrongHostProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} wrongHostProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const wrongHostPort = await listen(wrongHostProxy);
 
 			// 4. IPv4 proxies: valid 127.0.0.1 cert (must omit SNI per RFC 6066 and succeed) and wrong 127.0.0.2 cert (must reject).
@@ -828,11 +856,25 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 				},
 				answerRequest,
 			);
-			ipv4OkProxy.on("tlsClientError", () => {});
+			ipv4OkProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} ipv4OkProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			ipv4OkProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} ipv4OkProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const ipv4OkPort = await listen(ipv4OkProxy);
 
 			const ipv4WrongProxy = createTlsServer({ cert: certIpv4Wrong.cert, key: certIpv4Wrong.key }, answerRequest);
-			ipv4WrongProxy.on("tlsClientError", () => {});
+			ipv4WrongProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} ipv4WrongProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			ipv4WrongProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} ipv4WrongProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const ipv4WrongPort = await listen(ipv4WrongProxy);
 
 			// 5. IPv6 proxies: valid ::1 cert (must omit SNI per RFC 6066 and succeed) and wrong ::2 cert (must reject).
@@ -848,11 +890,25 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 				},
 				answerRequest,
 			);
-			ipv6OkProxy.on("tlsClientError", () => {});
+			ipv6OkProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} ipv6OkProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			ipv6OkProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} ipv6OkProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const ipv6OkPort = await listen(ipv6OkProxy, "::1");
 
 			const ipv6WrongProxy = createTlsServer({ cert: certIpv6Wrong.cert, key: certIpv6Wrong.key }, answerRequest);
-			ipv6WrongProxy.on("tlsClientError", () => {});
+			ipv6WrongProxy.on("tlsClientError", (error: Error & { code?: string }) =>
+				diag.push(`${Date.now()} ipv6WrongProxy tlsClientError ${error.code ?? error.message}`),
+			);
+			ipv6WrongProxy.on("connection", (socket: Socket) =>
+				diag.push(
+					`${Date.now()} ipv6WrongProxy connection ${socket.localAddress}:${socket.localPort}<-${socket.remoteAddress}:${socket.remotePort}`,
+				),
+			);
 			const ipv6WrongPort = await listen(ipv6WrongProxy, "::1");
 
 			const cases = [
@@ -878,7 +934,8 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 				`	const text = message.content.filter((b) => b.type === "text").map((b) => b.text).join("");`,
 				`	results[name] = { stopReason: message.stopReason, retryable: isRetryableAssistantError(message), errorMessage: message.errorMessage, text };`,
 				`}`,
-				`console.log(JSON.stringify({ results, warnings }));`,
+				`const { lookup } = await import("node:dns/promises");`,
+				`console.log(JSON.stringify({ results, warnings, node: process.versions.node, localhost: await lookup("localhost", { all: true }) }));`,
 			].join("\n");
 
 			const printed = await new Promise<string>((resolve, reject) => {
@@ -900,6 +957,8 @@ describe("Amazon Bedrock TLS SNI through an https:// proxy", () => {
 					(error, stdout, stderr) => (error ? reject(new Error(`${error.message}\n${stderr}`)) : resolve(stdout)),
 				);
 			});
+			console.error(`SNI-DIAG child: ${printed}`);
+			console.error(`SNI-DIAG server:\n${diag.join("\n")}`);
 			const { results, warnings } = JSON.parse(printed) as {
 				results: Record<string, { stopReason: string; retryable: boolean; errorMessage?: string; text: string }>;
 				warnings: string[];
