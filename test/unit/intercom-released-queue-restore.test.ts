@@ -8,7 +8,18 @@ useTemporaryAgentDir();
 
 const { EndedQueueMemory, IntercomClient } = await import("../../packages/intercom/broker/client.js");
 const { DepartedChildren, departureKey } = await import("../../packages/intercom/broker/departed-children.js");
-const { EndedChildWakeBudget } = await import("../../packages/intercom/broker/ended-child-wakes.js");
+const {
+	ENDED_CHILD_QUEUE_BYTES_MAX,
+	ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX,
+	EndedChildQueueCommitUncertainError,
+	EndedChildQueueDeadlineError,
+	EndedChildQueueFullError,
+	EndedChildQueuePreWriteError,
+	EndedChildWakeBudget,
+} = await import("../../packages/intercom/broker/ended-child-wakes.js");
+const { addressesRegisteredChild, releasedKeepFailure, releasedQueueFull } = await import(
+	"../../packages/intercom/broker/released-queue.js"
+);
 const { releasedReservationKey } = await import("../../packages/intercom/broker/released-children.js");
 const { RELEASED_RECIPIENT_TARGET, RestoringRecipients } = await import(
 	"../../packages/intercom/broker/restoring-recipients.js"
@@ -170,6 +181,14 @@ describe("a released child's reservation holding messages taken up again", () =>
 		assert.deepEqual(register(held), ["r1"]);
 	});
 
+	test("a new send wakes the child although an earlier message without its sender's chain is held, and both arrive in order", () => {
+		const held = recipients();
+		assert.deepEqual(held.adoptQueued(CHILD, OWNER, [{ held: send("r1") }]), {});
+		const fresh = held.admit(CHILD, sender, send("fresh"), true);
+		assert.equal(fresh.kind === "held" ? fresh.wake?.childName : undefined, CHILD, "the new send wakes the child");
+		assert.deepEqual(register(held), ["r1", "fresh"]);
+	});
+
 	test("their senders were answered, so a sender leaving does not drop them", () => {
 		const held = recipients();
 		held.adoptQueued(CHILD, OWNER, [{ held: send("r1", "gone-sender"), chain: chain() }]);
@@ -230,4 +249,55 @@ test("a message queued for a released subagent fails here when the broker that k
 	assert.deepEqual(lost, [
 		{ messageId: "m1", to: CHILD, logicalTarget: CHILD, expectsReply: false, queue: "released" },
 	]);
+});
+
+describe("keeping a released child's message", () => {
+	const MIB = 1024 * 1024;
+
+	test("fits within the bounds of messages kept for subagents, per child and in all", () => {
+		assert.equal(releasedQueueFull(MIB, { child: 0, total: 0 }), undefined);
+		assert.match(
+			releasedQueueFull(ENDED_CHILD_QUEUE_BYTES_MAX + 1, { child: 0, total: 0 }) ?? "",
+			/more than the 32 MiB/,
+		);
+		assert.equal(
+			releasedQueueFull(MIB, { child: ENDED_CHILD_QUEUE_BYTES_MAX - MIB, total: 0 }),
+			undefined,
+			"exactly at the per-child bound it still fits",
+		);
+		assert.match(
+			releasedQueueFull(MIB, { child: ENDED_CHILD_QUEUE_BYTES_MAX - MIB + 1, total: 0 }) ?? "",
+			/32 MiB of messages already wait for it/,
+		);
+		assert.match(
+			releasedQueueFull(MIB, { child: 0, total: ENDED_CHILD_QUEUE_BYTES_TOTAL_MAX - MIB + 1 }) ?? "",
+			/Intercom already keeps 256 MiB/,
+		);
+	});
+
+	test("is refused only when nothing was written; any other failure leaves its outcome unknown", () => {
+		const target = CHILD;
+		assert.equal(releasedKeepFailure(new EndedChildQueueDeadlineError(), target).kind, "refused");
+		assert.equal(releasedKeepFailure(new EndedChildQueuePreWriteError(new Error("locked")), target).kind, "refused");
+		assert.deepEqual(releasedKeepFailure(new EndedChildQueueFullError(new Error("full"), "no room"), target), {
+			kind: "refused",
+			reason: "no room",
+		});
+		assert.deepEqual(releasedKeepFailure(new EndedChildQueueCommitUncertainError(new Error("lost")), target), {
+			kind: "unknown",
+		});
+		assert.deepEqual(releasedKeepFailure(new Error("disk went away after the insert"), target), { kind: "unknown" });
+	});
+
+	test("goes to the child that registered only through a name or id it registered with", () => {
+		const child = { name: CHILD, id: "b1c2d3e4-0000-4000-8000-000000000001", returnAddress: "child-host" };
+		assert.equal(addressesRegisteredChild(CHILD.toUpperCase(), child), true);
+		assert.equal(addressesRegisteredChild(child.id, child), true);
+		assert.equal(addressesRegisteredChild("child-host", child), true);
+		assert.equal(
+			addressesRegisteredChild("b1c2d3e4-0000-4000-8000-000000000002", child),
+			false,
+			"another id its owner kept for it may now be a different live session",
+		);
+	});
 });

@@ -556,7 +556,9 @@ export class RestoringRecipients {
 			};
 		}
 		const first = reservation.held.size === 0;
-		const wakes = reservation.wake && !orphaned && first && reservation.deferredWake === undefined;
+		// Only a send that can wake the child counts: one taken up after a restart without its sender's chain never does.
+		const wakes =
+			reservation.wake && !orphaned && !this.holdsWaker(reservation) && reservation.deferredWake === undefined;
 		const now = performance.now();
 		const chain = this.wakes?.budget.captureChain(chainKey);
 		const entry: HeldEntry = { timer: undefined, admittedAt: now, reservation, ...(chain === undefined ? {} : { chain }) };
@@ -575,6 +577,12 @@ export class RestoringRecipients {
 			return { kind: "held", timeoutMs, deferred: true };
 		}
 		return { kind: "held", timeoutMs, ...(wake === undefined ? {} : { wake }) };
+	}
+
+	/** Whether a send held for `reservation` can wake the child, so a wake was asked for it or is deferred. */
+	private holdsWaker(reservation: Reservation): boolean {
+		for (const entry of reservation.held.values()) if (entry.noWake !== true) return true;
+		return false;
 	}
 
 	/** How long a send held for `reservation` now waits: for a deferred wake, and then the hold every send gets. */
@@ -847,7 +855,7 @@ export class RestoringRecipients {
 		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId || reservation.gone !== undefined)
 			return undefined;
 		if (sends.length === 0) return {};
-		const wasEmpty = reservation.held.size === 0;
+		const hadWaker = this.holdsWaker(reservation);
 		const later = [...reservation.held];
 		reservation.held.clear();
 		const now = performance.now();
@@ -867,7 +875,7 @@ export class RestoringRecipients {
 		const timeoutMs = this.holdTimeout(reservation);
 		for (const { held } of sends) this.arm(held, reservation.held.get(held) as HeldEntry, timeoutMs);
 		const wakeable =
-			wasEmpty && reservation.wake && !this.orphans.has(reservation) && reservation.deferredWake === undefined;
+			!hadWaker && reservation.wake && !this.orphans.has(reservation) && reservation.deferredWake === undefined;
 		const wake = wakeable ? this.wakeWithinBounds(reservation) : undefined;
 		return wake === undefined ? {} : { wake };
 	}

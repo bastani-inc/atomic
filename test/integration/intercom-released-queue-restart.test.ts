@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterAll, afterEach, test, vi } from "vitest";
 import { EndedQueueMemory } from "../../packages/intercom/broker/client.js";
 import { RELEASED_RECIPIENT_TARGET } from "../../packages/intercom/broker/restoring-recipients.js";
@@ -13,6 +16,7 @@ import {
 	resume,
 	SETTLE_MS,
 	type Session,
+	tempDirs,
 	untilGone,
 	WAIT,
 } from "./intercom-ended-child-queue-restart-helpers.js";
@@ -100,6 +104,36 @@ test(
 			[],
 			"no message failed",
 		);
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a message still being kept when its send's deadline passes is answered with an unknown outcome, and still reaches the child",
+	async () => {
+		const directory = mkdtempSync(join(tmpdir(), "released-keep-fault-"));
+		tempDirs.push(directory);
+		const insertGate = join(directory, "insert-gate");
+		const host = new Host(join(directory, "shared.db"), undefined, undefined, { insertGate });
+		await host.start();
+		const ownerSession = await owner(host, "released-keep-fault");
+		const sender = await connect(host, "released-keep-fault-sender");
+		const childName = "subagent-keep-fault-1";
+		await useUpTheMinute(host, ownerSession, sender, childName);
+		const wakes = recordReleasedWakes(ownerSession.client);
+
+		await ownerSession.client.reserveReleasedChildren([{ childName, wake: true }]);
+		writeFileSync(insertGate, "closed");
+		const result = await sender.client.send(childName, { text: "kept late", wakeEndedRecipient: true });
+		assert.equal(result.reasonCode, "outcome_unknown", result.reason);
+		writeFileSync(insertGate, "open");
+
+		await vi.waitFor(() => assert.deepEqual(wakes, [childName]), { timeout: DEFERRED_WAKE_WAIT_MS, interval: 100 });
+		const child = await comeBack(host, ownerSession, childName);
+		const ids = () => child.received.map(({ message }) => message.id);
+		await vi.waitFor(() => assert.deepEqual(ids(), [result.id]), WAIT);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(ids(), [result.id], "it arrives once");
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );
