@@ -502,8 +502,9 @@ export interface HeldSend {
 	/** Its `message.id` identifies the held send. */
 	readonly request: HeldSendRequest;
 	/**
-	 * The wake chain of its sender, stamped by the broker that holds it from its registered sender; absent when the
-	 * sender starts none. A wake asked for this send later, as after a restart, carries it.
+	 * The wake chain of its sender, stamped by the broker that holds it from its registered sender: depth 1 for a sender
+	 * that starts none. Absent only for a send an older broker held. A wake asked for this send later, as after a
+	 * restart, carries it.
 	 */
 	readonly chain?: RestoringReservationWakeChain;
 }
@@ -724,7 +725,10 @@ export interface RestoringReservationStore {
 			readonly fencingToken: number;
 			readonly wakeGeneration: number;
 			readonly messageId: string;
-			/** Kept for the wake generation, for the owner's broker; a request without one keeps the one kept. */
+			/**
+			 * The chain of the send that asks, depth 1 for one that starts none: kept for the wake generation, for the
+			 * owner's broker. A request without one, for a send whose chain is not known, keeps the one kept.
+			 */
 			readonly chain?: RestoringReservationWakeChain;
 		},
 	): Promise<RestoringReservationRequestWakeResult>;

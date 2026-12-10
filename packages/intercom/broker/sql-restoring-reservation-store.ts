@@ -121,7 +121,7 @@ function wakeChainOf(row: WakeRequestRow): RestoringReservationWakeChain | undef
 	return depth > 1 && remainingMs > 0 ? { depth, remainingMs } : undefined;
 }
 
-/** A chain to keep for a wake generation: a positive safe depth, and a non-negative safe remaining time. */
+/** A chain to keep for a wake generation, depth 1 included: a positive safe depth, and a non-negative safe remaining time. */
 function validChain(chain: RestoringReservationWakeChain): boolean {
 	return (
 		Number.isSafeInteger(chain.depth) &&

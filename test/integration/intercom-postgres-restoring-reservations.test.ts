@@ -49,7 +49,9 @@ postgresTest("concurrent brokers reserve, wake and consume a released child only
 			["taken", "taken"],
 		);
 		assert.deepEqual(
-			wakes.flatMap((wake) => (wake.status === "taken" ? wake.requests : [])),
+			wakes
+				.flatMap((wake) => (wake.status === "taken" ? wake.requests : []))
+				.map(({ reservationKey, ownerSessionId, childName }) => ({ reservationKey, ownerSessionId, childName })),
 			[{ reservationKey, ownerSessionId: winnerRequest.ownerSessionId, childName: base.childName }],
 		);
 		assert.deepEqual(await second.requestWake(reservationKey, claim), { status: "not-wakeable" });
@@ -104,14 +106,22 @@ postgresTest(
 			for (const row of rows) assert.deepEqual(await store.requestWake(row.reservationKey), { status: "requested" });
 			const trips = countRoundTrips();
 			try {
-				assert.deepEqual(await store.takeWakeRequests(base.ownerBrokerId), {
-					status: "taken",
-					requests: rows.map(({ reservationKey, ownerSessionId, childName }) => ({
+				const taken = await store.takeWakeRequests(base.ownerBrokerId);
+				assert.equal(taken.status, "taken");
+				assert.deepEqual(
+					taken.status === "taken"
+						? taken.requests.map(({ reservationKey, ownerSessionId, childName }) => ({
+								reservationKey,
+								ownerSessionId,
+								childName,
+							}))
+						: [],
+					rows.map(({ reservationKey, ownerSessionId, childName }) => ({
 						reservationKey,
 						ownerSessionId,
 						childName,
 					})),
-				});
+				);
 				assert.ok(trips.take() <= 3, "wake takes at most three round trips regardless of batch size");
 				assert.deepEqual(await store.takeWakeRequests(base.ownerBrokerId), { status: "taken", requests: [] });
 

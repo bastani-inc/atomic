@@ -24,10 +24,11 @@ type HeldRow = SqliteRow & {
 	chain_remaining_ms: number | bigint;
 };
 
-/** A chain worth keeping: deeper than a send that starts none, still counting, in safe integers. */
+/** A chain as stamped: a positive depth and a remaining time in safe integers; one that no longer counts is depth 1. */
 function keptChain(chain: RestoringReservationWakeChain | undefined): RestoringReservationWakeChain | undefined {
 	if (chain === undefined || !Number.isSafeInteger(chain.depth) || !Number.isSafeInteger(chain.remainingMs)) return undefined;
-	return chain.depth > 1 && chain.remainingMs > 0 ? chain : undefined;
+	if (chain.depth < 1) return undefined;
+	return chain.depth > 1 && chain.remainingMs > 0 ? chain : { depth: 1, remainingMs: 0 };
 }
 
 const invalid = (reason: StateStoreInvalidReason): InvalidStateInput => ({ status: "invalid", reason });

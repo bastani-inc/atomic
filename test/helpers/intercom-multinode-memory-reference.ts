@@ -464,10 +464,11 @@ function heldSendStore(held: Map<string, HeldSend & { readonly chainUntil?: numb
 			.map(({ chainUntil, ...send }) => {
 				const copy = structuredClone(send);
 				delete copy.chain;
+				if (send.chain === undefined) return copy;
 				const remainingMs = (chainUntil ?? 0) - Date.now();
-				return send.chain !== undefined && remainingMs > 0
+				return send.chain.depth > 1 && remainingMs > 0
 					? { ...copy, chain: { depth: send.chain.depth, remainingMs } }
-					: copy;
+					: { ...copy, chain: { depth: 1, remainingMs: 0 } };
 			});
 	return {
 		async hold(send) {
@@ -477,8 +478,7 @@ function heldSendStore(held: Map<string, HeldSend & { readonly chainUntil?: numb
 			const messageId = send.request.message.id;
 			if (messageId.length === 0) return invalid("empty-message-id");
 			if (held.has(messageId)) return { status: "duplicate" };
-			const chain =
-				send.chain !== undefined && send.chain.depth > 1 && send.chain.remainingMs > 0 ? send.chain : undefined;
+			const chain = send.chain !== undefined && send.chain.depth >= 1 ? send.chain : undefined;
 			const { chain: _given, ...rest } = structuredClone(send);
 			held.set(
 				messageId,

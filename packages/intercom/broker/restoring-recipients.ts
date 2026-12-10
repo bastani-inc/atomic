@@ -129,7 +129,10 @@ interface Reservation {
 	sentWake?: { readonly depth: number; readonly at: number };
 	/** An answer to the child's own ask waits for it outside the held sends, and asked for a wake. */
 	answerWaiting?: boolean;
-	/** The wake chain of the session that answered, as it was when it answered. */
+	/**
+	 * The wake chain of the session that answered, as it was when it answered. Kept until the child comes back, so a
+	 * wake asked for the same answer again, as when the owner reserves the child again, is as deep.
+	 */
 	answerChain?: WakeChainEvidence;
 }
 
@@ -593,15 +596,15 @@ export class RestoringRecipients {
 
 	/**
 	 * An answer to the released child's own ask, held for it outside its held sends, asks to wake it: within the same
-	 * bounds as a send from the session that answered (`chain`), sharing the reservation's deferred wake. `none` when the
-	 * owner holds no reservation for the child.
+	 * bounds as a send from the session that answered (`chain`), sharing the reservation's deferred wake. Without
+	 * `chain`, for an answer asked for again, the chain kept for the answer applies. `none` when the owner holds no
+	 * reservation for the child.
 	 */
 	wakeForAnswer(ownerSessionId: string, childName: string, chain?: WakeChainEvidence): RestoringRecipientWake | "none" | undefined {
 		const reservation = this.reservations.get(releasedReservationKey(childName));
 		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId) return "none";
 		reservation.answerWaiting = true;
 		if (chain !== undefined) reservation.answerChain = chain;
-		else delete reservation.answerChain;
 		if (reservation.deferredWake !== undefined) return undefined;
 		return this.wakeWithinBounds(reservation);
 	}
@@ -619,7 +622,6 @@ export class RestoringRecipients {
 		reservation.sentWake = { depth, at: performance.now() };
 		reservation.extended = false;
 		reservation.answerWaiting = false;
-		delete reservation.answerChain;
 		return this.wakeOf(reservation);
 	}
 
@@ -902,6 +904,7 @@ export class RestoringRecipients {
 		reservation.held.clear();
 		reservation.extended = false;
 		reservation.sentWake = undefined;
+		delete reservation.answerChain;
 		this.clearDeferredWake(reservation);
 		this.withHeld.delete(reservation);
 		return held;

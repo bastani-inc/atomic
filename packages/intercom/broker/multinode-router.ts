@@ -3750,7 +3750,7 @@ export class MultiNodeRouter {
 		if (mirror?.wake !== true || mirror.woken === true) return;
 		const reservation = await this.activeReservation(reservationKey);
 		if (reservation?.wake !== true) return;
-		const waiting = await this.sendsWaitFor(reservationKey, mirror.aliases, mirror.group);
+		const waiting = await this.sendsWaitFor(reservation, mirror.aliases, mirror.group);
 		if (waiting === undefined || mirror.woken === true) return;
 		await this.requestWake(reservation, waiting.messageId, waiting.chain);
 	}
@@ -3763,13 +3763,17 @@ export class MultiNodeRouter {
 	 * id in the reserved group has (#4401).
 	 */
 	private async sendsWaitFor(
-		reservationKey: string,
+		reservation: RestoringReservation,
 		aliases: readonly string[],
 		group: string,
 	): Promise<{ readonly messageId: string; readonly chain?: RestoringReservationWakeChain } | undefined> {
-		const held = await this.state.heldSends.list(reservationKey);
-		// The first held send asks for the wake with the chain the broker holding it stamped from its sender.
-		const first = held.status === "listed" ? held.sends[0] : undefined;
+		const held = await this.state.heldSends.list(reservation.reservationKey);
+		// The first held send that may wake the child asks for the wake, with the chain the broker holding it stamped from
+		// its sender; one from a chain of wakes too long is passed over, and reaches the child with the one that wakes it.
+		const first =
+			held.status === "listed"
+				? held.sends.find((send) => this.chainRefusal(reservation, send.chain) === undefined)
+				: undefined;
 		if (first !== undefined)
 			return first.chain === undefined
 				? { messageId: first.request.message.id }
@@ -3815,13 +3819,28 @@ export class MultiNodeRouter {
 		else await this.bus.publish({ brokerId: ownerBrokerId, reason: "outcome", version: 0 });
 	}
 
-	/** The wake chain of `sender`, registered here, as other brokers read it: none for a sender that starts none. */
+	/** The wake chain of `sender`, registered here, as other brokers read it: depth 1 for a sender that starts none. */
 	private senderChain(sender: BrokerConnectedSession): RestoringReservationWakeChain | undefined {
 		const budget = this.host.releasedWakeBudget;
 		if (budget === undefined) return undefined;
 		const chain = budget.chainOfSender(sender);
 		const remainingMs = budget.chainRemainingMs(chain);
-		return chain.depth > 1 && remainingMs > 0 ? { depth: chain.depth, remainingMs } : undefined;
+		return chain.depth > 1 && remainingMs > 0 ? { depth: chain.depth, remainingMs } : { depth: 1, remainingMs: 0 };
+	}
+
+	/**
+	 * Why a send with `chain` may not wake `reservation`'s child: it comes from a chain of wakes too long. Undefined when it
+	 * may, or when its chain is not known.
+	 */
+	private chainRefusal(reservation: RestoringReservation, chain: RestoringReservationWakeChain | undefined): string | undefined {
+		const budget = this.host.releasedWakeBudget;
+		if (budget === undefined || chain === undefined) return undefined;
+		const verdict = budget.check(
+			reservation.ownerSessionId,
+			reservation.childName,
+			budget.chainFrom(chain.depth, chain.remainingMs),
+		);
+		return verdict.ok ? undefined : verdict.why;
 	}
 
 	/** Tell the owners connected here that a send started holding for a released child they reserved (#4326). */
@@ -3842,6 +3861,9 @@ export class MultiNodeRouter {
 		if (this.closed) return;
 		const owner = this.host.sessions.get(request.ownerSessionId);
 		if (owner === undefined) return;
+		// Taken for a reservation this broker no longer mirrors under that fencing token: an earlier one's, so stale.
+		const mirrored = this.mirrored.get(request.reservationKey);
+		if (mirrored !== undefined && mirrored.lease.fencingToken !== request.fencingToken) return;
 		const budget = this.host.releasedWakeBudget;
 		let depth = 1;
 		if (budget !== undefined) {
@@ -6599,7 +6621,7 @@ export class MultiNodeRouter {
 			const { reservation } = lookup;
 			if (!reservation.wake) return;
 			const aliases = reservation.targets.filter((target) => target !== reservation.childTarget);
-			const waiting = await this.sendsWaitFor(reservation.reservationKey, aliases, reservation.group);
+			const waiting = await this.sendsWaitFor(reservation, aliases, reservation.group);
 			const sender = this.host.sessions.get(waiter.senderSessionId);
 			const chain = waiting?.chain ?? (sender === undefined ? undefined : this.senderChain(sender));
 			if (waiting !== undefined) await this.requestWake(reservation, waiting.messageId, chain);
@@ -6852,6 +6874,15 @@ export class MultiNodeRouter {
 			request: request.clientMessage as HeldSendRequest,
 			...(chain === undefined ? {} : { chain }),
 		};
+		// A send from a chain of wakes too long wakes nobody: when no send held before it may wake the child, it would be the
+		// one to (now, or once the child is wakeable), so it is refused with why; behind one that may, it is held and
+		// reaches the child with it.
+		const tooDeep = this.chainRefusal(reservation, chain);
+		const ahead = listed.status === "listed" ? listed.sends : [];
+		if (tooDeep !== undefined && ahead.every((send) => this.chainRefusal(reservation, send.chain) !== undefined)) {
+			this.fail(request, notWokenReason(reservation.childName, tooDeep));
+			return true;
+		}
 		this.mayHaveSaved.add(request.clientMessage);
 		let result = await this.state.heldSends.hold(held);
 		if (result.status === "duplicate" && (await this.state.heldSends.drop(message.id)).status === "dropped") {
@@ -6866,17 +6897,6 @@ export class MultiNodeRouter {
 			reservation.wake || count > 0 ? reservation : await this.activeReservation(reservation.reservationKey);
 		if (!reservation.wake && count === 0) this.markRoutingProgress(request);
 		const wake = current?.wake === true;
-		// This send asks for the child's wake: one from a chain of wakes too long wakes nobody, and is refused with why.
-		const budget = this.host.releasedWakeBudget;
-		const verdict =
-			wake && count === 0 && budget !== undefined
-				? budget.check(reservation.ownerSessionId, reservation.childName, budget.chainOfSender(from))
-				: undefined;
-		if (verdict?.ok === false) {
-			await this.state.heldSends.drop(message.id);
-			this.fail(request, notWokenReason(reservation.childName, verdict.why));
-			return true;
-		}
 		this.trackHold(
 			request,
 			ticket,

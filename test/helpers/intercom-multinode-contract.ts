@@ -1427,7 +1427,11 @@ export function registerHeldSendStoreConformance(
 		const listed = expectStatus(await b.list("capability-chain"), "listed").sends;
 		assert.equal(listed[0]?.chain?.depth, 3);
 		assert.ok((listed[0]?.chain?.remainingMs ?? 0) > 50_000 && (listed[0]?.chain?.remainingMs ?? 0) <= 60_000);
-		assert.deepEqual(listed.slice(1), [held("plain", "capability-chain"), held("starts-none", "capability-chain")]);
+		// A send held without a chain, as by an older broker, has none; one from a sender that starts none says so.
+		assert.deepEqual(listed.slice(1), [
+			held("plain", "capability-chain"),
+			{ ...held("starts-none", "capability-chain"), chain: { depth: 1, remainingMs: 0 } },
+		]);
 		const taken = expectStatus(await b.take("capability-chain"), "taken").sends;
 		assert.equal(taken[0]?.chain?.depth, 3);
 	});
@@ -1849,9 +1853,13 @@ export function registerRestoringReservationStoreConformance(
 			);
 			assert.equal(taken[0]?.chain?.depth, 3);
 			assert.ok((taken[0]?.chain?.remainingMs ?? 0) > 50_000 && (taken[0]?.chain?.remainingMs ?? 0) <= 60_000);
-			// A wake asked for again, as after a broker restart, keeps the chain of the send that asked first.
+			// A wake asked for again without a known chain, as after a broker restart, keeps the chain kept.
 			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
 			assert.equal(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests[0]?.chain?.depth, 3);
+			// A send that starts no chain asks with depth 1: the chain of an earlier send does not stay with the generation.
+			const root = { ...epoch, messageId: "root-send", chain: { depth: 1, remainingMs: 0 } };
+			assert.deepEqual(await a.requestWake(RESERVATION_KEY, root), { status: "requested" });
+			assert.equal(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests[0]?.chain, undefined);
 
 			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs, undefined);
 			assert.deepEqual(await b.deferWake?.(RESERVATION_KEY, epoch, 30_000), { status: "deferred" });

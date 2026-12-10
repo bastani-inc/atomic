@@ -469,7 +469,12 @@ function reserve(
 	});
 }
 
-async function seedHeldSend(node: Node, reservationKey: string, sender: BrokerConnectedSession): Promise<void> {
+async function seedHeldSend(
+	node: Node,
+	reservationKey: string,
+	sender: BrokerConnectedSession,
+	chain?: { readonly depth: number; readonly remainingMs: number },
+): Promise<void> {
 	const id = randomUUID();
 	const held = await node.state.heldSends.hold({
 		reservationKey,
@@ -480,6 +485,7 @@ async function seedHeldSend(node: Node, reservationKey: string, sender: BrokerCo
 			to: "child",
 			message: { id, timestamp: 1, content: { text: "hi" } },
 		} as HeldSendRequest,
+		...(chain === undefined ? {} : { chain }),
 	});
 	assert.equal(held.status, "held");
 }
@@ -807,7 +813,7 @@ describe("router reservation wake (#4326)", () => {
 			assert.deepEqual(ownerNode.wakesSent, [{ childName: "child", depth: 3 }]);
 		});
 
-		test("a wake asked for again for a send held while the child was parked carries that send's chain", async () => {
+		test(`a send from a chain of ${ENDED_CHILD_WAKE_CHAIN_MAX + 1} wakes is refused while the child is parked, when no send held before it may wake the child`, async () => {
 			const shared = await cluster();
 			const ownerNode = await startNode(shared, {
 				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
@@ -823,18 +829,57 @@ describe("router reservation wake (#4326)", () => {
 			ownerNode.sessions.set(owner.info.id, owner);
 			origin.sessions.set(sender.info.id, sender);
 			const key = releasedReservationKey("child");
-			// Parked: the send is held without asking for a wake, so nobody checked its chain yet.
 			reserve(ownerNode, key, owner, false);
 			await flush();
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			const failed = framesOf(sender).find((frame) => frame.type === "delivery_failed" && frame.messageId === id);
+			assert.match(
+				failed !== undefined && "reason" in failed ? String(failed.reason) : "",
+				/was not woken for this message: the message came from a chain of 4 subagents/,
+			);
+			const held = await origin.state.heldSends.list(reservationKeyFor(key));
+			assert.deepEqual(held.status === "listed" ? held.sends : undefined, []);
+		});
+
+		test("a send held first from a chain past the limit does not keep a later send that may wake the child from waking it", async () => {
+			const shared = await cluster();
+			const ownerNode = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+			});
+			const origin = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+				answersDeferred: true,
+			});
+			const owner = session("owner");
+			const deep = session("deep-sender");
+			const sender = { ...session("sender"), supervisorId: "sender-owner" };
+			ownerNode.sessions.set(owner.info.id, owner);
+			origin.sessions.set(sender.info.id, sender);
+			const key = releasedReservationKey("child");
+			reserve(ownerNode, key, owner, false);
+			await flush();
+			// Held first while the child was parked, as by a broker that let it through, from a chain past the limit.
+			await seedHeldSend(ownerNode, reservationKeyFor(key), deep, {
+				depth: ENDED_CHILD_WAKE_CHAIN_MAX + 1,
+				remainingMs: 60_000,
+			});
 			origin.router.routeSend(remoteSend(sender, "child", true).request);
 			await flush();
 			await flush();
-			// Made wakeable: the owner's broker asks for the wake of the send waiting, with the chain held with it.
+			assert.equal(
+				framesOf(sender).filter((frame) => frame.type === "delivery_failed").length,
+				0,
+				"the send from a sender that starts no chain is held",
+			);
+			// Made wakeable: the deep send is passed over, and the one behind it wakes the child.
 			reserve(ownerNode, key, owner, true);
 			await flush();
 			await flush();
-			assert.equal(wakeFramesOf(owner).length, 0, "a send from a chain past the limit wakes nobody");
-			assert.deepEqual(ownerNode.wakesSent, []);
+			assert.equal(wakeFramesOf(owner).length, 1);
+			assert.deepEqual(ownerNode.wakesSent, [{ childName: "child", depth: 1 }]);
 		});
 
 		test("a deferred wake whose reservation ended before it was due does not wake a later release of the child", async () => {

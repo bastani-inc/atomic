@@ -290,4 +290,15 @@ describe("wakes of released children share the wake bounds of ended children", (
 		register(recipients);
 		assert.equal(budget.captureChain(departureKey(OWNER, CHILD)).depth, 4, "its next message wakes 4 down");
 	});
+
+	test("an answer asked for again without a chain, as when the owner reserves the child again, is as deep as when it came", () => {
+		const recipients = newRecipients();
+		const replierKey = departureKey("other-owner", "replier");
+		budget.awoke(replierKey, ENDED_CHILD_WAKE_CHAIN_MAX);
+		release(recipients);
+		assert.equal(recipients.wakeForAnswer(OWNER, CHILD, budget.captureChain(replierKey)), undefined);
+		release(recipients);
+		assert.equal(recipients.wakeForAnswer(OWNER, CHILD), undefined, "the replay is refused as the answer was");
+		assert.equal(wakes.length, 0);
+	});
 });
