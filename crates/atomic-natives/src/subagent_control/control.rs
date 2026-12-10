@@ -563,9 +563,20 @@ mod tests {
 	}
 
 	#[test]
-	fn execution_guards_are_turn_scoped_and_capacity_is_four() {
+	fn a_default_limiter_starts_every_turn_at_once() {
 		let limiter = ExecutionLimiter::default();
-		assert_eq!(limiter.capacity(), 4);
+		assert_eq!(limiter.capacity(), None);
+		let guards: Vec<_> =
+			(0..1_001).map(|_| limiter.try_acquire().expect("every turn starts")).collect();
+		assert_eq!(limiter.active(), 1_001);
+		drop(guards);
+		assert_eq!(limiter.active(), 0);
+	}
+
+	#[test]
+	fn configured_execution_guards_are_turn_scoped() {
+		let limiter = ExecutionLimiter::with_capacity(4);
+		assert_eq!(limiter.capacity(), Some(4));
 		let mut guards: Vec<_> =
 			(0..4).map(|_| limiter.try_acquire().expect("capacity slot")).collect();
 		assert_eq!(limiter.active(), 4);
@@ -611,10 +622,66 @@ mod tests {
 	}
 
 	#[test]
-	fn native_execution_capacity_defaults_when_missing_or_zero() {
-		assert_eq!(super::super::resolve_execution_capacity(None), 4);
-		assert_eq!(super::super::resolve_execution_capacity(Some(0)), 4);
-		assert_eq!(super::super::resolve_execution_capacity(Some(100)), 100);
+	fn a_third_active_turn_starts_past_two_resident_runtimes_and_idle_ones_unload() {
+		let control = SubagentControl::with_resident_runtimes("parent", 2).expect("control");
+		let parent = ParentContext::new("parent", 0).expect("parent");
+		let children: Vec<_> = (0..4)
+			.map(|index| {
+				control
+					.admit_child_session(ChildSpec::new(format!("task-{index}")), parent.clone())
+					.expect("child")
+			})
+			.collect();
+		let attempts: Vec<_> = children[..3]
+			.iter()
+			.map(|child| control.begin_child_attempt(child).expect("the turn starts at once"))
+			.collect();
+		let residency = control.residency();
+		assert_eq!(control.limiter().active(), 3);
+		assert_eq!(residency.loaded_count(), 3);
+
+		control.finish_child_attempt(attempts[0], AgentStatus::Ok).expect("finish first");
+		assert_eq!(residency.loaded_count(), 2);
+		assert!(!residency.is_loaded(children[0].path()).expect("first state"));
+
+		control.finish_child_attempt(attempts[1], AgentStatus::Ok).expect("finish second");
+		control.finish_child_attempt(attempts[2], AgentStatus::Error).expect("finish third");
+		assert_eq!(residency.loaded_count(), 2);
+
+		let fourth = control.begin_child_attempt(&children[3]).expect("fourth turn");
+		assert_eq!(residency.loaded_count(), 2);
+		assert!(!residency.is_loaded(children[1].path()).expect("second state"));
+		assert!(residency.is_loaded(children[2].path()).expect("third state"));
+		control.finish_child_attempt(fourth, AgentStatus::Ok).expect("finish fourth");
+		assert_eq!(control.limiter().active(), 0);
+		assert_eq!(residency.loaded_count(), 2);
+	}
+
+	#[tokio::test(flavor = "current_thread")]
+	async fn an_interrupted_turn_frees_its_runtime_for_unloading() {
+		let control = SubagentControl::with_resident_runtimes("parent", 1).expect("control");
+		let parent = ParentContext::new("parent", 0).expect("parent");
+		let first =
+			control.admit_child_session(ChildSpec::new("first"), parent.clone()).expect("first");
+		let second = control.admit_child_session(ChildSpec::new("second"), parent).expect("second");
+		let first_attempt = control.begin_child_attempt(&first).expect("first turn");
+		let second_attempt = control.begin_child_attempt(&second).expect("second turn");
+		assert_eq!(control.residency().loaded_count(), 2);
+		control
+			.terminate_child_attempt(first_attempt, TerminationCause::Interrupt)
+			.await
+			.expect("interrupt first");
+		assert_eq!(control.residency().loaded_count(), 1);
+		assert!(!control.residency().is_loaded(first.path()).expect("first state"));
+		assert!(control.residency().is_loaded(second.path()).expect("second state"));
+		control.finish_child_attempt(second_attempt, AgentStatus::Ok).expect("finish second");
+	}
+
+	#[test]
+	fn native_running_capacity_is_unset_when_missing_or_zero() {
+		assert_eq!(super::super::resolve_running_capacity(None), None);
+		assert_eq!(super::super::resolve_running_capacity(Some(0)), None);
+		assert_eq!(super::super::resolve_running_capacity(Some(100)), Some(100));
 	}
 
 	#[test]
@@ -655,6 +722,37 @@ mod tests {
 		let protected = residency.protect_for_load(&cold).expect("protect cold slot");
 		assert_eq!(residency.evict_lru(), Some(second));
 		drop(protected);
+	}
+
+	#[test]
+	fn residency_loads_past_its_size_while_every_runtime_is_busy_and_shrinks_when_one_idles() {
+		let residency = Residency::new(1);
+		let first = path("parent/analysis_1");
+		let second = path("parent/analysis_2");
+		let loaded_at_registration = path("parent/analysis_3");
+		residency.register(first.clone(), false).expect("first");
+		residency.register(second.clone(), false).expect("second");
+		residency.ensure_child_loaded(&first).expect("load first");
+		residency.set_active_turn(&first, true).expect("first active");
+		residency.ensure_child_loaded(&second).expect("load second while first is busy");
+		residency.set_active_turn(&second, true).expect("second active");
+		residency
+			.register(loaded_at_registration.clone(), true)
+			.expect("register a loaded runtime while both are busy");
+		assert_eq!(residency.loaded_count(), 3);
+
+		residency.set_active_turn(&first, false).expect("first idle");
+		assert_eq!(residency.loaded_count(), 3, "a runtime that is not terminal stays loaded");
+		residency.set_terminal(&first, true).expect("first terminal");
+		assert_eq!(residency.loaded_count(), 2);
+		assert!(!residency.is_loaded(&first).expect("first state"));
+
+		residency.set_pending_delivery(&loaded_at_registration, true).expect("third undelivered");
+		residency.set_terminal(&loaded_at_registration, true).expect("third terminal");
+		assert_eq!(residency.loaded_count(), 2, "an undelivered runtime stays loaded");
+		residency.set_pending_delivery(&loaded_at_registration, false).expect("third delivered");
+		assert_eq!(residency.loaded_count(), 1);
+		assert!(residency.is_loaded(&second).expect("an active runtime stays loaded"));
 	}
 
 	#[test]
@@ -854,7 +952,7 @@ mod tests {
 		let control = SubagentControl::new("parent").expect("control");
 		let _dispatch = control.enter_dispatch().expect("dispatch");
 		assert!(matches!(control.enter_dispatch(), Err(AdmissionRefusal::DispatchGuardBusy)));
-		let limiter = ExecutionLimiter::default();
+		let limiter = ExecutionLimiter::with_capacity(4);
 		let _guards: Vec<_> = (0..4).map(|_| limiter.try_acquire().expect("guard")).collect();
 		assert!(matches!(limiter.try_acquire(), Err(AdmissionRefusal::CapacityExhausted)));
 		assert_eq!(

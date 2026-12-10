@@ -106,10 +106,14 @@ describe("N-API class ownership boundary", () => {
 			let control: InstanceType<typeof native.SubagentControl> | undefined = new native.SubagentControl("parent");
 			expect(control.parentPath).toBe("parent");
 			control.registerAgent("worker");
-			const guards = Array.from({ length: 4 }, () => control?.tryAcquireExecutionGuard().token);
+			const unlimited = Array.from({ length: 1001 }, () => control?.tryAcquireExecutionGuard().token);
+			expect(unlimited.every((token) => typeof token === "number")).toBe(true);
+			for (const token of unlimited) expect(control.releaseExecutionGuard(token as number)).toBe(true);
+			const limited = new native.SubagentControl("limited-parent", 4);
+			const guards = Array.from({ length: 4 }, () => limited.tryAcquireExecutionGuard().token);
 			expect(guards.every((token) => typeof token === "number")).toBe(true);
-			expect(control.tryAcquireExecutionGuard().refusal?.kind).toBe("capacityExhausted");
-			for (const token of guards) expect(control.releaseExecutionGuard(token as number)).toBe(true);
+			expect(limited.tryAcquireExecutionGuard().refusal?.kind).toBe("capacityExhausted");
+			for (const token of guards) expect(limited.releaseExecutionGuard(token as number)).toBe(true);
 
 			const admission = control.admitChildSession(
 				{ taskName: "analysis", agentName: "worker", cwd: undefined },
