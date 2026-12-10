@@ -728,10 +728,11 @@ interface TrackedHold {
 	heldPastWake?: true;
 	/** The wake chain stamped on its held row. */
 	readonly chain?: RestoringReservationWakeChain;
-	/** What is kept of it once it is answered `queued`, to hold it again after a restart. */
+	/**
+	 * Set once it is answered `queued` (or held again after a restart): it reaches only the session that registers as the
+	 * child it was kept for, under the owner it was kept for.
+	 */
 	pin?: HeldSendPin;
-	/** Held again after this broker restarted: it reaches only the session that registers as the child `pin` names. */
-	readonly heldAgain?: true;
 }
 
 /** The ids a reservation names its child by besides its name: the child's session and Intercom ids. */
@@ -4195,7 +4196,6 @@ export class MultiNodeRouter {
 			answered: held,
 			...(pin.chain === undefined ? {} : { chain: pin.chain }),
 			pin,
-			heldAgain: true,
 		};
 		hold.timer?.unref?.();
 		this.holds.set(held.messageId, hold);
@@ -7364,9 +7364,9 @@ export class MultiNodeRouter {
 			}
 			// One answered `queued` was accepted: it is routed as its sender sent it, also after that sender left.
 			const sender = this.host.sessions.get(hold.senderId);
-			if (hold.heldAgain === true && hold.answered !== undefined && this.host.dispatchHeld !== undefined) {
-				// Kept across a restart: it goes only to the session that ended the reservation by registering as the child
-				// it was kept for, under the name it was sent to; otherwise it fails.
+			if (hold.pin !== undefined && hold.answered !== undefined && this.host.dispatchHeld !== undefined) {
+				// Accepted (answered `queued`): it goes only to the session that ended the reservation by registering as the
+				// child it was kept for, under the name it was sent to; otherwise it fails.
 				const recipient = keptRecipient(hold, decision);
 				if (recipient === undefined) {
 					this.failHold(hold, notHeldAgainReason(hold.childName));
@@ -7374,9 +7374,6 @@ export class MultiNodeRouter {
 				}
 				this.handedOn.add(hold.clientMessage);
 				this.host.dispatchHeld(hold.answered, recipient);
-			} else if (hold.answered !== undefined && this.host.dispatchHeld !== undefined) {
-				this.handedOn.add(hold.clientMessage);
-				this.host.dispatchHeld(hold.answered);
 			} else if (sender?.socket === hold.socket) {
 				this.handedOn.add(hold.clientMessage);
 				this.host.dispatch(hold.socket, hold.clientMessage, hold.senderId);

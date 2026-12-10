@@ -765,7 +765,7 @@ describe("router reservation wake (#4326)", () => {
 			}
 		}
 
-		test("a hold that runs out after the child came back, before this broker was told, hands the send on instead of failing it", async () => {
+		test("a hold that runs out after its reservation ended, before this broker was told, ends: an accepted send is never handed on by name", async () => {
 			vi.useFakeTimers(FAKED);
 			const hints = { lost: false };
 			const { ownerNode, origin, owner, sender, key } = await overTheRate(undefined, {}, hints);
@@ -779,8 +779,8 @@ describe("router reservation wake (#4326)", () => {
 			ownerNode.router.restoringReleased(key, owner.info.id);
 			await flush();
 			await passSeconds(85);
-			assert.deepEqual(origin.failedHeld, []);
-			assert.ok(origin.dispatched.includes(id), "its hold ran out: it is handed on to the child");
+			assert.deepEqual(origin.dispatched, [], "no child registered for it: it is not handed on by its name");
+			assert.deepEqual(origin.failedHeld, [{ messageId: id, reason: notHeldAgainReason("child") }]);
 		});
 
 		test("a hold that runs out just after the deferred wake went out, before this broker was told, gives the child the usual hold, then waits once told", async () => {
@@ -1017,6 +1017,33 @@ describe("router reservation wake (#4326)", () => {
 			await flush();
 			assert.deepEqual(origin.failedHeld, []);
 			assert.deepEqual(failuresOf(sender), [], "the stale expiry fails nothing");
+		});
+
+		test("a send answered queued fails when its reservation ends without the child registering, also with another session of the name in its group", async () => {
+			vi.useFakeTimers(FAKED);
+			const { shared, ownerNode, origin, owner, sender } = await wakeable();
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			await flush();
+			assert.deepEqual(
+				origin.answered.map((answer) => answer.messageId),
+				[id],
+			);
+			// Another session of the child's name, in its group, registers; the owner gives the child up.
+			const named = session("child");
+			origin.sessions.set(named.info.id, named);
+			await origin.router.sessionRegistered(named);
+			ownerNode.router.restoringReleased(releasedReservationKey("child"), owner.info.id);
+			await flush();
+			const hints = await shared.connectBus();
+			cleanups.push(() => hints.close());
+			await hints.publish({ brokerId: origin.router.brokerId, reason: "outcome", version: 0 });
+			await flush();
+			await flush();
+			assert.deepEqual(origin.dispatched, [], "never handed on by its name");
+			assert.deepEqual(origin.failedHeld, [{ messageId: id, reason: notHeldAgainReason("child") }]);
 		});
 
 		test("a send answered queued fails once its owner's broker has not renewed the child's reservation for as long as an owner may be away", async () => {
