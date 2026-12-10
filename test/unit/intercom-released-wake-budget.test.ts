@@ -281,4 +281,13 @@ describe("wakes of released children share the wake bounds of ended children", (
 			childName: CHILD,
 		});
 	});
+
+	test("a child woken for a send on another broker counts as woken that far down the chain when it comes back", () => {
+		const recipients = newRecipients();
+		release(recipients);
+		// The owner's broker woke it for a send from another broker, 3 down a chain.
+		recipients.noteWakeSent(OWNER, CHILD, 3);
+		register(recipients);
+		assert.equal(budget.captureChain(departureKey(OWNER, CHILD)).depth, 4, "its next message wakes 4 down");
+	});
 });

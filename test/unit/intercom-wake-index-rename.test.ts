@@ -54,7 +54,15 @@ for (const prefix of ["p_", `${"p".repeat(23)}_`])
 			assert.deepEqual(await store.requestWake("reservation"), { status: "requested" });
 			assert.deepEqual(await store.takeWakeRequests("broker"), {
 				status: "taken",
-				requests: [{ reservationKey: "reservation", ownerSessionId: "owner", childName: "child" }],
+				requests: [
+					{
+						reservationKey: "reservation",
+						ownerSessionId: "owner",
+						childName: "child",
+						fencingToken: reserved.status === "reserved" ? reserved.lease.fencingToken : -1,
+						wakeGeneration: 0,
+					},
+				],
 			});
 		} finally {
 			await database.close();

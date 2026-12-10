@@ -67,6 +67,8 @@ type WakeRequestRow = SqliteRow & {
 	owner_session_id: string;
 	child_name_json: string;
 	reservation_order: number | bigint;
+	fencing_token: number | bigint;
+	wake_generation: number | bigint;
 	wake_depth: number | bigint;
 	chain_remaining_ms: number | bigint;
 };
@@ -516,7 +518,7 @@ async function openRestoringReservationStoreInCatalog({
 				sql: `UPDATE ${table} SET wake_requested = 0
 					WHERE owner_broker_id = ? AND wake_requested = 1 AND end_json IS NULL
 					RETURNING reservation_key, owner_session_id, child_name AS child_name_json, "order" AS reservation_order,
-					wake_depth, ${greatest("0", `wake_chain_until - ${nowMs}`)} AS chain_remaining_ms`,
+					fencing_token, wake_generation, wake_depth, ${greatest("0", `wake_chain_until - ${nowMs}`)} AS chain_remaining_ms`,
 				params: [ownerBrokerId],
 			};
 			return database.transaction(async (tx) => {
@@ -530,6 +532,8 @@ async function openRestoringReservationStoreInCatalog({
 							reservationKey: row.reservation_key,
 							ownerSessionId: row.owner_session_id,
 							childName: JSON.parse(row.child_name_json) as string,
+							fencingToken: Number(row.fencing_token),
+							wakeGeneration: Number(row.wake_generation),
 							...(chain === undefined ? {} : { chain }),
 						};
 					}),

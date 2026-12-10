@@ -540,7 +540,7 @@ test(
 );
 
 test(
-	"a send over a released child's wake rate is answered at once, and reaches the child in order after the deferred wake",
+	"a send over a released child's wake rate is answered at once, and reaches the child in order after the deferred wake, also once its sender left",
 	async () => {
 		const owner = await connect("rate-owner", { ownerToken: randomUUID() });
 		const notices = recordWakes(owner);
@@ -587,6 +587,8 @@ test(
 			overTheRate.push(result.id);
 		}
 		assert.equal(notices.length, 2, "no wake goes out over the rate");
+		// The sender leaves after it was answered: what it sent was accepted, and still reaches the child.
+		await sender.disconnect();
 
 		const received: string[] = [];
 		await vi.waitFor(() => assert.equal(notices.length, 3), { timeout: DEFERRED_WAKE_WAIT_MS, interval: 100 });

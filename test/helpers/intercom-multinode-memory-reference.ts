@@ -457,9 +457,18 @@ function outboxStore(
 	};
 }
 
-function heldSendStore(held: Map<string, HeldSend>): HeldSendStore {
+function heldSendStore(held: Map<string, HeldSend & { readonly chainUntil?: number }>): HeldSendStore {
 	const forReservation = (reservationKey: string): HeldSend[] =>
-		[...held.values()].filter((send) => send.reservationKey === reservationKey).map((send) => structuredClone(send));
+		[...held.values()]
+			.filter((send) => send.reservationKey === reservationKey)
+			.map(({ chainUntil, ...send }) => {
+				const copy = structuredClone(send);
+				delete copy.chain;
+				const remainingMs = (chainUntil ?? 0) - Date.now();
+				return send.chain !== undefined && remainingMs > 0
+					? { ...copy, chain: { depth: send.chain.depth, remainingMs } }
+					: copy;
+			});
 	return {
 		async hold(send) {
 			if (send.reservationKey.length === 0) return invalid("empty-reservation-key");
@@ -468,7 +477,19 @@ function heldSendStore(held: Map<string, HeldSend>): HeldSendStore {
 			const messageId = send.request.message.id;
 			if (messageId.length === 0) return invalid("empty-message-id");
 			if (held.has(messageId)) return { status: "duplicate" };
-			held.set(messageId, structuredClone(send));
+			const chain =
+				send.chain !== undefined && send.chain.depth > 1 && send.chain.remainingMs > 0 ? send.chain : undefined;
+			const { chain: _given, ...rest } = structuredClone(send);
+			held.set(
+				messageId,
+				chain === undefined
+					? rest
+					: {
+							...rest,
+							chain: { depth: chain.depth, remainingMs: chain.remainingMs },
+							chainUntil: Date.now() + chain.remainingMs,
+						},
+			);
 			return { status: "held" };
 		},
 		async list(reservationKey) {
@@ -699,6 +720,8 @@ function restoringReservationStore(shared: ReservationState): RestoringReservati
 						reservationKey: record.reservationKey,
 						ownerSessionId: record.ownerSessionId,
 						childName: record.childName,
+						fencingToken: record.fencingToken,
+						wakeGeneration: record.wakeGeneration,
 						...(record.wakeChain !== undefined && record.wakeChain.depth > 1 && remainingMs > 0
 							? { chain: { depth: record.wakeChain.depth, remainingMs } }
 							: {}),

@@ -2841,6 +2841,8 @@ class IntercomBroker {
                 fence: (session, reason, handoff) => this.fenceSession(session, reason, handoff),
                 releasedWakeBudget: this.releasedWakeBudget(),
                 answerDeferred: (held, timeoutMs) => this.answerDeferredSend(held, timeoutMs),
+                releasedWakeSent: (ownerSessionId, childName, depth) =>
+                  this.restoringRecipients.noteWakeSent(ownerSessionId, childName, depth),
                 dispatchHeld: (held) => {
                   this.routedAnswered.set(held.messageId, held);
                   this.dispatchHeldSends([held]);
@@ -2961,6 +2963,8 @@ class IntercomBroker {
   }
 
   private answerDeferredSend(held: HeldSend, timeoutMs: number): void {
+    // Accepted: it is delivered as its sender sent it, also once that sender left.
+    detachSend(held.clientMessage);
     markQueuedForWake(held, "wake");
     writeMessageIfOpen(held.socket, {
       type: "queued",

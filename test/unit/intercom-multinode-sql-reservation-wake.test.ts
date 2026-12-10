@@ -5,6 +5,7 @@ import { openNodeSqliteDatabase, type SqliteDatabase, type SqliteRow } from "@ba
 import { afterEach, describe, test } from "vitest";
 import {
 	type RestoringReservationStore,
+	type RestoringReservationTakeWakeResult,
 	reservationKeyFor,
 } from "../../packages/intercom/broker/multinode-state-store.js";
 import { borrowedDatabase } from "../../packages/intercom/broker/open-broker-state.js";
@@ -98,6 +99,18 @@ function failingAlter(
 			},
 		}),
 	};
+}
+
+/** The reservations a take handed over, without the wake generation each names. */
+function requestedWakes(taken: RestoringReservationTakeWakeResult): Array<Record<string, string>> {
+	assert.equal(taken.status, "taken");
+	return taken.status === "taken"
+		? taken.requests.map(({ reservationKey, ownerSessionId, childName }) => ({
+				reservationKey,
+				ownerSessionId,
+				childName,
+			}))
+		: [];
 }
 
 /** The wake columns, in the order a table from an older broker gets them. */
@@ -319,13 +332,10 @@ describe("SQL reservation store wake rows (#4326)", () => {
 			JSON.stringify("two"),
 			"second",
 		);
-		assert.deepEqual(await store.takeWakeRequests(base.ownerBrokerId), {
-			status: "taken",
-			requests: [
-				{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
-				{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
-			],
-		});
+		assert.deepEqual(requestedWakes(await store.takeWakeRequests(base.ownerBrokerId)), [
+			{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
+			{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
+		]);
 	});
 
 	test("a wake request is taken once by the owning broker and only for live wake reservations (#4326)", async () => {
@@ -345,21 +355,17 @@ describe("SQL reservation store wake rows (#4326)", () => {
 		assert.deepEqual(await store.requestWake("missing"), { status: "not-wakeable" });
 		for (const key of ["second", "first", "foreign"])
 			assert.deepEqual(await store.requestWake(key), { status: "requested" });
-		assert.deepEqual(await store.takeWakeRequests("broker-a"), {
-			status: "taken",
-			requests: [
-				{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
-				{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
-			],
-		});
+		assert.deepEqual(requestedWakes(await store.takeWakeRequests("broker-a")), [
+			{ reservationKey: "first", ownerSessionId: "owner", childName: "child" },
+			{ reservationKey: "second", ownerSessionId: "owner", childName: "two" },
+		]);
 		assert.deepEqual(await store.takeWakeRequests("broker-a"), { status: "taken", requests: [] });
 		assert.deepEqual(await database.all(`SELECT reservation_key FROM ${TABLE} WHERE wake_requested = 1`), [
 			{ reservation_key: "foreign" },
 		]);
-		assert.deepEqual(await store.takeWakeRequests("broker-b"), {
-			status: "taken",
-			requests: [{ reservationKey: "foreign", ownerSessionId: "owner", childName: "three" }],
-		});
+		assert.deepEqual(requestedWakes(await store.takeWakeRequests("broker-b")), [
+			{ reservationKey: "foreign", ownerSessionId: "owner", childName: "three" },
+		]);
 	});
 });
 

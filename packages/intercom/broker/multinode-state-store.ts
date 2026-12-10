@@ -501,6 +501,11 @@ export interface HeldSend {
 	readonly senderSessionId: string;
 	/** Its `message.id` identifies the held send. */
 	readonly request: HeldSendRequest;
+	/**
+	 * The wake chain of its sender, stamped by the broker that holds it from its registered sender; absent when the
+	 * sender starts none. A wake asked for this send later, as after a restart, carries it.
+	 */
+	readonly chain?: RestoringReservationWakeChain;
 }
 
 export type HeldSendHoldResult = { readonly status: "held" } | { readonly status: "duplicate" } | InvalidStateInput;
@@ -641,6 +646,9 @@ export interface RestoringReservationWakeRequest {
 	readonly reservationKey: string;
 	readonly ownerSessionId: string;
 	readonly childName: string;
+	/** The reservation and wake generation the request was taken for. */
+	readonly fencingToken: number;
+	readonly wakeGeneration: number;
 	/** The chain of the send that asked for this wake generation's wake; absent when it starts none. */
 	readonly chain?: RestoringReservationWakeChain;
 }
