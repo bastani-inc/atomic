@@ -189,11 +189,22 @@ export async function launchUntilMessage(
 		)
 		.then((result) => {
 			record.result = cardResult(result);
-			for (const redraw of record.redraws) redraw();
+			const redraws = [...record.redraws];
 			record.redraws.clear();
-			if (session?.aborted === true) return;
 			// A failure needs the model now; the task IDs of a launch are read at its next step.
-			return pi.sendMessage(launchOutcomeMessage(result), { triggerTurn: result.isError === true });
+			const delivered =
+				session?.aborted === true
+					? undefined
+					: Promise.resolve().then(() =>
+							pi.sendMessage(launchOutcomeMessage(result), { triggerTurn: result.isError === true }),
+						);
+			// A card that fails to draw again never keeps the outcome from the session.
+			for (const redraw of redraws) {
+				try {
+					redraw();
+				} catch {}
+			}
+			return delivered;
 		})
 		.catch(() => {})
 		.finally(() => session?.removeEventListener("abort", stopWithSession));

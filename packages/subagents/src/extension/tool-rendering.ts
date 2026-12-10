@@ -53,7 +53,7 @@ import {
 	SUBAGENT_CHILD_GONE_STATUS,
 	SUBAGENT_CHILD_RELEASED_STATUS,
 } from "../runs/foreground/subagent-child-records.js";
-import { getBurstDisplay } from "../runs/foreground/subagent-executor-burst-display.js";
+import { type BurstDisplaySnapshot, getBurstDisplay } from "../runs/foreground/subagent-executor-burst-display.js";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor-types.js";
 import { subagentTaskResultLabel } from "../runs/foreground/task-execution.js";
 import { retainedTaskOutput } from "../runs/foreground/task-output-retention.js";
@@ -1473,7 +1473,8 @@ function renderMovedLaunch(
 			const launch = movedLaunchState(key);
 			if (launch?.kind === "ended") {
 				stopRedraw?.();
-				ended ??= renderSubagentToolResult(launch.result, options, theme, context);
+				// Its own result, never a burst that another call with the same call id shows.
+				ended ??= renderResultBody(launch.result, undefined, options, theme, context);
 				return ended.render(width);
 			}
 			// Once the launch ends, the card draws again with its result.
@@ -1514,7 +1515,17 @@ export function renderSubagentToolResult(
 		return renderMovedLaunch(result.details.movedLaunch, options, theme, context);
 	const burst = getBurstDisplay(context.toolCallId);
 	if (burst && !burst.owner) return new ToolBlockGroup([]);
-	result = burst?.result ?? result;
+	return renderResultBody(burst?.result ?? result, burst, options, theme, context);
+}
+
+/** The card of `result`, as the call shows it; `burst` is the launch burst that the call owns, if any. */
+function renderResultBody(
+	result: AgentToolResult<Details>,
+	burst: BurstDisplaySnapshot | undefined,
+	options: { expanded: boolean; isPartial: boolean },
+	theme: Theme,
+	context: RenderContext,
+): Component {
 	const request = renderRequests.get(context.state) ?? (context.args as SubagentParamsLike | undefined);
 	if (result.details?.taskError) {
 		if (request?.action || result.details?.mode === "management") {
@@ -1793,5 +1804,5 @@ export function renderSubagentToolResult(
 		!result.details?.progress?.length
 	)
 		return new Text(theme.fg("error", `✗ ${displayText(text.text)}`), 0, 0);
-	return renderLiveSubagentResult(burst?.result ?? result, options, theme, context);
+	return renderLiveSubagentResult(result, options, theme, context);
 }

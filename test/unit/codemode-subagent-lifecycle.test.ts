@@ -9,12 +9,18 @@ import { test, vi } from "vitest";
 import { installBuiltinTaskOwnerIdentity } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-task-owner.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
+import type { TaskId, WaitId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
 import { completionNoticeFromDetails } from "../../packages/coding-agent/src/modes/interactive/components/task-completion-message.js";
 import { theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
 import { createHarness, getMessageText, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
 import registerSubagentExtension, { readSubagentChildRecords } from "../../packages/subagents/src/extension/index.js";
 import { renderSubagentToolResult } from "../../packages/subagents/src/extension/tool-rendering.js";
+import {
+	registerBurstDisplay,
+	releaseBurstDisplay,
+	updateBurstDisplay,
+} from "../../packages/subagents/src/runs/foreground/subagent-executor-burst-display.js";
 import type { SubagentToolResult } from "../../packages/subagents/src/shared/types.js";
 
 // Only the child's model turn is held. Admission, owner records, session storage and notice delivery run normally.
@@ -635,6 +641,7 @@ test("a message for the session moves a launch to the background, and its task I
 
 test("two sessions' launches moved under the same call id each show their own launch, until their session closes", async () => {
 	release = Promise.withResolvers<void>();
+	let competing: ReturnType<typeof registerBurstDisplay> | undefined;
 	const sessions = await Promise.all(
 		[0, 1].map(() =>
 			createHarness({
@@ -681,6 +688,24 @@ test("two sessions' launches moved under the same call id each show their own la
 			}),
 		);
 		assert.notDeepEqual(moved[0]!.taskIds, moved[1]!.taskIds);
+		// Another owner's launch with the same call id shows its burst under that id: neither card reads it.
+		competing = registerBurstDisplay(["same-call-id"], 1);
+		updateBurstDisplay(competing, {
+			content: [],
+			details: {
+				mode: "single",
+				results: [],
+				taskResponse: {
+					kind: "admitted",
+					observation: {
+						kind: "yielded",
+						taskId: "task-of-another-owner" as TaskId,
+						waitId: "wait-of-another-owner" as WaitId,
+						reason: "explicit",
+					},
+				},
+			},
+		});
 		const card = (launched: unknown) => {
 			const asked: string[] = [];
 			const text = stripVTControlCharacters(
@@ -712,6 +737,7 @@ test("two sessions' launches moved under the same call id each show their own la
 		);
 		assert.deepEqual([...new Set(card(moved[1]!.launched).asked)], moved[1]!.taskIds);
 	} finally {
+		if (competing !== undefined) releaseBurstDisplay(competing);
 		release.resolve();
 		for (const h of sessions) await h.cleanup();
 	}
