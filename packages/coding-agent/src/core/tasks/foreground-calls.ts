@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { YieldReason } from "./contracts.ts";
+import type { YieldReason } from "./contracts.js";
 
 /**
  * The script call whose nested call runs now, by the script call's own signal: one per invocation, so that two calls

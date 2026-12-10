@@ -27,7 +27,7 @@ import { lifecycleScopeForOwner, sessionLifecycleScopes } from "../session-lifec
 import type { SessionManager } from "../session-manager.ts";
 import type { BuildSystemPromptOptions } from "../system-prompt.ts";
 import { normalizeBuildSystemPromptOptions } from "../system-prompt.ts";
-import { runNestedCall } from "../tasks/foreground-calls.ts";
+import { runNestedCall } from "../tasks/foreground-calls.js";
 import { presentQuestionnaire } from "../tools/ask-user-question/ask-user-question.js";
 import type { ProjectHistory } from "../tools/history-protocol.ts";
 import { bindBuiltinChildRecordSession } from "./builtin-subagent-record-writer.js";

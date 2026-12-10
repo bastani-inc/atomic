@@ -38,14 +38,14 @@ import {
 	WITHHELD_ERROR_TEXT,
 } from "../../core/request-secret-redaction.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
-import { foregroundCallsOf } from "../../core/tasks/agent-adapter.ts";
-import { TASK_COMPLETION_MESSAGE_TYPE } from "../../core/tasks/completion.ts";
+import { foregroundCallsOf } from "../../core/tasks/agent-adapter.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "../../core/tasks/completion.js";
 import {
 	type ForegroundCalls,
 	foregroundRelease,
 	holdMovableScript,
 	scriptAwaitsTask,
-} from "../../core/tasks/foreground-calls.ts";
+} from "../../core/tasks/foreground-calls.js";
 import { keepCallsOwnUntil } from "../../core/tools/tool-concurrency.ts";
 import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";

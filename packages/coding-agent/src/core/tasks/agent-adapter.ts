@@ -3,7 +3,7 @@ import { asyncScope } from "../async-scope.ts";
 import { TaskCleanupError, type TaskCleanupPhase } from "./cleanup-error.js";
 import type * as C from "./contracts.js";
 import { trackAdmittedAgentTask } from "./execution-scope.js";
-import { type ForegroundCalls, insideScriptAwaitedCall, noteScriptAwaitedTask } from "./foreground-calls.ts";
+import { type ForegroundCalls, insideScriptAwaitedCall, noteScriptAwaitedTask } from "./foreground-calls.js";
 import { defaultTaskHeartbeatMs, type TaskHeartbeatDelivery, TaskHeartbeatMonitor } from "./heartbeat.js";
 import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity, taskOwnerOfView } from "./owner-identity.ts";
 import { cancelPausedOwnerTasks } from "./pause.js";

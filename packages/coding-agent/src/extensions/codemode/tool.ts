@@ -10,7 +10,7 @@ import type { ToolDefinition, ToolInfo, ToolLoadout, ToolNamespace } from "../..
 import type { ModelRegistry } from "../../core/model-registry.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
-import type { TASK_COMPLETION_MESSAGE_TYPE, TaskCompletionNotice } from "../../core/tasks/completion.ts";
+import type { TASK_COMPLETION_MESSAGE_TYPE, TaskCompletionNotice } from "../../core/tasks/completion.js";
 import { str } from "../../core/tools/render-utils.ts";
 import { wrapToolDefinition } from "../../core/tools/tool-definition-wrapper.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.js";

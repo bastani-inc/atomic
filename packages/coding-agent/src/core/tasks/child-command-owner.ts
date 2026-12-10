@@ -4,7 +4,7 @@ import type { SessionStore } from "../storage/session/types.js";
 import type { SupervisedCommandOwner } from "../tools/bash-pty-native.js";
 import type { AgentTaskHost } from "./agent-adapter.js";
 import type { TaskId, YieldReason } from "./contracts.js";
-import { insideScriptAwaitedCall } from "./foreground-calls.ts";
+import { insideScriptAwaitedCall } from "./foreground-calls.js";
 import type { TaskHeartbeatMessage, TaskHeartbeatTarget } from "./heartbeat.js";
 import { type TaskSupervisor, taskTranscriptSource, type WaitLease } from "./supervisor.js";
 

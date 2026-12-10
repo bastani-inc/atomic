@@ -9,7 +9,7 @@ import {
 	type TaskNoticeLine,
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
-import { type ForegroundCalls, foregroundRelease } from "../tasks/foreground-calls.ts";
+import { type ForegroundCalls, foregroundRelease } from "../tasks/foreground-calls.js";
 import { runAsHistorySearch } from "./history-admission.js";
 import { DEFAULT_HISTORY_BUDGET, historyTaskDeadline } from "./history-session.js";
 import {

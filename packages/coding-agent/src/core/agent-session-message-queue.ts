@@ -75,7 +75,7 @@ import {
 import { checkedCustomMessage } from "./session-manager-entries.ts";
 import { settingsWriteOwner } from "./settings-write-ownership.ts";
 import { parseSlashCommand } from "./slash-commands.js";
-import type { YieldReason } from "./tasks/contracts.ts";
+import type { YieldReason } from "./tasks/contracts.js";
 import { noteUserMessageOrigin, runningInputHookOrigin } from "./user-message-origin.js";
 
 const interruptMutationQueues = new WeakMap<AgentSession, Promise<void>>();

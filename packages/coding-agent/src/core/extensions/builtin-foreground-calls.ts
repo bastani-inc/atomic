@@ -1,4 +1,4 @@
-import { watchForegroundCall } from "../tasks/agent-adapter.ts";
+import { watchForegroundCall } from "../tasks/agent-adapter.js";
 import type { ExtensionAPI } from "./types.ts";
 
 const foregroundCalls = Symbol.for("atomic.intercom/foreground-calls@1");

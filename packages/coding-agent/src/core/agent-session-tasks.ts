@@ -55,7 +55,7 @@ import {
 import type { TaskCompletionSource } from "./tasks/completion-ordering.js";
 import { flushTaskCompletionMessages } from "./tasks/completion-ordering.js";
 import type * as C from "./tasks/contracts.js";
-import { insideScriptAwaitedCall } from "./tasks/foreground-calls.ts";
+import { insideScriptAwaitedCall } from "./tasks/foreground-calls.js";
 import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatDelivery } from "./tasks/heartbeat.js";
 import { bindOwnerTaskStore, OwnerTaskStore } from "./tasks/owner-store.js";
 import { isOwnRestorableEnvelope } from "./tasks/resume-selection.js";

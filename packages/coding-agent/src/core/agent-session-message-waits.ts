@@ -2,9 +2,9 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { PROTECTED_RECONCILIATION_CUSTOM_TYPE } from "./agent-session-persistent-custom-messages.ts";
 import type { AgentQueueAccess } from "./agent-session-types.js";
-import { waitReturnedSettlement } from "./tasks/agent-adapter.ts";
-import { TASK_COMPLETION_MESSAGE_TYPE } from "./tasks/completion.ts";
-import type { YieldReason } from "./tasks/contracts.ts";
+import { waitReturnedSettlement } from "./tasks/agent-adapter.js";
+import { TASK_COMPLETION_MESSAGE_TYPE } from "./tasks/completion.js";
+import type { YieldReason } from "./tasks/contracts.js";
 
 /**
  * A message for `session` arrived: every wait the model has under way moves to the background, never its work. The

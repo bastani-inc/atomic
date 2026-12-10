@@ -5,7 +5,7 @@ import type { AgentSessionInternalSurface as AgentSession } from "./agent-sessio
 import type { ExecuteToolOptions } from "./extensions/context-types.ts";
 import { heldToolCallLifetime } from "./extensions/tool-call-lifetime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.js";
-import { nestedCallParent } from "./tasks/foreground-calls.ts";
+import { nestedCallParent } from "./tasks/foreground-calls.js";
 import { combineUsage } from "./usage-totals.ts";
 
 const runners = new WeakMap<AgentSession, NestedToolCallRunner>();

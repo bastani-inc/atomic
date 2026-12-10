@@ -1,4 +1,4 @@
-import { watchForegroundCall, yieldModelWaitWhileMessagesWait } from "../tasks/agent-adapter.ts";
+import { watchForegroundCall, yieldModelWaitWhileMessagesWait } from "../tasks/agent-adapter.js";
 import { taskOwnerIdentity } from "../tasks/owner-identity.ts";
 import type { ExtensionAPI } from "./types.ts";
 
