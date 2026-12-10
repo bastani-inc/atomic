@@ -30,7 +30,7 @@ function useClock(): void {
 }
 
 /** A main session with a UI that stays busy until a test says otherwise, recording each batch it is sent. */
-async function busyMainSession(options: { readonly batchSend?: boolean } = {}) {
+async function busyMainSession(options: { readonly batchSend?: boolean; readonly activeTaskWait?: boolean } = {}) {
 	let idle = false;
 	const handlers = new Map<string, Array<(event: object, ctx: ExtensionContext) => void | Promise<void>>>();
 	let inbound!: Parameters<NonNullable<IntercomExtensionTestOverrides["captureInboundHandler"]>>[0];
@@ -62,6 +62,7 @@ async function busyMainSession(options: { readonly batchSend?: boolean } = {}) {
 		hasUI: true,
 		cwd: "/repo",
 		isIdle: () => idle,
+		...(options.activeTaskWait ? { getAgentTaskHost: () => ({ hasActiveTaskWaits: true }) } : {}),
 		ui: { notify() {} },
 		sessionManager: { getSessionId: () => "busy-main", getBranch: () => [] },
 	} as unknown as ExtensionContext;
@@ -191,6 +192,25 @@ test("a busy main session with no task wait admits each peer's message without a
 			session.batches.flatMap(({ ids }) => ids),
 			["first", "second"],
 			"no message waits for a probe that only a foreground owner answers",
+		);
+	} finally {
+		await session.close();
+	}
+});
+
+test("a busy main session watching a command admits each peer's message while a foreground-owner probe is outstanding", async () => {
+	useClock();
+	const session = await busyMainSession({ activeTaskWait: true });
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("first", start));
+		session.receive(subagent(2), update("second", start));
+		session.receive(subagent(3), update("third", start));
+		await vi.advanceTimersByTimeAsync(1);
+		assert.deepEqual(
+			session.batches.flatMap(({ ids }) => ids),
+			["first", "second", "third"],
+			"an unanswered probe holds back neither its own message nor another peer's",
 		);
 	} finally {
 		await session.close();

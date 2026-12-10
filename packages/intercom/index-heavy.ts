@@ -1197,16 +1197,13 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
         commit();
         return {};
       }
-      // Observing parents still owe the exact child first refusal: its commit
-      // releases parallel/queued sibling observations as well as its own wait.
-      // Unrelated peers remain unclaimed and reach protected SDK admission.
-      if (!activeContext.isIdle()) {
-        const disposition = await foregroundDetachHandoff.claim(from, message, messageGeneration, () => Boolean(getLiveContext(liveContext, messageGeneration)));
-        if (disposition === "abandoned") {
-          release(new Error("Intercom session retired during foreground-owner admission"));
-          return {};
-        }
-      }
+      // An observing parent still offers the exact child's foreground owner the message: its commit releases
+      // parallel/queued sibling observations as well as its own wait. The offer runs beside the delivery, so a probe
+      // nothing answers never holds this message or a later one; the delivery itself moves every tracked wait.
+      if (!activeContext.isIdle())
+        void foregroundDetachHandoff
+          .claim(from, message, messageGeneration, () => Boolean(getLiveContext(liveContext, messageGeneration)))
+          .catch(() => {});
       await admitEarlierFromSender(from, messageGeneration);
       replyTracker.queueTurnContext(replyContext);
       await retryStableDelivery({ deliver: () => sendIncomingMessage(entry, "trigger", messageGeneration, false), isCurrent: () => Boolean(getLiveContext(liveContext, messageGeneration)) });
