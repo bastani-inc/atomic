@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.12.3-alpha.1] - 2026-12-10
+
 ### Added
 
 - `googleImagesProvider()` serves Google's Nano Banana image models over the Gemini Interactions API with `store: false`. It shares the `google` API key. `GoogleImagesOptions` maps `size`, `outputFormat`, `background`, and `complexity` to Google's fields within each model's limits. Other options fail with `ImageGenerationConfigError` before the request is sent ([#8124](https://github.com/bastani-inc/atomic/pull/8124)).
