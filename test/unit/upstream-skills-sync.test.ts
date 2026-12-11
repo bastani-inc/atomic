@@ -96,8 +96,8 @@ const liteparseSearchAdaptations: ReadonlyArray<readonly [atomic: string, canoni
 ];
 const liteparseCanonicalSearchSha256 = "72d960a0600ebcef1252c558159c5fa6b9e7ee23baad36a07ca878dd42cc9bfd";
 
-// vercel-labs/agent-desktop `skills/agent-desktop` at tag v1.4.0 (commit
-// 43d839c169979447d3f2773193fc99e41ee7fcde, tree b509439767dfc7cb042a658b69bb21147bc3cfcc)
+// vercel-labs/agent-desktop `skills/agent-desktop` at tag v1.4.1 (commit
+// e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29, tree d5da0edf6bb0d213fc79dc4aaf25f1f99dd7b862)
 // holds only SKILL.md, the core guide the CLI compiles in and prints with
 // `agent-desktop skills get desktop`; the platform guides stay CLI-served through
 // `agent-desktop skills get platform`. v1.4.0 dropped the core guide's
@@ -110,14 +110,15 @@ const liteparseCanonicalSearchSha256 = "72d960a0600ebcef1252c558159c5fa6b9e7ee23
 const agentDesktopUpstream = {
 	repo: "https://github.com/vercel-labs/agent-desktop",
 	path: "skills/agent-desktop",
-	ref: "refs/tags/v1.4.0",
-	treeSha: "b509439767dfc7cb042a658b69bb21147bc3cfcc",
+	ref: "refs/tags/v1.4.1",
+	treeSha: "d5da0edf6bb0d213fc79dc4aaf25f1f99dd7b862",
 } as const;
-const agentDesktopSkillBodySha256 = "48079f0b3d15023318449febb77bad252f81bea7bb51bdb922c48572c0d8c2fa";
-const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
+const agentDesktopSkillBodySha256 = "543373ad7b11fa7a59ba1cd3f87661e06f017c6144a5f24ac1c64ab1d0e63724";
+const agentDesktopUpstreamSkillBodySha256 = "bbc6f8d9a5e6db0406cb0852e32c9d6953c716a6964d010057f43d5fd6f3c87a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.13.6 at 1337b6b631 / commit cfbddd632568e4d04a591ed7d5aec543c71cc32e (engine 0.1.40)
+// skill-v4.13.8 at 865341d8ce / commit 246123e2cff965b81ae1faafcacd793fb3fea470 (engine 0.1.42)
+// prior skill-v4.13.6 at 1337b6b631 / commit cfbddd632568e4d04a591ed7d5aec543c71cc32e (engine 0.1.40)
 // prior skill-v4.13.4 at 0c5e18eca2 / commit 8dd00d9389a3bdb0db967cfe24298b6a23c60c35 (engine 0.1.38)
 // prior skill-v4.13.2 at bbb45d3245 / commit 179c3919db60d1b097268e241c96cd198698a929 (engine 0.1.36)
 // prior skill-v4.13.1 at e5ef4aaf7a / commit 1fa36c1d1b478d7bb3bc8ec51c9a5e94ce2e7b61 (engine 0.1.35)
@@ -235,7 +236,7 @@ const impeccableLauncherOptOuts: ReadonlyArray<readonly [path: string, atomic: s
 export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER IMPECCABLE_OFFLINE IMPECCABLE_NO_SWITCH_SYNC
 
 `,
-		"067f34657c0b56ddce4d0fa342270d239f92bbf40909a0b3272dd5d23d1725f9",
+		"417cb5fa7833da0c4e5342a5b7ee50df9e6eda406983f4410eff88ac3ec57f1a",
 	],
 	[
 		"scripts/impeccable.cmd",
@@ -252,10 +253,10 @@ if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
 if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
 `,
-		"8f22fa81c92bb14fdf8769a0765ae04b1442a7602317535c2935c5d7c6cdc652",
+		"1c80aa3982381adfe70c2f1fe97e8709124242a977a62d41acbbfe211c66a684",
 	],
 ];
-const IMPECCABLE_ENGINE_VERSION = "0.1.40";
+const IMPECCABLE_ENGINE_VERSION = "0.1.42";
 const impeccableEngineSwitches = [
 	"IMPECCABLE_NO_TELEMETRY",
 	"IMPECCABLE_NO_UPDATE_CHECK",
@@ -514,7 +515,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.6\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.8\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -550,7 +551,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.13.6 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.8 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -561,8 +562,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.13.6"],
-			["github-tree-sha", "1337b6b631b4508b3073f9653049cb905ba01722"],
+			["github-ref", "refs/tags/skill-v4.13.8"],
+			["github-tree-sha", "865341d8ced2f9bc7809159e364abaf24ff34cb9"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -574,8 +575,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "802357db71cb62d8e22dfcb35b4b393b7f3a4e81e4f418ba2eda3d1ef46a34f5"],
-			[true, "9db6411ad034b3fd96fef6e8adcf9f9bccbb7b16246c3e8d99198d52a3b7debb"],
+			[false, "0a5a47af048448f5b9eee0225c5ea0aaaa093ccb0cdb8eb68e0a3b67bcb51e63"],
+			[true, "dc6dfe6b73b802266acfee31406492652c37b0977857869157e79e62649ca0a2"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1005,7 +1006,7 @@ describe("synced upstream skill trees", () => {
 		assert.doesNotMatch(readFileSync(join(liteparseSkill, "SKILL.md"), "utf8"), /effective-liteparse/u);
 	});
 
-	test("pins the agent-desktop v1.4.0 core guide with only its documented adaptations", () => {
+	test("pins the agent-desktop v1.4.1 core guide with only its documented adaptations", () => {
 		assert.deepEqual(collectFiles(agentDesktopSkill, [], agentDesktopSkill), ["SKILL.md"]);
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(agentDesktopSkill, "SKILL.md"))));
 		assert.equal(sha256(body), agentDesktopSkillBodySha256, "agent-desktop SKILL.md body drifted");
@@ -1353,9 +1354,10 @@ describe("synced upstream skill trees", () => {
 		// daily `npx impeccable update` check. A skill vendored inside an Atomic
 		// release cannot self-update, and #2382 removed the ping outright, so both
 		// launchers default the engine's opt-out switches on before any exec.
-		// Engine 0.1.40 gates its catalog roll request on IMPECCABLE_OFFLINE, not on
-		// the telemetry opt-out, and its account preference sync on
-		// IMPECCABLE_NO_SWITCH_SYNC, so both launchers default those on too.
+		// Since engine 0.1.40 the engine gates its catalog roll request on
+		// IMPECCABLE_OFFLINE, not on the telemetry opt-out, and its account
+		// preference sync on IMPECCABLE_NO_SWITCH_SYNC, so both launchers default
+		// those on too.
 		const firstExec = posix.search(/^\s*exec /mu);
 		for (const setting of impeccableEngineSwitches) {
 			assert.match(
@@ -1381,7 +1383,7 @@ describe("synced upstream skill trees", () => {
 			assert.equal(
 				sha256(launcher.replace(atomic, "")),
 				upstreamSha256,
-				`${path} differs from skill-v4.13.6's launcher by more than Atomic's opt-out block`,
+				`${path} differs from skill-v4.13.8's launcher by more than Atomic's opt-out block`,
 			);
 		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
@@ -1408,8 +1410,9 @@ describe("synced upstream skill trees", () => {
 	});
 
 	test("starts the Impeccable engine without its catalog roll or account preference sync unless the caller allows them", () => {
-		// Engine 0.1.40 sends its catalog roll request unless IMPECCABLE_OFFLINE is set,
-		// and its account preference sync unless IMPECCABLE_NO_SWITCH_SYNC is set.
+		// Since engine 0.1.40 the engine sends its catalog roll request unless
+		// IMPECCABLE_OFFLINE is set, and its account preference sync unless
+		// IMPECCABLE_NO_SWITCH_SYNC is set.
 		const fixture = mkdtempSync(join(tmpdir(), "atomic-impeccable-offline-"));
 		try {
 			const engine = join(fixture, "engine");
@@ -1433,6 +1436,39 @@ describe("synced upstream skill trees", () => {
 			};
 			assert.equal(switchesSeenByEngine(undefined, undefined), "1 1");
 			assert.equal(switchesSeenByEngine("0", "yes"), "0 yes");
+		} finally {
+			rmSync(fixture, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps Impeccable's OpenAI plugin mode off in Atomic's package layout", () => {
+		// Since skill-v4.13.8 the launchers and the engine treat the skill as an OpenAI or
+		// ChatGPT plugin when `plugin.json` or `.codex-plugin/plugin.json` sits two folders
+		// above it. They then probe the Codex home, offer to install Codex hooks with npx and
+		// append plugin directives to `context`. Atomic ships the skill at
+		// `<subagents package>/skills/impeccable`, so that folder must never carry either manifest.
+		const packageRoot = join(root, "packages/subagents");
+		for (const manifest of ["plugin.json", ".codex-plugin/plugin.json"]) {
+			assert.equal(
+				existsSync(join(packageRoot, manifest)),
+				false,
+				`the subagents package must not ship ${manifest}`,
+			);
+		}
+		assert.deepEqual(
+			packedPaths(packageRoot).filter((path) => path === "plugin.json" || path.startsWith(".codex-plugin/")),
+			[],
+		);
+		const fixture = mkdtempSync(join(tmpdir(), "atomic-impeccable-plugin-mode-"));
+		try {
+			const engine = join(fixture, "engine");
+			writeFileSync(engine, `#!/bin/sh\nprintf "%s\\n" "engine context"\n`, { mode: 0o755 });
+			const result = spawnSyncCollect(["sh", join(subagentSkills, "impeccable/scripts/impeccable"), "context"], {
+				cwd: fixture,
+				env: { ...process.env, IMPECCABLE_BIN: engine },
+			});
+			assert.equal(result.exitCode, 0, result.stderr.toString());
+			assert.equal(result.stdout.toString(), "engine context\n", "the launcher added text to the engine's context");
 		} finally {
 			rmSync(fixture, { recursive: true, force: true });
 		}

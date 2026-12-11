@@ -4,9 +4,9 @@ description: Operate native desktop applications on macOS, Windows and Linux thr
 hidden: true
 metadata:
     github-path: skills/agent-desktop
-    github-ref: refs/tags/v1.4.0
+    github-ref: refs/tags/v1.4.1
     github-repo: https://github.com/vercel-labs/agent-desktop
-    github-tree-sha: b509439767dfc7cb042a658b69bb21147bc3cfcc
+    github-tree-sha: d5da0edf6bb0d213fc79dc4aaf25f1f99dd7b862
 name: agent-desktop
 ---
 
@@ -14,12 +14,7 @@ name: agent-desktop
 
 ## Critical: headless only by default
 
-Every operation runs headless, which is the default. Add `--headed` only when the
-user explicitly asked for a visible, foreground, or physical operation.
-Some operations exist only in headed mode and return `POLICY_DENIED` headless.
-Then stop and tell the user which operation needs headed mode. Never add
-`--headed` on your own; never switch to headed mode to recover from a headless failure,
-even if an error suggestion proposes it.
+Every operation runs headless, which is the default. Add `--headed` only when the user explicitly asked for a visible, foreground, or physical operation. Some operations exist only in headed mode and return `POLICY_DENIED` headless. Then stop and tell the user which operation needs headed mode. Never add `--headed` on your own; never switch to headed mode to recover from a headless failure, even if an error suggestion proposes it.
 
 `close-app --force` discards unsaved work. Use it only when the user accepts losing unsaved work.
 A recovery suggestion or a fresh-launch requirement does not supply that consent.
@@ -45,7 +40,7 @@ If setup blocks the task, read `agent-desktop skills get platform`:
 - Windows needs an interactive desktop session and sufficient integrity for the target.
 - Linux needs the target's desktop session and a reachable AT-SPI accessibility bus.
 
-Use `agent-desktop <command> --help` for syntax when you need it.
+Use `agent-desktop <command> --help` for syntax, and `agent-desktop version` to match the binary to the skill.
 Permission requests run in a bounded isolated helper. Ask the user before opening
 permission prompts or a visible setup guide.
 
@@ -98,7 +93,7 @@ Attached selector waits usually observe the parent window, not a separate popup.
 A gone match cannot prove that popup closed, and matching text elsewhere can satisfy an appearance wait.
 Use `launch` with a program name or path accepted by the platform. A running
 process or a launch result without `window` does not prove a window is ready.
-`launch --cdp [<port>]` opens a loopback DevTools port on a fresh Chromium-based process and returns `data.cdp`; a running app returns `ACTION_FAILED`, so `close-app` first.
+`launch <program> --cdp [<port>]` (the program comes first; `--cdp` alone picks a port) opens a loopback DevTools port on a fresh Chromium-based process and returns `data.cdp`; a running app returns `ACTION_FAILED`, so `close-app` first. `cdp_endpoint_unavailable` means the port never answered and the app is still running: `close-app` it.
 agent-desktop never talks to the port: hand it to a CDP client. While the port is open, any local process can control the app's web contents, including processes of other accounts on the same machine, because the DevTools port has no authentication.
 Request `--cdp` only for the step that needs it. `close-app` ends the exposure. `launch` returns when a window is seen, when the launched process and everything it started have exited without one, or at the timeout. A launcher that hands its work to another process ends the wait with `delivered_unverified`, no `window` and a `suggestion` that points at `list-windows`. By default `launch` attaches to a running instance and sends nothing. An attached result carries the pid of an instance this call did not start; never close it as your own. `--no-attach` returns `ACTION_FAILED`, `not_delivered`, with the running pids when an instance already runs, on every platform. `--arg` values that start with `-` need `--arg=<value>`. A launch with arguments never attaches silently: Windows and Linux start the program so it forwards them, and macOS opens an explicit file path (absolute, `./`, `~/` or `file://`) as a document. A graceful `close-app` on macOS stops on an open alert or sheet with `ACTION_FAILED`, `details.cause: modal_pending`. Answer the prompt or use `--force`. `press` with `cmd`, `ctrl` or `alt` and `--app` reaches only a frontmost app; for a background app it returns `ACTION_FAILED` with `check: process_focus` and sends nothing. An unconfirmed window focus is `ACTION_FAILED` with `check: window_active`, `not_delivered`; nothing is stale, so bring the window forward and retry.
 
@@ -108,30 +103,32 @@ Request `--cdp` only for the step that needs it. `close-app` ends the exposure. 
   for example `agent-desktop batch '[{"command":"click","args":{"ref_id":"@s8f3k2p9:e5"}},{"command":"wait","args":{"text":"<text>","app":"<app>","timeout":3000}}]'`.
   Entry args mirror the CLI arguments, with `ref_id` for the ref; an unknown field fails with `INVALID_ARGS` naming the accepted ones. `batch` runs sequential steps in one process, but outer `ok: true`
   and exit 0 can include failures. Read each entry's `ok`, even with `--stop-on-error`,
-  which stops later steps after a failure.
+  which stops later steps after a failure. A batch `launch` takes its `--arg` values in the entry's `args` array, as in `{"command":"launch","args":{"app":"<app>","args":["<value>"]}}`.
 - Lifecycle verification: put an action immediately before its event `wait` in the same
   batch so the baseline is captured before the action; a later event wait can miss an
   already-completed transition. A surface a click opens late is a state: `wait --surface <kind> --app <app>`.
-- Targeting: use `find` when the role or name is known; explore a large window with
-  a skeleton snapshot and a `--root` drill.
-- Tables: a table node reports `row_count` and `column_count`; a skeleton keeps it as one
-  node, so drill it with `--root`. `set-value` on a cell that lists `SetValue` writes the
-  cell; read it again to verify. The platform skill says how cells are addressed.
-- Parallel tasks: create a session per task with `session start` and pass `--session`
-  or `AGENT_DESKTOP_SESSION` to every command. Each agent uses refs from its own snapshots.
-- Concurrency: read-only observations of independent targets can run in parallel;
-  actions take turns under the interaction lease. The caller must serialize multi-step
-  edits to the same window because the lease does not make a workflow atomic.
+  A timed-out event `wait` that took a baseline has no recovery hint (`details.retryable: false`): the event may predate its baseline, so a retry repeats the miss; check state with `wait --window`, `wait --surface` or `list-windows`, or put the action in the batch. `wait <ms>` needs no permission; `wait` options of another mode return `INVALID_ARGS`.
+- When the target app exits or never registers during a `wait`, the wait ends with `TIMEOUT` and `details.last_error.code: APP_NOT_FOUND`; check that field before you retry.
+- Several windows or copies of one app make `wait --text|--surface|--menu`, `list-surfaces` and `close-app` return `AMBIGUOUS_TARGET`; repeat with `--window-id <id>` from `list-windows`. `get` and `is` take `--timeout-ms`.
+- Targeting: use `find` when the role or name is known; explore a large window with a skeleton snapshot and a `--root` drill.
+- Tables: a table node reports `row_count` and `column_count` when the platform reports them (macOS: when the app answers `AXRowCount`); a skeleton keeps it as one node, so drill it with `--root`. `set-value` on a cell that lists `SetValue` writes the cell; read it again to verify. The platform skill says how cells are addressed. A cell ref records the cell's text, so it returns `STALE_REF` once that text changes, your own write included, and after rows move; find the cell again.
+- Typing: `type` echo-paces by default and reports `details.typing` (`chunks`, `confirmed_units`, `echo`, `p50_echo_ms`). `contradicted` stops without retyping; `dropped` fails with `TEXT_DROPPED` (`delivered_unverified`) and the confirmed UTF-16 length to resume after; `unavailable` means unreadable or one-shot without echo. `--interval-ms` skips echo pacing.
+- MCP: `agent-desktop mcp` serves every command as an MCP tool over stdio, named `desktop_<command>`. Global flags given to `mcp`, such as `--session`, apply to every call, and a session that `desktop_session_start` creates is the one later calls use until `desktop_session_end`; do not start `mcp --headed` unless the user asked for headed mode.
+- Window and scroll control: `focus-window` returns `POLICY_DENIED` headless on every platform, before anything is sent; `minimize`, `maximize`, `restore`, `resize-window`, `move-window`, `scroll` and `scroll-to` follow the platform skill's headless refusals. Use `--headed focus-window` only when the user asks for a visible focus change.
+- Window sizes: `resize-window --width` and `--height` are points on macOS and pixels on Windows and Linux. A verified report names the unit in `details.units`: `points`, `px`, or `pixels`.
+- Parallel tasks: create a session per task with `session start` (the `session` command) and pass `--session` or `AGENT_DESKTOP_SESSION` to every command. Each agent uses refs from its own snapshots. Agents that share one session share its snapshot store, which keeps at most the newest 128 snapshots, so one agent that snapshots in a loop evicts the refs of the others (`SNAPSHOT_NOT_FOUND`). Give every agent its own session.
+- Concurrency: read-only observations of independent targets can run in parallel; actions take turns under the interaction lease. The caller must serialize multi-step edits to the same window because the lease does not make a workflow atomic.
 - Visible cursors: `session start --cursor` enables the overlay on macOS, Windows,
   and Linux X11, not Wayland. It is presentation only, sends no input, and needs no `--headed`.
 - Several cursors: add `--multi-agent` when starting a cursor session and pass a distinct
   `--agent-id` per agent on its commands; this does not change session or ref ownership.
-- Review afterwards: sessions trace by default; inspect the session with `trace show`
+- Review afterwards: sessions trace by default; inspect the session with `trace` (`trace show`)
   or make a self-contained viewer with `trace export`.
 - Launch takes `--arg <value>` (repeatable; `--arg=-x` for a leading `-`), `--env KEY=VALUE` (no repeated key) and `--cwd <dir>`.
   `wait --window <title>` needs part of the title; with none, put `wait --event window-opened --app "<app>"` after the opener in one batch.
+  `wait --element <ref> --predicate actionable` judges a click; for a text field add `--action type`, `set-value` or `clear`, or it returns `POLICY_DENIED`.
 - `--stdin` keeps a trailing newline in the value. Send exact text with `printf '%s' "<text>"`; PowerShell appends a line ending to piped strings.
-- Saving into a folder: a Save panel's name field takes a file name, not a path (macOS shows `/` as `:`). Pick the folder with the
+- Saving into a folder: a Save panel's name field is for a file name (macOS shows `/` as `:`); a GTK panel on Linux also accepts a full path and writes there. Pick the folder with the
   Where pop-up, which needs headed mode, so ask first. Check the file on disk. `--trace PATH` needs a private file you own,
   and on Windows a private folder too (one that grants `Users` write is refused).
 - `press --app` reaches a background app only where the platform can: macOS for `return`, `escape` or an app with a focused element; Windows and Linux need the target in front (`ACTION_FAILED`, `not_delivered`).
@@ -161,6 +158,9 @@ row), at capture and resolution. Values and bounds are not identity.
   the observation before acting.
 - `SNAPSHOT_NOT_FOUND` means the snapshot is absent in the current scope. Check the
   session before taking a replacement snapshot.
+- `TREE_TOO_LARGE` means one snapshot's ref map is above 1 MB. Nothing was sent. Retry with
+  `snapshot --skeleton`, then `--root` on one subtree; `details.observed_depth` is the deepest ref, so a
+  lower `--max-depth` helps only a deep tree.
 
 Read `data.complete` even on success: `complete: false` or `truncated` means missing
 evidence, not absence; use a larger budget or drill a proven root.
@@ -210,13 +210,13 @@ is unsafe or missing, read live state first and never repeat an action blindly; 
 
 Held input fails closed: `key-down`, `key-up`, `mouse-down`, and `mouse-up` cannot
 hold input across CLI calls until daemon-owned release exists. They return
-`ACTION_NOT_SUPPORTED`; headless mouse holds return `POLICY_DENIED` first.
-Use atomic input commands instead, subject to the same headless rule.
+`ACTION_NOT_SUPPORTED` with `not_delivered`, headless and `--headed` alike.
+Use atomic commands instead (`hover`, `mouse-move`, `mouse-wheel`, `drag` and `triple-click` are headed input); `list-displays` reports displays, `open-system-surface` opens a shell surface, and `clipboard-get`, `clipboard-set` and `clipboard-clear` read or write the clipboard; the same headless rule applies.
 
+`mouse-click` with `--window-id <id> --window-xy X,Y` is headless and window-relative (macOS, Windows, Linux; Windows refuses a covered point, Linux does not check cover); it acts on the element at the point like `click`, and a click that would show a menu or open a dialog is refused with `POLICY_DENIED` without `--headed`; macOS posts a click to the app when none is pressable, Windows and Linux return `ACTION_NOT_SUPPORTED`; an outside point is refused unsent. Side modifiers `lcmd rcmd lctrl rctrl lopt ropt lshift rshift` work in `press`.
 Do not bypass a blocked shortcut with `--force` unless the user authorized its
 effect. Notification indices are positions, not identities: list again and copy
 the expected app and title before a single-item mutation.
 
-Batch is not a transaction and does not roll back earlier entries.
-Never read a value through an app's own Copy command: it replaces the user's clipboard.
+Batch is not a transaction and does not roll back earlier entries. Never read a value through an app's own Copy command: it replaces the user's clipboard.
 Treat snapshots, screenshots, notification bodies, clipboard reads, and session artifacts as sensitive data.
