@@ -8,8 +8,8 @@ Atomic 0.12.3-alpha.4 keeps Intercom messages for a released subagent until the 
 
 It includes these updates:
 
-- **Messages wait for a slow subagent.** A message to a released subagent no longer fails when the subagent needs more than its hold to register again after its wake. The send is answered `queued`, and Intercom keeps the message until the subagent registers. The message fails only if the parent session gives the subagent up or stays away for 7 days ([#8145](https://github.com/bastani-inc/atomic/pull/8145), [#8142](https://github.com/bastani-inc/atomic/pull/8142))
-- **Messages from other hosts survive a restart.** In a multi-node setup, a message from another host can wait for a released subagent over its wake limit. That message now survives a restart of the sender's broker. The subagent gets each such message one time, in order, at its next allowed wake ([#8137](https://github.com/bastani-inc/atomic/pull/8137))
+- **Messages wait for a slow subagent.** A message to a released subagent no longer fails when the subagent needs more than its hold to register again after its wake. The send is answered `queued`, and Intercom keeps the message until the subagent registers. The message fails if the parent session gives the subagent up or stays away for 7 days. It also fails if another session takes the place of the subagent ([#8145](https://github.com/bastani-inc/atomic/pull/8145), [#8142](https://github.com/bastani-inc/atomic/pull/8142))
+- **Messages from other hosts survive a restart.** In a multi-node setup, a message from another host can wait for a released subagent over its wake limit. That message now survives a restart of the sender's broker. After the restart, the broker holds the message again for the same reservation and delivers it in order to that subagent. If the broker cannot confirm that reservation, the sender gets a failure ([#8137](https://github.com/bastani-inc/atomic/pull/8137))
 
 ### Fixed
 
