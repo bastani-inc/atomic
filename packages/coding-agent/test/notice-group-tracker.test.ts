@@ -825,6 +825,25 @@ describe("a folded group of resumed subagents", () => {
 		assert.match(expanded.join("\n"), /◯ builder-6cdcd805-1 runs as task-1-0-2041 · message arrived/);
 	});
 
+	test("a later resume of the same subagent says what woke it that time: a sender stays only with its own new task", () => {
+		const woken = [
+			wakeFor(builder.target, builder.childId, "build-bot"),
+			attemptFor({ ...builder, taskId: "task-1-0-2041", reason: "intercom-message" }),
+		];
+
+		const byResult = fold([...woken, attemptFor({ ...builder, taskId: "task-1-0-2046", reason: "tool-result" })], 80);
+		assert.equal(byResult.group.counts.resumed, 1);
+		assert.deepEqual(byResult.collapsed, [" ▸ builder-6cdcd805-1 resumed — result arrived  (ctrl+o to expand)"]);
+
+		const byAnotherMessage = fold(
+			[...woken, attemptFor({ ...builder, taskId: "task-1-0-2047", reason: "intercom-message" })],
+			80,
+		);
+		assert.deepEqual(byAnotherMessage.collapsed, [
+			" ▸ builder-6cdcd805-1 resumed — message arrived  (ctrl+o to expand)",
+		]);
+	});
+
 	test("two subagents list newest first with who woke each, and the expand key shortens before who woke one goes", () => {
 		const notices = [
 			wakeFor(builder.target, builder.childId, "build-bot"),

@@ -27,6 +27,8 @@ export interface ResumedSubagent {
 	readonly trigger: string;
 	/** Who sent the Intercom message that woke it, when a wake notice named them. */
 	readonly sender?: string;
+	/** Set by a wake notice: the attempt notice of that same resume follows it, and keeps its sender. */
+	readonly awaitsAttempt?: true;
 }
 
 export interface NoticeGroupMemberSummary {
@@ -67,6 +69,7 @@ type OwnDataResult = { readonly ok: true; readonly value: unknown } | { readonly
 type OwnArrayResult = { readonly ok: true; readonly items: readonly unknown[] } | { readonly ok: false };
 
 const STANDALONE: NoticeGroupRole = { kind: "standalone" };
+const MESSAGE_ARRIVED = "message arrived";
 const INTERCOM_WAKE_TYPE = "intercom_subagent_wake";
 const INTERCOM_MESSAGE_TYPE = "intercom_message";
 const SUBAGENT_ATTEMPT_TYPE = "subagent-attempt";
@@ -193,7 +196,7 @@ function classifyWake(content: unknown, detailsValue: unknown): BurstNoticeClass
 			? `Woke ${shortChild} for ${shortSender}`
 			: `Woke ${shortChild}`
 		: "Woke subagent";
-	const trigger = shortSender ? `message from ${shortSender}` : "message arrived";
+	const trigger = shortSender ? `message from ${shortSender}` : MESSAGE_ARRIVED;
 	const headline = shortChild ? `${shortChild} resumed · ${trigger}` : label.toLowerCase();
 	let childId = "";
 	if (details) {
@@ -211,7 +214,17 @@ function classifyWake(content: unknown, detailsValue: unknown): BurstNoticeClass
 			compactLabel: label,
 			...(preview ? { compactDetail: preview } : {}),
 			...(shortChild && key
-				? { resumed: [{ key, name: shortChild, trigger, ...(shortSender ? { sender: shortSender } : {}) }] }
+				? {
+						resumed: [
+							{
+								key,
+								name: shortChild,
+								trigger,
+								...(shortSender ? { sender: shortSender } : {}),
+								awaitsAttempt: true,
+							},
+						],
+					}
 				: {}),
 		},
 	};
@@ -219,7 +232,7 @@ function classifyWake(content: unknown, detailsValue: unknown): BurstNoticeClass
 
 /** What woke a subagent, as an attempt notice's reason names it. */
 const ATTEMPT_TRIGGERS: Readonly<Record<string, string>> = {
-	"intercom-message": "message arrived",
+	"intercom-message": MESSAGE_ARRIVED,
 	"tool-result": "result arrived",
 	resume: "resume requested",
 	"session-restore": "session restored",
@@ -721,8 +734,9 @@ export function isNoticeMemberExpanded(
 const CATEGORY_ORDER: readonly NoticeGroupCategory[] = ["finished", "resumed", "messages", "heartbeats"];
 
 /**
- * Count one member into its group and return the group's new latest headline. A subagent that a wake notice and its
- * attempt notice both report counts once, keeps the named sender over a bare reason, and moves to the front.
+ * Count one member into its group and return the group's new latest headline. Each subagent counts once and moves to
+ * the front. The attempt notice that follows a wake notice reports the same resume, so the subagent keeps the sender the
+ * wake named; any later resume says what woke it that time.
  */
 function countMember(group: NoticeGroupState, summary: NoticeGroupMemberSummary): string {
 	if (summary.category !== "resumed" || !summary.resumed?.length) {
@@ -736,7 +750,15 @@ function countMember(group: NoticeGroupState, summary: NoticeGroupMemberSummary)
 		const at = list.findIndex((known) => known.key === subject.key);
 		const previous = at === -1 ? undefined : list.splice(at, 1)[0];
 		if (previous === undefined) group.counts.resumed += 1;
-		kept = previous?.sender !== undefined && subject.sender === undefined ? previous : subject;
+		const sameResume = previous?.awaitsAttempt && !subject.awaitsAttempt && subject.trigger === MESSAGE_ARRIVED;
+		kept = sameResume
+			? {
+					key: previous.key,
+					name: previous.name,
+					trigger: previous.trigger,
+					...(previous.sender === undefined ? {} : { sender: previous.sender }),
+				}
+			: subject;
 		list.unshift(kept);
 	}
 	return summary.resumed.length === 1 && kept ? `${kept.name} resumed · ${kept.trigger}` : summary.headline;
