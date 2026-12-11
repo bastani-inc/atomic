@@ -1,0 +1,3 @@
+### Changed
+
+- Updated the bundled `impeccable` skill from v4.13.6 to v4.13.8, with engine v0.1.42. If `IMPECCABLE_BIN` names a file that doesn't exist or can't run, Impeccable now stops with an error instead of using another engine. If you're signed in to an Impeccable Pro or Team plan and your project has no GitHub remote, the skill ends new work by suggesting Impeccable's Foundations checks. Telemetry, update checks, sign-in offers, catalog requests, and account preference sync stay off by default, and a value that you set yourself stays in effect ([#PRNUM](https://github.com/bastani-inc/atomic/pull/PRNUM)).
