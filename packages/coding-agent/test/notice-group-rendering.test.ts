@@ -127,10 +127,7 @@ describe("CustomMessageComponent notice group disclosure", () => {
 		const r1 = cleanRows(c1.render(120));
 		assert.equal(r1.length, 2, r1.join("\n"));
 		assert.equal(r1[0], "");
-		assert.match(
-			r1[1] ?? "",
-			/▸ 3 agent updates · 2 finished · 1 resumed — latest: worker: build-runner merged #1803/,
-		);
+		assert.match(r1[1] ?? "", /▸ 2 finished · 1 resumed — worker: build-runner merged #1803/);
 		assert.deepEqual(c2.render(120), []);
 		assert.deepEqual(c3.render(120), []);
 
@@ -141,10 +138,10 @@ describe("CustomMessageComponent notice group disclosure", () => {
 		const expThird = cleanRows(c3.render(120));
 		assert.equal(expHead.length, 3, expHead.join("\n"));
 		assert.equal(expHead[0], "");
-		assert.match(expHead[1] ?? "", /▾ 3 agent updates · 2 finished · 1 resumed/);
+		assert.match(expHead[1] ?? "", /▾ 2 finished · 1 resumed/);
 		assert.match(expHead[2] ?? "", /⎿.*worker finished.*First line/);
 		assert.equal(expSecond.length, 1);
-		assert.match(expSecond[0] ?? "", /Woke subagent-scout-…-1 for build-runner/);
+		assert.match(expSecond[0] ?? "", /Woke scout-12345678-1 for build-runner/);
 		assert.equal(expThird.length, 1);
 		assert.match(expThird[0] ?? "", /worker finished.*build-runner merged #1803/);
 
@@ -222,7 +219,7 @@ describe("CustomMessageComponent notice group disclosure", () => {
 		tracker.append(m3, (role) => c3.setNoticeGroupRole(role), c3);
 		assert.deepEqual(c3.render(120), [], "newly joined member of a collapsed group must render 0 rows");
 		const headRows = cleanRows(c1.render(120));
-		assert.match(headRows[1] ?? "", /▸ 3 finished — latest: worker: Third/);
+		assert.match(headRows[1] ?? "", /▸ 3 finished — worker: Third/);
 	});
 });
 
@@ -245,7 +242,7 @@ describe("RemoteCustomMessageComponent notice group rendering", () => {
 		// Collapsed: rendered synchronously on host, 0 IPC.
 		const headCollapsed = cleanRows(r1.render(120));
 		assert.equal(headCollapsed.length, 2);
-		assert.match(headCollapsed[1] ?? "", /▸ 2 finished — latest: worker: Remote second/);
+		assert.match(headCollapsed[1] ?? "", /▸ 2 finished — worker: Remote second/);
 		assert.deepEqual(r2.render(120), []);
 		assert.equal(
 			sent.filter((cmd) => cmd.type === "engine_message_render").length,

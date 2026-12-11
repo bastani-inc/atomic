@@ -162,9 +162,9 @@ describe("intercom_subagent_wake notice card renderer", () => {
 		expect({ collapsed, expanded: render() }).toMatchInlineSnapshot(`
 			{
 			  "collapsed": "
-			 ↻ Woke subagent-debugger-…-7 for a message from subagent-worker-…-3 · 確認: please check the fixture.… (f8 to expand)",
+			 ↻ Woke debugger-45255a2f-7 for a message from worker-45255a2f-3 · 確認: please check the fixture.… (f8 to expand)",
 			  "expanded": "
-			 ↻ Woke subagent-debugger-…-7 for a message from subagent-worker-…-3 · result arrives here
+			 ↻ Woke debugger-45255a2f-7 for a message from worker-45255a2f-3 · result arrives here
 			   ⎿  Subagent  subagent-debugger-45255a2f-7 · 45255a2f:6
 			      From      subagent-worker-45255a2f-3
 			      Sender ID 133acdf4-dc40-4f80-865c-ba1931d0a8cc
@@ -221,12 +221,15 @@ describe("intercom_subagent_wake notice card renderer", () => {
 		const line120 = rows120[1]!;
 		assert.ok(!line120.includes("[intercom_subagent_wake]"), "must not render bracketed customType");
 		assert.ok(line120.startsWith(" ↻ "), `expected wake glyph prefix, got: ${line120}`);
-		assert.ok(line120.includes("Woke subagent-debugger-…-7 for a message from subagent-worker-…-3"));
+		assert.ok(line120.includes("Woke debugger-45255a2f-7 for a message from worker-45255a2f-3"));
 		assert.ok(
 			line120.includes("· result arrives here"),
 			"120-col header should include dim result-arrives-here hint",
 		);
-		assert.ok(!line120.includes("45255a2f"), "collapsed line must keep IDs readable, not raw run hashes");
+		assert.ok(
+			!line120.includes("subagent-"),
+			"collapsed line names each subagent as its Intercom target without the `subagent-` prefix",
+		);
 		assert.ok(visibleWidth(line120) <= 120);
 
 		// At 80 cols: drops trailing dim hint BEFORE truncating either readable name!
@@ -234,7 +237,7 @@ describe("intercom_subagent_wake notice card renderer", () => {
 		assert.equal(rows80.length, 2, `expected 1 compact row at 80 cols, got:\n${rows80.join("\n")}`);
 		const line80 = rows80[1]!;
 		assert.ok(
-			line80.includes("Woke subagent-debugger-…-7 for a message from subagent-worker-…-3"),
+			line80.includes("Woke debugger-45255a2f-7 for a message from worker-45255a2f-3"),
 			`80-col line must keep both readable names intact, got: ${line80}`,
 		);
 		assert.ok(visibleWidth(line80) <= 80);
@@ -313,7 +316,7 @@ describe("intercom_subagent_wake notice card renderer", () => {
 			},
 		});
 		const aliasLine = plain(new CustomMessageComponent(aliasMsg, light).render(120))[1]!;
-		assert.ok(aliasLine.includes("subagent-codebase-analyzer-…-12"));
+		assert.ok(aliasLine.includes("codebase-analyzer-abcdef12-12"));
 		assert.ok(aliasLine.includes("session 01a1f9cf"));
 		assert.ok(!aliasLine.includes("710e-7473-97ee"));
 
@@ -328,7 +331,7 @@ describe("intercom_subagent_wake notice card renderer", () => {
 		const legacyMsg = wakeMessage({ details: undefined });
 		const legacyLine = plain(new CustomMessageComponent(legacyMsg, light).render(120))[1]!;
 		assert.ok(!legacyLine.includes("[intercom_subagent_wake]"));
-		assert.ok(legacyLine.includes("Woke subagent-debugger-…-7 for a message from subagent-worker-…-3"));
+		assert.ok(legacyLine.includes("Woke debugger-45255a2f-7 for a message from worker-45255a2f-3"));
 
 		// Terminal control escape injection
 		const evilMsg = wakeMessage({

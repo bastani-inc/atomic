@@ -166,7 +166,7 @@ test("a notice for another session is not delivered here", () => {
 	assert.deepEqual(pi.sent, []);
 });
 
-test("the card shows each child that runs again on one line, and its child ID and Intercom target when expanded", () => {
+test("the card names each child that runs again and what woke it on one line, and shows its tasks, child ID and Intercom target when expanded", () => {
 	const message = {
 		customType: SUBAGENT_ATTEMPT_NOTICE_TYPE,
 		details: { attempts: [builder, { ...reviewer, reason: "resume" as const }] },
@@ -180,11 +180,14 @@ test("the card shows each child that runs again on one line, and its child ID an
 			.map((line) => stripVTControlCharacters(line).trimEnd())
 			.filter(Boolean);
 
-	assert.deepEqual(lines(collapsed).slice(0, 1), [
-		" ◯ builder runs again as task-1-0-5 · replaces task-1-0-2 · result arrived",
-	]);
+	assert.deepEqual(lines(collapsed).slice(0, 1), [" ◯ builder-6cdcd805-1 resumed · result arrived"]);
+	assert.ok(
+		!lines(collapsed).some((line) => line.includes("task-")),
+		"the folded card leaves task IDs to the expanded view",
+	);
 	const text = lines(expanded).join("\n");
-	assert.match(text, /reviewer runs again as task-1-0-6 · replaces task-1-0-3 · resumed/);
+	assert.match(text, /reviewer-77aa11bb-1 resumed · resume requested/);
+	assert.match(text, /Task: task-1-0-6, replacing task-1-0-3/);
 	assert.match(text, /Child ID: 6cdcd805:0 · Intercom target: subagent-builder-6cdcd805-1/);
 	assert.equal(renderSubagentAttemptNotice({ customType: "other", details: {} }, { expanded: false }), undefined);
 });

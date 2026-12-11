@@ -235,10 +235,10 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		await emit(mode, { type: "message_start", message: peerMsg("build-runner", "Queued #1804") });
 
 		let lines = renderLines(mode.chatContainer, 140);
-		assert.equal(lines.filter((l) => l.includes("▸ 4 agent updates")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 2 resumed · 1 message")).length, 1, lines.join("\n"));
 		assert.match(
-			lines.find((l) => l.includes("▸ 4 agent updates")) ?? "",
-			/▸ 4 agent updates · 1 finished · 2 resumed · 1 message — latest: build-runner: Queued #1804/,
+			lines.find((l) => l.includes("▸ 1 finished · 2 resumed · 1 message")) ?? "",
+			/▸ 1 finished · 2 resumed · 1 message — build-runner: Queued #1804/,
 		);
 		assertNoDoubleBlankRows(lines);
 
@@ -254,8 +254,8 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		await emit(mode, { type: "message_start", message: doneMsg(3, "All clean") });
 
 		lines = renderLines(mode.chatContainer, 140);
-		assert.equal(lines.filter((l) => l.includes("▸ 4 agent updates")).length, 1, lines.join("\n"));
-		assert.equal(lines.filter((l) => l.includes("▸ 2 agent updates")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 2 resumed · 1 message")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 1 heartbeat")).length, 1, lines.join("\n"));
 		assert.ok(
 			lines.some((l) => l.includes("failed") && l.includes("worker")),
 			lines.join("\n"),
@@ -274,7 +274,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		mode.toggleToolOutputExpansion();
 		lines = renderLines(mode.chatContainer, 140);
 		assert.ok(
-			lines.some((l) => l.includes("▾ 4 agent updates")),
+			lines.some((l) => l.includes("▾ 1 finished · 2 resumed · 1 message")),
 			lines.join("\n"),
 		);
 		assert.ok(
@@ -286,14 +286,14 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 			lines.join("\n"),
 		);
 		assert.ok(
-			lines.some((l) => l.includes("▾ 2 agent updates")),
+			lines.some((l) => l.includes("▾ 1 finished · 1 heartbeat")),
 			lines.join("\n"),
 		);
 
 		mode.toggleToolOutputExpansion();
 		lines = renderLines(mode.chatContainer, 140);
-		assert.equal(lines.filter((l) => l.includes("▸ 4 agent updates")).length, 1, lines.join("\n"));
-		assert.equal(lines.filter((l) => l.includes("▸ 2 agent updates")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 2 resumed · 1 message")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 1 heartbeat")).length, 1, lines.join("\n"));
 	});
 
 	test("notices arriving mid-stream before streamingComponent still fold into one group", async () => {
@@ -311,7 +311,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		await emit(mode, { type: "message_end", message: assistant });
 
 		const lines = renderLines(mode.chatContainer, 140);
-		assert.equal(lines.filter((l) => l.includes("▸ 3 agent updates")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 2 resumed")).length, 1, lines.join("\n"));
 		assert.ok(
 			lines.some((l) => l.includes("Working on it...")),
 			lines.join("\n"),
@@ -345,29 +345,19 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		mode.rebuildChatFromMessages();
 
 		let lines = renderLines(mode.chatContainer, 140);
-		assert.equal(
-			lines.filter((l) => l.includes("▸ 3 agent updates · 1 finished · 2 resumed")).length,
-			1,
-			lines.join("\n"),
-		);
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 2 resumed")).length, 1, lines.join("\n"));
 		assert.ok(
 			lines.some((l) => l.includes("Second failed")),
 			lines.join("\n"),
 		);
-		assert.equal(
-			lines.filter((l) => l.includes("▸ 2 agent updates · 1 finished · 1 message")).length,
-			1,
-			lines.join("\n"),
-		);
+		assert.equal(lines.filter((l) => l.includes("▸ 1 finished · 1 message")).length, 1, lines.join("\n"));
 		assertNoDoubleBlankRows(lines);
 
 		// A new live notice arriving right after reopen joins the reopened tail group in place!
 		await emit(mode, { type: "message_start", message: doneMsg(4, "Fourth done live") });
 		lines = renderLines(mode.chatContainer, 140);
 		assert.equal(
-			lines.filter((l) =>
-				l.includes("▸ 3 agent updates · 2 finished · 1 message — latest: worker: Fourth done live"),
-			).length,
+			lines.filter((l) => l.includes("▸ 2 finished · 1 message — worker: Fourth done live")).length,
 			1,
 			lines.join("\n"),
 		);
@@ -411,7 +401,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 
 		// Click the collapsed group summary row via handleTranscriptBlockClick
 		const renderedBefore = renderLines(mode.chatContainer, 120);
-		const summaryRowIndex = renderedBefore.findIndex((line) => line.includes("▸ 12 agent updates"));
+		const summaryRowIndex = renderedBefore.findIndex((line) => line.includes("▸ 11 finished · 1 resumed"));
 		assert.ok(summaryRowIndex >= 0, renderedBefore.join("\n"));
 
 		const mouseEvent = {
@@ -434,11 +424,11 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 
 		const renderedAfter = renderLines(mode.chatContainer, 120);
 		assert.ok(
-			renderedAfter.some((line) => line.includes("▾ 12 agent updates")),
+			renderedAfter.some((line) => line.includes("▾ 11 finished · 1 resumed")),
 			renderedAfter.join("\n"),
 		);
 		assert.ok(
-			renderedAfter.some((line) => line.includes("Woke subagent-scout-…-1")),
+			renderedAfter.some((line) => line.includes("Woke scout-12345678-1")),
 			renderedAfter.join("\n"),
 		);
 		assert.ok(
@@ -457,7 +447,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		assert.equal(groupComp.toggleClickAtRow(1, 120), true);
 		await emit(mode, { type: "message_start", message: doneMsg(12, "Summary 12") });
 		const afterAppend = renderLines(mode.chatContainer, 120);
-		assert.ok(afterAppend.some((line) => line.includes("▾ 13 agent updates")));
+		assert.ok(afterAppend.some((line) => line.includes("▾ 12 finished · 1 resumed")));
 		assert.ok(!afterAppend.some((line) => line.includes("Full detail A")));
 	});
 
@@ -478,7 +468,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 				stripTerminalSequences(layout.at(row) ?? ""),
 			);
 			assert.ok(
-				painted.some((line) => line.includes("▸ 65 resumed")),
+				painted.some((line) => line.includes("▸ 65 subagents resumed")),
 				painted.join("\n"),
 			);
 			assert.equal(
@@ -512,7 +502,7 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 				host.applyAgentEvent({ type: "message_start", message: wakeMsg(65) });
 				const body = host.renderBody(100, 12).map((line) => stripTerminalSequences(line));
 				assert.ok(
-					body.some((line) => line.includes("▸ 65 resumed")),
+					body.some((line) => line.includes("▸ 65 subagents resumed")),
 					body.join("\n"),
 				);
 				assert.ok(
@@ -534,18 +524,21 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 			host.applyAgentEvent({ type: "message_start", message: wakeMsg(67) });
 			const expandedLive = host.renderBody(120, 24).map((line) => stripTerminalSequences(line));
 			assert.ok(
-				expandedLive.some((line) => line.includes("▾ 2 resumed")),
+				expandedLive.some((line) => line.includes("▾ 2 subagents resumed")),
 				expandedLive.join("\n"),
 			);
-			assert.ok(!expandedLive.some((line) => line.includes("▸ 2 resumed")), expandedLive.join("\n"));
+			assert.ok(!expandedLive.some((line) => line.includes("▸ 2 subagents resumed")), expandedLive.join("\n"));
 
 			host.replaceMessages([wakeMsg(70), wakeMsg(71)]);
 			const expandedReplaced = host.renderBody(120, 24).map((line) => stripTerminalSequences(line));
 			assert.ok(
-				expandedReplaced.some((line) => line.includes("▾ 2 resumed")),
+				expandedReplaced.some((line) => line.includes("▾ 2 subagents resumed")),
 				expandedReplaced.join("\n"),
 			);
-			assert.ok(!expandedReplaced.some((line) => line.includes("▸ 2 resumed")), expandedReplaced.join("\n"));
+			assert.ok(
+				!expandedReplaced.some((line) => line.includes("▸ 2 subagents resumed")),
+				expandedReplaced.join("\n"),
+			);
 		} finally {
 			host.dispose();
 		}
@@ -1275,7 +1268,7 @@ describe("ChatMessageEntry & LiveChatEntriesController notice grouping", () => {
 		});
 		assert.ok(headComp instanceof CustomMessageComponent);
 		const headLines = headComp.render(140).map((line) => stripTerminalSequences(line).trimEnd());
-		assert.match(headLines[1] ?? "", /▸ 3 agent updates · 1 finished · 1 resumed · 1 message/);
+		assert.match(headLines[1] ?? "", /▸ 1 finished · 1 resumed · 1 message/);
 
 		// LiveChatEntriesController matches batch grouping
 		const liveEntries: Array<{ role: string }> = [];

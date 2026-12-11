@@ -69,7 +69,8 @@ When you read the transcript, you can use these pointer and scroll actions:
 
 - **Expand or collapse one block:** Click an expandable block to toggle it. The other blocks do not change. Expandable blocks are tool calls, grouped summaries, `!` shell blocks, cards of finished agents, and compaction boundaries. To toggle all blocks at the same time, press `Ctrl+O`.
 - **Examine grouped agent and task notices:** Two or more routine background notices can arrive one after the other. Examples are completed tasks, resumed subagents, informational Intercom messages, and healthy heartbeats.
-  - Atomic shows these notices as one summary line. The line shows the count for each kind and the latest headline. It updates when more notices arrive.
+  - Atomic shows these notices as one summary line, which updates when more notices arrive. The line counts each kind and shows the newest notice, for example `▸ 2 finished · 1 message — worker: All tests pass`.
+  - When every notice is about resumed subagents, the line names each subagent by its Intercom name and says what woke it, for example `▸ 2 subagents resumed — reviewer-77aa11bb-1 (tester-2b3c4d5e-5), +1`. Each subagent counts once. To see the task that each one runs as, expand the line.
   - To list each notice in the order of arrival, click the summary line. To expand the full body of an item, click the item. To expand all items, press `Ctrl+O`.
   - Some notices always break the group and stay visible separately: failed tasks, Intercom questions that wait for a reply, delivery errors, interrupts, and alerts.
 - **Follow tool calls that run together:** The agent can run `read`, `search`, or `find` calls one after the other. In subagent and task chats, this also applies to `bash` calls.

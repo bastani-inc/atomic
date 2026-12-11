@@ -494,7 +494,7 @@ describe("resumed sessions keep intercom and web-access dormant for new custom_m
 				theme,
 			)!.render(120),
 		).join("\n");
-		assert.ok(rendered.includes("Woke subagent-debugger-…-7 for a message from subagent-worker-…-3"));
+		assert.ok(rendered.includes("Woke debugger-45255a2f-7 for a message from worker-45255a2f-3"));
 		assert.equal(loadCount, 0, "rendering the wake card must stay dormant");
 	});
 

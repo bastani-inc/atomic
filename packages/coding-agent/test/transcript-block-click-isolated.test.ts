@@ -541,11 +541,11 @@ test("clicking an Intercom subagent wake notice in the isolated host expands ful
 		timestamp: 1,
 	};
 	const card = chat.message(wake);
-	await chat.waitFor(/Woke subagent-debugger-…-7 for a message from subagent-worker-…-3/);
+	await chat.waitFor(/Woke debugger-45255a2f-7 for a message from worker-45255a2f-3/);
 	assert.equal(card.isExpanded(), false);
 	assert.equal(chat.shows(/\[intercom_subagent_wake\]/), false);
 
-	await chat.click(/Woke subagent-debugger-…-7/, "Woke");
+	await chat.click(/Woke debugger-45255a2f-7/, "Woke");
 	await chat.waitFor(/subagent-debugger-45255a2f-7 · 45255a2f:6/);
 	assert.equal(card.isExpanded(), true);
 	assert.ok(chat.shows(/Result stays with this session and arrives here\./));

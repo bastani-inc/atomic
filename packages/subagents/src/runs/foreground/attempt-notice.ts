@@ -103,9 +103,17 @@ const REASON_TEXT: Readonly<Record<SubagentAttemptReason, string>> = {
 const REASON_LABEL: Readonly<Record<SubagentAttemptReason, string>> = {
 	"tool-result": "result arrived",
 	"intercom-message": "message arrived",
-	resume: "resumed",
-	"session-restore": "restored",
+	resume: "resume requested",
+	"session-restore": "session restored",
 };
+
+const SUBAGENT_TARGET = /^subagent-(.+-[0-9a-f]{6,}-\d+)$/i;
+
+/** A child's name on its card: its Intercom target without the `subagent-` prefix, as the wake notices show it. */
+function cardName(attempt: SubagentAttempt): string {
+	const target = attempt.intercomTarget === undefined ? undefined : SUBAGENT_TARGET.exec(attempt.intercomTarget);
+	return target?.[1] ?? attempt.intercomTarget ?? `${attempt.agent} ${attempt.childId}`;
+}
 
 function replacing(attempt: SubagentAttempt): string {
 	return attempt.previousTaskId === undefined ? "" : `, replacing ${attempt.previousTaskId}`;
@@ -173,7 +181,10 @@ class AttemptNoticeComponent implements Component {
 	}
 }
 
-/** The card of a notice: one line per child that runs again; expanded, its child ID and Intercom target. */
+/**
+ * The card of a notice: one line per child that runs again, naming it and what woke it. Expanded, it shows the task it
+ * runs as now, the task that one replaces, and its child ID and Intercom target: task IDs are for `wait`, not for reading.
+ */
 export function renderSubagentAttemptNotice(
 	message: { readonly customType?: string; readonly details?: unknown },
 	options: { readonly expanded: boolean; readonly outputPad?: number },
@@ -188,13 +199,10 @@ export function renderSubagentAttemptNotice(
 				new NoticeLine(
 					{
 						status: "agent-running",
-						label: attempt.agent,
-						outcome: `runs again as ${attempt.taskId}`,
-						meta: [
-							...(attempt.previousTaskId === undefined ? [] : [`replaces ${attempt.previousTaskId}`]),
-							REASON_LABEL[attempt.reason],
-						],
-						detail: reachedAt(attempt),
+						label: cardName(attempt),
+						outcome: "resumed",
+						meta: [REASON_LABEL[attempt.reason]],
+						detail: [`Task: ${attempt.taskId}${replacing(attempt)}`, reachedAt(attempt)].join("\n"),
 						...(options.outputPad === undefined ? {} : { outputPad: options.outputPad }),
 					},
 					options.expanded,
