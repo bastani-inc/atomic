@@ -513,7 +513,7 @@ function renderOutcomeNotice(
 }
 
 describe("send outcomes share the Intercom block", () => {
-	test("every send outcome, an ask and a reply lead with a coloured status word under the same header", () => {
+	test("every send outcome, an ask and a reply lead with a coloured status word under the same header (#8150)", () => {
 		expect(
 			Object.fromEntries(
 				Object.entries(OUTCOMES).map(([name, outcome]) => [name, stripTerminalSequences(renderOutcome(outcome))]),
@@ -541,7 +541,7 @@ describe("send outcomes share the Intercom block", () => {
 		}
 	});
 
-	test("expanded, a status word keeps everything its collapsed line shortened", () => {
+	test("expanded, a status word keeps everything its collapsed line shortened (#8150)", () => {
 		const finished = stripTerminalSequences(renderOutcome(OUTCOMES["queued for a finished subagent"]!, true));
 		assert.match(
 			finished,
@@ -555,7 +555,7 @@ describe("send outcomes share the Intercom block", () => {
 		);
 	});
 
-	test("a send or ask that went on in the background reports its outcome in the block of the call, marked in background", () => {
+	test("a send or ask that went on in the background reports its outcome in the block of the call, marked in background (#8150)", () => {
 		const finished =
 			"Message queued for worker-2: it had finished, so the session that launched it is resuming it, and it gets this message as its next prompt. If the message cannot reach it you are told it was not delivered.";
 		expect({
@@ -593,7 +593,7 @@ describe("send outcomes share the Intercom block", () => {
 		});
 	});
 
-	test("the Intercom extension renders its outcome messages itself", () => {
+	test("the Intercom extension renders its outcome messages itself (#8150)", () => {
 		const renderers = new Map<string, unknown>();
 		intercom({
 			on() {},
