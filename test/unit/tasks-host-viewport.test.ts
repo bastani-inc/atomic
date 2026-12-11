@@ -7,6 +7,7 @@ import {
 	setKeybindings,
 	stripTerminalSequences,
 	type TUI,
+	TuiAltScreen,
 } from "@bastani/atomic-tui";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
@@ -30,6 +31,7 @@ import {
 	type RemoteComponentUI,
 } from "../../packages/coding-agent/src/modes/interactive-engine/remote-component.ts";
 import { showTaskInspector } from "../../packages/coding-agent/src/modes/rpc/task-ui-bridge.ts";
+import { RecordingTerminal } from "../../packages/coding-agent/test/helpers/interactive-fullscreen-layout.ts";
 import { FakeOwnerTaskStore } from "../helpers/fake-owner-task-store.ts";
 import { sleep } from "../helpers/runtime.ts";
 import { taskRecord } from "../helpers/task-record.ts";
@@ -49,6 +51,14 @@ const WHEEL_UP = "\x1b[<64;10;5M";
 const WHEEL_DOWN = "\x1b[<65;10;5M";
 const LEFT = "\x1b[D";
 const ESC = "\x1b";
+/**
+ * Arrows under the kitty keyboard protocol with event types, which Atomic asks for: a press comes as the legacy
+ * sequence or with its event type (1), a key held down repeats (2), and letting it go sends its release (3).
+ */
+const KITTY_DOWN_PRESS = "\x1b[1;1:1B";
+const KITTY_DOWN_REPEAT = "\x1b[1;1:2B";
+const KITTY_DOWN_RELEASE = "\x1b[1;1:3B";
+const KITTY_UP_RELEASE = "\x1b[1;1:3A";
 
 let previousKeys: ReturnType<typeof getKeybindings>;
 
@@ -200,6 +210,7 @@ async function inProcess(store: FakeOwnerTaskStore) {
 	for (let attempt = 0; attempt < 200 && component === undefined; attempt++) await sleep(5);
 	assert.ok(component, "/tasks opened in process");
 	return {
+		component: () => component!,
 		painted: () => plain(component!.render(100)),
 		/** A key, and the paint the screen makes after it: the list scrolls from where its last paint was. */
 		key: async (data: string) => {
@@ -218,6 +229,24 @@ async function inProcess(store: FakeOwnerTaskStore) {
 
 /** The row the reader's cursor is on, by its title. */
 const cursorRow = (lines: readonly string[]) => lines.find((line) => line.startsWith(" ∀"))?.match(/row-\d+/)?.[0];
+/** The rows the list shows, top to bottom, by their titles. */
+const listedRows = (lines: readonly string[]) => lines.flatMap((line) => line.match(/row-\d+/)?.[0] ?? []);
+
+/** `component` focused on a screen of its own: each key comes from the terminal, and the screen hands it on. */
+function focusedOnScreen(component: Component) {
+	const terminal = new RecordingTerminal();
+	const screen = new TuiAltScreen(terminal);
+	screen.addChild(component);
+	screen.setFocus(component);
+	screen.start();
+	return {
+		type: async (data: string) => {
+			terminal.input(data);
+			await flush();
+		},
+		stop: () => screen.stop(),
+	};
+}
 
 function seeded(seed: number): () => number {
 	let state = seed >>> 0;
@@ -243,6 +272,54 @@ describe("/tasks list a host scrolls", () => {
 			assert.equal(new Set(seen).size, 21, `each Down and wheel step moved to another row: ${seen.join(" ")}`);
 			tasks.holdCommands(false);
 		} finally {
+			await tasks.dispose();
+		}
+	});
+
+	/** Keys the terminal sends, and the row of the list (from the top) the cursor is on after them. */
+	const pressesAndReleases: ReadonlyArray<{ readonly keys: readonly string[]; readonly row: number }> = [
+		{ keys: [DOWN], row: 1 },
+		{ keys: [DOWN, KITTY_DOWN_RELEASE], row: 2 },
+		{ keys: [KITTY_DOWN_PRESS, KITTY_DOWN_RELEASE], row: 3 },
+		{ keys: [DOWN, KITTY_DOWN_REPEAT, KITTY_DOWN_REPEAT, KITTY_DOWN_RELEASE], row: 6 },
+		{ keys: [UP, KITTY_UP_RELEASE], row: 5 },
+	];
+
+	test("a key moves the cursor once for its press and once for each repeat, never for its release, in process (#8149)", async () => {
+		const local = await inProcess(new FakeOwnerTaskStore(shells(30)));
+		const screen = focusedOnScreen(local.component());
+		try {
+			const rows = listedRows(local.painted());
+			assert.equal(cursorRow(local.painted()), rows[0], "the list opens on its first row");
+			for (const { keys, row } of pressesAndReleases) {
+				for (const key of keys) await screen.type(key);
+				assert.equal(cursorRow(local.painted()), rows[row], `after ${JSON.stringify(keys)}`);
+			}
+		} finally {
+			screen.stop();
+			await local.dispose();
+		}
+	});
+
+	test("a key moves the host's cursor once for its press and once for each repeat, never for its release, with the engine busy (#8149)", async () => {
+		const tasks = await isolated(new FakeOwnerTaskStore(shells(30)));
+		const list = tasks.mounts[0]!.component;
+		const screen = focusedOnScreen(list);
+		try {
+			const opened = await tasks.painted();
+			const rows = listedRows(opened);
+			assert.equal(cursorRow(opened), rows[0], "the list opens on its first row");
+			// The host makes these moves itself: none waits for the engine, which answers nothing now.
+			tasks.holdCommands(true);
+			for (const { keys, row } of pressesAndReleases) {
+				for (const key of keys) await screen.type(key);
+				assert.equal(cursorRow(plain(list.render(100))), rows[row], `after ${JSON.stringify(keys)}`);
+			}
+			assert.equal(tasks.inputs(), 0, "no key or release went to the engine");
+			tasks.holdCommands(false);
+			assert.equal(cursorRow(await tasks.painted()), rows[5], "and the engine's list agrees");
+		} finally {
+			screen.stop();
 			await tasks.dispose();
 		}
 	});

@@ -58,6 +58,8 @@ afterEach(() => {
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const ENTER = "\r";
+/** ↓ let go, as a terminal reports it under the kitty keyboard protocol with event types. */
+const KITTY_DOWN_RELEASE = "\x1b[1;1:3B";
 
 function run(id: string, state: AgentPanelItem["state"] = "running"): AgentPanelItem {
 	return {
@@ -331,6 +333,28 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			await enter;
 			await p.closed;
 			assert.deepEqual(p.opened, [`run:${at(3)}`]);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("each ↓ moves one row when the terminal also reports letting it go, and neither reaches the engine (#8149)", async () => {
+		const p = await panelPipe(runs(30));
+		try {
+			await p.paint();
+			const before = inputs(p);
+			for (let press = 0; press < 3; press++) {
+				await p.key(DOWN);
+				await p.key(KITTY_DOWN_RELEASE);
+			}
+			assert.equal(inputs(p), before, "no key or release went to the engine");
+			assert.deepEqual(names(await p.paint()).slice(0, 5), [
+				" main",
+				` ${at(0)}`,
+				` ${at(1)}`,
+				` ${at(2)}`,
+				`>${at(3)}`,
+			]);
 		} finally {
 			p.dispose();
 		}
