@@ -16,14 +16,7 @@ const MEBIBYTE = 1024 * 1024;
 
 const mebibytes = (bytes: number): string => `${Math.ceil(bytes / MEBIBYTE)} MiB`;
 
-/**
- * Why a message the sender's broker queued for a released child another broker's owner reserved is not delivered: the
- * reservation it waited on ended without that child registering under that owner (the owner gave the child up, or
- * another session or owner took its place), as also after that broker restarted.
- */
-export function notHeldAgainReason(childName: string): string {
-	return `Subagent ${JSON.stringify(childName)} this message was queued for no longer waits for it: the session that launched it gave it up, or another session took its place. The message was not delivered.`;
-}
+export { notHeldAgainReason } from "./restoring-recipients.js";
 
 /**
  * Why a message queued for a released child is not delivered: its owner's broker has not renewed the child's

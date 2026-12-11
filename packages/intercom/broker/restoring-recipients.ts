@@ -242,6 +242,15 @@ const normalizeTarget = normalizeReservationTarget;
 const awayAnswerKey = (ownerSessionId: string, childName: string): string =>
 	JSON.stringify([ownerSessionId, normalizeTarget(childName)]);
 
+/**
+ * Why a message accepted (answered `queued`) for a released child is not delivered: the reservation it waited on ended
+ * without that child registering under its owner (the owner gave the child up or left, or another session or owner took
+ * its place), on this broker or, for a send from another host, on the sender's broker, also after a restart.
+ */
+export function notHeldAgainReason(childName: string): string {
+	return `Subagent ${JSON.stringify(childName)} this message was queued for no longer waits for it: the session that launched it gave it up, or another session took its place. The message was not delivered.`;
+}
+
 /** Why a message did not wake a released child: the wake bounds refused it. */
 export function notWokenReason(childName: string, why: string): string {
 	return `Subagent ${JSON.stringify(childName)} was not woken for this message: ${why}. The message was not delivered.`;
@@ -414,6 +423,8 @@ export class RestoringRecipients {
 			reservation.wake = false;
 			delete reservation.wokeOut;
 			reservation.extended = false;
+			// Its owner is back: a send waiting with no deadline no longer counts its absence.
+			for (const entry of reservation.held.values()) if (entry.queuedPastHold === true) this.disarm(entry);
 		}
 	}
 
@@ -836,12 +847,11 @@ export class RestoringRecipients {
 	): { readonly held: HeldSend[]; readonly gone?: string; readonly refusal?: string } | undefined {
 		const reservation = this.reservations.get(key);
 		if (reservation === undefined || reservation.ownerSessionId !== ownerSessionId) return undefined;
-		this.endQueued(
-			reservation,
-			goneReason !== undefined || refusal !== undefined
-				? "failed: the session that launched it gave it up"
-				: "is routed again: the session that launched it ended the reservation",
-		);
+		if (goneReason === undefined && refusal === undefined) {
+			this.forget(reservation);
+			return { held: this.takeUnclaimed(reservation, "the session that launched it ended the reservation") };
+		}
+		this.endQueued(reservation, "failed: the session that launched it gave it up");
 		const held = this.take(reservation);
 		if (goneReason === undefined) {
 			this.forget(reservation);
@@ -869,19 +879,20 @@ export class RestoringRecipients {
 			if (returnAddress !== undefined && isReleasedReservationKey(reservation.key) && reservation.gone === undefined) {
 				this.orphans.set(reservation, returnAddress);
 				// A send waiting for the child with no deadline waits for its owner as long as an owner may be away.
-				for (const [held, entry] of reservation.held)
-					if (entry.queuedPastHold === true) this.arm(held, entry, Math.min(OWNER_AWAY_MAX_MS, MAX_TIMER_MS));
+				for (const [held, entry] of reservation.held) {
+					if (entry.queuedPastHold !== true) continue;
+					this.disarm(entry);
+					this.arm(held, entry, Math.min(OWNER_AWAY_MAX_MS, MAX_TIMER_MS));
+				}
 				continue;
 			}
-			this.endQueued(reservation, "is routed again: the session that launched it left");
 			this.forget(reservation);
-			released.push(...this.take(reservation));
+			released.push(...this.takeUnclaimed(reservation, "the session that launched it left"));
 		}
 		for (const oldest of this.orphans.keys()) {
 			if (this.orphans.size <= this.orphansMax) break;
-			this.endQueued(oldest, "is routed again: too many subagents wait for sessions that left");
 			this.forget(oldest);
-			released.push(...this.take(oldest));
+			released.push(...this.takeUnclaimed(oldest, "too many subagents wait for sessions that left"));
 		}
 		return released;
 	}
@@ -907,11 +918,13 @@ export class RestoringRecipients {
 		reservation.held.clear();
 		const now = performance.now();
 		for (const { held, chain } of sends) {
+			// Accepted before the restart: it waits for the child with no deadline, as it did.
 			const entry: HeldEntry = {
 				timer: undefined,
 				admittedAt: now,
 				reservation,
 				answered: true,
+				queuedPastHold: true,
 				...(chain === undefined ? { noWake: true as const } : { chain }),
 			};
 			reservation.held.set(held, entry);
@@ -919,8 +932,6 @@ export class RestoringRecipients {
 		}
 		for (const [held, entry] of later) reservation.held.set(held, entry);
 		this.withHeld.add(reservation);
-		const timeoutMs = this.holdTimeout(reservation);
-		for (const { held } of sends) this.arm(held, reservation.held.get(held) as HeldEntry, timeoutMs);
 		const wakeable =
 			!hadWaker && reservation.wake && !this.orphans.has(reservation) && reservation.deferredWake === undefined;
 		const wake = wakeable ? this.wakeWithinBounds(reservation) : undefined;
@@ -1107,6 +1118,20 @@ export class RestoringRecipients {
 		this.wakes?.log?.(
 			`Intercom: a message queued for released subagent ${JSON.stringify(reservation.childName)} after its hold ran out ${how}`,
 		);
+	}
+
+	/**
+	 * End `reservation`'s holds without its child registering (`how`), and return its held sends for ordinary routing:
+	 * except one accepted (answered `queued`), which fails, so it never reaches another session of the child's name.
+	 */
+	private takeUnclaimed(reservation: Reservation, how: string): HeldSend[] {
+		const accepted = new Set<HeldSend>();
+		for (const [held, entry] of reservation.held) if (entry.answered === true) accepted.add(held);
+		this.endQueued(reservation, `failed: ${how}`);
+		const held = this.take(reservation);
+		const reasonCode = unrestoredReasonCode(reservation.key, reservation.wake);
+		for (const send of accepted) this.onExpired(send, notHeldAgainReason(reservation.childName), reasonCode);
+		return held.filter((send) => !accepted.has(send));
 	}
 
 	private take(reservation: Reservation): HeldSend[] {

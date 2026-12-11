@@ -10,6 +10,7 @@ import {
 import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
 import {
 	type HeldSend,
+	notHeldAgainReason,
 	OWNER_AWAY_MAX_MS,
 	RESTORING_RECIPIENT_HOLD_MAX_MS,
 	RESTORING_RECIPIENT_HOLD_MS,
@@ -420,6 +421,59 @@ describe("a send held for a released child whose wake went out is never failed b
 		assert.deepEqual(logs, [
 			`Intercom: a message queued for released subagent ${JSON.stringify(CHILD)} after its hold ran out failed: the session that launched it was away for 7 days`,
 		]);
+	});
+
+	test("its owner back, the 7 days count again from its next absence", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		recipients.dropOwner(OWNER, "owner-host");
+		vi.advanceTimersByTime(OWNER_AWAY_MAX_MS - DAY_MS);
+		recipients.adoptOrphans(OWNER, "owner-host");
+		vi.advanceTimersByTime(2 * DAY_MS);
+		assert.deepEqual(expired, [], "back, its owner is not away");
+		recipients.dropOwner(OWNER, "owner-host");
+		vi.advanceTimersByTime(OWNER_AWAY_MAX_MS - DAY_MS);
+		assert.deepEqual(expired, [], "away again for less than 7 days without a break");
+		vi.advanceTimersByTime(DAY_MS + 1_000);
+		assert.equal(expired.length, 1);
+	});
+
+	test("its owner ending the reservation without the child registering fails it, never routing it again by name", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		admit(recipients, "second");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		const ended = recipients.release(KEY, OWNER, undefined);
+		assert.deepEqual(ended?.held, [], "nothing accepted is handed back for routing by its name");
+		assert.deepEqual(expired, [`first: ${notHeldAgainReason(CHILD)}`, `second: ${notHeldAgainReason(CHILD)}`]);
+	});
+
+	test("its owner leaving for good fails it, never routing it again by name", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		assert.deepEqual(recipients.dropOwner(OWNER), []);
+		assert.deepEqual(expired, [`first: ${notHeldAgainReason(CHILD)}`]);
+	});
+
+	test("taken up again after a restart, an accepted send waits for the child with no deadline", () => {
+		const recipients = newRecipients();
+		release(recipients, OWNER, false);
+		// One answered while its wake was deferred, one whose hold ran out after its wake: both accepted, both kept.
+		const restored = [send("deferred"), send("past-hold")];
+		assert.deepEqual(
+			recipients.adoptQueued(
+				CHILD,
+				OWNER,
+				restored.map((held) => ({ held })),
+			),
+			{},
+		);
+		vi.advanceTimersByTime(DAY_MS);
+		assert.deepEqual(expired, []);
+		release(recipients);
+		assert.deepEqual(register(recipients), ["deferred", "past-hold"]);
 	});
 
 	test("parked again, a send whose hold runs out fails as before, until the next wake goes out", () => {
