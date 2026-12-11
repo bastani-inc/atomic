@@ -684,7 +684,12 @@ describe("ModelRuntime fast model catalog", () => {
 			"gpt-6.1-sol-fast",
 			"gpt-6.2-astra-fast",
 			"gpt-6.2-sol-fast",
+			"gpt-6.3-astra-fast",
 		]);
+		assert.ok(runtime.getModel("openai", "gpt-6.3-astra-fast"));
+		for (const provider of ["openai", "openai-codex"]) {
+			assert.equal(runtime.getModel(provider, "gpt-6.3-astra-ultrafast"), undefined, provider);
+		}
 		assert.ok(runtime.getModel("openai", "gpt-4o-fast"));
 		for (const id of ["gpt-5-nano-fast", "gpt-5-pro-fast", "o1-fast", "gpt-5.3-codex-spark-fast"]) {
 			assert.equal(runtime.getModel("openai", id), undefined, id);

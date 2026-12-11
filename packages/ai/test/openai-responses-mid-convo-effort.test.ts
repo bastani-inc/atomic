@@ -241,6 +241,7 @@ it("enables GPT-6 effort updates in bundled OpenAI and Atomic API-key catalogs",
 			"gpt-6.1-terra",
 			"gpt-6.2-astra",
 			"gpt-6.2-sol",
+			"gpt-6.3-astra",
 		]) {
 			const model = provider.getModels().find((entry) => entry.id === id);
 			expect(model?.compat?.supportsMidConvoEffort).toBe(true);

@@ -137,6 +137,8 @@ Prices are in USD per million tokens as `input / cached input / cache write / ou
 
 | Model | Provider IDs | Context window | Standard (up to 272,000 input) | Standard (more than 272,000 input) | Fast | Ultrafast |
 | --- | --- | --- | --- | --- | --- | --- |
+| GPT-6.3 Astra | `openai/gpt-6.3-astra`, `openai-api/gpt-6.3-astra`, `openai-codex/gpt-6.3-astra` | 272,000 | $8 / $0.40 / $10 / $40 | $16 / $0.80 / $20 / $60 | `-fast` on `openai`, `openai-api`, `openai-codex`: $16 / $0.80 / $20 / $80 (over 272K: $32 / $1.60 / $40 / $120) | Not available |
+| GPT-6.3 Astra (Bedrock) | `amazon-bedrock/openai.gpt-6.3-astra`, `amazon-bedrock/global.openai.gpt-6.3-astra`, `amazon-bedrock/us.openai.gpt-6.3-astra` | 272,000 | $0 until AWS publishes rates | $0 until AWS publishes rates | Not available | Not available |
 | GPT-6.2 Astra | `openai/gpt-6.2-astra`, `openai-api/gpt-6.2-astra`, `openai-codex/gpt-6.2-astra`, `azure/gpt-6.2-astra`, `github-copilot/gpt-6.2-astra` | 272,000 on `openai`, `openai-api`, `openai-codex`; 1,050,000 on `azure`, `github-copilot` | $8 / $0.40 / $10 / $40 | $16 / $0.80 / $20 / $60 | `-fast` on `openai`, `openai-api`, `openai-codex`: $16 / $0.80 / $20 / $80 (over 272K: $32 / $1.60 / $40 / $120) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $24 / $1.20 / $30 / $120 (over 272K: $48 / $2.40 / $60 / $180) |
 | GPT-6.2 Sol | `openai/gpt-6.2-sol`, `openai-api/gpt-6.2-sol`, `openai-codex/gpt-6.2-sol`, `azure/gpt-6.2-sol`, `github-copilot/gpt-6.2-sol` | 500,000 on `openai-codex` and `openai` (ChatGPT sign-in); 272,000 on `openai` and `openai-api` (API key); 1,050,000 on `azure`, `github-copilot` | $2 / $0.10 / $2.50 / $10 | $4 / $0.20 / $5 / $15 (including Codex) | `-fast` on `openai`, `openai-api`, `openai-codex`: $4 / $0.20 / $5 / $20 (over 272K: $8 / $0.40 / $10 / $30) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $6 / $0.30 / $7.50 / $30 (over 272K: $12 / $0.60 / $15 / $45) |
 | GPT-6 Astra | `openai/gpt-6-astra`, `openai-api/gpt-6-astra`, `openai-codex/gpt-6-astra`, `github-copilot/gpt-6-astra` | 272,000 on `openai`, `openai-api`, `openai-codex`; 1,000,000 on `github-copilot` | $10 / $1 / $12.50 / $50 | $20 / $2 / $25 / $75 | `-fast` on `openai`, `openai-api`, `openai-codex`: $20 / $2 / $25 / $100 (over 272K: $40 / $4 / $50 / $150) | `-ultrafast` on `openai`, `openai-api`, `openai-codex`: $60 / $6 / $75 / $300 (over 272K: $120 / $12 / $150 / $450) |
@@ -150,6 +152,8 @@ The following table lists supported thinking levels and tool capabilities for ea
 
 | Model | Reasoning levels | `off` | `minimal` | Tool search | Additional tools | Mid-conversation effort |
 | --- | --- | --- | --- | --- | --- | --- |
+| GPT-6.3 Astra | `low`, `medium`, `high`, `xhigh`, `max` | No | No | `openai`, `openai-api`, `openai-codex` | `openai`, `openai-api`, `openai-codex` | `openai` and `openai-api` with API key |
+| GPT-6.3 Astra (Bedrock) | `low`, `medium`, `high`, `xhigh`, `max` | No | No | No | No | No |
 | GPT-6.2 Astra | `low`, `medium`, `high`, `xhigh`, `max` | No | No | `openai`, `openai-api`, `openai-codex` | `openai`, `openai-api`, `openai-codex`, `github-copilot` | `openai` and `openai-api` with API key |
 | GPT-6.2 Sol | `low`, `medium`, `high`, `xhigh`, `max` | No | No | `openai`, `openai-api`, `openai-codex` | `openai`, `openai-api`, `openai-codex`, `github-copilot` | `openai` and `openai-api` with API key |
 | GPT-6 Astra | `low`, `medium`, `high`, `xhigh`, `max` | No | No | `openai`, `openai-api`, `openai-codex` | `openai`, `openai-api`, `openai-codex`, `github-copilot` | `openai` and `openai-api` with API key |
@@ -160,17 +164,20 @@ The following table lists supported thinking levels and tool capabilities for ea
 Additional rules apply across these rows:
 
 - All entries accept text and image input and have a 128,000-token output limit.
-- Over 272,000 aggregate input tokens, the long-context tier applies to the full request. OpenAI documents a 1,050,000-token API maximum for GPT-6 Astra, GPT-6.1 Terra, and both GPT-6.2 models. Increase `contextWindow` with `modelOverrides` only when you want the larger window and its pricing.
+- Over 272,000 aggregate input tokens, the long-context tier applies to the full request. OpenAI documents a 1,050,000-token API maximum for GPT-6 Astra, GPT-6.1 Terra, both GPT-6.2 models, and GPT-6.3 Astra. Increase `contextWindow` with `modelOverrides` only when you want the larger window and its pricing.
 - With ChatGPT sign-in, GPT-6.1 Sol has no long-context surcharge on Standard, Fast, or Ultrafast. Provider aliases inherit the limits of their own sign-in method.
-- `-fast` sends the base model ID with `service_tier: priority`, and `-ultrafast` sends `service_tier: "ultrafast"`. Do not pre-multiply catalog costs. Ultrafast is 6x Standard for GPT-6 Astra and GPT-6.1 Sol. See [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast). GPT-6.2 Astra and GPT-6.2 Sol Ultrafast cost 3x Standard through February 28, 2027, and 6x Standard from March 1, 2027. See [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers) and [Fast models](/providers#fast-models).
-- Codex's `minimal` UI alias and `ultra` orchestration preset are not separate API reasoning levels.
+- `-fast` sends the base model ID with `service_tier: priority`, and `-ultrafast` sends `service_tier: "ultrafast"`. Do not pre-multiply catalog costs. Ultrafast is 6x Standard for GPT-6 Astra and GPT-6.1 Sol. See [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?latest-pricing=ultrafast). GPT-6.2 Astra and GPT-6.2 Sol Ultrafast cost 3x Standard through February 28, 2027, and 6x Standard from March 1, 2027. GPT-6.3 Astra has no Ultrafast tier. See [Fast and Ultrafast tiers](/providers#fast-and-ultrafast-tiers) and [Fast models](/providers#fast-models).
+- Codex's `minimal` UI alias and `ultra` orchestration preset are not separate API reasoning levels. GPT-6.3 Astra's `persistent` mode in Codex is not a thinking level in Atomic.
 - Mid-conversation effort changes are covered in [Change GPT-6 thinking levels](#changing-gpt-6-thinking-levels).
 - Amazon Bedrock also includes `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, and `gpt-6-luna`. They are direct `openai.*` IDs, and `global.openai.*` and `us.openai.*` inference profiles.
   - They have a 1,050,000 context window and 128,000 max output. They have no Fast or Ultrafast variant.
   - `global.` profiles use Standard rates. `openai.` and `us.` have a 10% regional premium.
   - Atomic sends each ID unchanged. It gives reasoning effort in `reasoning_effort` for `gpt-6-astra`, and in `reasoning.effort` for the other Bedrock GPT-6 models.
+- Amazon Bedrock also includes `gpt-6.3-astra` as `openai.gpt-6.3-astra`, `global.openai.gpt-6.3-astra`, and `us.openai.gpt-6.3-astra`.
+  - They use the 272,000 context window and the IDs that Codex lists. They accept text and image input.
+  - AWS has not published their rates. Atomic shows their cost as $0 until a catalog row with rates replaces them.
 - On GitHub Copilot, requests use Copilot's Responses endpoint and account policy governs access. Copilot fast models use their account-advertised IDs without derivation, and Codex Ultrafast does not apply.
-- Atomic does not synthesize Azure OpenAI Astra entries. OpenRouter publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-pro`; Vercel AI Gateway publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-fast` as ordinary provider-owned IDs.
+- Atomic does not synthesize Azure OpenAI entries for GPT-6 Astra or GPT-6.3 Astra. Microsoft Foundry does not list GPT-6.3 Astra yet. OpenRouter publishes `openai/gpt-6.3-astra`. Vercel AI Gateway publishes `openai/gpt-6.3-astra` and `openai/gpt-6.3-astra-fast`. OpenRouter publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-pro`; Vercel AI Gateway publishes `openai/gpt-6-astra` and `openai/gpt-6-astra-fast` as ordinary provider-owned IDs.
 - On OpenAI Responses, these models use `prompt_cache_options.ttl: "30m"` for `cacheRetention: "long"` (earlier Responses models send `prompt_cache_retention: "24h"`). `none` sends explicit mode with no cache key; `short` omits cache options.
 
 ### Image input limits

@@ -2110,11 +2110,11 @@ Override the API version with `AZURE_OPENAI_API_VERSION` (default `v1`). Deploym
 
 OpenAI Codex requires a ChatGPT subscription with model access. When `sessionId` is set, prompt caching is enabled automatically, unless `cacheRetention` is `"none"`. For Codex Responses transport selection, set `transport` to `"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"`. Pooled WebSocket connections with `sessionId` and caching expire after 5 minutes of inactivity. Call `cleanupSessionResources(sessionId)` when done with a Codex session so pooled WebSocket connections do not keep the Node.js process alive.
 
-The following table shows reasoning levels for GPT-6.1 and GPT-6.2 models across `openai`, `azure`, and `openai-codex`:
+The following table shows reasoning levels for GPT-6.1, GPT-6.2, and GPT-6.3 models across `openai`, `azure`, and `openai-codex`. GPT-6.3 Astra is not on `azure`:
 
 | Model | Supported levels | `off` | `minimal` |
 | --- | --- | --- | --- |
-| GPT-6.2 Astra, GPT-6.2 Sol | `low`, `medium`, `high`, `xhigh`, `max` | Not supported | Not supported |
+| GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol | `low`, `medium`, `high`, `xhigh`, `max` | Not supported | Not supported |
 | GPT-6.1 Sol | `low`, `medium`, `high`, `xhigh`, `max` | Not supported | `openai-codex` UI alias sending `low` (not supported on `openai` or `azure`) |
 | GPT-6.1 Terra | `off`, `low`, `medium`, `high`, `xhigh`, `max` | Sends reasoning effort `none` | `openai-codex` UI alias sending `low` (not supported on `openai` or `azure`) |
 

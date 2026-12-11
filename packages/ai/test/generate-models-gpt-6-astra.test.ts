@@ -214,6 +214,10 @@ test("advertises OpenAI and Codex service tiers per model with their published r
 	assert.deepEqual(catalogs.openai["gpt-6.2-sol"]?.serviceTiers, sol62Tiers);
 	assert.deepEqual(catalogs["openai-codex"]["gpt-6.2-astra"]?.serviceTiers, astra62Tiers);
 	assert.deepEqual(catalogs["openai-codex"]["gpt-6.2-sol"]?.serviceTiers, sol62Tiers);
+	// GPT-6.3 Astra Fast is 2x Standard, and OpenAI documents no Ultrafast tier for it.
+	const astra63Tiers = [{ id: "priority", cost: withLongContext(16, 80, 0.8, 20) }];
+	assert.deepEqual(catalogs.openai["gpt-6.3-astra"]?.serviceTiers, astra63Tiers);
+	assert.deepEqual(catalogs["openai-codex"]["gpt-6.3-astra"]?.serviceTiers, astra63Tiers);
 
 	const codexTierIds = Object.fromEntries(
 		Object.entries(catalogs["openai-codex"]).map(([id, model]) => [
@@ -232,6 +236,7 @@ test("advertises OpenAI and Codex service tiers per model with their published r
 		"gpt-6.1-terra": [],
 		"gpt-6.2-astra": ["priority", "ultrafast"],
 		"gpt-6.2-sol": ["priority", "ultrafast"],
+		"gpt-6.3-astra": ["priority"],
 	});
 	// The API publishes GPT-6.1 Terra Fast at 2x Standard; Codex does not list a Terra service tier yet.
 	assert.deepEqual(catalogs.openai["gpt-6.1-terra"]?.serviceTiers, [
@@ -289,6 +294,7 @@ test("gives Codex GPT-6.1 Sol a 500K context without long-context pricing and le
 		"gpt-6.1-terra": { contextWindow: 500_000, tiered: true },
 		"gpt-6.2-astra": { contextWindow: 272_000, tiered: true },
 		"gpt-6.2-sol": { contextWindow: 500_000, tiered: true },
+		"gpt-6.3-astra": { contextWindow: 272_000, tiered: true },
 	});
 });
 
@@ -414,6 +420,54 @@ test("does not fabricate Azure, OpenRouter, or Vercel GPT-6-Astra availability",
 	assert.deepEqual(astraIds(catalogs.azure), []);
 	assert.deepEqual(astraIds(catalogs.openrouter), []);
 	assert.deepEqual(astraIds(catalogs["vercel-ai-gateway"]), []);
+});
+
+test("falls back to OpenAI and Codex GPT-6.3 Astra metadata from OpenAI's docs and Codex's catalog", () => {
+	const catalogs = generate();
+	const openai = catalogs.openai["gpt-6.3-astra"];
+	const codex = catalogs["openai-codex"]["gpt-6.3-astra"];
+
+	assert.ok(openai);
+	assert.ok(codex);
+	assertAstraCapabilities(openai, "openai");
+	assertAstraCapabilities(codex, "openai-codex");
+	assert.equal(openai.api, "openai-responses");
+	assert.equal(codex.api, "openai-codex-responses");
+	assert.equal(openai.name, "GPT-6.3 Astra");
+	assert.equal(codex.name, "GPT-6.3 Astra");
+
+	const longContextTier = { inputTokensAbove: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 };
+	for (const model of [openai, codex]) {
+		assert.deepEqual(model.cost, { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10, tiers: [longContextTier] });
+		assert.equal(model.compat?.supportsAdditionalTools, true);
+		assert.equal(model.compat?.supportsToolSearch, true);
+	}
+});
+
+test("generates the Codex-advertised Bedrock GPT-6.3 Astra IDs with safe zero pricing", () => {
+	const bedrock = generate()["amazon-bedrock"];
+	const expectedNames: Record<string, string> = {
+		"global.openai.gpt-6.3-astra": "GPT-6.3 Astra (Global)",
+		"openai.gpt-6.3-astra": "GPT-6.3 Astra",
+		"us.openai.gpt-6.3-astra": "GPT-6.3 Astra (US cross-region)",
+	};
+	assert.deepEqual(
+		Object.keys(bedrock).filter((id) => id.includes("gpt-6.3-astra")),
+		Object.keys(expectedNames),
+	);
+	for (const [id, name] of Object.entries(expectedNames)) {
+		const model = bedrock[id];
+		assertAstraCapabilities(model, "amazon-bedrock");
+		assert.equal(model.api, "bedrock-converse-stream");
+		assert.equal(model.name, name);
+		assert.deepEqual(model.cost, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+	}
+});
+
+test("keeps GPT-6.3 Astra off Azure until Microsoft Foundry lists it", () => {
+	const catalogs = generate();
+	assert.equal(catalogs.azure["gpt-6.3-astra"], undefined);
+	assert.equal(catalogs.azure["gpt-6.2-astra"]?.contextWindow, 1_050_000);
 });
 
 test("preserves live-provider Astra IDs, long-context prices, and provider-owned fast semantics", () => {
