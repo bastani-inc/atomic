@@ -285,7 +285,7 @@ describe("/tasks list a host scrolls", () => {
 		{ keys: [UP, KITTY_UP_RELEASE], row: 5 },
 	];
 
-	test("a key moves the cursor once for its press and once for each repeat, never for its release, in process", async () => {
+	test("a key moves the cursor once for its press and once for each repeat, never for its release, in process (#8149)", async () => {
 		const local = await inProcess(new FakeOwnerTaskStore(shells(30)));
 		const screen = focusedOnScreen(local.component());
 		try {
@@ -301,7 +301,7 @@ describe("/tasks list a host scrolls", () => {
 		}
 	});
 
-	test("a key moves the host's cursor once for its press and once for each repeat, never for its release, with the engine busy", async () => {
+	test("a key moves the host's cursor once for its press and once for each repeat, never for its release, with the engine busy (#8149)", async () => {
 		const tasks = await isolated(new FakeOwnerTaskStore(shells(30)));
 		const list = tasks.mounts[0]!.component;
 		const screen = focusedOnScreen(list);

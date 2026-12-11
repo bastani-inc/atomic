@@ -338,7 +338,7 @@ describe("the focused agent panel the host moves the cursor in", () => {
 		}
 	});
 
-	test("each ↓ moves one row when the terminal also reports letting it go, and neither reaches the engine", async () => {
+	test("each ↓ moves one row when the terminal also reports letting it go, and neither reaches the engine (#8149)", async () => {
 		const p = await panelPipe(runs(30));
 		try {
 			await p.paint();
