@@ -73,7 +73,10 @@ import {
 } from "../../packages/subagents/src/runs/foreground/subagent-child-restore.js";
 import { createSubagentExecutor } from "../../packages/subagents/src/runs/foreground/subagent-executor.js";
 import type { ExecutorDeps } from "../../packages/subagents/src/runs/foreground/subagent-executor-types.js";
-import { controlSubagentChildren } from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
+import {
+	controlSubagentChildren,
+	wakeSubagentChildForMessage,
+} from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
 import { runAgentTask, taskToolResult } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import { cleanupWorktrees, createWorktrees, runGitChecked } from "../../packages/subagents/src/runs/shared/worktree.js";
 import type { RunSyncOptions, SingleResult, SubagentToolResult } from "../../packages/subagents/src/shared/types.js";
@@ -823,6 +826,40 @@ test("a child resumed with a message is labelled with that message, as a woken o
 	await settled(h, outcome.taskId);
 	const title = h.host.taskRecords().find((candidate) => candidate.ref.taskId === outcome.taskId)?.title;
 	assert.equal(title, "Carry on with the template");
+});
+
+test("a finished child a message wakes keeps its launch card and task label on its original task, not the wake prompt", async () => {
+	const h = harness();
+	h.original = "completes";
+	const first = await h.admit("message-label");
+	const launch = await h.host.observeAgentLaunch(first, { kind: "background" });
+	assert.ok(launch.ok);
+	const receipt = taskToolResult({ kind: "admitted", observation: launch.value }, h.host);
+	await settled(h, first);
+	const record = await h.waitForLatest("message-label:0", (latest) => latest.terminalStatus === "ok");
+
+	const answers: boolean[] = [];
+	const woken = await wakeSubagentChildForMessage(h.deps, h.ctx, record.childId, "build-bot", (accepted) => {
+		answers.push(accepted);
+	});
+	assert.deepEqual(answers, [true]);
+	assert.ok(woken !== undefined && woken.isError !== true, woken && text(woken));
+	const latest = await h.waitForLatest(record.childId, (next) => next.taskId !== record.taskId);
+	assert.ok(latest.taskId !== undefined);
+	await settled(h, latest.taskId);
+
+	const card = subagentLaunchCard(h.cwd, { agent: agent.name, task: ORIGINAL_TASK }, h.host);
+	try {
+		card.updateResult({ ...receipt, isError: false });
+		const rendered = stripVTControlCharacters(card.render(120).join("\n"));
+		assert.doesNotMatch(rendered, /You were resumed because/, rendered);
+		assert.match(rendered, new RegExp(`${agent.name} · ${ORIGINAL_TASK}`), rendered);
+	} finally {
+		card.dispose();
+	}
+	const title = (taskId: string | undefined) =>
+		h.host.taskRecords().find((candidate) => candidate.ref.taskId === taskId)?.title;
+	assert.equal(title(latest.taskId), title(record.taskId), "/tasks and the agent panel keep its label too");
 });
 
 async function endedOnPendingCall(h: Harness, runId: string): Promise<SubagentChildRecord> {

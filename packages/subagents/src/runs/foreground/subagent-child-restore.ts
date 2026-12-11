@@ -1553,12 +1553,13 @@ async function relaunchChild(
 			agents: [agent],
 			agent: agent.name,
 			task: prompts.task,
-			// A wake keeps the child's label: its prompt is no task the user gave it. A resume shows the message it brings.
+			// A wake keeps the child's label: its prompt is no task the user gave it, nor is the one an Intercom message
+			// wakes it with. A resume shows the message it brings.
 			...(fresh
 				? fresh.intentTask === undefined
 					? {}
 					: { intentTask: fresh.intentTask }
-				: resume?.wakeFallback === true || prompts.task === ""
+				: resume?.wakeFallback === true || resume?.reason === "intercom-message" || prompts.task === ""
 					? { intentTask: resumedTaskLabel(record) }
 					: {}),
 			...(resume || fresh ? { operation: `${record.runId}:${record.index}:resume:${randomUUID()}` } : {}),
