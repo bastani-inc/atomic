@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.12.4-alpha.1] - 2026-12-11
+
+Atomic 0.12.4-alpha.1 fixes arrow keys that moved two rows in kitty-protocol terminals and gives Intercom and subagent notices a clearer, consistent look.
+
+It includes these updates:
+
+- **Arrow keys move one row.** In terminals that use the kitty keyboard protocol, such as kitty and Ghostty, ↑ and ↓ in `/tasks` and the agent panel move one row instead of two, and Page Up and Page Down move one page ([#8149](https://github.com/bastani-inc/atomic/pull/8149))
+- **Every Intercom send shows its outcome the same way.** A send or ask that went on in the background shows as an Intercom block with the same header and a coloured status word, such as **Delivered**, **Queued** or **Outcome unknown**, instead of a raw `[intercom_send_outcome]` box ([#8150](https://github.com/bastani-inc/atomic/pull/8150))
+- **Resumed subagents are named.** Folded notices name each resumed subagent and what woke it, such as `builder-6cdcd805-1 resumed — message from build-bot`, and keep task IDs in the expanded view ([#8151](https://github.com/bastani-inc/atomic/pull/8151))
+
 ### Changed
 
 - Folded notices for resumed subagents name each subagent and what woke it, such as `▸ builder-6cdcd805-1 resumed — message from build-bot`, instead of `▸ 2 resumed — latest: builder runs again as task-1-0-2041`. Their task IDs are in the expanded view, and other folded notices drop the `N agent updates` and `latest:` words. Notices name a subagent by its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`, instead of `subagent-builder-…-1` ([#8151](https://github.com/bastani-inc/atomic/pull/8151)).
