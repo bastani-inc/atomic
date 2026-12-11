@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { getKeybindings, setKeybindings, stripTerminalSequences } from "@bastani/atomic-tui";
+import { getKeybindings, setKeybindings, stripTerminalSequences, visibleWidth } from "@bastani/atomic-tui";
 import { afterEach, beforeAll, describe, test } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.js";
 import type { CustomMessage } from "../src/core/messages.js";
@@ -691,13 +691,13 @@ describe("renderNoticeGroupSummaryRow & renderNoticeGroupMemberRow", () => {
 
 		const wide = renderNoticeGroupSummaryRow(group, 140, 1, false).map((l) => stripTerminalSequences(l));
 		assert.equal(wide.length, 1);
-		assert.match(wide[0] ?? "", /▸ 14 agent updates · 6 finished · 5 resumed · 3 messages — latest: build-runner/);
+		assert.match(wide[0] ?? "", /▸ 6 finished · 5 resumed · 3 messages — build-runner merged #1803/);
 		assert.match(wide[0] ?? "", /ctrl\+o to expand/);
 
 		const narrow = renderNoticeGroupSummaryRow(group, 60, 1, false).map((l) => stripTerminalSequences(l));
 		assert.equal(narrow.length, 1);
 		assert.ok((narrow[0]?.length ?? 0) <= 59, "summary leaves 1 right-edge column clear for the overlay scrollbar");
-		assert.match(narrow[0] ?? "", /▸ 14 agent updates/);
+		assert.match(narrow[0] ?? "", /▸ 6 finished · 5 resumed · 3 messages/);
 
 		setKeybindings(new KeybindingsManager({ "app.tools.expand": [] }));
 		const unbound = renderNoticeGroupSummaryRow(group, 140, 1, false).map((l) => stripTerminalSequences(l));
@@ -714,7 +714,7 @@ describe("renderNoticeGroupSummaryRow & renderNoticeGroupMemberRow", () => {
 		};
 		const single = renderNoticeGroupSummaryRow(singleCategory, 120, 1, false).map((l) => stripTerminalSequences(l));
 		assert.equal(single.length, 1);
-		assert.match(single[0] ?? "", /▸ 4 finished — latest: worker: All tests pass/);
+		assert.match(single[0] ?? "", /▸ 4 finished — worker: All tests pass/);
 	});
 
 	test("renders expanded header and 1-line member rows", () => {
@@ -728,7 +728,7 @@ describe("renderNoticeGroupSummaryRow & renderNoticeGroupMemberRow", () => {
 		};
 		const header = renderNoticeGroupSummaryRow(group, 100, 1, true).map((l) => stripTerminalSequences(l));
 		assert.equal(header.length, 1);
-		assert.match(header[0] ?? "", /▾ 2 agent updates · 1 finished · 1 resumed/);
+		assert.match(header[0] ?? "", /▾ 1 finished · 1 resumed/);
 
 		const wake = classifyBurstNotice(wakeMessage());
 		assert.equal(wake.kind, "groupable");
@@ -738,5 +738,241 @@ describe("renderNoticeGroupSummaryRow & renderNoticeGroupMemberRow", () => {
 		assert.equal(nextMember.length, 1);
 		assert.match(firstMember[0] ?? "", /⎿/);
 		assert.ok(!(nextMember[0] ?? "").includes("⎿"));
+	});
+});
+
+describe("a folded group of resumed subagents", () => {
+	function wakeFor(target: string, childId: string, from: string): CustomMessage {
+		return {
+			role: "custom",
+			customType: "intercom_subagent_wake",
+			content: `Resuming subagent \`${target}\` (${childId}) for an Intercom message from ${from}.`,
+			display: true,
+			details: { childName: target, childId, from: { id: `id-${from}`, name: from }, message: "Rebase onto main." },
+			timestamp: 1000,
+		};
+	}
+
+	function attemptFor(
+		...attempts: Array<{ target: string; childId: string; agent: string; taskId: string; reason: string }>
+	): CustomMessage {
+		return {
+			role: "custom",
+			customType: "subagent-attempt",
+			content: `${attempts.length} subagents run again`,
+			display: true,
+			details: {
+				attempts: attempts.map(({ target, childId, agent, taskId, reason }) => ({
+					childId,
+					agent,
+					taskId,
+					previousTaskId: `${taskId}-before`,
+					intercomTarget: target,
+					reason,
+				})),
+			},
+			timestamp: 1001,
+		};
+	}
+
+	/** The group the notices fold into, its collapsed and expanded summary rows, and its member rows. */
+	function fold(messages: readonly CustomMessage[], width: number) {
+		setKeybindings(new KeybindingsManager({ "app.tools.expand": "ctrl+o" }));
+		const tracker = new NoticeGroupTracker();
+		const roles: NoticeGroupRole[] = [];
+		messages.forEach((message, index) => {
+			tracker.append(
+				message,
+				(role) => {
+					roles[index] = role;
+				},
+				{},
+			);
+		});
+		const head = roles[0];
+		assert.equal(head?.kind, "head");
+		if (head?.kind !== "head") throw new Error("the notices did not fold");
+		const plain = (rows: readonly string[]) => rows.map((row) => stripTerminalSequences(row));
+		const members = roles.map((role) => (role.kind === "standalone" ? undefined : role.member));
+		return {
+			group: head.group,
+			collapsed: plain(renderNoticeGroupSummaryRow(head.group, width, 1, false)),
+			expanded: [
+				...plain(renderNoticeGroupSummaryRow(head.group, width, 1, true)),
+				...members.flatMap((member, index) =>
+					member ? plain(renderNoticeGroupMemberRow(member, width, 1, index === 0)) : [],
+				),
+			],
+		};
+	}
+
+	const builder = { target: "subagent-builder-6cdcd805-1", childId: "6cdcd805:0", agent: "builder" };
+	const reviewer = { target: "subagent-reviewer-77aa11bb-1", childId: "77aa11bb:0", agent: "reviewer" };
+
+	test("one subagent woken by a message reads as its name, resumed, and who sent the message, with no task IDs", () => {
+		const { group, collapsed, expanded } = fold(
+			[
+				wakeFor(builder.target, builder.childId, "build-bot"),
+				attemptFor({ ...builder, taskId: "task-1-0-2041", reason: "intercom-message" }),
+			],
+			80,
+		);
+
+		assert.equal(group.counts.resumed, 1, "a wake and its attempt notice are one subagent");
+		assert.deepEqual(collapsed, [" ▸ builder-6cdcd805-1 resumed — message from build-bot  (ctrl+o to expand)"]);
+		assert.ok(!collapsed[0]?.includes("task-"));
+		assert.equal(expanded[0], " ▾ builder-6cdcd805-1 resumed  (ctrl+o to collapse)");
+		assert.match(expanded.join("\n"), /◯ builder-6cdcd805-1 runs as task-1-0-2041 · message arrived/);
+	});
+
+	test("a later resume of the same subagent says what woke it that time: a sender stays only with its own new task", () => {
+		const woken = [
+			wakeFor(builder.target, builder.childId, "build-bot"),
+			attemptFor({ ...builder, taskId: "task-1-0-2041", reason: "intercom-message" }),
+		];
+
+		const byResult = fold([...woken, attemptFor({ ...builder, taskId: "task-1-0-2046", reason: "tool-result" })], 80);
+		assert.equal(byResult.group.counts.resumed, 1);
+		assert.deepEqual(byResult.collapsed, [" ▸ builder-6cdcd805-1 resumed — result arrived  (ctrl+o to expand)"]);
+
+		const byAnotherMessage = fold(
+			[...woken, attemptFor({ ...builder, taskId: "task-1-0-2047", reason: "intercom-message" })],
+			80,
+		);
+		assert.deepEqual(byAnotherMessage.collapsed, [
+			" ▸ builder-6cdcd805-1 resumed — message arrived  (ctrl+o to expand)",
+		]);
+	});
+
+	test("two subagents list newest first with who woke each, and the expand key shortens before who woke one goes", () => {
+		const notices = [
+			wakeFor(builder.target, builder.childId, "build-bot"),
+			attemptFor({ ...builder, taskId: "task-1-0-2041", reason: "intercom-message" }),
+			wakeFor(reviewer.target, reviewer.childId, "subagent-tester-2b3c4d5e-5"),
+			attemptFor({ ...reviewer, taskId: "task-1-0-2042", reason: "intercom-message" }),
+		];
+
+		assert.deepEqual(fold(notices, 120).collapsed, [
+			" ▸ 2 subagents resumed — reviewer-77aa11bb-1 (tester-2b3c4d5e-5), builder-6cdcd805-1 (build-bot)  (ctrl+o to expand)",
+		]);
+		assert.deepEqual(fold(notices, 100).collapsed, [
+			" ▸ 2 subagents resumed — reviewer-77aa11bb-1 (tester-2b3c4d5e-5), +1  (ctrl+o to expand)",
+		]);
+		assert.deepEqual(fold(notices, 80).collapsed, [
+			" ▸ 2 subagents resumed — reviewer-77aa11bb-1 (tester-2b3c4d5e-5), +1 (ctrl+o)",
+		]);
+	});
+
+	test("many subagents resumed at once count each once and keep the line to one row", () => {
+		const many = Array.from({ length: 7 }, (_, index) => ({
+			target: `subagent-builder-aa00bb0${index}-${index + 1}`,
+			childId: `aa00bb0${index}:${index}`,
+			agent: "builder",
+			taskId: `task-1-0-${200 + index}`,
+			reason: "tool-result",
+		}));
+		const { group, collapsed, expanded } = fold(
+			[attemptFor(...many.slice(0, 4)), attemptFor(...many.slice(4)), attemptFor(many[0]!)],
+			80,
+		);
+
+		assert.equal(group.counts.resumed, 7, "a subagent two notices report counts once");
+		assert.deepEqual(collapsed, [" ▸ 7 subagents resumed — builder-aa00bb00-1 (result arrived), +6 (ctrl+o)"]);
+		assert.equal(expanded.length, 4, "the header and one row per notice");
+	});
+
+	test("each trigger reads in plain words: a message and its sender, a result, a resume, a restore", () => {
+		const { collapsed } = fold(
+			[
+				attemptFor({ ...builder, taskId: "task-1-0-5", reason: "tool-result" }),
+				attemptFor({ ...reviewer, taskId: "task-1-0-6", reason: "resume" }),
+				attemptFor({
+					target: "subagent-planner-5150c0de-2",
+					childId: "5150c0de:1",
+					agent: "planner",
+					taskId: "task-1-0-7",
+					reason: "session-restore",
+				}),
+				wakeFor("subagent-scout-0badf00d-1", "0badf00d:0", "release-bot"),
+			],
+			240,
+		);
+
+		assert.deepEqual(collapsed, [
+			" ▸ 4 subagents resumed — scout-0badf00d-1 (release-bot), planner-5150c0de-2 (session restored), reviewer-77aa11bb-1 (resume requested), builder-6cdcd805-1 (result arrived)  (ctrl+o to expand)",
+		]);
+	});
+
+	test("long names at 80 columns fall back to bare names, then shorten the first, and never pass the row", () => {
+		const long = {
+			target: "subagent-codebase-analyzer-abcdef12-12",
+			childId: "abcdef12:11",
+			agent: "codebase-analyzer",
+		};
+		const longer = {
+			target: "subagent-implementation-reviewer-with-a-very-long-name-0123abcd-3",
+			childId: "0123abcd:2",
+			agent: "implementation-reviewer-with-a-very-long-name",
+		};
+		const two = fold(
+			[
+				wakeFor(long.target, long.childId, "subagent-documentation-writer-feedc0de-4"),
+				attemptFor({ ...long, taskId: "task-1-0-40", reason: "intercom-message" }),
+				attemptFor({ ...builder, taskId: "task-1-0-41", reason: "tool-result" }),
+			],
+			80,
+		);
+		assert.deepEqual(two.collapsed, [" ▸ 2 subagents resumed — builder-6cdcd805-1 (result arrived), +1 (ctrl+o)"]);
+
+		const one = fold(
+			[
+				wakeFor(longer.target, longer.childId, "subagent-documentation-writer-feedc0de-4"),
+				attemptFor({ ...longer, taskId: "task-1-0-42", reason: "intercom-message" }),
+				wakeFor(long.target, long.childId, "subagent-documentation-writer-feedc0de-4"),
+			],
+			80,
+		);
+		const row = one.collapsed[0] ?? "";
+		assert.equal(one.collapsed.length, 1);
+		assert.ok(visibleWidth(row) <= 79, `the row leaves the scrollbar column clear: ${row}`);
+		assert.match(row, /^ ▸ 2 subagents resumed — codebase-analyzer-abcdef12-12, \+1/);
+	});
+
+	test("expanding the group lists every task ID the collapsed line leaves out", () => {
+		const { collapsed, expanded } = fold(
+			[
+				wakeFor(builder.target, builder.childId, "build-bot"),
+				attemptFor(
+					{ ...builder, taskId: "task-1-0-2041", reason: "intercom-message" },
+					{ ...reviewer, taskId: "task-1-0-2042", reason: "resume" },
+				),
+				attemptFor({ ...reviewer, taskId: "task-1-0-2043", reason: "tool-result" }),
+			],
+			200,
+		);
+
+		assert.ok(!collapsed.join("").includes("task-"));
+		const text = expanded.join("\n");
+		for (const taskId of ["task-1-0-2041", "task-1-0-2042", "task-1-0-2043"]) assert.ok(text.includes(taskId), text);
+		assert.match(
+			text,
+			/◯ 2 subagents run as new tasks · builder-6cdcd805-1 as task-1-0-2041, reviewer-77aa11bb-1 as task-1-0-2042/,
+		);
+		assert.match(
+			text,
+			/◯ reviewer-77aa11bb-1 runs as task-1-0-2043 · result arrived · replaces task-1-0-2043-before/,
+		);
+	});
+
+	test("a group of resumes and other notices counts each kind and shows the newest notice", () => {
+		const { collapsed } = fold(
+			[
+				wakeFor(builder.target, builder.childId, "build-bot"),
+				completionMessage({ status: "completed", lineStatus: "success", preview: "All tests pass" }),
+			],
+			120,
+		);
+
+		assert.deepEqual(collapsed, [" ▸ 1 finished · 1 resumed — worker: All tests pass  (ctrl+o to expand)"]);
 	});
 });

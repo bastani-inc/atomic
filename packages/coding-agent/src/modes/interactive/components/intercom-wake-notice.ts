@@ -31,7 +31,7 @@ export function shortParticipant(name: string): string {
 	const alias = UNNAMED_CHAT_ALIAS.exec(name);
 	if (alias) return `session ${alias[1]!.toLowerCase()}`;
 	const child = SUBAGENT_TARGET.exec(name);
-	if (child) return `subagent-${child[1]}-…-${child[3]}`;
+	if (child) return `${child[1]}-${child[2]}-${child[3]}`;
 	const session = SESSION_ID.exec(name);
 	if (session) return session[1]!.toLowerCase();
 	return truncateToWidth(name, 36, "…");

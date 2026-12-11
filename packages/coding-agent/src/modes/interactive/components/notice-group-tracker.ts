@@ -15,6 +15,22 @@ import { TASK_MARKS } from "./task-marks.ts";
 
 export type NoticeGroupCategory = "finished" | "resumed" | "messages" | "heartbeats";
 
+/**
+ * One subagent that runs again. A wake notice and the attempt notice of the same resume share its key (the child id),
+ * so a group counts the subagent once and keeps the more telling of the two triggers.
+ */
+export interface ResumedSubagent {
+	readonly key: string;
+	/** Its short name, as Intercom names it: `builder-6cdcd805-1`. */
+	readonly name: string;
+	/** What woke it: `message from build-bot`, `message arrived`, `result arrived`, `resume requested`. */
+	readonly trigger: string;
+	/** Who sent the Intercom message that woke it, when a wake notice named them. */
+	readonly sender?: string;
+	/** Set by a wake notice: the attempt notice of that same resume follows it, and keeps its sender. */
+	readonly awaitsAttempt?: true;
+}
+
 export interface NoticeGroupMemberSummary {
 	readonly category: NoticeGroupCategory;
 	readonly headline: string;
@@ -22,6 +38,8 @@ export interface NoticeGroupMemberSummary {
 	readonly glyphColor: ThemeColor;
 	readonly compactLabel: string;
 	readonly compactDetail?: string;
+	/** The subagents a `resumed` notice reports; absent when the notice could not name them. */
+	readonly resumed?: readonly ResumedSubagent[];
 }
 
 export interface NoticeGroupState {
@@ -31,6 +49,8 @@ export interface NoticeGroupState {
 	groupExpanded: boolean;
 	collapseEpoch: number;
 	version: number;
+	/** The subagents the group's `resumed` notices named, newest first, each once. */
+	resumed?: ResumedSubagent[];
 }
 
 export type NoticeGroupRole =
@@ -49,6 +69,7 @@ type OwnDataResult = { readonly ok: true; readonly value: unknown } | { readonly
 type OwnArrayResult = { readonly ok: true; readonly items: readonly unknown[] } | { readonly ok: false };
 
 const STANDALONE: NoticeGroupRole = { kind: "standalone" };
+const MESSAGE_ARRIVED = "message arrived";
 const INTERCOM_WAKE_TYPE = "intercom_subagent_wake";
 const INTERCOM_MESSAGE_TYPE = "intercom_message";
 const SUBAGENT_ATTEMPT_TYPE = "subagent-attempt";
@@ -175,7 +196,14 @@ function classifyWake(content: unknown, detailsValue: unknown): BurstNoticeClass
 			? `Woke ${shortChild} for ${shortSender}`
 			: `Woke ${shortChild}`
 		: "Woke subagent";
-	const headline = shortChild && shortSender ? `woke ${shortChild} (from ${shortSender})` : label.toLowerCase();
+	const trigger = shortSender ? `message from ${shortSender}` : MESSAGE_ARRIVED;
+	const headline = shortChild ? `${shortChild} resumed · ${trigger}` : label.toLowerCase();
+	let childId = "";
+	if (details) {
+		const childIdRes = readOwnData(details, "childId");
+		if (childIdRes.ok && typeof childIdRes.value === "string") childId = sanitizeNoticeInlineText(childIdRes.value);
+	}
+	const key = childId || (legacy?.[2] ? sanitizeNoticeInlineText(legacy[2]) : "") || child;
 	return {
 		kind: "groupable",
 		summary: {
@@ -185,7 +213,63 @@ function classifyWake(content: unknown, detailsValue: unknown): BurstNoticeClass
 			glyphColor: "accent",
 			compactLabel: label,
 			...(preview ? { compactDetail: preview } : {}),
+			...(shortChild && key
+				? {
+						resumed: [
+							{
+								key,
+								name: shortChild,
+								trigger,
+								...(shortSender ? { sender: shortSender } : {}),
+								awaitsAttempt: true,
+							},
+						],
+					}
+				: {}),
 		},
+	};
+}
+
+/** What woke a subagent, as an attempt notice's reason names it. */
+const ATTEMPT_TRIGGERS: Readonly<Record<string, string>> = {
+	"intercom-message": MESSAGE_ARRIVED,
+	"tool-result": "result arrived",
+	resume: "resume requested",
+	"session-restore": "session restored",
+};
+
+interface ReadAttempt {
+	readonly key: string;
+	readonly name: string;
+	readonly taskId: string;
+	readonly previousTaskId?: string;
+	readonly trigger: string;
+}
+
+function readAttempt(item: Record<string, unknown>): ReadAttempt | "uncertain" | undefined {
+	const agentRes = readOwnData(item, "agent");
+	const taskIdRes = readOwnData(item, "taskId");
+	const prevRes = readOwnData(item, "previousTaskId");
+	const childIdRes = readOwnData(item, "childId");
+	const targetRes = readOwnData(item, "intercomTarget");
+	const reasonRes = readOwnData(item, "reason");
+	if (!agentRes.ok || !taskIdRes.ok || !prevRes.ok || !childIdRes.ok || !targetRes.ok || !reasonRes.ok) {
+		return "uncertain";
+	}
+	if (typeof agentRes.value !== "string" || typeof taskIdRes.value !== "string") return undefined;
+	const agent = sanitizeNoticeInlineText(agentRes.value) || "subagent";
+	const childId = typeof childIdRes.value === "string" ? sanitizeNoticeInlineText(childIdRes.value) : "";
+	const target = typeof targetRes.value === "string" ? sanitizeNoticeInlineText(targetRes.value) : "";
+	const name = (target && shortParticipant(target)) || (childId ? `${agent} ${childId}` : agent);
+	return {
+		key: childId || target || name,
+		name,
+		taskId: sanitizeNoticeInlineText(taskIdRes.value),
+		...(typeof prevRes.value === "string" ? { previousTaskId: sanitizeNoticeInlineText(prevRes.value) } : {}),
+		trigger:
+			typeof reasonRes.value === "string" && Object.hasOwn(ATTEMPT_TRIGGERS, reasonRes.value)
+				? ATTEMPT_TRIGGERS[reasonRes.value]!
+				: "running again",
 	};
 }
 
@@ -199,52 +283,43 @@ function classifyAttempt(content: unknown, detailsValue: unknown): BurstNoticeCl
 		if (attemptsRes.value !== undefined) {
 			const attemptsArr = readOwnArrayElements(attemptsRes.value);
 			if (!attemptsArr.ok) return { kind: "attention", reason: "uncertain-attempt" };
-			const valid: Array<{ readonly agent: string; readonly taskId: string; readonly previousTaskId?: string }> = [];
+			const valid: ReadAttempt[] = [];
 			for (const item of attemptsArr.items) {
 				if (!isPlainObject(item)) return { kind: "attention", reason: "uncertain-attempt" };
-				const agentRes = readOwnData(item, "agent");
-				const taskIdRes = readOwnData(item, "taskId");
-				const prevRes = readOwnData(item, "previousTaskId");
-				if (!agentRes.ok || !taskIdRes.ok || !prevRes.ok) {
-					return { kind: "attention", reason: "uncertain-attempt" };
-				}
-				if (typeof agentRes.value === "string" && typeof taskIdRes.value === "string") {
-					valid.push({
-						agent: sanitizeNoticeInlineText(agentRes.value),
-						taskId: sanitizeNoticeInlineText(taskIdRes.value),
-						...(typeof prevRes.value === "string"
-							? { previousTaskId: sanitizeNoticeInlineText(prevRes.value) }
-							: {}),
-					});
-				}
+				const attempt = readAttempt(item);
+				if (attempt === "uncertain") return { kind: "attention", reason: "uncertain-attempt" };
+				if (attempt) valid.push(attempt);
 			}
+			const resumed = valid.map(({ key, name, trigger }) => ({ key, name, trigger }));
 			if (valid.length === 1) {
 				const only = valid[0]!;
-				const label = `${only.agent || "subagent"} runs again as ${only.taskId}`;
+				const detail = [only.trigger, only.previousTaskId ? `replaces ${only.previousTaskId}` : ""]
+					.filter(Boolean)
+					.join(" · ");
 				return {
 					kind: "groupable",
 					summary: {
 						category: "resumed",
-						headline: label,
+						headline: `${only.name} resumed · ${only.trigger}`,
 						glyph: TASK_MARKS.running.glyph,
 						glyphColor: TASK_MARKS.running.color,
-						compactLabel: label,
-						...(only.previousTaskId ? { compactDetail: `replaces ${only.previousTaskId}` } : {}),
+						compactLabel: `${only.name} runs as ${only.taskId}`,
+						compactDetail: detail,
+						resumed,
 					},
 				};
 			}
 			if (valid.length > 1) {
-				const firstTask = valid[0]!.taskId;
-				const label = `${valid.length} subagents run again`;
 				return {
 					kind: "groupable",
 					summary: {
 						category: "resumed",
-						headline: `${valid.length} subagents running under new tasks`,
+						headline: `${valid.length} subagents resumed`,
 						glyph: TASK_MARKS.running.glyph,
 						glyphColor: TASK_MARKS.running.color,
-						compactLabel: label,
-						...(firstTask ? { compactDetail: `${firstTask}, …` } : {}),
+						compactLabel: `${valid.length} subagents run as new tasks`,
+						compactDetail: valid.map(({ name, taskId }) => `${name} as ${taskId}`).join(", "),
+						resumed,
 					},
 				};
 			}
@@ -658,6 +733,37 @@ export function isNoticeMemberExpanded(
 
 const CATEGORY_ORDER: readonly NoticeGroupCategory[] = ["finished", "resumed", "messages", "heartbeats"];
 
+/**
+ * Count one member into its group and return the group's new latest headline. Each subagent counts once and moves to
+ * the front. The attempt notice that follows a wake notice reports the same resume, so the subagent keeps the sender the
+ * wake named; any later resume says what woke it that time.
+ */
+function countMember(group: NoticeGroupState, summary: NoticeGroupMemberSummary): string {
+	if (summary.category !== "resumed" || !summary.resumed?.length) {
+		group.counts[summary.category] += 1;
+		return summary.headline;
+	}
+	group.resumed ??= [];
+	const list = group.resumed;
+	let kept: ResumedSubagent | undefined;
+	for (const subject of summary.resumed) {
+		const at = list.findIndex((known) => known.key === subject.key);
+		const previous = at === -1 ? undefined : list.splice(at, 1)[0];
+		if (previous === undefined) group.counts.resumed += 1;
+		const sameResume = previous?.awaitsAttempt && !subject.awaitsAttempt && subject.trigger === MESSAGE_ARRIVED;
+		kept = sameResume
+			? {
+					key: previous.key,
+					name: previous.name,
+					trigger: previous.trigger,
+					...(previous.sender === undefined ? {} : { sender: previous.sender }),
+				}
+			: subject;
+		list.unshift(kept);
+	}
+	return summary.resumed.length === 1 && kept ? `${kept.name} resumed · ${kept.trigger}` : summary.headline;
+}
+
 function categoryClauseText(category: NoticeGroupCategory, count: number): string {
 	switch (category) {
 		case "finished":
@@ -672,50 +778,101 @@ function categoryClauseText(category: NoticeGroupCategory, count: number): strin
 }
 
 function styledCategoryClause(category: NoticeGroupCategory, count: number): string {
-	const boldCount = theme.bold(String(count));
-	switch (category) {
-		case "finished":
-			return `${boldCount} ${theme.fg("muted", "finished")}`;
-		case "resumed":
-			return `${boldCount} ${theme.fg("muted", "resumed")}`;
-		case "messages":
-			return `${boldCount} ${theme.fg("muted", count === 1 ? "message" : "messages")}`;
-		case "heartbeats":
-			return `${boldCount} ${theme.fg("muted", count === 1 ? "heartbeat" : "heartbeats")}`;
-	}
+	const [number, ...words] = categoryClauseText(category, count).split(" ");
+	return `${theme.bold(number ?? "")} ${theme.fg("muted", words.join(" "))}`;
+}
+
+/** How a resumed subagent reads in a list: its name, then who woke it or why; just its name where room is short. */
+function resumedItem(subject: ResumedSubagent): ResumedItem {
+	return { full: `${subject.name} (${subject.sender ?? subject.trigger})`, name: subject.name };
+}
+
+export interface ResumedItem {
+	readonly full: string;
+	readonly name: string;
 }
 
 export function noticeGroupSummaryParts(group: NoticeGroupState): {
 	readonly plainCounts: string;
 	readonly styledCounts: string;
 	readonly latestHeadline: string;
+	/** The subagents a resumed-only group lists after its count, newest first; the row fits as many as it can. */
+	readonly resumedItems?: readonly ResumedItem[];
 } {
 	const active = CATEGORY_ORDER.filter((category) => group.counts[category] > 0);
-	const sepPlain = " · ";
-	const sepStyled = theme.fg("dim", " · ");
-	if (active.length <= 1) {
-		const only = active[0];
-		if (!only) {
-			const text = `${group.total} agent updates`;
-			return {
-				plainCounts: text,
-				styledCounts: `${theme.bold(String(group.total))} ${theme.fg("text", "agent updates")}`,
-				latestHeadline: group.latestHeadline,
-			};
-		}
-		const n = group.counts[only];
+	if (active.length === 0) {
 		return {
-			plainCounts: categoryClauseText(only, n),
-			styledCounts: styledCategoryClause(only, n),
+			plainCounts: `${group.total} agent updates`,
+			styledCounts: `${theme.bold(String(group.total))} ${theme.fg("muted", "agent updates")}`,
 			latestHeadline: group.latestHeadline,
 		};
 	}
-	const plainClauses = active.map((category) => categoryClauseText(category, group.counts[category]));
-	const styledClauses = active.map((category) => styledCategoryClause(category, group.counts[category]));
+	if (active.length === 1 && active[0] === "resumed") {
+		const n = group.counts.resumed;
+		const named = group.resumed ?? [];
+		if (n === 1 && named.length === 1) {
+			const only = named[0]!;
+			return {
+				plainCounts: `${only.name} resumed`,
+				styledCounts: `${theme.bold(only.name)} ${theme.fg("muted", "resumed")}`,
+				latestHeadline: only.sender ? `message from ${only.sender}` : only.trigger,
+			};
+		}
+		const noun = n === 1 ? "subagent" : "subagents";
+		return {
+			plainCounts: `${n} ${noun} resumed`,
+			styledCounts: `${theme.bold(String(n))} ${theme.fg("muted", `${noun} resumed`)}`,
+			...(named.length > 0
+				? {
+						latestHeadline: named.map((subject) => resumedItem(subject).full).join(", "),
+						resumedItems: named.map(resumedItem),
+					}
+				: { latestHeadline: group.latestHeadline }),
+		};
+	}
 	return {
-		plainCounts: `${group.total} agent updates${sepPlain}${plainClauses.join(sepPlain)}`,
-		styledCounts: `${theme.bold(String(group.total))} ${theme.fg("text", "agent updates")}${sepStyled}${styledClauses.join(sepStyled)}`,
+		plainCounts: active.map((category) => categoryClauseText(category, group.counts[category])).join(" · "),
+		styledCounts: active
+			.map((category) => styledCategoryClause(category, group.counts[category]))
+			.join(theme.fg("dim", " · ")),
 		latestHeadline: group.latestHeadline,
+	};
+}
+
+/** `shown` items joined, then `+N` for the rest. */
+function listText(items: readonly string[], shown: number, unnamed: number): string {
+	const rest = items.length - shown + unnamed;
+	return `${items.slice(0, shown).join(", ")}${rest > 0 ? `, +${rest}` : ""}`;
+}
+
+/** How many of `items` fit in `room` columns with `+N` for the rest. */
+function fittingCount(items: readonly string[], unnamed: number, room: number): number {
+	for (let shown = items.length; shown >= 1; shown -= 1) {
+		if (visibleWidth(listText(items, shown, unnamed)) <= room) return shown;
+	}
+	return 0;
+}
+
+/**
+ * The resumed subagents that fit in `room` columns: names with who woke them while one of those fits whole, then bare
+ * names, then the first name shortened. The rest count as `+N`. `whole` says whether one name kept who woke it.
+ */
+function fitResumedItems(
+	items: readonly ResumedItem[],
+	unnamed: number,
+	room: number,
+): { readonly text: string; readonly whole: boolean } {
+	const full = items.map((item) => item.full);
+	const fullCount = fittingCount(full, unnamed, room);
+	if (fullCount > 0) return { text: listText(full, fullCount, unnamed), whole: true };
+	const names = items.map((item) => item.name);
+	const nameCount = fittingCount(names, unnamed, room);
+	if (nameCount > 0) return { text: listText(names, nameCount, unnamed), whole: false };
+	const rest = items.length - 1 + unnamed;
+	const suffix = rest > 0 ? `, +${rest}` : "";
+	return {
+		text: `${truncateToWidth(names[0] ?? "", Math.max(1, room - visibleWidth(suffix)), "…")}${suffix}`,
+		whole: false,
 	};
 }
 
@@ -724,6 +881,12 @@ function finishRow(row: string, pad: number): string {
 	return process.env.NO_COLOR === undefined ? padded : stripTerminalSequences(padded);
 }
 
+/**
+ * The one line a folded group of notices shows: what happened, counted (`2 subagents resumed`, `2 finished · 1 resumed`),
+ * then, while folded, a dim ` — ` and the newest notice, and the expand key at the end when it fits. A resumed-only group
+ * names its subagents and who woke each instead of the newest notice, and never prints task IDs: those are on the member
+ * lines it expands to. Where the row is short, the detail is shortened first, then the expand key, then the count.
+ */
 export function renderNoticeGroupSummaryRow(
 	group: NoticeGroupState,
 	width: number,
@@ -738,7 +901,7 @@ export function renderNoticeGroupSummaryRow(
 	if (contentWidth < 2) return [finishRow(glyph, pad)];
 
 	const room = contentWidth - 2;
-	const { styledCounts, latestHeadline } = noticeGroupSummaryParts(group);
+	const { styledCounts, latestHeadline, resumedItems } = noticeGroupSummaryParts(group);
 	const keys = keyText("app.tools.expand");
 	const fullHint = keys
 		? theme.fg("dim", `  (${clickableKeyTextHint(keys, expanded ? " to collapse" : " to expand")})`)
@@ -753,20 +916,29 @@ export function renderNoticeGroupSummaryRow(
 		hint = compactHint;
 	}
 
-	const remainingForLatest = room - countsWidth - visibleWidth(hint);
-	let latestSegment = "";
-	if (!expanded && latestHeadline && remainingForLatest >= 14) {
-		const prefix = `${theme.fg("dim", " — latest: ")}`;
-		const headlineRoom = remainingForLatest - visibleWidth(prefix);
-		if (headlineRoom >= 3) {
-			const fitted = truncateToWidth(latestHeadline, headlineRoom, "…");
-			latestSegment = `${prefix}${theme.fg("muted", fitted)}`;
+	const separator = theme.fg("dim", " — ");
+	const detailRoom = (withHint: string) => room - countsWidth - visibleWidth(withHint) - visibleWidth(separator);
+	let detail = "";
+	if (!expanded && latestHeadline && detailRoom(hint) >= 8) {
+		let fitted = truncateToWidth(latestHeadline, detailRoom(hint), "…");
+		if (resumedItems?.length) {
+			const unnamed = Math.max(0, group.counts.resumed - resumedItems.length);
+			let list = fitResumedItems(resumedItems, unnamed, detailRoom(hint));
+			// Who woke a subagent says more than the words of the expand key: give them its room first.
+			if (!list.whole && hint === fullHint && compactHint) {
+				const compact = fitResumedItems(resumedItems, unnamed, detailRoom(compactHint));
+				if (compact.whole) {
+					hint = compactHint;
+					list = compact;
+				}
+			}
+			fitted = list.text;
 		}
+		detail = `${separator}${theme.fg("muted", fitted)}`;
 	}
 
 	const bodyWidth = Math.max(0, room - visibleWidth(hint));
-	const core =
-		countsWidth > bodyWidth ? truncateToWidth(styledCounts, bodyWidth, "…") : `${styledCounts}${latestSegment}`;
+	const core = countsWidth > bodyWidth ? truncateToWidth(styledCounts, bodyWidth, "…") : `${styledCounts}${detail}`;
 	const line = truncateToWidth(`${glyph} ${core}${hint}`, contentWidth, "…");
 	return [finishRow(line, pad)];
 }
@@ -862,8 +1034,6 @@ export class NoticeGroupTracker {
 				messages: 0,
 				heartbeats: 0,
 			};
-			counts[first.summary.category] += 1;
-			counts[summary.category] += 1;
 			const group: NoticeGroupState = {
 				counts,
 				total: 2,
@@ -872,6 +1042,8 @@ export class NoticeGroupTracker {
 				collapseEpoch: 0,
 				version: 1,
 			};
+			countMember(group, first.summary);
+			group.latestHeadline = countMember(group, summary);
 			const headRole: NoticeGroupRole = { kind: "head", group, member: first.summary };
 			const hiddenRole: NoticeGroupRole = { kind: "hidden", group, member: summary };
 			first.sink(headRole, first.handle);
@@ -881,9 +1053,8 @@ export class NoticeGroupTracker {
 		}
 
 		const active = this.activeHead!;
-		active.group.counts[summary.category] += 1;
 		active.group.total += 1;
-		active.group.latestHeadline = summary.headline;
+		active.group.latestHeadline = countMember(active.group, summary);
 		active.group.version += 1;
 		active.sink({ kind: "head", group: active.group, member: active.member }, active.handle);
 		sink({ kind: "hidden", group: active.group, member: summary }, active.handle);
