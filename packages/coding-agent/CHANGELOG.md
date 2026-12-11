@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.12.3-alpha.4] - 2026-12-11
+
+Atomic 0.12.3-alpha.4 keeps Intercom messages for a released subagent until the subagent registers again, also across hosts.
+
+It includes these updates:
+
+- **Messages wait for a slow subagent.** A message to a released subagent no longer fails when the subagent needs more than its hold to register again after its wake. The send is answered `queued`, and Intercom keeps the message until the subagent registers. The message fails only if the parent session gives the subagent up or stays away for 7 days ([#8145](https://github.com/bastani-inc/atomic/pull/8145), [#8142](https://github.com/bastani-inc/atomic/pull/8142))
+- **Messages from other hosts survive a restart.** In a multi-node setup, a message from another host can wait for a released subagent over its wake limit. That message now survives a restart of the sender's broker. The subagent gets each such message one time, in order, at its next allowed wake ([#8137](https://github.com/bastani-inc/atomic/pull/8137))
+
 ### Fixed
 
 - A message to a released subagent no longer fails when the subagent takes longer than its hold to come back after its wake. The hold is 20 seconds, or 2 minutes once the launching session confirms the wake. The send is now answered `queued`, and Intercom keeps the message until the subagent registers, the launching session gives it up, or the launching session has been away for 7 days. A subagent that comes back within the hold still gets the message with a `delivered` answer, as before ([#8145](https://github.com/bastani-inc/atomic/pull/8145)).
