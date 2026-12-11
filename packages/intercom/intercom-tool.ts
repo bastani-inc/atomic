@@ -33,7 +33,7 @@ import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
-import { INTERCOM_SEND_OUTCOME_MESSAGE_TYPE, renderIntercomCall, renderIntercomResult } from "./result-renderers.js";
+import { renderIntercomCall, renderIntercomResult, sendOutcomeMessage } from "./result-renderers.js";
 import {
   type ChildOrchestratorMetadata,
   formatAttachments,
@@ -254,27 +254,11 @@ async function reportMovedOutcome(
   to: string,
   result: IntercomAttemptResult,
 ): Promise<void> {
-  const text = result.content.map((part) => part.text).join("\n");
-  const { messageId, askId, delivered, queued, outcome } = result.details;
-  await atomic.sendMessage(
-    {
-      customType: INTERCOM_SEND_OUTCOME_MESSAGE_TYPE,
-      content: `Outcome of the ${action} to ${to} that went on in the background: ${text}`,
-      display: true,
-      details: {
-        action,
-        to,
-        ...(typeof messageId === "string" ? { messageId } : {}),
-        ...(typeof askId === "string" ? { askId } : {}),
-        ...(typeof delivered === "boolean" ? { delivered } : {}),
-        ...(queued === true ? { queued } : {}),
-        ...(outcome === "unknown" ? { outcome } : {}),
-        ...(result.isError ? { error: true } : {}),
-      },
-    },
-    // A failure needs the model now; a delivery is read at its next step.
-    { triggerTurn: result.isError, persistWhenStreaming: true },
-  );
+  // A failure needs the model now; a delivery is read at its next step.
+  await atomic.sendMessage(sendOutcomeMessage(action, to, result), {
+    triggerTurn: result.isError,
+    persistWhenStreaming: true,
+  });
 }
 
 /** What a send or ask that a message moved to the background returns at once. */

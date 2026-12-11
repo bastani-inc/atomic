@@ -374,12 +374,25 @@ const OUTCOME_STYLES: Readonly<
 	failed: { word: "Failed", color: "error", status: "failure", tagged: true },
 };
 
-/** What a queued result adds to its status word: why it waits, without the target the header already names. */
-function queuedDetail(text: string): string | undefined {
+/**
+ * What a queued result adds to its status word: why it waits, after the target the header already names. The call's own
+ * target is taken off first, so a name such as `build: it is ready` is never read as a reason; without it, no reason.
+ */
+function queuedDetail(rawText: string, targets: readonly (string | undefined)[]): string | undefined {
+	const text = rawText.trim();
 	if (/^Reply delivered \(held for [\s\S]+ until it is back\)$/.test(text)) return "held until it is back";
-	const queued = /^(?:Message|Reply|Ask) queued for [\s\S]+?(?:: (it\b[\s\S]*))?$/.exec(text);
-	if (queued) return queued[1]?.trim() || undefined;
-	return text || undefined;
+	if (!/^(?:Message|Reply|Ask) queued for /.test(text)) return terminalSafeText(text) || undefined;
+	for (const subject of ["Message", "Reply", "Ask"]) {
+		for (const target of targets) {
+			if (!target) continue;
+			const rest = text.startsWith(`${subject} queued for ${target}`)
+				? text.slice(`${subject} queued for ${target}`.length)
+				: undefined;
+			if (rest === "") return undefined;
+			if (rest?.startsWith(": ")) return terminalSafeText(rest.slice(2).trim()) || undefined;
+		}
+	}
+	return undefined;
 }
 
 /** How a send, ask or reply result ended, and what its status word needs beside it; undefined for other results. */
@@ -387,9 +400,10 @@ function intercomOutcome(
 	rawText: string,
 	details: IntercomResultDetails | undefined,
 	isError: boolean,
+	targets: readonly (string | undefined)[],
 ): { readonly kind: IntercomOutcome; readonly detail?: string } | undefined {
 	const text = terminalSafeText(rawText.trim());
-	if (details?.queued === true) return { kind: "queued", detail: queuedDetail(text) };
+	if (details?.queued === true) return { kind: "queued", detail: queuedDetail(rawText, targets) };
 	if (details?.outcome === "unknown") return { kind: "unknown", detail: extractRefusalReason(rawText, details) };
 	// A message for this session moved the call to the background: a message reports its outcome later.
 	if (details?.pending === true && details.delivered === false)
@@ -436,7 +450,8 @@ function intercomResultBlock(input: IntercomBlockInput, theme: Theme): Component
 	const inferredTarget = inferredIntercomTarget(rawText, details);
 	const callArgs = formatIntercomArgs(args, inferredTarget);
 	const hasRecipients = Array.isArray(details?.recipients) && details.recipients.length > 0;
-	const outcome = intercomOutcome(rawText, details, input.isError);
+	const callTarget = typeof args.to === "string" ? args.to : undefined;
+	const outcome = intercomOutcome(rawText, details, input.isError, [callTarget, callTarget?.trim(), details?.target]);
 	const style = outcome === undefined ? undefined : OUTCOME_STYLES[outcome.kind];
 
 	const meta: string[] = [];
@@ -547,6 +562,38 @@ function intercomResultBlock(input: IntercomBlockInput, theme: Theme): Component
 /** The message that reports the outcome of a send or ask that went on in the background, once it ended. */
 export const INTERCOM_SEND_OUTCOME_MESSAGE_TYPE = "intercom_send_outcome";
 
+/** A send or ask result, as the intercom tool returns it. */
+interface IntercomCallResult {
+	readonly content: readonly { readonly text: string }[];
+	readonly isError: boolean;
+	readonly details: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The message that reports `result`, the end of a send or ask to `to` that went on in the background. Its details keep
+ * what the call's own block shows: the outcome, its ids, and each recipient's outcome for a send to a pattern.
+ */
+export function sendOutcomeMessage(action: "send" | "ask", to: string, result: IntercomCallResult) {
+	const text = result.content.map((part) => part.text).join("\n");
+	const { messageId, askId, delivered, queued, outcome, recipients } = result.details;
+	return {
+		customType: INTERCOM_SEND_OUTCOME_MESSAGE_TYPE,
+		content: `Outcome of the ${action} to ${to} that went on in the background: ${text}`,
+		display: true,
+		details: {
+			action,
+			to,
+			...(typeof messageId === "string" ? { messageId } : {}),
+			...(typeof askId === "string" ? { askId } : {}),
+			...(typeof delivered === "boolean" ? { delivered } : {}),
+			...(queued === true ? { queued } : {}),
+			...(outcome === "unknown" ? { outcome } : {}),
+			...(Array.isArray(recipients) ? { recipients } : {}),
+			...(result.isError ? { error: true } : {}),
+		},
+	};
+}
+
 /** What that message says of the call. */
 interface SendOutcomeMessageDetails {
 	readonly action?: unknown;
@@ -557,6 +604,8 @@ interface SendOutcomeMessageDetails {
 	readonly queued?: unknown;
 	readonly outcome?: unknown;
 	readonly error?: unknown;
+	/** Each recipient's outcome, for a send to a pattern. */
+	readonly recipients?: unknown;
 }
 
 /**
@@ -574,6 +623,15 @@ export const renderIntercomSendOutcomeMessage: MessageRenderer = (message, optio
 	const prefix = `Outcome of the ${action} to ${to ?? ""} that went on in the background: `;
 	const rawText = content.startsWith(prefix) ? content.slice(prefix.length) : content;
 	const delivered = typeof details.delivered === "boolean" ? details.delivered : undefined;
+	const recipients = Array.isArray(details.recipients)
+		? details.recipients.filter(
+				(recipient): recipient is PatternRecipientOutcome =>
+					typeof recipient === "object" &&
+					recipient !== null &&
+					typeof (recipient as PatternRecipientOutcome).label === "string" &&
+					typeof (recipient as PatternRecipientOutcome).outcome === "string",
+			)
+		: [];
 	// An ask its recipient took and has not answered: the reply arrives later as a message.
 	const askPending = action === "ask" && delivered === true && !/^\*\*Reply from /i.test(rawText);
 	return intercomResultBlock(
@@ -587,6 +645,7 @@ export const renderIntercomSendOutcomeMessage: MessageRenderer = (message, optio
 				...(details.outcome === "unknown" ? { outcome: "unknown" } : {}),
 				...(details.error === true ? { error: true } : {}),
 				...(askPending ? { pending: true } : {}),
+				...(recipients.length > 0 ? { recipients } : {}),
 			},
 			rawText,
 			isError: details.error === true,

@@ -12,7 +12,9 @@ import {
 	renderIntercomCall,
 	renderIntercomResult,
 	renderIntercomSendOutcomeMessage,
+	sendOutcomeMessage,
 } from "../../packages/intercom/result-renderers.js";
+import { patternSendResult } from "../../packages/intercom/send-pattern-targets.js";
 
 const originalKeybindings = getKeybindings();
 
@@ -591,6 +593,78 @@ describe("send outcomes share the Intercom block", () => {
 				" ! Intercom(send → worker-2) · outcome unknown · in background\n   ⎿  Outcome unknown · The recipient did not confirm the message in time (ctrl+o to expand)",
 			ask: " ● Intercom(ask → worker-2) · in background\n   ⎿  Asked · reply will arrive as a message (ctrl+o to expand)",
 		});
+	});
+
+	test("a target with a colon in its name is never read as the reason a message waits (#8150)", () => {
+		const target = "build: it is ready";
+		const args = { action: "send", to: target, message: "rerun the fixture" };
+		const queued = (text: string) =>
+			stripTerminalSequences(
+				renderOutcome({
+					args,
+					details: { delivered: false, queued: true, messageId: "m7" },
+					text,
+					word: "Queued",
+					color: "success",
+				}),
+			);
+		assert.equal(
+			queued(`Message queued for ${target}`),
+			" ● Intercom(send → build: it is ready)\n   ⎿  Queued · rerun the fixture (ctrl+o to expand)",
+		);
+		assert.equal(
+			queued(
+				`Message queued for ${target}: it is paused, so it is not resumed for this message; it gets it when the session that launched it continues it, after what it is continued with. If the message cannot reach it you are told it was not delivered.`,
+			),
+			" ● Intercom(send → build: it is ready)\n   ⎿  Queued · it is paused, so it is not resumed for this message; it gets it when the session that launched it continues it, after what it is continued with · rerun the fixture (ctrl+o to expand)",
+		);
+	});
+
+	test("a pattern send that went on in the background shows exactly what the same send shows in the foreground (#8150)", () => {
+		const result = patternSendResult("worker-*", [
+			{ target: "s1", label: "worker-3", outcome: "delivered", messageId: "m8" },
+			{
+				target: "s2",
+				label: "worker-4",
+				outcome: "unknown",
+				reason: "The recipient did not confirm the message in time.",
+				messageId: "m9",
+			},
+		]);
+		const args = { action: "send", to: "worker-*" };
+		const keys = { keyText: () => "ctrl+o", keyHint: () => "ctrl+o to expand" };
+		const shown = (expanded: boolean) => {
+			const foreground = renderIntercomResult(
+				{ content: result.content, details: result.details },
+				{ expanded, isPartial: false },
+				theme,
+				contextOf({ args, expanded, isError: result.isError }),
+			)
+				.render(200)
+				.map((line) => stripTerminalSequences(line));
+			const notice = renderIntercomSendOutcomeMessage(
+				sendOutcomeMessage("send", "worker-*", result) as never,
+				{ expanded, outputPad: 1, ...keys } as never,
+				theme,
+			);
+			assert.ok(notice);
+			return { foreground, background: notice.render(200).map((line) => stripTerminalSequences(line)) };
+		};
+		for (const expanded of [false, true]) {
+			const { foreground, background } = shown(expanded);
+			const [head = "", ...rest] = foreground;
+			assert.deepEqual(background, [`${head} · in background`, ...rest], expanded ? "expanded" : "collapsed");
+		}
+		assert.deepEqual(shown(false).foreground, [
+			" ● Intercom(send → worker-*) · 2 recipients",
+			"   ⎿  Delivered to 1 · unknown for 1 (ctrl+o to expand)",
+		]);
+		assert.deepEqual(shown(true).foreground, [
+			" ● Intercom(send → worker-*) · 2 recipients",
+			"   ⎿  Delivered to 1 · unknown for 1",
+			"      worker-3 · delivered",
+			"      worker-4 · unknown · The recipient did not confirm the message in time.",
+		]);
 	});
 
 	test("the Intercom extension renders its outcome messages itself (#8150)", () => {
