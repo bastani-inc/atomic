@@ -696,7 +696,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 		assert.ok(intercomEntry);
 	});
 
-	test("7-source x 14-type message renderer precedence matrix matches main cell for cell", async () => {
+	test("7-source x 15-type message renderer precedence matrix matches main cell for cell", async () => {
 		const PREEXISTING_BUILTINS = [
 			"intercom_message",
 			"subagent-slash-result",
@@ -712,6 +712,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			"web-search-results",
 			"web-search-content-ready",
 			"web-search-error",
+			"intercom_send_outcome",
 		] as const;
 		const MATRIX_TYPES = [
 			...PREEXISTING_BUILTINS,
@@ -775,7 +776,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			);
 		};
 
-		// 1. Inline + DefaultResourceLoader(builtinPackagePaths): pre-existing 6 keep BUNDLED, new 6 + core + custom -> INLINE
+		// 1. Inline + DefaultResourceLoader(builtinPackagePaths): pre-existing 6 keep BUNDLED, new 7 + core + custom -> INLINE
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-1-"));
 			tempDirs.push(root);
@@ -798,7 +799,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			});
 		}
 
-		// 2. Inline + createAgentSession (BuiltinResourceLoader): ALL 14 -> INLINE
+		// 2. Inline + createAgentSession (BuiltinResourceLoader): ALL 15 -> INLINE
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-2-"));
 			tempDirs.push(root);
@@ -828,7 +829,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			}
 		}
 
-		// 3. CLI -e: ALL 14 -> CLI_E
+		// 3. CLI -e: ALL 15 -> CLI_E
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-3-"));
 			tempDirs.push(root);
@@ -850,7 +851,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			checkRunner("3. CLI -e", runner, all("CLI_E"));
 		}
 
-		// 4. Project .atomic/extensions: ALL 14 -> PROJ_ATOMIC
+		// 4. Project .atomic/extensions: ALL 15 -> PROJ_ATOMIC
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-4-"));
 			tempDirs.push(root);
@@ -870,7 +871,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			checkRunner("4. Project .atomic/extensions", runner, all("PROJ_ATOMIC"));
 		}
 
-		// 5. Package in .atomic/settings.json: ALL 14 -> PKG_ATOMIC
+		// 5. Package in .atomic/settings.json: ALL 15 -> PKG_ATOMIC
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-5-"));
 			tempDirs.push(root);
@@ -896,7 +897,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			checkRunner("5. Package in .atomic/settings.json", runner, all("PKG_ATOMIC"));
 		}
 
-		// 6. Inherited-pi project (.pi/extensions) + user (~/.atomic/agent/extensions): ALL 14 -> INHERITED_PI_PROJ
+		// 6. Inherited-pi project (.pi/extensions) + user (~/.atomic/agent/extensions): ALL 15 -> INHERITED_PI_PROJ
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-6-"));
 			tempDirs.push(root);
@@ -917,7 +918,7 @@ describe("extension message renderer precedence over builtin notice cards", () =
 			checkRunner("6. Inherited-pi (.pi/extensions) + user (~/.atomic)", runner, all("INHERITED_PI_PROJ"));
 		}
 
-		// 7. Inherited-pi user (~/.pi/agent/extensions): ALL 14 -> INHERITED_PI_USER
+		// 7. Inherited-pi user (~/.pi/agent/extensions): ALL 15 -> INHERITED_PI_USER
 		{
 			const root = mkdtempSync(join(tmpdir(), "atomic-matrix-7-"));
 			tempDirs.push(root);

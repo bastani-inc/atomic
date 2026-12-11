@@ -72,6 +72,7 @@ import { createReachPolicy, type IntercomReachPolicy, narrowMemberships } from "
 import { localOnlyBrokerWarning, warnLocalOnlyBrokerWithoutUi } from "./local-only-broker.js";
 import { RECIPIENT_SAVING_REPORT_INTERVAL_MS } from "./retry-policy.js";
 import { IntercomRuntimeInactiveError } from "./runtime-inactive-error.js";
+import { INTERCOM_SEND_OUTCOME_MESSAGE_TYPE, renderIntercomSendOutcomeMessage } from "./result-renderers.js";
 import { renderIntercomCustomMessage } from "./ui/inline-message.js";
 import { ENDED_CHILD_WAKE_MESSAGE_TYPE, renderIntercomWakeMessage } from "./ui/wake-notice.js";
 import { defaultConfig, loadConfigAsync, type IntercomConfig } from "./config.js";
@@ -1896,6 +1897,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
 
   atomic.registerMessageRenderer(ENDED_CHILD_WAKE_MESSAGE_TYPE, renderIntercomWakeMessage);
   atomic.registerMessageRenderer("intercom_message", renderIntercomCustomMessage);
+  atomic.registerMessageRenderer(INTERCOM_SEND_OUTCOME_MESSAGE_TYPE, renderIntercomSendOutcomeMessage);
 
   const replyWaits = replyWaitGates(() => client);
   /**

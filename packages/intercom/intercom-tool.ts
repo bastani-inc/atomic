@@ -33,7 +33,7 @@ import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
-import { renderIntercomCall, renderIntercomResult } from "./result-renderers.js";
+import { INTERCOM_SEND_OUTCOME_MESSAGE_TYPE, renderIntercomCall, renderIntercomResult } from "./result-renderers.js";
 import {
   type ChildOrchestratorMetadata,
   formatAttachments,
@@ -258,7 +258,7 @@ async function reportMovedOutcome(
   const { messageId, askId, delivered, queued, outcome } = result.details;
   await atomic.sendMessage(
     {
-      customType: "intercom_send_outcome",
+      customType: INTERCOM_SEND_OUTCOME_MESSAGE_TYPE,
       content: `Outcome of the ${action} to ${to} that went on in the background: ${text}`,
       display: true,
       details: {
