@@ -96,8 +96,8 @@ const liteparseSearchAdaptations: ReadonlyArray<readonly [atomic: string, canoni
 ];
 const liteparseCanonicalSearchSha256 = "72d960a0600ebcef1252c558159c5fa6b9e7ee23baad36a07ca878dd42cc9bfd";
 
-// vercel-labs/agent-desktop `skills/agent-desktop` at tag v1.4.0 (commit
-// 43d839c169979447d3f2773193fc99e41ee7fcde, tree b509439767dfc7cb042a658b69bb21147bc3cfcc)
+// vercel-labs/agent-desktop `skills/agent-desktop` at tag v1.4.1 (commit
+// e00ed7ab4b53e5dbbe2a01600783b33ca97fbd29, tree d5da0edf6bb0d213fc79dc4aaf25f1f99dd7b862)
 // holds only SKILL.md, the core guide the CLI compiles in and prints with
 // `agent-desktop skills get desktop`; the platform guides stay CLI-served through
 // `agent-desktop skills get platform`. v1.4.0 dropped the core guide's
@@ -110,11 +110,11 @@ const liteparseCanonicalSearchSha256 = "72d960a0600ebcef1252c558159c5fa6b9e7ee23
 const agentDesktopUpstream = {
 	repo: "https://github.com/vercel-labs/agent-desktop",
 	path: "skills/agent-desktop",
-	ref: "refs/tags/v1.4.0",
-	treeSha: "b509439767dfc7cb042a658b69bb21147bc3cfcc",
+	ref: "refs/tags/v1.4.1",
+	treeSha: "d5da0edf6bb0d213fc79dc4aaf25f1f99dd7b862",
 } as const;
-const agentDesktopSkillBodySha256 = "48079f0b3d15023318449febb77bad252f81bea7bb51bdb922c48572c0d8c2fa";
-const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
+const agentDesktopSkillBodySha256 = "543373ad7b11fa7a59ba1cd3f87661e06f017c6144a5f24ac1c64ab1d0e63724";
+const agentDesktopUpstreamSkillBodySha256 = "bbc6f8d9a5e6db0406cb0852e32c9d6953c716a6964d010057f43d5fd6f3c87a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
 // skill-v4.13.6 at 1337b6b631 / commit cfbddd632568e4d04a591ed7d5aec543c71cc32e (engine 0.1.40)
@@ -1005,7 +1005,7 @@ describe("synced upstream skill trees", () => {
 		assert.doesNotMatch(readFileSync(join(liteparseSkill, "SKILL.md"), "utf8"), /effective-liteparse/u);
 	});
 
-	test("pins the agent-desktop v1.4.0 core guide with only its documented adaptations", () => {
+	test("pins the agent-desktop v1.4.1 core guide with only its documented adaptations", () => {
 		assert.deepEqual(collectFiles(agentDesktopSkill, [], agentDesktopSkill), ["SKILL.md"]);
 		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(agentDesktopSkill, "SKILL.md"))));
 		assert.equal(sha256(body), agentDesktopSkillBodySha256, "agent-desktop SKILL.md body drifted");

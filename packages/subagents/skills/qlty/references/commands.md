@@ -1,6 +1,6 @@
 # Qlty CLI Command Reference
 
-> **Sources** (all retrieved 2026-11-18, documenting Qlty CLI v0.671.0), one section per upstream page:
+> **Sources** (all retrieved 2026-12-11, documenting Qlty CLI v0.680.0), one section per upstream page:
 > <https://docs.qlty.sh/cli/commands/init.md>, <https://docs.qlty.sh/cli/commands/check.md>,
 > <https://docs.qlty.sh/cli/commands/fmt.md>, <https://docs.qlty.sh/cli/commands/metrics.md>,
 > <https://docs.qlty.sh/cli/commands/smells.md>, <https://docs.qlty.sh/cli/commands/plugins-list.md>,

@@ -1,6 +1,6 @@
 # Plugins and Linter Extensions
 
-> **Sources** (retrieved 2026-08-26): <https://docs.qlty.sh/cli/concepts/plugins.md> and
+> **Sources** (retrieved 2026-12-11): <https://docs.qlty.sh/cli/concepts/plugins.md> and
 > <https://docs.qlty.sh/cli/linter-extensions.md>.
 > Copied from those pages. Text and TOML examples are unchanged; MDX `<Note>`, `<Warning>`, and
 > `<CodeGroup>` wrappers are rendered as Markdown blockquotes and separate code blocks, and
@@ -160,6 +160,16 @@ package_file = ".qlty/configs/package.json"
 
 * Project's main package file contains many dependencies
 
+##### Unified or Linter-Specific Package File
+
+When using the `package_file` property, you can specify either the Project's standard package file, or create a new one with just linter-related dependencies. Which should you choose?
+
+Some considerations:
+
+* In some cases, [limitations](https://docs.qlty.sh/cli/linter-extensions#limitations) may prevent a Project from using the project's primary package file. In these cases, using a separate package file is the only option, but usually works well.
+* For compatible package files, pointing qlty at your project's main package file results in qlty installing all of your projects dependencies, increasing build time. You can use [package\_filters](https://docs.qlty.sh/cli/linter-extensions#package_filters) to limit these, but package filters cannot honor lock files
+* Reducing dependency duplication, so that all linter dependencies only exist in this new package file may require additional work. For example, if using standalone linters, in addition to qlty, you may need to update these tools to point at the new package file.
+
 ##### `package_filters`
 
 When using `package_file`, you can use `package_filters` to selectively include only specific packages from the package file. This will cause Qlty to *filter* the packages in the package file and only install the ones that match the filters.
@@ -188,6 +198,19 @@ Package lock files (like `package-lock.json`, `Gemfile.lock`, `yarn.lock`) can i
 * When using `package_file`, Qlty respects the locked versions for reliability
 * When using `package_file` with `package_filters`, the lock files are ignored
 * For `extra_packages`, lock files are not used and specific versions are installed directly
+
+### Custom RuboCop cops
+
+Qlty supports using in-repository Rubocop custom cops - custom rules defined within your codebase, which are referenced in your `.rubocop.yml` config file.
+
+Names of any such related files need to be added to plugin config. Otherwise you may get an error like `cannot load such file -- /tmp/qlty/qEYkEfFX-rw/./path/to/local/file`
+
+```toml
+# qlty.toml
+[[plugin]]
+name = rubocop
+config_files = ["custom_cop.rb"] # files names of custom configuration files, not paths
+```
 
 ### Limitations
 
