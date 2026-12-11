@@ -48,7 +48,10 @@ describe("removed provider active surfaces", () => {
 				/\bCursor\b|\.cursor(?:\/|\\)|CURSOR_PROJECT_DIR|\bcursor(?:Event|Denials)\b/u,
 				path,
 			);
-			assert.equal(content.includes("hook-before-edit"), false, path);
+			// Since skill-v4.13.8, `hooks uninstall-codex` in both launchers deletes stale Codex hook
+			// entries that still name the retired adapter script. Naming it to remove it ships no adapter.
+			const withoutLegacyCleanup = content.replaceAll("skills/impeccable/scripts/hook-before-edit.mjs", "");
+			assert.equal(withoutLegacyCleanup.includes("hook-before-edit"), false, path);
 		}
 		assert.match(
 			read(`${skill}/reference/overdrive.md`),
