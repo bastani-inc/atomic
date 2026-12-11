@@ -10,15 +10,17 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="December 11, 2026" description="0.12.4-alpha.1">
+<Update label="December 11, 2026" description="0.12.4">
 
-Atomic 0.12.4-alpha.1 fixes arrow keys that moved two rows in kitty-protocol terminals and gives Intercom and subagent notices a clearer, consistent look.
+Atomic 0.12.4 fixes arrow keys that moved two rows in kitty-protocol terminals and gives Intercom and subagent notices a clearer, consistent look. It also keeps a woken subagent's task on its card and updates the bundled `agent-desktop` and `qlty` skills.
 
-It includes these updates:
+This release includes these updates:
 
 - **Arrow keys move one row.** In terminals that use the kitty keyboard protocol, such as kitty and Ghostty, ↑ and ↓ in `/tasks` and the agent panel move one row instead of two, and Page Up and Page Down move one page ([#8149](https://github.com/bastani-inc/atomic/pull/8149))
 - **Every Intercom send shows its outcome the same way.** A send or ask that went on in the background shows as an Intercom block with the same header and a coloured status word, such as **Delivered**, **Queued** or **Outcome unknown**, instead of a raw `[intercom_send_outcome]` box ([#8150](https://github.com/bastani-inc/atomic/pull/8150))
 - **Resumed subagents are named.** Folded notices name each resumed subagent and what woke it, such as `builder-6cdcd805-1 resumed — message from build-bot`, and keep task IDs in the expanded view ([#8151](https://github.com/bastani-inc/atomic/pull/8151))
+- **A woken subagent keeps its task.** When an Intercom message wakes a subagent that had finished, its launch card, `/tasks` and the agent panel keep the task it was launched with instead of the prompt it was woken with ([#8155](https://github.com/bastani-inc/atomic/pull/8155))
+- **Updated the bundled `agent-desktop` and `qlty` skills.** `agent-desktop` v1.4.1 covers `agent-desktop mcp`, headless clicks at a point in a window and waits that end when the app exits, and the `qlty` references document Qlty CLI v0.680.0 ([#8156](https://github.com/bastani-inc/atomic/pull/8156))
 
 </Update>
 
