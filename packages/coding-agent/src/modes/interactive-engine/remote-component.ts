@@ -3,6 +3,7 @@ import {
 	type Component,
 	getKeybindings,
 	isHintActivation,
+	isKeyRelease,
 	matchesKey,
 	type OverlayHandle,
 	type OverlayOptions,
@@ -548,7 +549,11 @@ class RemoteComponent implements Component {
 	/** Make the viewport move `data` names here, and paint it; false when it is not one the host makes now. */
 	private moveHeld(data: string): boolean {
 		const move = this.heldMove(data);
-		if (move === undefined || !this.held.move(move, this.getRows())) return false;
+		if (move === undefined) return false;
+		// The key's press made the move, and each repeat makes it again; its release makes none, and goes no further: the
+		// engine has no use for it, and the next move would wait for its answer.
+		if (isKeyRelease(data)) return true;
+		if (!this.held.move(move, this.getRows())) return false;
 		this.paintNow();
 		return true;
 	}
