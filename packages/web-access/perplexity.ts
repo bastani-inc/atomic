@@ -128,6 +128,7 @@ export async function searchWithPerplexity(query: string, options: SearchOptions
 			headers: {
 				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
+				"X-Pplx-Integration": "atomic",
 			},
 			body: JSON.stringify(requestBody),
 			signal: options.signal,
