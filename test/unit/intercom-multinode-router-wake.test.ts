@@ -8,7 +8,11 @@ import { AwayAsks } from "../../packages/intercom/broker/away-asks.js";
 import { BROKER_CONNECT_TIMEOUT_MS } from "../../packages/intercom/broker/client.js";
 import { UNAUTHORIZED_REPLY_REASON } from "../../packages/intercom/broker/delivery-failure-reason.js";
 import { departureKey } from "../../packages/intercom/broker/departed-children.js";
-import { ENDED_CHILD_WAKE_CHAIN_MAX, EndedChildWakeBudget } from "../../packages/intercom/broker/ended-child-wakes.js";
+import {
+	ENDED_CHILD_OWNER_AWAY_MAX_MS,
+	ENDED_CHILD_WAKE_CHAIN_MAX,
+	EndedChildWakeBudget,
+} from "../../packages/intercom/broker/ended-child-wakes.js";
 import {
 	type HeldSendPin,
 	LOCAL_RETRY_LOOKUP_BOUND_MS,
@@ -45,7 +49,7 @@ import {
 import { PendingQuestionIndex } from "../../packages/intercom/broker/pending-question-index.js";
 import { REGISTRATION_CONNECT_HEADROOM_MS } from "../../packages/intercom/broker/registration-bounds.js";
 import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
-import { notHeldAgainReason } from "../../packages/intercom/broker/released-queue.js";
+import { notHeldAgainReason, ownerAwayReason } from "../../packages/intercom/broker/released-queue.js";
 import {
 	type HeldSend,
 	notWokenReason,
@@ -154,7 +158,7 @@ interface Node {
 	/** This broker's own ask routes. */
 	readonly pendingQuestions: PendingQuestionIndex;
 	/** Held sends this broker answered `queued` because their wake was deferred, with how long each is held. */
-	readonly answered: Array<{ readonly messageId: string; readonly timeoutMs: number }>;
+	readonly answered: Array<{ readonly messageId: string; readonly timeoutMs?: number }>;
 	/** Answered held sends this broker failed, with why. */
 	readonly failedHeld: Array<{ readonly messageId: string; readonly reason: string }>;
 	/** Wakes of released children this broker sent, as recorded on their owners' reservations. */
@@ -761,7 +765,7 @@ describe("router reservation wake (#4326)", () => {
 			}
 		}
 
-		test("a hold that runs out after the child came back, before this broker was told, hands the send on instead of failing it", async () => {
+		test("a hold that runs out after its reservation ended, before this broker was told, ends: an accepted send is never handed on by name", async () => {
 			vi.useFakeTimers(FAKED);
 			const hints = { lost: false };
 			const { ownerNode, origin, owner, sender, key } = await overTheRate(undefined, {}, hints);
@@ -775,11 +779,11 @@ describe("router reservation wake (#4326)", () => {
 			ownerNode.router.restoringReleased(key, owner.info.id);
 			await flush();
 			await passSeconds(85);
-			assert.deepEqual(origin.failedHeld, []);
-			assert.ok(origin.dispatched.includes(id), "its hold ran out: it is handed on to the child");
+			assert.deepEqual(origin.dispatched, [], "no child registered for it: it is not handed on by its name");
+			assert.deepEqual(origin.failedHeld, [{ messageId: id, reason: notHeldAgainReason("child") }]);
 		});
 
-		test("a hold that runs out just after the deferred wake went out, before this broker was told, gives the child the usual hold", async () => {
+		test("a hold that runs out just after the deferred wake went out, before this broker was told, gives the child the usual hold, then waits once told", async () => {
 			vi.useFakeTimers(FAKED);
 			const { ownerNode, origin, sender, key } = await overTheRate();
 			origin.router.routeSend(remoteSend(sender, "child", true).request);
@@ -797,7 +801,11 @@ describe("router reservation wake (#4326)", () => {
 			await passSeconds(85);
 			assert.deepEqual(origin.failedHeld, [], "at the end of its hold, it gets the usual hold after the wake");
 			await passSeconds(20);
-			assert.equal(origin.failedHeld.length, 1, "and fails once that runs out with the child not back");
+			assert.deepEqual(
+				origin.failedHeld,
+				[],
+				"and once its wake is written to the owner (its deferral's timer sends it), it waits for the child with no deadline",
+			);
 		});
 
 		test("a deferred wake its owner could not be written stays deferred and is tried again, until it is written", async () => {
@@ -899,6 +907,170 @@ describe("router reservation wake (#4326)", () => {
 			await passSeconds(MULTI_NODE_OUTCOME_POLL_INTERVAL_MS / 1_000 + 1);
 			const read = await ownerNode.state.reservations.read(reservationKeyFor(key));
 			assert.ok(read.status === "active" && read.reservation.wakeDeferred === undefined, "a later poll ended it");
+		});
+
+		/**
+		 * An owner's broker that reserved its released child wakeable, and a broker holding a send from another session for
+		 * it, within the child's wake rate.
+		 */
+		async function wakeable(
+			ownerOptions: (owner: BrokerConnectedSession) => Parameters<typeof startNode>[1] = () => ({}),
+		) {
+			const shared = await cluster();
+			const owner = session("owner");
+			const ownerNode = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+				...ownerOptions(owner),
+			});
+			const origin = await startNode(shared, {
+				releasedWakeBudget: releasedWakeBudget(new EndedChildWakeBudget()),
+				answersDeferred: true,
+			});
+			const sender = session("sender");
+			ownerNode.sessions.set(owner.info.id, owner);
+			origin.sessions.set(sender.info.id, sender);
+			reserve(ownerNode, releasedReservationKey("child"), owner, true);
+			await flush();
+			return { shared, ownerNode, origin, owner, sender };
+		}
+
+		const failuresOf = (target: BrokerConnectedSession) =>
+			framesOf(target).filter((frame) => frame.type === "delivery_failed");
+
+		test("a send to the child is answered queued once its wake went out to the owner, and waits for the child past any fixed hold", async () => {
+			vi.useFakeTimers(FAKED);
+			const { origin, owner, sender } = await wakeable();
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 1, "the wake goes out at once");
+			await flush();
+			assert.deepEqual(
+				origin.answered.map((answer) => answer),
+				[{ messageId: id, timeoutMs: undefined }],
+				"answered with no deadline",
+			);
+			vi.advanceTimersByTime(10 * RESTORING_RECIPIENT_HOLD_MS);
+			await flush();
+			assert.deepEqual(origin.failedHeld, []);
+			assert.deepEqual(failuresOf(sender), [], "no deadline fails it");
+		});
+
+		test("a send whose wake could not be written to the owner is not answered queued, and ends after the usual hold", async () => {
+			vi.useFakeTimers(FAKED);
+			const { origin, owner, sender } = await wakeable((owner) => ({ unwritable: new Set([owner.socket]) }));
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 1, "the wake was tried");
+			assert.deepEqual(origin.answered, []);
+			await vi.advanceTimersByTimeAsync(RESTORING_RECIPIENT_HOLD_MS + 1_000);
+			await flush();
+			assert.deepEqual(
+				failuresOf(sender).map((frame) => (frame as { readonly messageId?: string }).messageId),
+				[id],
+				"its sender is told, not left waiting",
+			);
+		});
+
+		test("an expiry already waiting for its read when the wake goes out does not fail the send answered queued meanwhile", async () => {
+			vi.useFakeTimers(FAKED);
+			const markLater = Promise.withResolvers<void>();
+			const { ownerNode, origin, sender } = await wakeable();
+			const reservations = ownerNode.state.reservations;
+			const markWakeSent = reservations.wakeSent?.bind(reservations);
+			assert.ok(markWakeSent !== undefined);
+			vi.spyOn(reservations, "wakeSent").mockImplementation(async (key, epoch) => {
+				await markLater.promise;
+				return markWakeSent(key, epoch);
+			});
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			assert.equal(origin.answered.length, 0, "held while its wake is not marked as gone out");
+			// The hold runs out, and its expiry waits for its read of the reservation.
+			const originReservations = origin.state.reservations;
+			const read = originReservations.read.bind(originReservations);
+			const expiryRead = Promise.withResolvers<void>();
+			let first = true;
+			vi.spyOn(originReservations, "read").mockImplementation(async (key) => {
+				if (first) {
+					first = false;
+					await expiryRead.promise;
+				}
+				return read(key);
+			});
+			await vi.advanceTimersByTimeAsync(RESTORING_RECIPIENT_HOLD_MS + 1_000);
+			// Meanwhile the wake is marked as gone out, and a check of the holds answers the send queued.
+			markLater.resolve();
+			await flush();
+			await flush();
+			assert.deepEqual(
+				origin.answered.map((answer) => answer.messageId),
+				[id],
+			);
+			expiryRead.resolve();
+			await flush();
+			await flush();
+			assert.deepEqual(origin.failedHeld, []);
+			assert.deepEqual(failuresOf(sender), [], "the stale expiry fails nothing");
+		});
+
+		test("a send answered queued fails when its reservation ends without the child registering, also with another session of the name in its group", async () => {
+			vi.useFakeTimers(FAKED);
+			const { shared, ownerNode, origin, owner, sender } = await wakeable();
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			await flush();
+			assert.deepEqual(
+				origin.answered.map((answer) => answer.messageId),
+				[id],
+			);
+			// Another session of the child's name, in its group, registers; the owner gives the child up.
+			const named = session("child");
+			origin.sessions.set(named.info.id, named);
+			await origin.router.sessionRegistered(named);
+			ownerNode.router.restoringReleased(releasedReservationKey("child"), owner.info.id);
+			await flush();
+			const hints = await shared.connectBus();
+			cleanups.push(() => hints.close());
+			await hints.publish({ brokerId: origin.router.brokerId, reason: "outcome", version: 0 });
+			await flush();
+			await flush();
+			assert.deepEqual(origin.dispatched, [], "never handed on by its name");
+			assert.deepEqual(origin.failedHeld, [{ messageId: id, reason: notHeldAgainReason("child") }]);
+		});
+
+		test("a send answered queued fails once its owner's broker has not renewed the child's reservation for as long as an owner may be away", async () => {
+			vi.useFakeTimers(FAKED);
+			const { shared, origin, owner, sender } = await wakeable(() => ({ loseReservationRenewals: true }));
+			const { request, id } = remoteSend(sender, "child", true);
+			origin.router.routeSend(request);
+			await flush();
+			await flush();
+			await flush();
+			assert.equal(wakeFramesOf(owner).length, 1);
+			assert.deepEqual(
+				origin.answered.map((answer) => answer.messageId),
+				[id],
+			);
+			const hints = await shared.connectBus();
+			cleanups.push(() => hints.close());
+			vi.setSystemTime(Date.now() + ENDED_CHILD_OWNER_AWAY_MAX_MS - 60_000);
+			await hints.publish({ brokerId: origin.router.brokerId, reason: "outcome", version: 0 });
+			await flush();
+			await flush();
+			assert.deepEqual(origin.failedHeld, [], "an owner away for less is waited for");
+			vi.setSystemTime(Date.now() + 120_000);
+			await hints.publish({ brokerId: origin.router.brokerId, reason: "outcome", version: 1 });
+			await flush();
+			await flush();
+			assert.deepEqual(origin.failedHeld, [{ messageId: id, reason: ownerAwayReason("child") }]);
 		});
 
 		test("a later send to the child while its wake is deferred is answered queued at once, and a sender that leaves keeps it held", async () => {

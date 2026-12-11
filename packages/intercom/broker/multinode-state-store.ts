@@ -571,6 +571,11 @@ export interface RestoringReservation {
 	 * holding sends for the child keep holding them meanwhile.
 	 */
 	readonly wakeDeferred?: true;
+	/**
+	 * The owner's broker wrote this wake generation's wake to its owner: brokers holding sends for the child answer their
+	 * senders and hold the sends, with no deadline, until the child registers or the reservation ends.
+	 */
+	readonly wakeSent?: true;
 	readonly fencingToken: number;
 	/** Set once the owner reports the child gone; verbatim. */
 	readonly gone?: string;
@@ -771,6 +776,11 @@ export interface RestoringReservationStore {
 	): Promise<RestoringReservationDeferWakeResult>;
 	/** The owner's broker sent the wake it deferred for `epoch`: the reservation is no longer `wakeDeferred`. */
 	wakeWentOut?(reservationKey: string, epoch: RestoringReservationWakeEpoch): Promise<RestoringReservationDeferWakeResult>;
+	/**
+	 * The owner's broker wrote the wake for `epoch` to its owner: the reservation is `wakeSent` until its wake generation
+	 * changes. `deferred` when it was marked (the result's name is shared with `deferWake`), `stale` for another epoch.
+	 */
+	wakeSent?(reservationKey: string, epoch: RestoringReservationWakeEpoch): Promise<RestoringReservationDeferWakeResult>;
 	/** Atomically remove and return the wake requests of the active reservations owned by this broker, once each. */
 	takeWakeRequests(ownerBrokerId: string): Promise<RestoringReservationTakeWakeResult>;
 	/**

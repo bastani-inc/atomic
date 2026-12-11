@@ -3007,10 +3007,11 @@ class IntercomBroker {
   }
 
   /**
-   * `routed`: a send held here, its sender's broker, for a released child another broker's owner reserves (multi-node
-   * routing); this broker keeps it then, and holds it again for that reservation after a restart.
+   * `timeoutMs`: how long the hold lasts, when it has a deadline. `routed`: a send held here, its sender's broker, for a
+   * released child another broker's owner reserves (multi-node routing); this broker keeps it then, and holds it again
+   * for that reservation after a restart.
    */
-  private answerDeferredSend(held: HeldSend, timeoutMs: number, routed?: HeldSendPin): void {
+  private answerDeferredSend(held: HeldSend, timeoutMs: number | undefined, routed?: HeldSendPin): void {
     // Accepted: it is delivered as its sender sent it, also once that sender left.
     detachSend(held.clientMessage);
     markQueuedForWake(held, "wake");
@@ -3022,7 +3023,7 @@ class IntercomBroker {
         ...attempt,
         target: RELEASED_RECIPIENT_TARGET,
         position: 1,
-        timeoutMs,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
       });
     const local = this.restoringRecipients.releasedChildOf(held);
     // Its group is the reservation's, on the owner's broker; its aliases are the child's ids the reservation names.

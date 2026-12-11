@@ -1893,10 +1893,22 @@ export function registerRestoringReservationStoreConformance(
 				{ deferred: undefined, due: undefined },
 			);
 			assert.deepEqual(await b.wakeWentOut?.(RESERVATION_KEY, epoch), { status: "stale" });
+			// Written to its owner: the reservation says so for this wake generation alone.
+			assert.equal(sent.wakeSent, undefined);
+			assert.deepEqual(await b.wakeSent?.(RESERVATION_KEY, { ...epoch, wakeGeneration: wakeGeneration + 1 }), {
+				status: "stale",
+			});
+			assert.deepEqual(await b.wakeSent?.(RESERVATION_KEY, epoch), { status: "deferred" });
+			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeSent, true);
 
 			// Parked and made wakeable again: a new wake generation, with neither the deferral nor the chain of the last one.
 			await reserve(b, { wake: false });
 			await reserve(b, { wake: true });
+			assert.equal(
+				expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeSent,
+				undefined,
+				"nor its wake that went out",
+			);
 			assert.equal(expectStatus(await a.read(RESERVATION_KEY), "active").reservation.wakeDueInMs, undefined);
 			assert.deepEqual(await a.requestWake(RESERVATION_KEY), { status: "requested" });
 			assert.deepEqual(expectStatus(await b.takeWakeRequests("broker-b"), "taken").requests, [
