@@ -43,6 +43,11 @@ const DOWN = "\x1b[B";
 const PAGE_DOWN = "\x1b[6~";
 const ENTER = "\r";
 const ESC = "\x1b";
+const UP = "\x1b[A";
+/** A key held down and let go, as a terminal reports it under the kitty keyboard protocol with event types. */
+const KITTY_UP_RELEASE = "\x1b[1;1:3A";
+const KITTY_DOWN_REPEAT = "\x1b[1;1:2B";
+const KITTY_DOWN_RELEASE = "\x1b[1;1:3B";
 
 interface Item {
 	readonly key: string;
@@ -54,6 +59,8 @@ class ListComponent {
 	items: Item[] = [];
 	/** False once the component scrolls its rows itself again: hostViewport() then answers nothing. */
 	hostScrolls = true;
+	/** Whether the component takes a key's release, as a component that tracks keys held down does. */
+	wantsKeyRelease = false;
 	spec: HostViewportSpec = {
 		head: 1,
 		foot: 1,
@@ -262,6 +269,34 @@ describe("a viewport the host owns", () => {
 			assert.ok(told.length >= 1 && told.length <= 10);
 			assert.equal(list.told.at(-1)?.cursorKey, "i9");
 			assert.equal(list.told.at(-1)?.topKey, "i2");
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a key's release goes where its press or a repeat went: to a component that takes releases, or nowhere (#8149)", async () => {
+		const list = new ListComponent();
+		list.wantsKeyRelease = true;
+		list.items = items(3);
+		const p = await pipe(list);
+		try {
+			painted(p);
+			// ↑ on the first item is the component's: the host holds nothing above it. Its release follows it there.
+			await p.host().handleInput(UP);
+			await p.host().handleInput(KITTY_UP_RELEASE);
+			// ↓ is the host's move, and its release moves nothing more.
+			await p.host().handleInput(DOWN);
+			await p.host().handleInput(KITTY_DOWN_RELEASE);
+			assert.match(painted(p).join("\n"), /> item 1/);
+			// ↓ held down on to the last item: the repeat there is the component's, and so is the release.
+			await p.host().handleInput(DOWN);
+			await p.host().handleInput(KITTY_DOWN_REPEAT);
+			await p.host().handleInput(KITTY_DOWN_RELEASE);
+			assert.match(painted(p).join("\n"), /> item 2/);
+			assert.deepEqual(
+				list.handled.map((key) => key.data),
+				[UP, KITTY_UP_RELEASE, KITTY_DOWN_REPEAT, KITTY_DOWN_RELEASE],
+			);
 		} finally {
 			p.dispose();
 		}

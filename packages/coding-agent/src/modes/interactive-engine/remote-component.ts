@@ -4,9 +4,11 @@ import {
 	getKeybindings,
 	isHintActivation,
 	isKeyRelease,
+	isKeyRepeat,
 	matchesKey,
 	type OverlayHandle,
 	type OverlayOptions,
+	parseKey,
 	type SelectionRows,
 	stripHintMarkers,
 	type TUI,
@@ -159,6 +161,11 @@ class RemoteComponent implements Component {
 	private readonly frameClamp = new RemoteFrameWidthClamp();
 	/** The viewport the host owns while the engine's frames say so: their rows are the component's whole document. */
 	private readonly held = new HeldViewport();
+	/**
+	 * Keys, by name, whose press the host moved on, while none of their repeats went to the engine: their release stops
+	 * here. The release of a key the engine got goes to the engine, as the key did.
+	 */
+	private readonly hostKeys = new Set<string>();
 	/** The frame row each row of the last paint showed, while the host owns the viewport (-1: a blank fill row). */
 	private paintedHeldRows: readonly number[] | undefined;
 	/** Keys typed while a forwarded key waits for its frame: answered in order once it is here (or its wait ends). */
@@ -525,7 +532,7 @@ class RemoteComponent implements Component {
 			const hint = isHintActivation();
 			return new Promise((resolve) => this.queuedKeys.push({ data, hint, resolve }));
 		}
-		if (this.held.active && this.moveHeld(data)) return Promise.resolve(true);
+		if (this.takenHere(data)) return Promise.resolve(true);
 		return this.forwardInput(data, isHintActivation());
 	}
 
@@ -546,14 +553,24 @@ class RemoteComponent implements Component {
 		this.scrollbarHideTimer.unref?.();
 	}
 
+	/**
+	 * Whether the host takes `data`: a move it makes now, or the release of a key whose press it moved on. A release makes
+	 * no move; it goes no further, as the press did not, and the next move does not wait for the engine's answer to it.
+	 */
+	private takenHere(data: string): boolean {
+		if (isKeyRelease(data)) {
+			const key = parseKey(data);
+			return key !== undefined && this.hostKeys.delete(key);
+		}
+		return this.held.active && this.moveHeld(data);
+	}
+
 	/** Make the viewport move `data` names here, and paint it; false when it is not one the host makes now. */
 	private moveHeld(data: string): boolean {
 		const move = this.heldMove(data);
-		if (move === undefined) return false;
-		// The key's press made the move, and each repeat makes it again; its release makes none, and goes no further: the
-		// engine has no use for it, and the next move would wait for its answer.
-		if (isKeyRelease(data)) return true;
-		if (!this.held.move(move, this.getRows())) return false;
+		if (move === undefined || !this.held.move(move, this.getRows())) return false;
+		const key = isKeyRepeat(data) ? undefined : parseKey(data);
+		if (key !== undefined) this.hostKeys.add(key);
 		this.paintNow();
 		return true;
 	}
@@ -611,13 +628,15 @@ class RemoteComponent implements Component {
 		while (this.pendingInputs.size === 0 && this.queuedKeys.length > 0) {
 			const { data, hint, resolve } = this.queuedKeys.shift()!;
 			if (this.disposed || this.retiredShowing !== undefined) resolve(undefined);
-			else if (this.held.active && this.moveHeld(data)) resolve(true);
+			else if (this.takenHere(data)) resolve(true);
 			else void this.forwardInput(data, hint).then(resolve);
 		}
 	}
 
 	/** Send `data` to the engine; `hint` when a click on a key hint sent it. */
 	private forwardInput(data: string, hint: boolean): Promise<boolean | undefined> {
+		const key = parseKey(data);
+		if (key !== undefined) this.hostKeys.delete(key);
 		const requestId = ++this.inputRequestId;
 		const frameRequestId = this.width > 0 ? this.requestId + 1 : undefined;
 		const result = new Promise<boolean | undefined>((resolve) => {
