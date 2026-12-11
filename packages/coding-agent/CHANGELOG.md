@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.12.5-alpha.1] - 2026-12-11
+
+Atomic 0.12.5-alpha.1 is a maintenance prerelease with no user-facing changes since 0.12.4.
+
 ## [0.12.4] - 2026-12-11
 
 Atomic 0.12.4 fixes arrow keys that moved two rows in kitty-protocol terminals and gives Intercom and subagent notices a clearer, consistent look. It also keeps a woken subagent's task on its card and updates the bundled `agent-desktop` and `qlty` skills.
