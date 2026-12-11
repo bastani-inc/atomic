@@ -3,7 +3,13 @@ import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
 import type { ExtensionAPI, ExtensionContext, SessionStartEvent, ToolDefinition } from "@bastani/atomic";
 import { prepareIntercomArguments } from "./intercom-arguments.js";
 import { getExtensionContextOwner } from "./context-owner.js";
-import { renderContactSupervisorCall, renderIntercomCall, renderIntercomToolResult } from "./result-renderers.js";
+import {
+	INTERCOM_SEND_OUTCOME_MESSAGE_TYPE,
+	renderContactSupervisorCall,
+	renderIntercomCall,
+	renderIntercomSendOutcomeMessage,
+	renderIntercomToolResult,
+} from "./result-renderers.js";
 import { renderIntercomCustomMessage } from "./ui/inline-message.js";
 import { ENDED_CHILD_WAKE_MESSAGE_TYPE, renderIntercomWakeMessage } from "./ui/wake-notice.js";
 import { executeHeavyTool, runHeavyCommand, type HeavyHandle } from "./lazy-tool-execution.js";
@@ -990,6 +996,7 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
 	});
 	atomic.registerMessageRenderer?.(ENDED_CHILD_WAKE_MESSAGE_TYPE, renderIntercomWakeMessage);
 	atomic.registerMessageRenderer?.("intercom_message", renderIntercomCustomMessage);
+	atomic.registerMessageRenderer?.(INTERCOM_SEND_OUTCOME_MESSAGE_TYPE, renderIntercomSendOutcomeMessage);
 	atomic.registerToolRenderer?.((toolName, next) => {
 		const registered = next();
 		if (registered?.renderCall || registered?.renderResult || registered?.renderShell === "self") return registered;

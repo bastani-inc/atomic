@@ -1,5 +1,6 @@
 import {
 	collapseToolBlockLines,
+	type MessageRenderer,
 	type Theme,
 	TOOL_BLOCK_LIMITS,
 	ToolBlock,
@@ -48,6 +49,8 @@ type IntercomResultDetails = {
 	messageId?: string;
 	askId?: string;
 	reason?: string;
+	/** `unknown` when the message may still arrive: its recipient did not confirm it. */
+	outcome?: string;
 	target?: string;
 	group?: string;
 	groups?: readonly string[];
@@ -311,70 +314,185 @@ export const renderContactSupervisorCall: ToolCallRenderer = (args, _theme, cont
 };
 
 export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, expanded: optExpanded }, theme, context) => {
-	const input = (context?.args && typeof context.args === "object" ? context.args : {}) as IntercomCallArgs;
-	const action = typeof input.action === "string" ? input.action.trim() : "";
+	const args = (context?.args && typeof context.args === "object" ? context.args : {}) as IntercomCallArgs;
 	const details = result.details as IntercomResultDetails | undefined;
-	const expanded = Boolean(context?.expanded ?? optExpanded);
-	const attachmentMeta = attachmentCountMeta(input.attachments);
 	const rawText = firstRawTextContent(result);
 
-	const inferredTarget =
-		details?.target ??
-		rawText.match(/^(?:Message|Reply) (?:sent to|queued for) ([^\n(]+)$/)?.[1]?.trim() ??
-		rawText.match(/^(?:Message|Reply) to "([^"]+)"/)?.[1]?.trim();
-	const callArgs = formatIntercomArgs(input, inferredTarget);
-
 	if (isPartial) {
+		const attachmentMeta = attachmentCountMeta(args.attachments);
 		return new RunningToolBlockComponent({
 			title: "Intercom",
-			callArgs,
+			callArgs: formatIntercomArgs(args, inferredIntercomTarget(rawText, details)),
 			extraMeta: attachmentMeta ? [attachmentMeta] : [],
 			waitingLabel: "Waiting for reply",
 			context: { ...context, isPartial: true, executionStarted: true },
 		});
 	}
 
-	const failed = Boolean(
-		context?.isError || details?.error === true || (details?.delivered === false && details?.queued !== true),
+	return intercomResultBlock(
+		{
+			args,
+			details,
+			rawText,
+			isError: Boolean(context?.isError),
+			expanded: Boolean(context?.expanded ?? optExpanded),
+			outputPad: context?.outputPad,
+			durationMs: context?.durationMs,
+		},
+		theme,
 	);
-	const trimmedRawText = rawText.trim();
-	const isRefusal =
-		failed &&
-		(details?.delivered === false ||
+};
+
+/** The target a result names when its call's arguments do not. */
+function inferredIntercomTarget(rawText: string, details: IntercomResultDetails | undefined): string | undefined {
+	return (
+		details?.target ??
+		rawText.match(/^(?:Message|Reply) (?:sent to|queued for) ([^\n(]+)$/)?.[1]?.trim() ??
+		rawText.match(/^(?:Message|Reply) to "([^"]+)"/)?.[1]?.trim()
+	);
+}
+
+type BlockStatus = ConstructorParameters<typeof ToolBlock>[0]["status"];
+type OutcomeColor = Parameters<Theme["fg"]>[0];
+
+/** How a send, ask or reply ended. */
+type IntercomOutcome = "delivered" | "queued" | "background" | "unknown" | "refused" | "cancelled" | "failed";
+
+/**
+ * Each outcome as every Intercom block shows it: its status word, the word's colour, and the block's mark. An outcome
+ * that is not a success also names itself after the call in the header.
+ */
+const OUTCOME_STYLES: Readonly<
+	Record<IntercomOutcome, { readonly word: string; readonly color: OutcomeColor; readonly status: BlockStatus; readonly tagged?: true }>
+> = {
+	delivered: { word: "Delivered", color: "success", status: "success" },
+	queued: { word: "Queued", color: "success", status: "success" },
+	background: { word: "In background", color: "muted", status: "waiting" },
+	unknown: { word: "Outcome unknown", color: "warning", status: "warning", tagged: true },
+	refused: { word: "Refused", color: "error", status: "failure", tagged: true },
+	cancelled: { word: "Cancelled", color: "muted", status: "stopped", tagged: true },
+	failed: { word: "Failed", color: "error", status: "failure", tagged: true },
+};
+
+/**
+ * What a queued result adds to its status word: why it waits, after the target the header already names. The call's own
+ * target is taken off first, so a name such as `build: it is ready` is never read as a reason; without it, no reason.
+ */
+function queuedDetail(rawText: string, targets: readonly (string | undefined)[]): string | undefined {
+	const text = rawText.trim();
+	if (/^Reply delivered \(held for [\s\S]+ until it is back\)$/.test(text)) return "held until it is back";
+	if (!/^(?:Message|Reply|Ask) queued for /.test(text)) return terminalSafeText(text) || undefined;
+	for (const subject of ["Message", "Reply", "Ask"]) {
+		for (const target of targets) {
+			if (!target) continue;
+			const rest = text.startsWith(`${subject} queued for ${target}`)
+				? text.slice(`${subject} queued for ${target}`.length)
+				: undefined;
+			if (rest === "") return undefined;
+			if (rest?.startsWith(": ")) return terminalSafeText(rest.slice(2).trim()) || undefined;
+		}
+	}
+	return undefined;
+}
+
+/** How a send, ask or reply result ended, and what its status word needs beside it; undefined for other results. */
+function intercomOutcome(
+	rawText: string,
+	details: IntercomResultDetails | undefined,
+	isError: boolean,
+	targets: readonly (string | undefined)[],
+): { readonly kind: IntercomOutcome; readonly detail?: string } | undefined {
+	const text = terminalSafeText(rawText.trim());
+	if (details?.queued === true) return { kind: "queued", detail: queuedDetail(rawText, targets) };
+	if (details?.outcome === "unknown") return { kind: "unknown", detail: extractRefusalReason(rawText, details) };
+	// A message for this session moved the call to the background: a message reports its outcome later.
+	if (details?.pending === true && details.delivered === false)
+		return { kind: "background", detail: "a message reports its outcome" };
+	if (/^(?:(?:Message|Reply) cancelled by user|Cancelled)$/i.test(text)) return { kind: "cancelled" };
+	if (isError || details?.error === true || details?.delivered === false) {
+		const refused =
+			details?.delivered === false ||
 			typeof details?.reason === "string" ||
-			/^(?:(?:Message|Reply) to "|Cannot message|ask needs one exact target)/i.test(trimmedRawText) ||
-			/^"[^"\n]+" matches \d+ sessions\b/i.test(trimmedRawText));
+			/^(?:(?:Message|Reply) to "|Cannot message|ask needs one exact target)/i.test(text) ||
+			/^"[^"\n]+" matches \d+ sessions\b/i.test(text);
+		return refused
+			? { kind: "refused", detail: extractRefusalReason(rawText, details) }
+			: { kind: "failed", detail: text.replace(/^Failed:\s*/i, "") || undefined };
+	}
+	if (details?.delivered === true && (/^(?:Message|Reply) sent to /i.test(text) || text === "" || text === "sent"))
+		return { kind: "delivered" };
+	return undefined;
+}
+
+/** `text` up to the end of its first sentence, without its full stop: what a collapsed line has room for. */
+function firstSentence(text: string): string {
+	const end = text.search(/[.!?](?:\s|$)/);
+	return (end < 0 ? text : text.slice(0, end + (text[end] === "." ? 0 : 1))).trim();
+}
+
+/** An Intercom result as its block shows it: from the tool, or from a message reporting a call that went on later. */
+interface IntercomBlockInput {
+	readonly args: IntercomCallArgs;
+	readonly details: IntercomResultDetails | undefined;
+	readonly rawText: string;
+	readonly isError: boolean;
+	readonly expanded: boolean;
+	readonly outputPad: number | undefined;
+	readonly durationMs?: number;
+	/** Facts the header shows after the outcome, such as that the call went on in the background. */
+	readonly meta?: readonly string[];
+}
+
+function intercomResultBlock(input: IntercomBlockInput, theme: Theme): Component {
+	const { args, details, rawText, expanded } = input;
+	const action = typeof args.action === "string" ? args.action.trim() : "";
+	const attachmentMeta = attachmentCountMeta(args.attachments);
+	const inferredTarget = inferredIntercomTarget(rawText, details);
+	const callArgs = formatIntercomArgs(args, inferredTarget);
+	const hasRecipients = Array.isArray(details?.recipients) && details.recipients.length > 0;
+	const callTarget = typeof args.to === "string" ? args.to : undefined;
+	const outcome = intercomOutcome(rawText, details, input.isError, [callTarget, callTarget?.trim(), details?.target]);
+	const style = outcome === undefined ? undefined : OUTCOME_STYLES[outcome.kind];
 
 	const meta: string[] = [];
-	if (failed) {
-		meta.push(theme.fg("error", isRefusal ? "refused" : "failed"));
-	}
-	const elapsed = formatElapsed(context?.durationMs);
+	if (style?.tagged) meta.push(theme.fg(style.color, style.word.toLowerCase()));
+	const elapsed = formatElapsed(input.durationMs);
 	if (elapsed) meta.push(elapsed);
-	if (Array.isArray(details?.recipients) && details.recipients.length > 0) {
-		meta.push(`${details.recipients.length} recipient${details.recipients.length === 1 ? "" : "s"}`);
+	if (hasRecipients) {
+		meta.push(`${details?.recipients?.length} recipient${details?.recipients?.length === 1 ? "" : "s"}`);
 	}
 	if (attachmentMeta) meta.push(attachmentMeta);
+	meta.push(...(input.meta ?? []));
 
 	const records: (string | Component)[] = [];
-	const message = typeof input.message === "string" ? terminalSafeText(input.message) : "";
+	const message = typeof args.message === "string" ? terminalSafeText(args.message) : "";
 	const messagePreview = message.trim().replaceAll("\t", " ");
-	const delivery = typeof input.delivery === "string" ? terminalSafeLabel(input.delivery).trim() : "";
+	const delivery = typeof args.delivery === "string" ? terminalSafeLabel(args.delivery).trim() : "";
 	const messageId = typeof details?.messageId === "string" ? terminalSafeLabel(details.messageId).trim() : "";
 	const askId = action === "ask" && typeof details?.askId === "string" ? terminalSafeLabel(details.askId).trim() : "";
 	const visibleSessionCount = action === "status" ? /^Active visible sessions: (\d+)$/m.exec(rawText)?.[1] : undefined;
-	const previewOutcome = (outcome: string, hasMore = false): Component => {
-		const text = messagePreview ? `${outcome} · ${messagePreview}` : outcome;
-		const styled = text.split("\n").map((line) => theme.fg(failed ? "error" : "toolOutput", line)).join("\n");
-		return previewRecord(styled, hasMore || Boolean(delivery || messageId || askId));
+	const hasDetails = Boolean(delivery || messageId || askId);
+	const previewOutcome = (outcomeText: string, hasMore = false): Component => {
+		const text = messagePreview ? `${outcomeText} · ${messagePreview}` : outcomeText;
+		const styled = text.split("\n").map((line) => theme.fg("toolOutput", line)).join("\n");
+		return previewRecord(styled, hasMore || hasDetails);
+	};
+	/** The status word in its colour, then what it needs beside it: a collapsed line also previews the message. */
+	const statusRecord = (word: string, color: OutcomeColor, detail: string | undefined): string | Component => {
+		const shownDetail = detail === undefined ? undefined : expanded ? detail : firstSentence(detail);
+		const rest = [shownDetail, expanded ? undefined : messagePreview].filter((part): part is string => Boolean(part));
+		const [firstRest = "", ...moreRest] = rest.map((part) => ` · ${part}`).join("").split("\n");
+		const line = [
+			`${theme.fg(color, word)}${firstRest ? theme.fg("toolOutput", firstRest) : ""}`,
+			...moreRest.map((more) => theme.fg("toolOutput", more)),
+		].join("\n");
+		if (expanded) return line;
+		return previewRecord(line, (detail !== undefined && shownDetail !== detail) || hasDetails);
 	};
 
-	if (failed) {
-		const errorDetail = isRefusal
-			? `Refused · ${extractRefusalReason(rawText, details)}`
-			: terminalSafeText(rawText.trim() || "Failed").replace(/^Failed:\s*/i, "");
-		records.push(expanded ? new Text(theme.fg("error", errorDetail), 0, 0) : previewOutcome(errorDetail));
-	} else if (Array.isArray(details?.recipients) && details.recipients.length > 0) {
+	if (outcome !== undefined && style !== undefined) {
+		records.push(statusRecord(style.word, style.color, outcome.detail));
+	} else if (hasRecipients && details?.recipients) {
 		const summary = formatPatternRecipientsSummary(details.recipients);
 		if (expanded) {
 			const recipientRows = details.recipients.map(
@@ -388,18 +506,13 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 			records.push(previewOutcome(summary, true));
 		}
 	} else if (details?.pending === true) {
-		const summary = "Asked · reply will arrive as a message";
-		records.push(expanded ? summary : previewOutcome(summary));
-	} else if (details?.queued === true) {
-		const queuedText = terminalSafeText(rawText.trim()).replace(/^(?:Message|Reply) queued for /i, "Queued for ");
-		const firstLine = queuedText.split("\n", 1)[0] || `Queued for ${inferredTarget ?? "recipient"}`;
-		records.push(expanded ? queuedText || firstLine : previewOutcome(firstLine, queuedText.includes("\n")));
+		records.push(statusRecord("Asked", "success", "reply will arrive as a message"));
 	} else if (details?.replied === true || /^\*\*Reply from ([^\n*]+):\*\*\n/i.test(rawText)) {
 		const replyMatch = rawText.match(/^\*\*Reply from ([^\n*]+):\*\*\n([\s\S]*)$/i);
 		const peer = terminalSafeLabel(replyMatch?.[1]?.trim() || inferredTarget || "peer");
 		const replyBody = replyMatch?.[2] ?? rawText;
 		const summary = `Reply from ${peer}`;
-		if (expanded || (!messagePreview && !delivery && !messageId && !askId)) {
+		if (expanded || (!messagePreview && !hasDetails)) {
 			records.push(createCollapsibleMarkdownComponent(theme.fg("toolOutput", summary), replyBody, expanded));
 		} else {
 			records.push(previewOutcome(summary, Boolean(replyBody.trim())));
@@ -420,18 +533,13 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 		const count = Array.from(rawText.matchAll(/^- /gm)).length;
 		const summary = `${count} pending ask${count === 1 ? "" : "s"}`;
 		records.push(expanded ? createCollapsibleMarkdownComponent(undefined, rawText, true) : previewRecord(summary, true));
-	} else if (
-		details?.delivered === true &&
-		(/^(?:Message|Reply) sent to /i.test(rawText.trim()) || rawText.trim() === "" || rawText.trim() === "sent")
-	) {
-		records.push(expanded ? "Delivered" : previewOutcome("Delivered"));
-	} else if (!expanded && (messagePreview || delivery || messageId || askId)) {
+	} else if (!expanded && (messagePreview || hasDetails)) {
 		const firstLine = terminalSafeText(rawText.trim()).split("\n", 1)[0] || "Message";
 		records.push(previewOutcome(firstLine, rawText.trim().includes("\n")));
 	} else if (rawText.trim()) {
 		records.push(createCollapsibleMarkdownComponent(undefined, rawText, expanded));
 	} else if (details?.delivered === true) {
-		records.push(expanded ? "Delivered" : previewOutcome("Delivered"));
+		records.push(statusRecord("Delivered", "success", undefined));
 	}
 
 	if (expanded && messagePreview) {
@@ -442,13 +550,111 @@ export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, ex
 	if (expanded && askId) records.push(`Ask id ${askId}`);
 
 	return new ToolBlock({
-		status: failed ? "failure" : "success",
+		status: style?.status ?? "success",
 		title: "Intercom",
 		args: callArgs || undefined,
 		meta,
 		details: records.length > 0 ? new ToolBlockRecords(records) : undefined,
-		outputPad: context?.outputPad ?? 1,
+		outputPad: input.outputPad ?? 1,
 	});
+}
+
+/** The message that reports the outcome of a send or ask that went on in the background, once it ended. */
+export const INTERCOM_SEND_OUTCOME_MESSAGE_TYPE = "intercom_send_outcome";
+
+/** A send or ask result, as the intercom tool returns it. */
+interface IntercomCallResult {
+	readonly content: readonly { readonly text: string }[];
+	readonly isError: boolean;
+	readonly details: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * The message that reports `result`, the end of a send or ask to `to` that went on in the background. Its details keep
+ * what the call's own block shows: the outcome, its ids, and each recipient's outcome for a send to a pattern.
+ */
+export function sendOutcomeMessage(action: "send" | "ask", to: string, result: IntercomCallResult) {
+	const text = result.content.map((part) => part.text).join("\n");
+	const { messageId, askId, delivered, queued, outcome, recipients } = result.details;
+	return {
+		customType: INTERCOM_SEND_OUTCOME_MESSAGE_TYPE,
+		content: `Outcome of the ${action} to ${to} that went on in the background: ${text}`,
+		display: true,
+		details: {
+			action,
+			to,
+			...(typeof messageId === "string" ? { messageId } : {}),
+			...(typeof askId === "string" ? { askId } : {}),
+			...(typeof delivered === "boolean" ? { delivered } : {}),
+			...(queued === true ? { queued } : {}),
+			...(outcome === "unknown" ? { outcome } : {}),
+			...(Array.isArray(recipients) ? { recipients } : {}),
+			...(result.isError ? { error: true } : {}),
+		},
+	};
+}
+
+/** What that message says of the call. */
+interface SendOutcomeMessageDetails {
+	readonly action?: unknown;
+	readonly to?: unknown;
+	readonly messageId?: unknown;
+	readonly askId?: unknown;
+	readonly delivered?: unknown;
+	readonly queued?: unknown;
+	readonly outcome?: unknown;
+	readonly error?: unknown;
+	/** Each recipient's outcome, for a send to a pattern. */
+	readonly recipients?: unknown;
+}
+
+/**
+ * The outcome of a send or ask that went on in the background, as the Intercom block of the call itself shows it: the
+ * same header, mark and status word, and the fact that it ended in the background.
+ */
+export const renderIntercomSendOutcomeMessage: MessageRenderer = (message, options, theme) => {
+	const details = (message.details && typeof message.details === "object" ? message.details : {}) as SendOutcomeMessageDetails;
+	const action = details.action === "ask" ? "ask" : "send";
+	const to = typeof details.to === "string" ? details.to : undefined;
+	const content =
+		typeof message.content === "string"
+			? message.content
+			: message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+	const prefix = `Outcome of the ${action} to ${to ?? ""} that went on in the background: `;
+	const rawText = content.startsWith(prefix) ? content.slice(prefix.length) : content;
+	const delivered = typeof details.delivered === "boolean" ? details.delivered : undefined;
+	const recipients = Array.isArray(details.recipients)
+		? details.recipients.filter(
+				(recipient): recipient is PatternRecipientOutcome =>
+					typeof recipient === "object" &&
+					recipient !== null &&
+					typeof (recipient as PatternRecipientOutcome).label === "string" &&
+					typeof (recipient as PatternRecipientOutcome).outcome === "string",
+			)
+		: [];
+	// An ask its recipient took and has not answered: the reply arrives later as a message.
+	const askPending = action === "ask" && delivered === true && !/^\*\*Reply from /i.test(rawText);
+	return intercomResultBlock(
+		{
+			args: { action, ...(to === undefined ? {} : { to }) },
+			details: {
+				...(typeof details.messageId === "string" ? { messageId: details.messageId } : {}),
+				...(typeof details.askId === "string" ? { askId: details.askId } : {}),
+				...(delivered === undefined ? {} : { delivered }),
+				...(details.queued === true ? { queued: true } : {}),
+				...(details.outcome === "unknown" ? { outcome: "unknown" } : {}),
+				...(details.error === true ? { error: true } : {}),
+				...(askPending ? { pending: true } : {}),
+				...(recipients.length > 0 ? { recipients } : {}),
+			},
+			rawText,
+			isError: details.error === true,
+			expanded: options.expanded,
+			outputPad: options.outputPad,
+			meta: [theme.fg("dim", "in background")],
+		},
+		theme,
+	);
 };
 
 export const renderContactSupervisorResult: ToolResultRenderer = (

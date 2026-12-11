@@ -1,0 +1,3 @@
+### Fixed
+
+- Intercom shows the outcome of a send or ask that went on in the background as an Intercom block, with the same header, mark and status word as the call itself, marked `in background`. It no longer shows a raw `[intercom_send_outcome]` box, and a send to a pattern shows the same recipient summary as in the foreground. Every send outcome in the Intercom block leads with a coloured status word, and the header names the target only once: **Delivered**, **Queued**, **Outcome unknown** (a message that may still arrive, no longer shown as refused), **In background** (a send that a message moved to the background, no longer shown as refused), **Refused**, and **Cancelled** ([#8150](https://github.com/bastani-inc/atomic/pull/8150)).

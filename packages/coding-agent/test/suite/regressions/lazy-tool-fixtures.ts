@@ -216,7 +216,7 @@ export function runIntercomFixture<T>(heavySource: string, scriptBody: string): 
 		writeFileSync(join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
 		copyPackageFixtureWithStubs(resolve(repoRoot, "packages/intercom"), tempDir, "index.ts", {
 			"result-renderers.ts":
-				"export function renderContactSupervisorCall() { return undefined; }\nexport function renderIntercomCall() { return undefined; }\nexport function renderIntercomToolResult() { return undefined; }\n",
+				'export const INTERCOM_SEND_OUTCOME_MESSAGE_TYPE = "intercom_send_outcome";\nexport function renderContactSupervisorCall() { return undefined; }\nexport function renderIntercomCall() { return undefined; }\nexport function renderIntercomSendOutcomeMessage() { return undefined; }\nexport function renderIntercomToolResult() { return undefined; }\n',
 			"ui/inline-message.ts": "export function renderIntercomCustomMessage() { return undefined; }\n",
 			"index-heavy.ts": heavySource,
 		});

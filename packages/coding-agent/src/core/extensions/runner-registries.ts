@@ -67,6 +67,7 @@ export function hasExtensionHandlers(extensions: Extension[], eventType: string)
  */
 const DEFERRED_BUNDLED_MESSAGE_RENDERER_TYPES: ReadonlySet<string> = new Set([
 	"intercom_subagent_wake",
+	"intercom_send_outcome",
 	"curator-config",
 	"google-account",
 	"web-search-results",

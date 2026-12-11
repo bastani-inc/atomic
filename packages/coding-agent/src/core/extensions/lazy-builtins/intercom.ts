@@ -83,11 +83,14 @@ function projectTrusted(ctx: ExtensionContext): boolean {
 }
 
 const ENDED_CHILD_WAKE_MESSAGE_TYPE = "intercom_subagent_wake";
+/** The outcome of a send or ask that went on in the background (`packages/intercom/result-renderers.ts`). */
+const SEND_OUTCOME_MESSAGE_TYPE = "intercom_send_outcome";
 
 function hasIntercomHistory(entries: readonly SessionEntry[]): boolean {
 	return entries.some(
 		(entry) =>
 			(entry.type === "custom_message" && entry.customType === "intercom_message") ||
+			(entry.type === "custom_message" && entry.customType === SEND_OUTCOME_MESSAGE_TYPE) ||
 			(entry.type === "custom" && entry.customType === "intercom_inbox") ||
 			(entry.type === "custom" && entry.customType === "intercom_ask") ||
 			(entry.type === "custom" && entry.customType === "subagent-child") ||
@@ -824,6 +827,10 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			const content = typeof message.content === "string" ? message.content : "";
 			return new Text(theme.fg("toolOutput", content), 0, 0);
 		});
+
+		atomic.registerMessageRenderer(SEND_OUTCOME_MESSAGE_TYPE, (message, options, theme) =>
+			controller.active?.captured.messageRenderers.get(SEND_OUTCOME_MESSAGE_TYPE)?.(message, options, theme),
+		);
 
 		atomic.registerToolRenderer((toolName, next) => {
 			const registered = next();
