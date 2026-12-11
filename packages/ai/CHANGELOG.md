@@ -4,6 +4,25 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-11
+
+### Added
+
+- `googleImagesProvider()` serves Google's Nano Banana image models over the Gemini Interactions API with `store: false`. It shares the `google` API key. `GoogleImagesOptions` maps `size`, `outputFormat`, `background`, and `complexity` to Google's fields within each model's limits. Other options fail with `ImageGenerationConfigError` before the request is sent ([#8124](https://github.com/bastani-inc/atomic/pull/8124)).
+
+### Changed
+
+- The `quota-exceeded` image error hint no longer names OpenAI, because other providers return it too ([#8124](https://github.com/bastani-inc/atomic/pull/8124)).
+
+### Fixed
+
+- On Node.js 24.24.0 and 26.15.0, Amazon Bedrock requests through an `https://` proxy, and requests to an HTTPS endpoint through a proxy tunnel, no longer fail at random with `socket hang up (ECONNRESET)` when the event loop is busy. The proxy agents now give the request a TLS connection only after its handshake finishes ([#8133](https://github.com/bastani-inc/atomic/pull/8133)).
+- An aborted or timed-out Amazon Bedrock request now closes the proxy connection it was setting up, including a proxy that never answers `CONNECT`. Before, that connection stayed open until the proxy closed it ([#8133](https://github.com/bastani-inc/atomic/pull/8133)).
+
+### Security
+
+- Requests that send the Gemini API key in `x-goog-api-key` no longer follow redirects. This applies to Gemini Decisions and Gemini Images. Fetch removes only `authorization` on a cross-origin redirect, so a redirect could otherwise send the key to another origin ([#8124](https://github.com/bastani-inc/atomic/pull/8124)).
+
 ## [0.12.3-alpha.2] - 2026-12-10
 
 ### Fixed
