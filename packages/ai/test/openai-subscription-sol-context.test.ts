@@ -72,6 +72,7 @@ describe("openai provider GPT-6.1 Sol auth-aware limits", () => {
 		assert.deepEqual(sol?.cost, apiSol?.cost);
 		assert.deepEqual(sol?.serviceTiers, apiSol?.serviceTiers);
 		assert.equal(available.find((model) => model.id === "gpt-6.2-astra")?.contextWindow, 272_000);
+		assert.equal(available.find((model) => model.id === "gpt-6.3-astra")?.contextWindow, 272_000);
 
 		const codexSol = openaiCodexProvider()
 			.getModels()

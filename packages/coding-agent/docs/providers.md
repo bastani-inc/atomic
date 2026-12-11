@@ -114,13 +114,13 @@ Atomic shows these steps with the error. It never deletes stored credentials aut
 
 For Codex requests, `models.json` headers or SDK headers for one request can override `originator` and `User-Agent`. Atomic continues to supply the bearer token and the ChatGPT account ID.
 
-To compare GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra, GPT-6.1 Sol, and GPT-6.1 Terra, see [OpenAI built-in models](/models/reference#openai-built-in-models). GPT-6 Sol and GPT-6 Luna are also available as `openai/gpt-6-sol`, `openai/gpt-6-luna`, `openai-codex/gpt-6-sol`, and `openai-codex/gpt-6-luna`. Provider aliases that extensions register use their own authentication method.
+To compare GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra, GPT-6.1 Sol, and GPT-6.1 Terra, see [OpenAI built-in models](/models/reference#openai-built-in-models). GPT-6 Sol and GPT-6 Luna are also available as `openai/gpt-6-sol`, `openai/gpt-6-luna`, `openai-codex/gpt-6-sol`, and `openai-codex/gpt-6-luna`. Provider aliases that extensions register use their own authentication method.
 
 #### Fast and Ultrafast tiers
 
 Atomic offers Fast and Ultrafast variants only for the models that have them in the Codex catalog or in the published API prices of OpenAI:
 
-- **Fast (`service_tier: priority`):** All Codex models except GPT-6.1 Terra, and the `openai/*` models on the [Fast pricing](https://developers.openai.com/api/docs/pricing) tab of OpenAI. An example is `openai-codex/gpt-6.2-sol-fast:high`. Models such as `openai/gpt-5-nano` and `openai/gpt-5-pro` have no `-fast` variant.
+- **Fast (`service_tier: priority`):** All Codex models except GPT-6.1 Terra, and the `openai/*` models on the [Fast pricing](https://developers.openai.com/api/docs/pricing) tab of OpenAI. An example is `openai-codex/gpt-6.2-sol-fast:high`. GPT-6.3 Astra has Fast (`gpt-6.3-astra-fast`) but no Ultrafast. Models such as `openai/gpt-5-nano` and `openai/gpt-5-pro` have no `-fast` variant.
 - **Ultrafast (`service_tier: "ultrafast"`):** GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra, and GPT-6.1 Sol (`gpt-6.2-astra-ultrafast`, `gpt-6.2-sol-ultrafast`, `gpt-6-astra-ultrafast`, `gpt-6.1-sol-ultrafast` in `openai/`, `openai-api/`, and `openai-codex/`). Also the limited-preview `gpt-5.6-sol-ultrafast` in `openai/` and `openai-api/`.
 
 Ultrafast needs an applicable plan:
@@ -571,7 +571,7 @@ atomic --provider amazon-bedrock \
 
 Know these Bedrock behaviors:
 
-- **Bedrock GPT-6 models:** Bedrock has `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna` as direct `openai.*` IDs. It also has them as `global.openai.*` and `us.openai.*` inference profiles. They have no Fast or Ultrafast variant. For the prices and the reasoning effort support of each profile, see [OpenAI built-in models](/models/reference#openai-built-in-models).
+- **Bedrock GPT-6 models:** Bedrock has `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna` as direct `openai.*` IDs. It also has them as `global.openai.*` and `us.openai.*` inference profiles. They have no Fast or Ultrafast variant. AWS has not published rates for `gpt-6.3-astra`, so Atomic shows its cost as $0. For the prices and the reasoning effort support of each profile, see [OpenAI built-in models](/models/reference#openai-built-in-models).
 - **Application inference profiles and caching:** When a Claude model ID contains a model name that Atomic recognizes, prompt caching starts automatically. Some application inference profile Amazon Resource Names (ARNs) do not include the model name. For them, export `AWS_BEDROCK_FORCE_CACHE=1`. Also give custom GPT inference profiles a GPT name that Atomic recognizes in `models.json`, so that Atomic sends the reasoning effort.
 - **Bedrock API proxies:** Set `AWS_ENDPOINT_URL_BEDROCK_RUNTIME=https://bedrock-proxy.example.com/bedrock`. If the proxy signs the requests, set `AWS_BEDROCK_SKIP_AUTH=1`. If your proxy does not support HTTP/2, set `AWS_BEDROCK_FORCE_HTTP1=1`.
 - **Bedrock retries:** If `retry.provider.maxRetries` is unset, Atomic keeps the AWS retry count. Bedrock still stops the retries when a rate limit or server error asks for a wait longer than `retry.provider.maxRetryDelayMs`. The default is 60 seconds. As a result, chat can use the next applicable fallback. For settings and examples, see [Retry](/settings#retry).

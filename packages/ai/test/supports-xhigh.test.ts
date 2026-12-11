@@ -116,6 +116,15 @@ describe("getSupportedThinkingLevels", () => {
 		}
 	});
 
+	// GPT-6.3 Astra takes `low` through `max` on OpenAI and Codex, rejects `none`, and is not on Azure.
+	it("supports GPT-6.3 Astra efforts without sending none", () => {
+		for (const provider of ["openai", "openai-codex"] as const) {
+			const model = getFixtureModel(provider, "gpt-6.3-astra");
+			expect(getSupportedThinkingLevels(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+			expect(model.thinkingLevelMap?.off).toBeNull();
+		}
+	});
+
 	it("includes max but not xhigh for Anthropic Sonnet 4.6 on anthropic-messages API", () => {
 		const model = getFixtureModel("anthropic", "claude-sonnet-4-6");
 		expect(model).toBeDefined();
@@ -198,6 +207,7 @@ describe("getSupportedThinkingLevels", () => {
 		"gpt-6.1-terra",
 		"gpt-6.2-astra",
 		"gpt-6.2-sol",
+		"gpt-6.3-astra",
 	] as const)("includes xhigh for openai-codex %s models", (modelId) => {
 		const model = getFixtureModel("openai-codex", modelId);
 		expect(model).toBeDefined();
@@ -280,6 +290,8 @@ describe("getSupportedThinkingLevels", () => {
 		// Codex serves GPT-6.2 Astra with its 272K default and GPT-6.2 Sol with 500K.
 		["gpt-6.2-astra", { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 }, 272000],
 		["gpt-6.2-sol", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, 500000],
+		// Codex serves GPT-6.3 Astra with its 272K default (openai/codex 219674a394f6, models.json).
+		["gpt-6.3-astra", { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 }, 272000],
 	] as const)("includes official metadata for OpenAI and Codex %s", (modelId, cost, codexContextWindow) => {
 		for (const provider of ["openai", "openai-codex"] as const) {
 			const model = getFixtureModel(provider, modelId);
