@@ -198,7 +198,8 @@ scripts/modern-screenshot.umd.js
 const impeccableExecutables = new Set(["scripts/impeccable"]);
 // Atomic adds provenance to SKILL.md, removes references to the retired editor
 // from the listed guides and live overlay, defaults both launchers to no
-// telemetry, update checks or sign-in offers, keeps live IDs on a CSPRNG and helper scripts on
+// telemetry, update checks or sign-in offers, clears the cmd launcher's
+// IMPECCABLE_BIN check result before that check, keeps live IDs on a CSPRNG and helper scripts on
 // the serving origin, and applies CodeQL fixes to live-browser.js (same-window
 // origin verification on detect postMessage events, sequence-guarded variant
 // selection cleanup, canvas save/restore color parsing, and removal of
@@ -252,6 +253,9 @@ if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
 if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
 if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
+rem Clear the IMPECCABLE_BIN check result below, so a value inherited from the
+rem caller's environment cannot run an unchecked or empty IMPECCABLE_BIN.
+set "env_bin_ok="
 `,
 		"1c80aa3982381adfe70c2f1fe97e8709124242a977a62d41acbbfe211c66a684",
 	],
@@ -576,7 +580,7 @@ describe("synced upstream skill trees", () => {
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
 			[false, "0a5a47af048448f5b9eee0225c5ea0aaaa093ccb0cdb8eb68e0a3b67bcb51e63"],
-			[true, "dc6dfe6b73b802266acfee31406492652c37b0977857869157e79e62649ca0a2"],
+			[true, "1261fdc281b49756c2b3b92f45b21198f9e2ff742fc9dac147657ad9d5925b87"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1439,6 +1443,15 @@ describe("synced upstream skill trees", () => {
 		} finally {
 			rmSync(fixture, { recursive: true, force: true });
 		}
+	});
+
+	test("clears the Windows launcher's IMPECCABLE_BIN result before it checks IMPECCABLE_BIN", () => {
+		// The cmd launcher runs IMPECCABLE_BIN whenever env_bin_ok is defined. A value
+		// inherited from the caller's environment must not skip the check that sets it.
+		const windows = canonicalText(readFileSync(join(subagentSkills, "impeccable/scripts/impeccable.cmd")));
+		const cleared = windows.search(/^set "env_bin_ok="$/mu);
+		assert.ok(cleared !== -1, "the cmd launcher never clears env_bin_ok");
+		assert.ok(cleared < windows.indexOf("if not defined IMPECCABLE_BIN goto no_env_bin"));
 	});
 
 	test("keeps Impeccable's OpenAI plugin mode off in Atomic's package layout", () => {
