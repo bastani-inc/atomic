@@ -102,6 +102,10 @@ describe("a detachable call that has not detached yet (#4309)", () => {
 
 	test("leaves no timer behind once it has finished", async () => {
 		const THRESHOLD_MS = 123_457;
+		// The threshold is a deadline, read from the monotonic clock, and its native timer is armed for the time left until
+		// it, read again. On a busy machine a millisecond can pass between the two reads, and the timer is armed one
+		// millisecond short. A clock that holds still arms it for exactly the threshold.
+		const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
 		const timers = vi.spyOn(globalThis, "setTimeout");
 		const cleared = vi.spyOn(globalThis, "clearTimeout");
 		try {
@@ -125,6 +129,7 @@ describe("a detachable call that has not detached yet (#4309)", () => {
 		} finally {
 			timers.mockRestore();
 			cleared.mockRestore();
+			clock.mockRestore();
 		}
 	});
 
