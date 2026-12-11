@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.12.5] - 2026-12-11
+
+Atomic 0.12.5 is a maintenance release with no user-facing changes since 0.12.4.
+
 ## [0.12.5-alpha.1] - 2026-12-11
 
 Atomic 0.12.5-alpha.1 is a maintenance prerelease with no user-facing changes since 0.12.4.
