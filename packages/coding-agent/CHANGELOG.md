@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Folded notices for resumed subagents name each subagent and what woke it, such as `▸ builder-6cdcd805-1 resumed — message from build-bot`, instead of `▸ 2 resumed — latest: builder runs again as task-1-0-2041`. Their task IDs are in the expanded view, and other folded notices drop the `N agent updates` and `latest:` words. Notices name a subagent by its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`, instead of `subagent-builder-…-1` ([#8151](https://github.com/bastani-inc/atomic/pull/8151)).
+
+### Fixed
+
+- Intercom shows the outcome of a send or ask that went on in the background as an Intercom block, with the same header, mark and status word as the call itself, marked `in background`. It no longer shows a raw `[intercom_send_outcome]` box, and a send to a pattern shows the same recipient summary as in the foreground. Every send outcome in the Intercom block leads with a coloured status word, and the header names the target only once: **Delivered**, **Queued**, **Outcome unknown** (a message that may still arrive, no longer shown as refused), **In background** (a send that a message moved to the background, no longer shown as refused), **Refused**, and **Cancelled** ([#8150](https://github.com/bastani-inc/atomic/pull/8150)).
+- In terminals that use the kitty keyboard protocol, such as kitty and Ghostty, ↑ and ↓ move the cursor in `/tasks` and the agent panel one row instead of two. Page Up and Page Down in those lists and in a subagent's transcript also move one page instead of two ([#8149](https://github.com/bastani-inc/atomic/pull/8149)).
+
 ## [0.12.3] - 2026-12-11
 
 Atomic 0.12.3 adds Google's Nano Banana image models and moves a tool call that waits to the background when a message arrives. It also starts subagents and shell commands without a wait for others to end.
