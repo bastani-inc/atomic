@@ -1,4 +1,4 @@
-import { type HeldSend, RESTORING_RECIPIENT_HOLD_MS } from "./restoring-recipients.js";
+import { type HeldSend, OWNER_AWAY_MAX_MS, RESTORING_RECIPIENT_HOLD_MS } from "./restoring-recipients.js";
 
 /**
  * #5999: a send or ask to a subagent that finished on its own (it completed or failed) wakes it through the session
@@ -40,7 +40,7 @@ export const ENDED_CHILD_OWNER_RETURN_MS = RESTORING_RECIPIENT_HOLD_MS;
  * retention of asks kept for an away session (`AWAY_ASK_RETENTION_MS`) and of messages queued for a session on another
  * machine (`KNOWN_SESSION_RETENTION_MS`). Back, its count starts again; while it is connected they wait with no limit.
  */
-export const ENDED_CHILD_OWNER_AWAY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
+export const ENDED_CHILD_OWNER_AWAY_MAX_MS = OWNER_AWAY_MAX_MS;
 /** How long a durable ended-child queue write waits for another process's write lock before failing. */
 export const ENDED_QUEUE_LOCK_WAIT_MS = 5_000;
 /** The most bytes of messages queued for one subagent that ended; a message beyond it is refused. */

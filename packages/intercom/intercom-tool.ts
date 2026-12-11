@@ -95,7 +95,7 @@ function resumingRecipientText(to: string, queue: "resuming" | "paused" | "relea
     queue === "resuming"
       ? `${what} queued for ${to}: it had finished, so the session that launched it is resuming it, and it gets this message as its next prompt.`
       : queue === "released"
-        ? `${what} queued for ${to}: it is released, and Intercom wakes a subagent for messages at most 2 times a minute and 6 times in 10 minutes, so it gets this message, in order, at its next allowed wake.`
+        ? `${what} queued for ${to}: it is released and is being woken for it (Intercom wakes a subagent for messages at most 2 times a minute and 6 times in 10 minutes), so it gets this message, in order, when it comes back. Intercom keeps the message until then, unless the session that launched it gives it up or is away for 7 days.`
         : `${what} queued for ${to}: it is paused, so it is not resumed for this message; it gets it when the session that launched it continues it, after what it is continued with.`;
   return ask
     ? `${queued} This call does not wait: the reply arrives later as a message ("Reply to your ask ${askId} from ${to}"), or as a failed ask if the message cannot reach it.`

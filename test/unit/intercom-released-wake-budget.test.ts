@@ -10,6 +10,10 @@ import {
 import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
 import {
 	type HeldSend,
+	notHeldAgainReason,
+	OWNER_AWAY_MAX_MS,
+	RESTORING_RECIPIENT_HOLD_MAX_MS,
+	RESTORING_RECIPIENT_HOLD_MS,
 	RestoringRecipients,
 	type RestoringRecipientWake,
 } from "../../packages/intercom/broker/restoring-recipients.js";
@@ -21,7 +25,8 @@ const KEY = releasedReservationKey(CHILD);
 
 let expired: string[];
 let wakes: RestoringRecipientWake[];
-let answered: Array<{ readonly messageId: string; readonly timeoutMs: number }>;
+let answered: Array<{ readonly messageId: string; readonly timeoutMs?: number }>;
+let logs: string[];
 let budget: EndedChildWakeBudget;
 
 function newRecipients(): RestoringRecipients {
@@ -38,6 +43,7 @@ function newRecipients(): RestoringRecipients {
 		},
 		wake: (wake) => wakes.push(wake),
 		deferred: (held, timeoutMs) => answered.push({ messageId: held.messageId, timeoutMs }),
+		log: (text) => logs.push(text),
 	});
 }
 
@@ -82,6 +88,7 @@ beforeEach(() => {
 	expired = [];
 	wakes = [];
 	answered = [];
+	logs = [];
 	budget = new EndedChildWakeBudget();
 });
 
@@ -195,7 +202,7 @@ describe("wakes of released children share the wake bounds of ended children", (
 			answered.map((entry) => entry.messageId),
 			["m0", "m1"],
 		);
-		assert.ok(answered.every((entry) => entry.timeoutMs > 20_000));
+		assert.ok(answered.every((entry) => (entry.timeoutMs ?? 0) > 20_000));
 		vi.advanceTimersByTime(60_000);
 		assert.equal(wakes.length, 3);
 		assert.deepEqual(register(recipients), ["m0", "m1"]);
@@ -335,5 +342,146 @@ describe("wakes of released children share the wake bounds of ended children", (
 		recipients.rememberAnswerChain(OWNER, other, budget.captureChain(deepKey));
 		recipients.reserve(releasedReservationKey(other), OWNER, other, "default", [], { dormant: true, wake: true });
 		assert.equal(recipients.wakeForAnswer(OWNER, other, "unknown"), undefined);
+	});
+});
+
+describe("a send held for a released child whose wake went out is never failed by its hold running out", () => {
+	const DAY_MS = 24 * 60 * 60 * 1000;
+
+	/** The child is released, a send asks to wake it, and the wake is written to the owner. */
+	function wokenFor(recipients: RestoringRecipients, messageId: string) {
+		release(recipients);
+		const admitted = admit(recipients, messageId);
+		assert.ok(admitted.kind === "held" && admitted.wake !== undefined, "its sender waits while the child is woken");
+		recipients.wakeWentOut(OWNER, CHILD);
+	}
+
+	test("its hold running out, it is answered queued and waits for the child with no deadline; the child takes it when it registers", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		assert.deepEqual(answered, [{ messageId: "first", timeoutMs: undefined }]);
+		assert.deepEqual(recipients.extendHolds(CHILD, OWNER), [], "the owner's confirmation has no deadline to extend");
+		vi.advanceTimersByTime(DAY_MS);
+		assert.deepEqual(expired, []);
+		assert.deepEqual(register(recipients), ["first"]);
+		assert.deepEqual(logs, [
+			`Intercom: a message queued for released subagent ${JSON.stringify(CHILD)} after its hold ran out is handed on: the subagent registered`,
+		]);
+	});
+
+	test("with the owner's confirmation of the wake, it waits past the longer hold too", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		assert.equal(recipients.extendHolds(CHILD, OWNER)?.length, 1);
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MAX_MS + 1);
+		assert.deepEqual(answered, [{ messageId: "first", timeoutMs: undefined }]);
+		assert.deepEqual(recipients.extendHolds(CHILD, OWNER), [], "nothing left to extend");
+		vi.advanceTimersByTime(DAY_MS);
+		assert.deepEqual(expired, []);
+		assert.deepEqual(register(recipients), ["first"]);
+	});
+
+	test("a send whose child's wake never went out fails when its hold runs out, as before", () => {
+		const recipients = newRecipients();
+		release(recipients);
+		admit(recipients, "first");
+		recipients.wakeWentOut("another-owner", CHILD);
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		assert.deepEqual(answered, []);
+		assert.equal(expired.length, 1);
+		assert.match(expired[0] ?? "", /^first: /);
+	});
+
+	test("its owner ending the reservation while it is queued ends it with the owner's reason", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		const ended = recipients.release(KEY, OWNER, "it was stopped");
+		assert.deepEqual(
+			ended?.held.map((held) => held.messageId),
+			["first"],
+		);
+		assert.ok(ended?.gone !== undefined, "returned with the gone refusal for its sender");
+		assert.deepEqual(logs, [
+			`Intercom: a message queued for released subagent ${JSON.stringify(CHILD)} after its hold ran out failed: the session that launched it gave it up`,
+		]);
+	});
+
+	test("its owner away, it waits for the owner as long as an owner may be away, then fails", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		assert.deepEqual(recipients.dropOwner(OWNER, "owner-host"), [], "kept for its owner's host session");
+		vi.advanceTimersByTime(OWNER_AWAY_MAX_MS - 1_000);
+		assert.deepEqual(expired, []);
+		vi.advanceTimersByTime(2_000);
+		assert.equal(expired.length, 1);
+		assert.match(expired[0] ?? "", /^first: /);
+		assert.deepEqual(logs, [
+			`Intercom: a message queued for released subagent ${JSON.stringify(CHILD)} after its hold ran out failed: the session that launched it was away for 7 days`,
+		]);
+	});
+
+	test("its owner back, the 7 days count again from its next absence", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		recipients.dropOwner(OWNER, "owner-host");
+		vi.advanceTimersByTime(OWNER_AWAY_MAX_MS - DAY_MS);
+		recipients.adoptOrphans(OWNER, "owner-host");
+		vi.advanceTimersByTime(2 * DAY_MS);
+		assert.deepEqual(expired, [], "back, its owner is not away");
+		recipients.dropOwner(OWNER, "owner-host");
+		vi.advanceTimersByTime(OWNER_AWAY_MAX_MS - DAY_MS);
+		assert.deepEqual(expired, [], "away again for less than 7 days without a break");
+		vi.advanceTimersByTime(DAY_MS + 1_000);
+		assert.equal(expired.length, 1);
+	});
+
+	test("its owner ending the reservation without the child registering fails it, never routing it again by name", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		admit(recipients, "second");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		const ended = recipients.release(KEY, OWNER, undefined);
+		assert.deepEqual(ended?.held, [], "nothing accepted is handed back for routing by its name");
+		assert.deepEqual(expired, [`first: ${notHeldAgainReason(CHILD)}`, `second: ${notHeldAgainReason(CHILD)}`]);
+	});
+
+	test("its owner leaving for good fails it, never routing it again by name", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		assert.deepEqual(recipients.dropOwner(OWNER), []);
+		assert.deepEqual(expired, [`first: ${notHeldAgainReason(CHILD)}`]);
+	});
+
+	test("taken up again after a restart, an accepted send waits for the child with no deadline", () => {
+		const recipients = newRecipients();
+		release(recipients, OWNER, false);
+		// One answered while its wake was deferred, one whose hold ran out after its wake: both accepted, both kept.
+		const restored = [send("deferred"), send("past-hold")];
+		assert.deepEqual(
+			recipients.adoptQueued(
+				CHILD,
+				OWNER,
+				restored.map((held) => ({ held })),
+			),
+			{},
+		);
+		vi.advanceTimersByTime(DAY_MS);
+		assert.deepEqual(expired, []);
+		release(recipients);
+		assert.deepEqual(register(recipients), ["deferred", "past-hold"]);
+	});
+
+	test("parked again, a send whose hold runs out fails as before, until the next wake goes out", () => {
+		const recipients = newRecipients();
+		wokenFor(recipients, "first");
+		release(recipients, OWNER, false);
+		vi.advanceTimersByTime(RESTORING_RECIPIENT_HOLD_MS + 1);
+		assert.deepEqual(answered, []);
+		assert.equal(expired.length, 1);
 	});
 });
