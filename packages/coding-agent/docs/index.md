@@ -19,16 +19,12 @@ Run the native installer for your operating system. If you use Windows Subsystem
 <Tabs>
   <Tab title="macOS, Linux, WSL">
     ```bash
-    curl -fsSL \
-      https://bastani.ai/atomic/install.sh \
-      | sh
+    curl -fsSL https://bastani.ai/atomic/install.sh | sh
     ```
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
-    (irm `
-      https://bastani.ai/atomic/install.ps1
-    ) | iex
+    irm https://bastani.ai/atomic/install.ps1 | iex
     ```
   </Tab>
 </Tabs>

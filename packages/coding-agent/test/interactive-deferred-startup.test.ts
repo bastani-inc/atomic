@@ -626,6 +626,40 @@ describe("retryDeferredModelRestore", () => {
 		expect(showWarning).not.toHaveBeenCalled();
 	});
 
+	it("keeps a model selected while the deferred default catalog is loading", async () => {
+		const registry = await createInMemoryModelRegistry(
+			AuthStorage.inMemory({ dynamic: { type: "api_key", key: "stored" } }),
+		);
+		const session = {
+			model: undefined as typeof claudeModel | undefined,
+			modelRuntime: getModelRuntime(registry),
+			setModel: vi.fn(),
+			setThinkingLevel: vi.fn(),
+		};
+		registerExtensionModel(registry, "other", "other-model");
+		registry.registerProvider("dynamic", {
+			api: "openai-completions",
+			baseUrl: "https://example.test/v1",
+			refreshModels: async ({ allowNetwork }) => {
+				if (!allowNetwork) return [];
+				session.model = claudeModel;
+				return [{ ...registry.find("other", "other-model")!, id: "saved" }];
+			},
+		});
+		await session.modelRuntime.whenRegistrationRefreshesSettled();
+		const mode = {
+			options: { modelFallbackMessage: genericUnsupportedWarning },
+			settingsManager: SettingsManager.inMemory({ defaultProvider: "dynamic", defaultModel: "saved" }),
+			sessionManager: { buildSessionContext: () => ({ messages: [], model: undefined }) },
+			session,
+			showWarning: vi.fn(),
+		};
+		await InteractiveMode.prototype.retryDeferredModelRestore.call(mode as never);
+		assert.equal(session.model, claudeModel);
+		expect(session.setModel).not.toHaveBeenCalled();
+		expect(mode.showWarning).not.toHaveBeenCalled();
+	});
+
 	it("uses normal fallback after a model-less extension provider registers", async () => {
 		const authStorage = AuthStorage.inMemory();
 		await authStorage.modify("openai", async () => ({ type: "api_key", key: "test-key" }));

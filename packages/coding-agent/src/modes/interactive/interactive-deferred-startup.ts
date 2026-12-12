@@ -284,6 +284,7 @@ InteractiveModeBase.prototype.retryDeferredModelRestore = async function (
 		return;
 	}
 
+	const session = this.session;
 	const result = await findInitialModel({
 		scopedModels: [],
 		isContinuing: false,
@@ -293,6 +294,7 @@ InteractiveModeBase.prototype.retryDeferredModelRestore = async function (
 		modelThinkingLevels: this.settingsManager.getAllModelThinkingLevels(),
 		modelRuntime: this.session.modelRuntime,
 	});
+	if (this.session !== session || session.model !== currentModel) return;
 	if (result.model) {
 		await selectStartupModel(this, result.model, continued);
 		if (restoreFailure) {
