@@ -225,6 +225,70 @@ describe("DefaultPackageManager", () => {
 			]);
 		});
 
+		describe("Atomic release channel", () => {
+			const npmRoot = () => realpathSync(join(tempDir, CONFIG_DIR_NAME, "npm"));
+			const installArgs = (...specs: string[]) => [
+				"npm",
+				["install", ...specs, "--prefix", npmRoot(), "--legacy-peer-deps", "--no-audit", "--no-fund"],
+				undefined,
+			];
+			const installPackage = (name: string, version: string) => {
+				const installedPath = join(tempDir, CONFIG_DIR_NAME, "npm", "node_modules", ...name.split("/"));
+				mkdirSync(installedPath, { recursive: true });
+				writeFileSync(join(installedPath, "package.json"), JSON.stringify({ name, version }));
+			};
+			const mockRegistry = () =>
+				vi
+					.spyOn(packageManager as object as PackageManagerInternals, "runCommandCapture")
+					.mockImplementation(async (_command, args) => {
+						if (args[1] === "example") return '"1.0.0"';
+						if (args[2] === "versions") return '["0.0.0-placeholder.0","0.12.6","0.12.7-alpha.1","0.12.5"]';
+						return '"0.12.6"';
+					});
+
+			it("moves Atomic's own packages to the newest prerelease with --prerelease", async () => {
+				installPackage("@bastani/atomic-storage-postgres", "0.12.6");
+				installPackage("example", "1.0.0");
+				settingsManager.setProjectPackages(["npm:@bastani/atomic-storage-postgres", "npm:example"]);
+				mockRegistry();
+				const runCommandSpy = vi
+					.spyOn(packageManager as object as PackageManagerInternals, "runCommand")
+					.mockResolvedValue(undefined);
+
+				await packageManager.update(undefined, { atomicRelease: { prerelease: true } });
+
+				assert.deepEqual(runCommandSpy.mock.calls, [
+					installArgs("@bastani/atomic-storage-postgres@0.12.7-alpha.1"),
+				]);
+			});
+
+			it("installs the requested release of Atomic's own packages with --version", async () => {
+				installPackage("@bastani/atomic-storage-postgres", "0.12.6");
+				settingsManager.setProjectPackages(["npm:@bastani/atomic-storage-postgres"]);
+				mockRegistry();
+				const runCommandSpy = vi
+					.spyOn(packageManager as object as PackageManagerInternals, "runCommand")
+					.mockResolvedValue(undefined);
+
+				await packageManager.update(undefined, { atomicRelease: { version: "0.12.5" } });
+
+				assert.deepEqual(runCommandSpy.mock.calls, [installArgs("@bastani/atomic-storage-postgres@0.12.5")]);
+			});
+
+			it("keeps a configured tag on Atomic's own packages", async () => {
+				installPackage("@bastani/atomic-storage-postgres", "0.12.6");
+				settingsManager.setProjectPackages(["npm:@bastani/atomic-storage-postgres@next"]);
+				mockRegistry();
+				const runCommandSpy = vi
+					.spyOn(packageManager as object as PackageManagerInternals, "runCommand")
+					.mockResolvedValue(undefined);
+
+				await packageManager.update(undefined, { atomicRelease: { prerelease: true } });
+
+				assert.deepEqual(runCommandSpy.mock.calls, []);
+			});
+		});
+
 		it("should skip npm range package update when installed version matches the satisfying target", async () => {
 			const installedPath = join(tempDir, CONFIG_DIR_NAME, "npm", "node_modules", "example");
 			mkdirSync(installedPath, { recursive: true });

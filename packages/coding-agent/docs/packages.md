@@ -75,7 +75,7 @@ The preceding commands behave as follows:
 - `atomic update PACKAGE_SOURCE` (or `atomic update --extension PACKAGE_SOURCE`) updates one package.
 - `atomic update --models` refreshes authenticated provider model catalogs (15-second timeout).
 
-Plain `atomic update` (or `atomic update --self` / `atomic update atomic`) updates only the Atomic CLI and reminds you to run `atomic update --extensions` for packages. Self-update also accepts `--force`, `--version RELEASE_TAG`, and `--prerelease` (for release-archive installs), verifies `atomic --version` on `PATH`, and runs `atomic intercom upgrade`. See [Installation](/getting-started/installation) for `selfUpdateCommand` / `ATOMIC_SELF_UPDATE_COMMAND` overrides and uninstall steps.
+Plain `atomic update` (or `atomic update --self` / `atomic update atomic`) updates only the Atomic CLI and reminds you to run `atomic update --extensions` for packages. Self-update also accepts `--force`, `--version RELEASE_TAG`, and `--prerelease` (for release-archive installs), verifies `atomic --version` on `PATH`, and runs `atomic intercom upgrade`. With `atomic update --all`, `--version` and `--prerelease` also apply to Atomic's own `@bastani/atomic-*` packages, such as `@bastani/atomic-storage-postgres`. They do not apply to these packages when they have a version, range, or tag other than `latest`. See [Installation](/getting-started/installation) for `selfUpdateCommand` / `ATOMIC_SELF_UPDATE_COMMAND` overrides and uninstall steps.
 
 ### Global and project scope
 

@@ -91,13 +91,24 @@ export interface PackageManager {
 	installAndPersist(source: string, options?: { local?: boolean }): Promise<void>;
 	remove(source: string, options?: { local?: boolean }): Promise<void>;
 	removeAndPersist(source: string, options?: { local?: boolean }): Promise<boolean>;
-	update(source?: string): Promise<void>;
+	update(source?: string, options?: PackageUpdateOptions): Promise<void>;
 	listConfiguredPackages(): ConfiguredPackage[];
 	resolveExtensionSources(sources: PackageSource[], options?: ResolveExtensionSourcesOptions): Promise<ResolvedPaths>;
 	addSourceToSettings(source: string, options?: { local?: boolean }): boolean;
 	removeSourceFromSettings(source: string, options?: { local?: boolean }): boolean;
 	setProgressCallback(callback: ProgressCallback | undefined): void;
 	getInstalledPath(source: string, scope: "user" | "project"): string | undefined;
+}
+
+/** The Atomic release that `atomic update --all` installs with `--version` or `--prerelease`. */
+export interface AtomicReleaseSelection {
+	version?: string;
+	prerelease?: boolean;
+}
+
+export interface PackageUpdateOptions {
+	/** Moves Atomic's own npm packages that follow `latest` to the same release channel as Atomic. */
+	atomicRelease?: AtomicReleaseSelection;
 }
 
 export interface PackageManagerOptions {
@@ -178,6 +189,8 @@ export interface NpmUpdateTarget extends ConfiguredUpdateSource {
 	installedVersion?: string;
 	/** Newer version reported by the registry, if the lookup succeeded. */
 	targetVersion?: string;
+	/** Exact version to install instead of the configured spec. */
+	installVersion?: string;
 }
 
 export interface GitUpdateTarget extends ConfiguredUpdateSource {
