@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The install commands now use `https://bastani.ai/atomic/install.sh` and `https://bastani.ai/atomic/install.ps1`. The earlier `raw.githubusercontent.com` installer URLs still work.
+
 ## [0.12.7] - 2026-12-12
 
 Atomic 0.12.7 keeps Atomic's own packages on the same release channel as Atomic, and updates the bundled `impeccable` skill.
