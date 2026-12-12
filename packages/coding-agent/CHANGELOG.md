@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.12.6] - 2026-12-12
+
+Atomic 0.12.6 adds OpenAI's GPT-6.3 Astra model.
+
+This release includes this update:
+
+- **GPT-6.3 Astra.** Use `gpt-6.3-astra` with an OpenAI API key, a ChatGPT sign-in, OpenAI Codex or Amazon Bedrock. It supports Fast mode, tool search and reasoning effort changes in the middle of a conversation ([#8163](https://github.com/bastani-inc/atomic/pull/8163))
+
 ## [0.12.6-alpha.1] - 2026-12-11
 
 Atomic 0.12.6-alpha.1 adds OpenAI's GPT-6.3 Astra model.
