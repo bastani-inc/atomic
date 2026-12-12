@@ -4,6 +4,7 @@ import type { SubscriptionUsageAccount } from "@bastani/atomic";
 import { test } from "vitest";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import { getFixtureModel } from "../helpers/catalog-model-fixtures.ts";
 import {
 	postgresSkipReason,
 	postgresStorageSelection,
@@ -38,8 +39,10 @@ const [directory, provider, percent, observedAt, reset, transport] = process.arg
 const isCodex = provider === '${codexAccount}';
 const runtime = await ModelRuntime.create({ credentials: await AuthStorage.createAsync(), allowModelNetwork: false });
 runtime.registerProvider(provider, { aliasOf: isCodex ? 'openai-codex' : 'openai' });
-const model = runtime.getModel(provider, isCodex ? 'gpt-5.6-sol' : 'gpt-5');
-assert(model);
+const fixture = isCodex
+  ? ${JSON.stringify(getFixtureModel("openai-codex", "gpt-5.6-sol"))}
+  : ${JSON.stringify(getFixtureModel("openai", "gpt-5"))};
+const model = { ...fixture, provider };
 const { session } = await createAgentSession({ cwd: directory, modelRuntime: runtime, model, noTools: true, builtins: {intercom:false} });
 const clock = Date.now;
 try {
