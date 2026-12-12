@@ -22,14 +22,14 @@ Open a terminal and run the command for your operating system. If you use WSL, r
   <Tab title="macOS, Linux, WSL">
     ```bash
     curl -fsSL \
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      https://bastani.ai/atomic/install.sh \
       | sh
     ```
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
     (irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+      https://bastani.ai/atomic/install.ps1
     ) | iex
     ```
   </Tab>
@@ -66,14 +66,14 @@ To pin an exact release version, run this command:
   <Tab title="macOS, Linux, WSL">
     ```bash
     curl -fsSL \
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      https://bastani.ai/atomic/install.sh \
       | sh -s -- --ref 0.10.14
     ```
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
     & ([scriptblock]::Create((irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+      https://bastani.ai/atomic/install.ps1
     ))) -Ref 0.10.14
     ```
   </Tab>
@@ -85,7 +85,7 @@ To install the same version again, run this command:
   <Tab title="macOS, Linux, WSL">
     ```bash
     curl -fsSL \
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      https://bastani.ai/atomic/install.sh \
       | sh -s -- --force
     ```
 
@@ -93,14 +93,14 @@ To install the same version again, run this command:
 
     ```bash
     curl -fsSL \
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+      https://bastani.ai/atomic/install.sh \
       | ATOMIC_FORCE_INSTALL=1 sh
     ```
   </Tab>
   <Tab title="Windows PowerShell">
     ```powershell
     & ([scriptblock]::Create((irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+      https://bastani.ai/atomic/install.ps1
     ))) -Force
     ```
 
@@ -109,7 +109,7 @@ To install the same version again, run this command:
     ```powershell
     $env:ATOMIC_FORCE_INSTALL = "1"
     (irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+      https://bastani.ai/atomic/install.ps1
     ) | iex
     ```
   </Tab>
@@ -172,14 +172,14 @@ Use the native installer, not npm, pnpm, or Bun. If you installed Atomic through
       <Tab title="macOS, Linux, WSL">
         ```bash
         curl -fsSL \
-          https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh \
+          https://bastani.ai/atomic/install.sh \
           | sh
         ```
       </Tab>
       <Tab title="Windows PowerShell">
         ```powershell
         (irm `
-          https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+          https://bastani.ai/atomic/install.ps1
         ) | iex
         ```
       </Tab>

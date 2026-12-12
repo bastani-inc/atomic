@@ -287,13 +287,13 @@ Install the native binary for your platform, or use a global package manager.
 On macOS, Linux, or in a WSL terminal, run this command:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+curl -fsSL https://bastani.ai/atomic/install.sh | sh
 ```
 
 On Windows, run this command in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
+irm https://bastani.ai/atomic/install.ps1 | iex
 ```
 
 To make sure that the installation is correct, open a new terminal and run this command:

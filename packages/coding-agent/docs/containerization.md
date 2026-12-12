@@ -118,7 +118,7 @@ Before you build the Docker image, make sure that you have these items:
     RUN apt-get update \
       && apt-get install -y --no-install-recommends bash ca-certificates curl git ripgrep tar \
       && rm -rf /var/lib/apt/lists/*
-    RUN curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+    RUN curl -fsSL https://bastani.ai/atomic/install.sh | sh
 
     ENV PATH="/root/.local/bin:${PATH}"
     WORKDIR /workspace
