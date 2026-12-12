@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.12.8] - 2026-12-12
+
+Atomic 0.12.8 restores your saved extension model on startup.
+
+- **Model discovery.** If your saved model is missing from the cache, Atomic checks the signed-in extension provider before choosing a fallback. ([#8180](https://github.com/bastani-inc/atomic/pull/8180))
+- **Installation.** Copy a single command from the docs to install Atomic on macOS, Linux, or Windows. ([#8180](https://github.com/bastani-inc/atomic/pull/8180))
+
+### Fixed
+
+- Startup now finds a saved default model from a signed-in extension provider even when its model list is empty, without requiring you to open `/model` first. ([#8180](https://github.com/bastani-inc/atomic/pull/8180))
+
 ## [0.12.8-alpha.1] - 2026-12-12
 
 Atomic 0.12.8-alpha.1 restores your saved extension model on startup.
