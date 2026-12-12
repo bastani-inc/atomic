@@ -1,0 +1,59 @@
+name: Sync website installers
+on:
+  push:
+    branches: [main]
+    paths: [install.sh, install.ps1]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: sync-website-installers
+
+jobs:
+  sync:
+    if: github.repository == 'bastani-inc/atomic' && github.ref == 'refs/heads/main'
+    environment: installer-sync
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    timeout-minutes: 5
+    steps:
+      - name: Read both installers from the same main commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          for file in install.sh install.ps1; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$file?ref=$sha" \
+              -H 'Accept: application/vnd.github.raw+json' > "$RUNNER_TEMP/$file"
+            test -s "$RUNNER_TEMP/$file"
+          done
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        id: app
+        with:
+          client-id: ${{ vars.INSTALLER_SYNC_CLIENT_ID }}
+          private-key: ${{ secrets.INSTALLER_SYNC_PRIVATE_KEY }}
+          owner: bastani-inc
+          repositories: bastani.ai
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: bastani-inc/bastani.ai
+          ref: main
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+          sparse-checkout: public/atomic
+          sparse-checkout-cone-mode: false
+      - run: install -Dm644 -t public/atomic "$RUNNER_TEMP/install.sh" "$RUNNER_TEMP/install.ps1"
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: main
+          branch: sync/atomic-installers
+          sign-commits: true
+          add-paths: |
+            public/atomic/install.sh
+            public/atomic/install.ps1
+          title: Sync Atomic installers
+          commit-message: Sync Atomic installers
+          body: Review both public installer scripts from https://github.com/bastani-inc/atomic/commit/${{ steps.source.outputs.sha }} before merging.

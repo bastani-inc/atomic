@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Atomic
         run: |
-          curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+          curl -fsSL https://bastani.ai/atomic/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: atomic install npm:@bastani/atomic-storage-postgres
       - run: atomic -p "Fix the failing test in the checkout"
@@ -185,7 +185,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Install Atomic
         run: |
-          curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+          curl -fsSL https://bastani.ai/atomic/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
         run: >-
@@ -212,7 +212,7 @@ In the agent job, restore those cache entries before running Atomic:
       - uses: actions/checkout@v5
       - name: Install Atomic
         run: |
-          curl -fsSL https://raw.githubusercontent.com/bastani-inc/atomic/main/install.sh | sh
+          curl -fsSL https://bastani.ai/atomic/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - id: keys
         run: >-

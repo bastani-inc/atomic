@@ -1,8 +1,8 @@
 # Atomic release archive installer for Windows PowerShell 5.1 and later.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1))) -Ref 0.9.11
+#   irm https://bastani.ai/atomic/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://bastani.ai/atomic/install.ps1))) -Ref 0.9.11
 
 & {
 param(

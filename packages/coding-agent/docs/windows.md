@@ -31,7 +31,7 @@ Confirm you have the following prerequisites before running the installer:
 
     ```powershell
     irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1 `
+      https://bastani.ai/atomic/install.ps1 `
       | iex
     ```
 
@@ -39,7 +39,7 @@ Confirm you have the following prerequisites before running the installer:
 
     ```powershell
     & ([scriptblock]::Create((irm `
-      https://raw.githubusercontent.com/bastani-inc/atomic/main/install.ps1
+      https://bastani.ai/atomic/install.ps1
     ))) -Ref VERSION
     ```
 
