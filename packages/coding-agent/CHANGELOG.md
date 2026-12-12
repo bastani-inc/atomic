@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Startup now finds a saved default model from a signed-in extension provider even when its model list is empty, without requiring you to open `/model` first.
+
 ## [0.12.7] - 2026-12-12
 
 Atomic 0.12.7 restores clipboard forwarding for remote Rex clients and keeps Atomic packages on the same release channel.
