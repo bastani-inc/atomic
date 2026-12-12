@@ -2,25 +2,23 @@
 
 ## [Unreleased]
 
-### Changed
-
-- The install commands now use `https://bastani.ai/atomic/install.sh` and `https://bastani.ai/atomic/install.ps1`. The earlier `raw.githubusercontent.com` installer URLs still work.
-
-### Fixed
-
-- Copies from Atomic reach the remote Rex client clipboard again when Rex sets `REX_BLOCK` without `REX_SESSION`.
-
 ## [0.12.7] - 2026-12-12
 
-Atomic 0.12.7 keeps Atomic's own packages on the same release channel as Atomic, and updates the bundled `impeccable` skill.
+Atomic 0.12.7 restores clipboard forwarding for remote Rex clients and keeps Atomic packages on the same release channel.
 
-This release includes these updates:
-
+- **Remote clipboard.** Text you copy in Atomic reaches your Rex 1.0 client even when the server has its own clipboard. ([#8176](https://github.com/bastani-inc/atomic/pull/8176))
+- **Installer URLs.** Install Atomic from `bastani.ai` on macOS, Linux, or Windows. The previous URLs still work. ([#8172](https://github.com/bastani-inc/atomic/pull/8172))
+- **CSS selector parsing.** Atomic uses the patched `css-what` 8.1.0 dependency for LinkeDOM. ([#8174](https://github.com/bastani-inc/atomic/pull/8174))
 - **Prerelease updates for Atomic's packages.** `atomic update --all --prerelease` and `--version RELEASE` now also update `@bastani/atomic-*` packages, such as `@bastani/atomic-storage-postgres`, to the matching release ([#8167](https://github.com/bastani-inc/atomic/pull/8167))
 - **`impeccable` skill 4.13.9.** The bundled skill uses engine v0.1.44, so reading upload settings no longer turns screenshot uploads on. With Codex installed, `impeccable install`, `update` and the first `login` mark Impeccable's Codex hooks as trusted ([#8168](https://github.com/bastani-inc/atomic/pull/8168))
 
+### Changed
+
+- The install commands now use `https://bastani.ai/atomic/install.sh` and `https://bastani.ai/atomic/install.ps1`. The earlier `raw.githubusercontent.com` installer URLs still work. ([#8172](https://github.com/bastani-inc/atomic/pull/8172))
+
 ### Fixed
 
+- Copies from Atomic reach the remote Rex client clipboard again when Rex sets `REX_BLOCK` without `REX_SESSION`. ([#8176](https://github.com/bastani-inc/atomic/pull/8176))
 - `atomic update --all --prerelease` and `atomic update --all --version RELEASE` now also move Atomic's own `@bastani/atomic-*` packages, such as `@bastani/atomic-storage-postgres`, to the same release channel as Atomic. Before, they stayed on the `latest` npm tag. ([#8167](https://github.com/bastani-inc/atomic/pull/8167))
 
 ## [0.12.7-alpha.1] - 2026-12-12
