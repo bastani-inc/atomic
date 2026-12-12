@@ -1,7 +1,7 @@
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import type { Args } from "./cli/args.ts";
 import { findInitialModel, resolveRestoredModelReference, uncachedCopilotModelHint } from "./core/model-resolver.ts";
-import type { ScopedModel } from "./core/model-resolver-types.ts";
+import type { InitialModelResult, ScopedModel } from "./core/model-resolver-types.ts";
 import type { ModelRuntime } from "./core/model-runtime.js";
 import type { DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import type { AppMode } from "./main-app-mode.ts";
@@ -144,23 +144,22 @@ export interface ResolveDeferredStartupModelInput {
  */
 export async function resolveDeferredStartupModel(
 	input: ResolveDeferredStartupModelInput,
-): Promise<Model<Api> | undefined> {
-	if (input.selected) return input.selected;
+): Promise<Omit<InitialModelResult, "thinkingLevel">> {
+	if (input.selected) return { model: input.selected, fallbackMessage: undefined };
 	const { isContinuing, savedModel, settingsManager, modelRuntime } = input;
 	if (isContinuing && savedModel) {
 		const restored = await resolveRestoredModelReference(savedModel.provider, savedModel.modelId, modelRuntime);
-		if (restored) return restored;
-		if (uncachedCopilotModelHint(savedModel.provider, savedModel.modelId, modelRuntime)) return undefined;
+		if (restored) return { model: restored, fallbackMessage: undefined };
+		if (uncachedCopilotModelHint(savedModel.provider, savedModel.modelId, modelRuntime))
+			return { model: undefined, fallbackMessage: undefined };
 	}
-	return (
-		await findInitialModel({
-			scopedModels: [],
-			isContinuing,
-			defaultProvider: settingsManager.getDefaultProvider(),
-			defaultModelId: settingsManager.getDefaultModel(),
-			defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
-			modelThinkingLevels: settingsManager.getAllModelThinkingLevels(),
-			modelRuntime,
-		})
-	).model;
+	return findInitialModel({
+		scopedModels: [],
+		isContinuing,
+		defaultProvider: settingsManager.getDefaultProvider(),
+		defaultModelId: settingsManager.getDefaultModel(),
+		defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
+		modelThinkingLevels: settingsManager.getAllModelThinkingLevels(),
+		modelRuntime,
+	});
 }

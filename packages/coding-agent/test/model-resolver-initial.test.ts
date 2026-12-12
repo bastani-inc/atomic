@@ -202,6 +202,50 @@ describe("default model selection", () => {
 			expect(result.fallbackMessage).toBeUndefined();
 		}
 	});
+	test("cold startup discovers the saved default only from its authenticated dynamic extension", async () => {
+		const registry = await createInMemoryModelRegistry(
+			AuthStorage.inMemory({ dynamic: { type: "api_key", key: "stored" } }),
+		);
+		const modelRuntime = getModelRuntime(registry);
+		const requests: string[] = [];
+		for (const provider of ["dynamic", "other"]) {
+			registry.registerProvider(provider, {
+				baseUrl: "https://example.test/v1",
+				api: "openai-completions",
+				refreshModels: async ({ allowNetwork, credential }) => {
+					if (!allowNetwork) return [];
+					requests.push(provider);
+					if (credential?.type !== "api_key" || credential.key !== "stored") return [];
+					return ["first", "saved"].map((id) => ({ ...allModels[0]!, provider, id }));
+				},
+			});
+		}
+		await modelRuntime.whenRegistrationRefreshesSettled();
+		assert.equal(modelRuntime.hasConfiguredAuth("dynamic"), true);
+		assert.deepEqual(modelRuntime.getModels("dynamic"), []);
+		const resolve = () =>
+			findInitialModel({
+				scopedModels: [],
+				isContinuing: false,
+				defaultProvider: "dynamic",
+				defaultModelId: "saved",
+				modelThinkingLevels: { "dynamic/saved": "high" },
+				modelRuntime,
+			});
+		vi.stubEnv("ATOMIC_OFFLINE", "1");
+		try {
+			await resolve();
+			assert.deepEqual(requests, []);
+		} finally {
+			vi.unstubAllEnvs();
+		}
+		const result = await resolve();
+		assert.equal(result.model?.id, "saved");
+		assert.equal(result.model.provider, "dynamic");
+		assert.equal(result.thinkingLevel, "high");
+		assert.equal((await resolve()).model?.id, "saved");
+		assert.deepEqual(requests, ["dynamic"]);
+	});
 	test("findInitialModel resolves a valid authenticated custom-provider default", async () => {
 		const registry = await createInMemoryModelRegistry(AuthStorage.inMemory());
 		registry.registerProvider("custom-openai", {

@@ -1,8 +1,10 @@
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import { normalizeProviderId } from "@bastani/atomic-ai";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
+import { createTimeoutSignal } from "@bastani/atomic-timers";
 import chalk from "chalk";
 import { APP_NAME } from "../config.js";
+import { raceWithAbortSignal } from "../utils/abort.js";
 import { accountModelListProblems, withoutGuessedModels } from "./account-model-list.ts";
 import { normalizeProviderKeys } from "./azure-provider-compat.js";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
@@ -12,7 +14,34 @@ import { findPreferredAvailableModel } from "./model-resolver-defaults.ts";
 import { buildFallbackModel } from "./model-resolver-patterns.ts";
 import type { InitialModelResult, ScopedModel } from "./model-resolver-types.ts";
 import type { ModelRuntime } from "./model-runtime.js";
+import { isOfflineModeEnabled } from "./package-manager-env.ts";
 import { removedProviderMessage } from "./removed-providers.ts";
+
+const STARTUP_EXTENSION_REFRESH_TIMEOUT_MS = 3_000;
+
+async function discoverExtensionDefault(
+	provider: string,
+	modelId: string,
+	runtime: ModelRuntime,
+): Promise<Model<Api> | undefined> {
+	if (
+		!runtime.getRegisteredProviderConfig?.(provider)?.refreshModels ||
+		!runtime.isNetworkRefreshEnabled() ||
+		isOfflineModeEnabled() ||
+		!runtime.hasConfiguredAuth(provider)
+	)
+		return undefined;
+
+	const { signal, clear } = createTimeoutSignal(STARTUP_EXTENSION_REFRESH_TIMEOUT_MS);
+	try {
+		await raceWithAbortSignal(runtime.refresh({ providers: [provider], signal }), signal);
+		return runtime.getModel(provider, modelId);
+	} catch {
+		return undefined;
+	} finally {
+		clear();
+	}
+}
 
 const CONFIGURED_DEFAULT_MODEL_UNAVAILABLE_MESSAGE =
 	"Configured default model is unavailable or unsupported. Update defaultProvider/defaultModel or use /model.";
@@ -132,7 +161,9 @@ export async function findInitialModel(options: {
 	}
 
 	if (defaultProvider && defaultModelId) {
-		const found = modelRuntime.getModel(defaultProvider, defaultModelId);
+		const found =
+			modelRuntime.getModel(defaultProvider, defaultModelId) ??
+			(await discoverExtensionDefault(defaultProvider, defaultModelId, modelRuntime));
 		if (found && modelRuntime.hasConfiguredAuth(found.provider)) {
 			model = found;
 			const perModel = modelThinkingLevels?.[`${defaultProvider}/${defaultModelId}`];

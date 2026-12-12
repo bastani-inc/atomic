@@ -30,17 +30,13 @@ Confirm you have the following prerequisites before running the installer:
     Open PowerShell and run the following command:
 
     ```powershell
-    irm `
-      https://bastani.ai/atomic/install.ps1 `
-      | iex
+    irm https://bastani.ai/atomic/install.ps1 | iex
     ```
 
     Optional: To pin an exact release (`MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-alpha.REVISION`), run the installer with `-Ref`:
 
     ```powershell
-    & ([scriptblock]::Create((irm `
-      https://bastani.ai/atomic/install.ps1
-    ))) -Ref VERSION
+    & ([scriptblock]::Create((irm https://bastani.ai/atomic/install.ps1))) -Ref VERSION
     ```
 
     Replace the following:

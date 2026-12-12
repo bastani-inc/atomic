@@ -45,7 +45,7 @@ import { markLifecycleTiming } from "./core/lifecycle-timings.ts";
 import { limitMandatoryIntercomToTool } from "./core/mandatory-resource-loader.ts";
 import { formatModelLabel } from "./core/model-label.ts";
 import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "./core/model-refresh-timeout.ts";
-import { findInitialModel, resolveModelScopeWithDiagnostics, uncachedCopilotModelHint } from "./core/model-resolver.ts";
+import { resolveModelScopeWithDiagnostics, uncachedCopilotModelHint } from "./core/model-resolver.ts";
 import { flushRawStdout, restoreStdout, takeOverStdout, writeRawStdout } from "./core/output-guard.ts";
 import { registerHostStoragePackages } from "./core/package-manager-storage-adapters.js";
 import { formatBorrowedExtensionSourceTrustPrompt, resolveProjectTrusted } from "./core/project-trust.ts";
@@ -1145,13 +1145,14 @@ export async function main(argv: string[], options?: MainOptions) {
 							settingsManager,
 						);
 						finalServices.diagnostics.push(...finalSelection.diagnostics);
-						const finalModel = await resolveDeferredStartupModel({
+						const resolution = await resolveDeferredStartupModel({
 							selected: finalSelection.options.model,
 							isContinuing: existingSession.messages.length > 0,
 							savedModel: existingSession.model,
 							settingsManager,
 							modelRuntime,
 						});
+						const finalModel = resolution.model;
 						if (parsed.apiKey && finalModel)
 							await applyCliRuntimeApiKey(
 								modelRuntime,
@@ -1205,28 +1206,19 @@ export async function main(argv: string[], options?: MainOptions) {
 								restoreLabel && savedModel
 									? uncachedCopilotModelHint(savedModel.provider, savedModel.modelId, modelRuntime)
 									: undefined;
-							const unavailable = copilotHint
-								? undefined
-								: await findInitialModel({
-										scopedModels: [],
-										isContinuing: existingSession.messages.length > 0,
-										defaultProvider: settingsManager.getDefaultProvider(),
-										defaultModelId: settingsManager.getDefaultModel(),
-										modelRuntime,
-									});
 							if (copilotHint) {
 								runtime.replaceModelFallback(
 									`Could not restore model ${restoreLabel}: ${copilotHint}, or choose another model with /model.`,
 									"configured-provider-unsupported",
 								);
-							} else if (unavailable?.fallbackReason === "configured-provider-unsupported") {
-								runtime.replaceModelFallback(unavailable.fallbackMessage, unavailable.fallbackReason);
+							} else if (resolution.fallbackReason === "configured-provider-unsupported") {
+								runtime.replaceModelFallback(resolution.fallbackMessage, resolution.fallbackReason);
 							} else if (restoreLabel) {
 								runtime.replaceModelFallback(`Could not restore model ${restoreLabel}`, "session-restore");
 							} else {
 								runtime.replaceModelFallback(
-									unavailable?.fallbackMessage ?? formatNoModelsAvailableMessage(),
-									unavailable?.fallbackReason ?? "no-models-available",
+									resolution.fallbackMessage ?? formatNoModelsAvailableMessage(),
+									resolution.fallbackReason ?? "no-models-available",
 								);
 							}
 							const finalFallbackMessage = runtime.modelFallbackMessage;
