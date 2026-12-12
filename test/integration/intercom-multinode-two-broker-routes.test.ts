@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, test, vi } from "vitest";
 import type { SendResult } from "../../packages/intercom/broker/client.js";
 import { OUTBOX_BACKUP_POLL_INTERVAL_MS } from "../../packages/intercom/broker/multinode-state-store.js";
+import { RELEASED_RECIPIENT_TARGET } from "../../packages/intercom/broker/restoring-recipients.js";
 import { type ReceivedFrame, type TwoBrokerClient, TwoBrokerHarness } from "../helpers/intercom-two-broker-harness.js";
 import { sleep } from "../helpers/runtime.js";
 import {
@@ -381,9 +382,13 @@ test("a remote sender's send and ask wake a released child on the owner's broker
 		return;
 	}
 	const childName = unique("subagent-released");
+	// As its owner reserves a released subagent: by name, plus the ids it comes back under.
+	const childIds = { returnAddress: randomUUID(), sessionId: randomUUID() };
 	const wakes: Array<{ childName: string }> = [];
 	owner.client.on("restoring_recipient_wake", (notice: { childName: string }) => wakes.push(notice));
-	await owner.client.reserveReleasedChildren([{ childName, wake: true }]);
+	await owner.client.reserveReleasedChildren([
+		{ childName, aliases: [childIds.returnAddress, childIds.sessionId], wake: true },
+	]);
 	const shared = await harness.openSharedStorage("a");
 	const count = async (table: string): Promise<number> =>
 		Number((await shared.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`))?.n);
@@ -404,17 +409,24 @@ test("a remote sender's send and ask wake a released child on the owner's broker
 	});
 	await vi.waitFor(() => assert.equal(wakes.length, 1), { timeout: DELIVERY_WAIT_MS, interval: 25 });
 	assert.deepEqual(wakes, [{ childName }], "one wake notice for the hold that started empty");
+	// Once the wake went out, the sender's broker answers each held send `queued` and keeps it for the child (#8142).
+	const results = await sends;
+	assert.deepEqual(
+		results.map((result) => ({ delivered: result.delivered, queued: result.queued, target: result.target })),
+		[
+			{ delivered: false, queued: true, target: RELEASED_RECIPIENT_TARGET },
+			{ delivered: false, queued: true, target: RELEASED_RECIPIENT_TARGET },
+		],
+		JSON.stringify(results),
+	);
 
 	const authorization = await owner.client.authorizeSupervisorChild(childName);
 	const child = await harness.connect("b", childName, {
+		returnAddress: childIds.returnAddress,
+		preferredSessionId: childIds.sessionId,
 		supervisor: { capability: authorization.capability, supervisorSessionId: authorization.supervisorSessionId },
 	});
-	const results = await sends;
-	assert.deepEqual(
-		results.map((result) => result.delivered),
-		[true, true],
-		JSON.stringify(results),
-	);
+	await waitForMessage(child, sendId);
 	await waitForMessage(child, askId);
 	assert.deepEqual(
 		child.received.map((frame) => frame.message.id),
