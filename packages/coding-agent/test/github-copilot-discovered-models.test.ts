@@ -396,14 +396,16 @@ describe("saved GitHub Copilot fast model selections", () => {
 });
 
 /** The model the startup pass deferred for project trust picks for a session that saved `modelId`. */
-function deferredStartupModel(modelRuntime: ModelRuntime, modelId: string) {
-	return resolveDeferredStartupModel({
-		selected: undefined,
-		isContinuing: true,
-		savedModel: { provider: PROVIDER, modelId },
-		settingsManager: SettingsManager.inMemory({ defaultProvider: PROVIDER, defaultModel: CATALOG_MODEL_ID }),
-		modelRuntime,
-	});
+async function deferredStartupModel(modelRuntime: ModelRuntime, modelId: string) {
+	return (
+		await resolveDeferredStartupModel({
+			selected: undefined,
+			isContinuing: true,
+			savedModel: { provider: PROVIDER, modelId },
+			settingsManager: SettingsManager.inMemory({ defaultProvider: PROVIDER, defaultModel: CATALOG_MODEL_ID }),
+			modelRuntime,
+		})
+	).model;
 }
 
 const CATALOG_IDS = Object.keys(GITHUB_COPILOT_MODELS);

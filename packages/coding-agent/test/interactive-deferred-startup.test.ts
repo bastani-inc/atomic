@@ -260,13 +260,15 @@ describe("applyDeferredModelScope", () => {
 		assert.equal(initial.model, undefined);
 		assert.ok(initial.fallbackMessage);
 		assert.equal(
-			await resolveDeferredStartupModel({
-				selected: undefined,
-				isContinuing: false,
-				savedModel: saved,
-				settingsManager,
-				modelRuntime,
-			}),
+			(
+				await resolveDeferredStartupModel({
+					selected: undefined,
+					isContinuing: false,
+					savedModel: saved,
+					settingsManager,
+					modelRuntime,
+				})
+			).model,
 			undefined,
 		);
 		const session = {
@@ -579,6 +581,32 @@ describe("deprecation warnings during deferred startup", () => {
 			clearDeprecationWarningsForTests();
 		}
 	});
+});
+
+it("leaves the no-model fallback to the caller after one failed extension discovery", async () => {
+	const registry = await createInMemoryModelRegistry(
+		AuthStorage.inMemory({ dynamic: { type: "api_key", key: "stored" } }),
+	);
+	const modelRuntime = getModelRuntime(registry);
+	const discover = vi.fn(async () => {
+		throw new Error("unavailable");
+	});
+	registry.registerProvider("dynamic", {
+		api: "openai-completions",
+		baseUrl: "https://example.test/v1",
+		refreshModels: async ({ allowNetwork }) => (allowNetwork ? discover() : []),
+	});
+	await modelRuntime.whenRegistrationRefreshesSettled();
+	const result = await resolveDeferredStartupModel({
+		selected: undefined,
+		isContinuing: false,
+		savedModel: undefined,
+		settingsManager: SettingsManager.inMemory({ defaultProvider: "dynamic", defaultModel: "saved" }),
+		modelRuntime,
+	});
+	assert.equal(result.model, undefined);
+	assert.equal(result.fallbackMessage, undefined);
+	assert.equal(discover.mock.calls.length, 1);
 });
 
 describe("retryDeferredModelRestore", () => {
