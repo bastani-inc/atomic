@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { gt, maxSatisfying, rcompare, satisfies } from "semver";
+import { gt, maxSatisfying, rcompare, satisfies, valid } from "semver";
 import { APP_NAME, CONFIG_DIR_NAME, getProjectConfigDirs } from "../config.js";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { markPathIgnoredByCloudSync } from "../utils/paths.ts";
@@ -440,28 +440,37 @@ export async function getInstalledNpmVersion(installedPath: string): Promise<str
 	}
 }
 
+async function viewNpmField(
+	context: PackageManagerContext,
+	packageSpec: string,
+	field: "version" | "versions",
+): Promise<string | string[]> {
+	const npmCommand = getNpmCommand(context);
+	const args = [...npmCommand.args, "view", packageSpec, field, "--json"];
+	const options = { cwd: context.cwd, timeoutMs: NETWORK_TIMEOUT_MS };
+	const stdout = context.driver
+		? await context.driver.runCommandCapture(npmCommand.command, args, options)
+		: await runCommandCapture(npmCommand.command, args, options);
+	const raw = stdout.trim();
+	if (!raw) throw new Error("Empty response from npm view");
+	return JSON.parse(raw) as string | string[];
+}
+
+/** The highest published version, prereleases included, whatever the dist-tags say. */
+export async function getNewestNpmVersion(context: PackageManagerContext, packageName: string): Promise<string> {
+	const parsed = await viewNpmField(context, packageName, "versions");
+	const versions = (typeof parsed === "string" ? [parsed] : parsed).filter((value) => valid(value) !== null);
+	const newest = versions.sort(rcompare)[0];
+	if (!newest) throw new Error("Unexpected response from npm view");
+	return newest;
+}
+
 export async function getLatestNpmVersion(
 	context: PackageManagerContext,
 	packageSpec: string,
 	range?: string,
 ): Promise<string> {
-	const npmCommand = getNpmCommand(context);
-	const stdout = context.driver
-		? await context.driver.runCommandCapture(
-				npmCommand.command,
-				[...npmCommand.args, "view", packageSpec, "version", "--json"],
-				{
-					cwd: context.cwd,
-					timeoutMs: NETWORK_TIMEOUT_MS,
-				},
-			)
-		: await runCommandCapture(npmCommand.command, [...npmCommand.args, "view", packageSpec, "version", "--json"], {
-				cwd: context.cwd,
-				timeoutMs: NETWORK_TIMEOUT_MS,
-			});
-	const raw = stdout.trim();
-	if (!raw) throw new Error("Empty response from npm view");
-	const parsed = JSON.parse(raw) as string | string[];
+	const parsed = await viewNpmField(context, packageSpec, "version");
 	if (typeof parsed === "string") return parsed;
 	if (Array.isArray(parsed)) {
 		const versions = parsed.filter((value) => typeof value === "string" && value.length > 0);

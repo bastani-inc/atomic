@@ -15,6 +15,7 @@ import {
 	getInstalledNpmVersion,
 	getLatestNpmVersion,
 	getManagedNpmInstallPath,
+	getNewestNpmVersion,
 	getNpmInstallPathAsync,
 	installNpm,
 	installNpmBatch,
@@ -32,6 +33,7 @@ import {
 	parseSource,
 } from "./package-manager-source.ts";
 import type {
+	AtomicReleaseSelection,
 	ConfiguredUpdateSource,
 	GitUpdateTarget,
 	InstalledSourceScope,
@@ -39,6 +41,7 @@ import type {
 	NpmUpdateTarget,
 	PackageManagerContext,
 	PackageUpdate,
+	PackageUpdateOptions,
 	ParsedSource,
 	SourceScope,
 } from "./package-manager-types.ts";
@@ -93,7 +96,11 @@ export async function remove(
 	});
 }
 
-export async function update(context: PackageManagerContext, source?: string): Promise<void> {
+export async function update(
+	context: PackageManagerContext,
+	source?: string,
+	options: PackageUpdateOptions = {},
+): Promise<void> {
 	const globalSettings = context.settingsManager.getGlobalSettings();
 	const projectSettings = context.settingsManager.getProjectSettings();
 	const identity = source ? getPackageIdentity(context, source) : undefined;
@@ -121,7 +128,7 @@ export async function update(context: PackageManagerContext, source?: string): P
 			]),
 		);
 	}
-	await updateConfiguredSources(context, updateSources);
+	await updateConfiguredSources(context, updateSources, options.atomicRelease);
 }
 
 export async function installParsedSource(
@@ -141,6 +148,7 @@ export async function installParsedSource(
 async function updateConfiguredSources(
 	context: PackageManagerContext,
 	sources: ConfiguredUpdateSource[],
+	atomicRelease: AtomicReleaseSelection | undefined,
 ): Promise<void> {
 	if (isOfflineModeEnabled() || sources.length === 0) return;
 
@@ -156,9 +164,17 @@ async function updateConfiguredSources(
 	}
 
 	const npmCheckTasks = npmCandidates.map((entry) => async () => {
-		const check = await shouldUpdateNpmSource(context, entry.parsed, entry.scope);
+		const release = followsAtomicRelease(entry.parsed) ? atomicRelease : undefined;
+		const check = release
+			? await checkAtomicReleaseUpdate(context, entry.parsed, entry.scope, release)
+			: await shouldUpdateNpmSource(context, entry.parsed, entry.scope);
 		return {
-			entry: { ...entry, installedVersion: check.installedVersion, targetVersion: check.targetVersion },
+			entry: {
+				...entry,
+				installedVersion: check.installedVersion,
+				targetVersion: check.targetVersion,
+				installVersion: release ? check.targetVersion : undefined,
+			},
 			shouldUpdate: check.shouldUpdate,
 		};
 	});
@@ -228,11 +244,38 @@ interface UpdatedPackage extends ConfiguredUpdateSource {
 	to?: string;
 }
 
+interface NpmUpdateCheck {
+	shouldUpdate: boolean;
+	installedVersion?: string;
+	targetVersion?: string;
+}
+
+/** Atomic's own packages ship in lockstep with Atomic, so they follow its release channel unless a spec says otherwise. */
+function followsAtomicRelease(source: NpmSource): boolean {
+	const isAtomicPackage = source.name === "@bastani/atomic" || source.name.startsWith("@bastani/atomic-");
+	return isAtomicPackage && (source.version === undefined || source.version === "latest");
+}
+
+async function checkAtomicReleaseUpdate(
+	context: PackageManagerContext,
+	source: NpmSource,
+	scope: InstalledSourceScope,
+	release: AtomicReleaseSelection,
+): Promise<NpmUpdateCheck> {
+	const installedPath = getManagedNpmInstallPath(context, source, scope);
+	const installedVersion = (await exists(installedPath)) ? await getInstalledNpmVersion(installedPath) : undefined;
+	const targetVersion = release.version ?? (await getNewestNpmVersion(context, source.name));
+	const shouldUpdate =
+		installedVersion === undefined ||
+		(release.version !== undefined ? installedVersion !== targetVersion : gt(targetVersion, installedVersion));
+	return { shouldUpdate, installedVersion, targetVersion };
+}
+
 async function shouldUpdateNpmSource(
 	context: PackageManagerContext,
 	source: NpmSource,
 	scope: InstalledSourceScope,
-): Promise<{ shouldUpdate: boolean; installedVersion?: string; targetVersion?: string }> {
+): Promise<NpmUpdateCheck> {
 	const installedPath = getManagedNpmInstallPath(context, source, scope);
 	const installedVersion = (await exists(installedPath)) ? await getInstalledNpmVersion(installedPath) : undefined;
 	if (!installedVersion) return { shouldUpdate: true };
@@ -257,7 +300,10 @@ async function updateNpmBatch(
 	if (sources.length === 0) return;
 	const sourceLabel = sources.length === 1 ? sources[0].source : `${scope} npm packages`;
 	const message = sources.length === 1 ? `Updating ${sources[0].source}...` : `Updating ${scope} npm packages...`;
-	const specs = sources.map((entry) => (entry.parsed.version ? entry.parsed.spec : `${entry.parsed.name}@latest`));
+	const specs = sources.map((entry) => {
+		if (entry.installVersion) return `${entry.parsed.name}@${entry.installVersion}`;
+		return entry.parsed.version ? entry.parsed.spec : `${entry.parsed.name}@latest`;
+	});
 
 	await withProgress(context, "update", sourceLabel, message, async () => {
 		await installNpmBatch(context, specs, scope);

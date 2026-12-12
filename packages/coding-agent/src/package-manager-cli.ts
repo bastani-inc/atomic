@@ -615,9 +615,17 @@ export async function handlePackageCommand(
 						chalk.dim(`Extensions are skipped. Run ${APP_NAME} update --extensions to update extensions.`),
 					);
 				}
+				const installMethod = detectInstallMethod();
+				const explicitRelease = options.releaseVersion !== undefined || options.prerelease === true;
+				if (explicitRelease && installMethod !== "bun-binary") {
+					throw new Error("--version and --prerelease are only supported for release archive installs.");
+				}
 				if (updateTargetIncludesExtensions(target)) {
 					const updateSource = target.type === "extensions" ? target.source : undefined;
-					await packageManager.update(updateSource);
+					const atomicRelease = explicitRelease
+						? { version: options.releaseVersion, prerelease: options.prerelease }
+						: undefined;
+					await packageManager.update(updateSource, { atomicRelease });
 					// Only claim "up to date" when the update actually checked and nothing warned.
 					if (isOfflineModeEnabled()) {
 						console.log(chalk.yellow("Skipped package updates (offline mode)"));
@@ -651,11 +659,6 @@ export async function handlePackageCommand(
 					const configuredSelfUpdateArgv = getConfiguredSelfUpdateArgv(
 						settingsManager.getGlobalSettings().selfUpdateCommand,
 					);
-					const installMethod = detectInstallMethod();
-					const explicitRelease = options.releaseVersion !== undefined || options.prerelease === true;
-					if (explicitRelease && installMethod !== "bun-binary") {
-						throw new Error("--version and --prerelease are only supported for release archive installs.");
-					}
 					const releaseOptions = {
 						version: options.releaseVersion,
 						prerelease: options.prerelease,

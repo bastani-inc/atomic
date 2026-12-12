@@ -54,6 +54,7 @@ import type {
 	PackageManagerContext,
 	PackageManagerOptions,
 	PackageUpdate,
+	PackageUpdateOptions,
 	ParsedSource,
 	ProgressCallback,
 	ResolveExtensionSourcesOptions,
@@ -62,12 +63,14 @@ import type {
 import type { PackageSource } from "./settings-manager.ts";
 
 export type {
+	AtomicReleaseSelection,
 	ConfiguredPackage,
 	MissingSourceAction,
 	PackageInstallFailure,
 	PackageManager,
 	PackageManagerOptions,
 	PackageUpdate,
+	PackageUpdateOptions,
 	PathMetadata,
 	ProgressCallback,
 	ProgressEvent,
@@ -158,8 +161,8 @@ export class DefaultPackageManager implements PackageManager {
 		return removed;
 	}
 
-	async update(source?: string): Promise<void> {
-		await updateFromContext(this.context, source);
+	async update(source?: string, options?: PackageUpdateOptions): Promise<void> {
+		await updateFromContext(this.context, source, options);
 	}
 
 	async checkForAvailableUpdates(): Promise<PackageUpdate[]> {

@@ -118,8 +118,10 @@ Options:
   -a, --approve           Trust project-local files for this command
   -na, --no-approve       Ignore project-local files for this command
   --force                 Reinstall ${APP_NAME} even if the current version is latest
-  --version <release>     Install an exact release (release archive installs only)
-  --prerelease            Include prereleases (release archive installs only)
+  --version <release>     Install an exact release (release archive installs only); with --all,
+                          also install that release of Atomic's own @bastani/atomic-* packages
+  --prerelease            Include prereleases (release archive installs only); with --all,
+                          also for Atomic's own @bastani/atomic-* packages
   -h, --help              Show this help
 
 Examples:
