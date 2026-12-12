@@ -80,7 +80,14 @@ function isRemoteSession(env: NodeJS.ProcessEnv): boolean {
 	const forceOsc52 = getEnvNames(ENV_CLIPBOARD_OSC52)
 		.map((name) => env[name])
 		.find((value) => value !== undefined);
-	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.MOSH_CONNECTION || env.REX_SESSION || forceOsc52 === "1");
+	return Boolean(
+		env.SSH_CONNECTION ||
+			env.SSH_CLIENT ||
+			env.MOSH_CONNECTION ||
+			env.REX_SESSION ||
+			env.REX_BLOCK ||
+			forceOsc52 === "1",
+	);
 }
 
 function emitOsc52(text: string): boolean {

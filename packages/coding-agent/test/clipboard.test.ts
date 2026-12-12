@@ -133,6 +133,7 @@ beforeEach(() => {
 	vi.stubEnv("SSH_CLIENT", "");
 	vi.stubEnv("MOSH_CONNECTION", "");
 	vi.stubEnv("REX_SESSION", "");
+	vi.stubEnv("REX_BLOCK", "");
 	vi.stubEnv("TERMUX_VERSION", "");
 	vi.stubEnv("WAYLAND_DISPLAY", "");
 	vi.stubEnv("DISPLAY", "");
@@ -291,6 +292,15 @@ describe("copyToClipboard", () => {
 		await copyToClipboard("hello");
 
 		assert.equal(osc52Writes().length, 1);
+	});
+
+	test("Rex 1.0 forwards a successful macOS copy without REX_SESSION", async () => {
+		mockedPlatform.mockReturnValue("darwin");
+		vi.stubEnv("REX_BLOCK", "block:01a10cf3-2655-7e48-9b9c-43dd6612bef5");
+
+		await copyToClipboard("hello");
+
+		assert.deepEqual(osc52Writes(), [`\x1b]52;c;${Buffer.from("hello").toString("base64")}\x07`]);
 	});
 
 	test("a Rex terminal emits OSC 52 after a successful display write on the Rex server", async () => {

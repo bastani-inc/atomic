@@ -189,7 +189,7 @@ Atomic integrates with local clipboards, remote OSC 52 clipboards, and fullscree
 Atomic writes to your local clipboard with the tool of the platform: `pbcopy` on macOS, `clip` on Windows, `wl-copy` from `wl-clipboard` on Wayland, or `xclip` or `xsel` on X11. The clipboard behavior in local and remote sessions obeys these rules:
 
 - **Remote and headless sessions:** In these cases, Atomic automatically sends copies through OSC 52, so that your local client terminal gets the text:
-  - Over SSH, Mosh, or Rex, when `SSH_CONNECTION`, `SSH_CLIENT`, `MOSH_CONNECTION`, or `REX_SESSION` is set.
+  - Over SSH, Mosh, or Rex, when `SSH_CONNECTION`, `SSH_CLIENT`, `MOSH_CONNECTION`, `REX_BLOCK`, or `REX_SESSION` is set.
   - On headless Linux without `DISPLAY` or `WAYLAND_DISPLAY`.
 - **WSL:** Inside Windows Terminal (`WT_SESSION`), Atomic prefers OSC 52 and falls back to Windows clipboard interop.
 - **Forcing OSC 52:** To also send OSC 52 after local clipboard writes, set `ATOMIC_CLIPBOARD_OSC52=1` (legacy `PI_CLIPBOARD_OSC52=1`). This helps in remote multiplexers or IDE daemons that do not set SSH environment variables.
