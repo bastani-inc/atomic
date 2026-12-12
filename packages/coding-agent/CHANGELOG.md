@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `atomic update --all --prerelease` and `atomic update --all --version RELEASE` now also move Atomic's own `@bastani/atomic-*` packages, such as `@bastani/atomic-storage-postgres`, to the same release channel as Atomic. Before, they stayed on the `latest` npm tag. ([#8167](https://github.com/bastani-inc/atomic/pull/8167))
+
 ## [0.12.6] - 2026-12-12
 
 Atomic 0.12.6 adds OpenAI's GPT-6.3 Astra model.
