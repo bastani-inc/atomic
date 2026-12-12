@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.12.7-alpha.1] - 2026-12-12
+
+Atomic 0.12.7-alpha.1 keeps Atomic's own packages on the same release channel as Atomic, and updates the bundled `impeccable` skill.
+
+It includes these updates:
+
+- **Prerelease updates for Atomic's packages.** `atomic update --all --prerelease` and `--version RELEASE` now also update `@bastani/atomic-*` packages, such as `@bastani/atomic-storage-postgres`, to the matching release ([#8167](https://github.com/bastani-inc/atomic/pull/8167))
+- **`impeccable` skill 4.13.9.** The bundled skill uses engine v0.1.44, so reading upload settings no longer turns screenshot uploads on. With Codex installed, `impeccable install`, `update` and the first `login` mark Impeccable's Codex hooks as trusted ([#8168](https://github.com/bastani-inc/atomic/pull/8168))
+
 ### Fixed
 
 - `atomic update --all --prerelease` and `atomic update --all --version RELEASE` now also move Atomic's own `@bastani/atomic-*` packages, such as `@bastani/atomic-storage-postgres`, to the same release channel as Atomic. Before, they stayed on the `latest` npm tag. ([#8167](https://github.com/bastani-inc/atomic/pull/8167))
