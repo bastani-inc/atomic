@@ -396,6 +396,7 @@ export async function createEngineHostPair(
 		/** The host's own view of the session. Default: a private in-memory session, as with `--no-session`. */
 		hostSessionManager?: SessionManager;
 		hostSettingsManager?: HarnessOptions["settingsManager"];
+		hostResourceLoader?: HarnessOptions["resourceLoader"];
 		serializeEngineCommands?: boolean;
 		/** The engine draws its own UI, such as `/tasks`, which the host shows as an interactive engine's. */
 		engineUi?: boolean;
@@ -418,6 +419,7 @@ export async function createEngineHostPair(
 	const hostHarness = await createHarness({
 		sessionManager: options.hostSessionManager,
 		settingsManager: options.hostSettingsManager,
+		resourceLoader: options.hostResourceLoader,
 	});
 	const client = new InProcessEngineClient({ toEngineMs: () => lag.toEngineMs, toHostMs: () => lag.toHostMs });
 	const engineRuntimeHost = new AgentSessionRuntime(

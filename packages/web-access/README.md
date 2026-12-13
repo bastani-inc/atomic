@@ -321,7 +321,7 @@ The activity monitor displays live request status in the terminal:
 ────────────────────────────────────────────────────────────
 ```
 
-Override shortcuts in `~/.atomic/web-search.json` using Atomic keybinding syntax (`ctrl+s`, `ctrl+shift+s`, `alt+r`). Shortcut changes take effect on the next Atomic restart.
+Override shortcuts in `~/.atomic/web-search.json` using Atomic keybinding syntax (`ctrl+s`, `ctrl+shift+s`, `alt+r`). Run `/reload` to apply shortcut changes.
 
 ## Configuration
 
@@ -391,7 +391,7 @@ The following table describes every configuration setting:
 | `video.maxSizeMB` | `50` | Maximum local video file size in MB. |
 | `shortcuts.curate` / `shortcuts.activity` | `ctrl+shift+s` / `ctrl+shift+w` | Keyboard shortcuts for the curator and activity monitor. |
 
-Most config file edits require restarting Atomic to take effect (switching the provider or running `/curator` in a running session updates active config immediately).
+Run `/reload` after editing `web-search.json`. Switching providers in the curator or running `/curator` takes effect immediately.
 
 ### Rate limits and concurrency
 

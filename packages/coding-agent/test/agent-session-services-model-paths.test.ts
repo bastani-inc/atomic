@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { resolveModelScopeWithDiagnostics } from "../src/core/model-resolver-scope.js";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { isSyntheticPath } from "../src/core/source-info.js";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createHarness } from "./suite/harness.ts";
 
 const originalHome = process.env.HOME;
 const originalUserProfile = process.env.USERPROFILE;
@@ -141,6 +143,105 @@ describe("agent session service model paths", () => {
 
 		expect(runtime.getModel("project-probe", "api-explicit-only")?.id).toBe("api-explicit-only");
 		expect(runtime.getModel("project-probe", "project-default-only")).toBeUndefined();
+	});
+
+	it("cycles through refreshed models after reload without widening the scope or replacing SDK overrides", async () => {
+		const home = mkdtempSync(join(tmpdir(), "atomic-reload-model-scope-"));
+		tempDirs.push(home);
+		configureTemporaryHome(home);
+		const provider = "scope-probe";
+		let baseUrl = "https://before.test/v1";
+		const services = await createAgentSessionServices({
+			cwd: home,
+			agentDir: join(home, ".atomic", "agent"),
+			settingsManager: SettingsManager.inMemory({ enabledModels: [`${provider}/*`] }),
+			resourceLoaderOptions: {
+				builtinPackagePaths: [],
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				extensionFactories: [
+					async (atomic) => {
+						await atomic.registerProvider(provider, {
+							api: "openai-completions",
+							apiKey: "test-key",
+							baseUrl,
+							models: ["first", "excluded", "second", "sdk"].map((id) => ({
+								id,
+								name: id,
+								reasoning: true,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 8192,
+								maxTokens: 256,
+							})),
+						});
+					},
+				],
+			},
+		});
+		const { scopedModels } = await resolveModelScopeWithDiagnostics(
+			[`${provider}/first`, `${provider}/second:high`],
+			services.modelRuntime,
+		);
+		const custom = { ...services.modelRuntime.getModel(provider, "sdk")!, baseUrl: "https://sdk.test/v1" };
+		const { session } = await createAgentSessionFromServices({
+			services,
+			sessionManager: SessionManager.inMemory(home),
+			model: scopedModels[0].model,
+			scopedModels: [...scopedModels, { model: custom }],
+		});
+		try {
+			baseUrl = "https://after.test/v1";
+			await session.reload({ reason: "reload", failOnExtensionErrors: true });
+			assert.equal(session.scopedModels[1]?.model.baseUrl, baseUrl);
+			assert.equal((await session.cycleModel())?.model.baseUrl, baseUrl);
+			assert.equal(session.model?.id, "second");
+			assert.equal(session.thinkingLevel, "high");
+			assert.equal((await session.cycleModel())?.model, custom);
+			assert.equal((await session.cycleModel())?.model.id, "first");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("cycles to a scoped model on the first attempt after a shared credential is added", async () => {
+		const harness = await createHarness();
+		try {
+			const { session, authStorage } = harness;
+			const model = session.modelRuntime.getModels("groq")[0];
+			assert.ok(model);
+			session.setScopedModels([{ model }]);
+			assert.equal(await session.cycleModel(), undefined);
+			await authStorage.modify("groq", async () => ({ type: "api_key", key: "test-key" }));
+			assert.equal((await session.cycleModel())?.model.id, model.id);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
+	it("does not cycle to a removed scoped model or fall back to unrelated available models", async () => {
+		const home = mkdtempSync(join(tmpdir(), "atomic-removed-model-scope-"));
+		tempDirs.push(home);
+		configureTemporaryHome(home);
+		const modelsPath = join(home, "models.json");
+		writeCustomModel(modelsPath, "allowed");
+		const harness = await createHarness({ modelsPath });
+		try {
+			const { session } = harness;
+			const { modelRuntime } = session;
+			session.setScopedModels([{ model: modelRuntime.getModel("project-probe", "allowed")! }]);
+			writeCustomModel(modelsPath, "excluded");
+			await modelRuntime.refresh({ allowNetwork: false });
+			await session.refreshCurrentModelFromRegistry();
+			assert.equal(await session.cycleModel(), undefined);
+			assert.equal(await session.cycleModel("backward"), undefined);
+			writeCustomModel(modelsPath, "allowed", "Restored");
+			await modelRuntime.refresh({ allowNetwork: false });
+			assert.equal((await session.cycleModel())?.model.name, "Restored");
+		} finally {
+			await harness.cleanup();
+		}
 	});
 
 	it("tracks eager extension providers so a later reload removes vanished registrations", async () => {

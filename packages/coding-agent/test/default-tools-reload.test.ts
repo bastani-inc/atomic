@@ -44,6 +44,7 @@ async function createFileSession(
 	settingsManager = SettingsManager.create(tempDir, agentDir),
 	deferExtensions = false,
 	startupTool?: string,
+	onReload?: ExtensionFactory,
 ) {
 	const resourceLoader = new DefaultResourceLoader({
 		cwd: tempDir,
@@ -56,6 +57,7 @@ async function createFileSession(
 		noPromptTemplates: true,
 		noContextFiles: true,
 		extensionFactories: [
+			...(onReload ? [onReload] : []),
 			(atomic) => {
 				atomic.registerTool({
 					name: "inactive_tool",
@@ -96,7 +98,37 @@ async function createFileSession(
 	return session;
 }
 
+test("a reloading extension sees the new settings and can extend the new defaults", async () => {
+	let setting: unknown;
+	const session = await createFileSession({}, true, undefined, false, undefined, (atomic) => {
+		atomic.on("session_start", (event) => {
+			if (event.reason !== "reload") return;
+			setting = atomic.getSettings().transport;
+			atomic.setActiveTools([...atomic.getActiveTools(), "inactive_tool"]);
+		});
+	});
+	writeSettings({ defaultTools: ["+ls"], transport: "sse" });
+	await session.reload();
+	assert.ok(session.getActiveToolNames().includes("inactive_tool"));
+	assert.ok(session.getActiveToolNames().includes("ls"));
+	assert.equal(setting, "sse");
+});
+
 for (const transactional of [true, false]) {
+	test(`reload applies queue modes and transport with transactional=${transactional}`, async () => {
+		const session = await createFileSession({}, transactional);
+		writeSettings({ steeringMode: "one-at-a-time", followUpMode: "all", transport: "sse" });
+		await session.reload();
+		assert.equal(session.steeringMode, "one-at-a-time");
+		assert.equal(session.followUpMode, "all");
+		assert.equal(session.agent.transport, "sse");
+		writeSettings({});
+		await session.reload();
+		assert.equal(session.steeringMode, "all");
+		assert.equal(session.followUpMode, "one-at-a-time");
+		assert.equal(session.agent.transport, "auto");
+	});
+
 	test(`reload activates only newly added defaults with transactional=${transactional} (#10245)`, async () => {
 		const session = await createFileSession({}, transactional);
 		const defaults = [...getDefaultToolNames()];

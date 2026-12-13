@@ -49,7 +49,7 @@ export class InteractiveThemeController {
 	private readonly getSettingsManager: () => SettingsManager;
 	private readonly showError: (message: string) => void;
 	private readonly onChanged: () => void;
-	private currentThemeSetting: string | undefined;
+	private currentThemeSetting?: { value: string; source: "initial" | "selection" };
 	private terminalColors: TerminalColors | undefined;
 	private activeThemeName: string | undefined;
 	private previewActive = false;
@@ -71,13 +71,20 @@ export class InteractiveThemeController {
 		this.getSettingsManager = options.getSettingsManager;
 		this.showError = options.showError;
 		this.onChanged = options.onChanged;
-		this.currentThemeSetting = options.initialThemeSetting;
+		if (options.initialThemeSetting !== undefined) {
+			this.currentThemeSetting = { value: options.initialThemeSetting, source: "initial" };
+		}
 		this.activeThemeName = this.resolveThemeName();
 		markTerminalColorsPending();
 		initTheme(this.activeThemeName, true);
 		this.bindTerminalColorSchemeListener();
 	}
-	async applyFromSettings(options?: { keepPreview?: boolean; reuseTerminalColors?: boolean }): Promise<void> {
+	async applyFromSettings(options?: {
+		keepPreview?: boolean;
+		reuseTerminalColors?: boolean;
+		reload?: boolean;
+	}): Promise<void> {
+		if (options?.reload && this.currentThemeSetting?.source === "selection") this.currentThemeSetting = undefined;
 		if (options?.keepPreview && this.previewActive) {
 			this.settingsChangedDuringPreview = true;
 			return;
@@ -102,11 +109,11 @@ export class InteractiveThemeController {
 	setThemeName(name: string, showError = false): ThemeResult {
 		this.setAutoSync(name === SYSTEM_THEME_NAME);
 		const result = this.applyThemeName(name, showError);
-		if (result.success) this.currentThemeSetting = name;
+		if (result.success) this.currentThemeSetting = { value: name, source: "selection" };
 		return result;
 	}
 	async setThemeSetting(setting: string): Promise<void> {
-		this.currentThemeSetting = setting;
+		this.currentThemeSetting = { value: setting, source: "selection" };
 		await this.applyFromSettings();
 	}
 	setThemeInstance(instance: Theme): ThemeResult {
@@ -149,7 +156,7 @@ export class InteractiveThemeController {
 		return getTerminalTheme();
 	}
 	private getThemeSetting(): string | undefined {
-		return this.currentThemeSetting ?? this.getSettingsManager().getThemeSetting();
+		return this.currentThemeSetting?.value ?? this.getSettingsManager().getThemeSetting();
 	}
 	// Keep Atomic's existing light/dark palettes as the unconfigured default.
 	private resolveThemeName(): string {

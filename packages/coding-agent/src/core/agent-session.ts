@@ -24,7 +24,7 @@ import { agentSessionExtensionBindingsMethods } from "./agent-session-extension-
 import { agentSessionMessageQueueMethods, installQueuedMessageTaking } from "./agent-session-message-queue.ts";
 import { waitingMessageYieldReason } from "./agent-session-message-waits.ts";
 import type { AgentSessionInternalSurface, AgentSessionPublicSurface, TurnPause } from "./agent-session-methods.ts";
-import { agentSessionModelsMethods } from "./agent-session-models.ts";
+import { agentSessionModelsMethods, bindScopedModels } from "./agent-session-models.ts";
 import { agentSessionPersistenceFailureMethods } from "./agent-session-persistence-failures.ts";
 import type { PendingPostToolCompactionGuard } from "./agent-session-post-tool-compaction.ts";
 import { agentSessionPostToolCompactionMethods } from "./agent-session-post-tool-compaction.ts";
@@ -419,7 +419,7 @@ class AgentSessionBase {
 			(this as unknown as AgentSessionInternalSurface)._emit({ type: "session_history_repaired", repaired }),
 		);
 		this.settingsManager = config.settingsManager;
-		this._scopedModels = config.scopedModels ?? [];
+		this._scopedModels = bindScopedModels(config.modelRuntime, config.scopedModels ?? []);
 		this._configuredFallbackModels = config.fallbackModels;
 		this._isFallbackModelAllowed = config.isFallbackModelAllowed;
 		this._resourceLoader = config.resourceLoader;

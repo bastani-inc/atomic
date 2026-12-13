@@ -3,6 +3,7 @@ import { getCurrentSystemMessage, getCurrentTools, getSystemMessageText, type Sy
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { type GitToolStatus, getGitStatus, getGitStatusAsync } from "../utils/tools-manager.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
+import { bindScopedModels } from "./agent-session-models.ts";
 import { getCallableTools } from "./agent-session-nested-tools.js";
 import { isSubagentChildSession } from "./agent-session-tasks.js";
 import { syncSessionHistoryTool } from "./agent-session-tool-registry.ts";
@@ -268,7 +269,7 @@ export function setScopedModels(
 	this: AgentSession,
 	scopedModels: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>,
 ): void {
-	this._scopedModels = scopedModels;
+	this._scopedModels = bindScopedModels(this._modelRuntime, scopedModels);
 }
 
 /** File-based prompt templates */

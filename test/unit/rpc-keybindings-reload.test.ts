@@ -49,11 +49,15 @@ describe("RPC effective-keybinding reload transaction", () => {
 			const identity = keybindings;
 			writeExpandBinding(tempDir, "ctrl+y");
 			let notifications = 0;
+			const failure = Object.assign(new AggregateError([new Error("reload rollback failed")]), {
+				code: "ShutdownFailed",
+			});
 			const session = {
+				extensionRunner: {},
 				async reload(options?: AgentSessionReloadOptions): Promise<void> {
 					await options?.beforeSessionStart?.();
 					assert.deepEqual(keybindings.getKeys("app.tools.expand"), ["ctrl+y"]);
-					throw new Error("reload failed after runtime rebuild");
+					throw failure;
 				},
 			};
 
@@ -61,7 +65,7 @@ describe("RPC effective-keybinding reload transaction", () => {
 				reloadSessionWithKeybindings(session, keybindings, () => {
 					notifications++;
 				}),
-				/reload failed after runtime rebuild/,
+				(error) => error === failure,
 			);
 			assert.equal(keybindings, identity);
 			assert.deepEqual(keybindings.getKeys("app.tools.expand"), ["ctrl+x"]);
@@ -70,6 +74,44 @@ describe("RPC effective-keybinding reload transaction", () => {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
+
+	test.each(["succeeds", "fails"])(
+		"keeps the successor's bindings and retiring cleanup error when notification %s (#3425)",
+		async (notification) => {
+			const tempDir = mkdtempSync(join(tmpdir(), "atomic-rpc-keybinding-retirement-"));
+			try {
+				writeExpandBinding(tempDir, "ctrl+x");
+				const keybindings = KeybindingsManager.create(tempDir);
+				writeExpandBinding(tempDir, "ctrl+y");
+				const failure = Object.assign(new AggregateError([new Error("retiring cleanup failed")]), {
+					code: "ShutdownFailed",
+				});
+				const session = {
+					extensionRunner: { shortcut: "ctrl+a" },
+					async reload(options?: AgentSessionReloadOptions): Promise<void> {
+						await options?.beforeSessionStart?.();
+						this.extensionRunner = { shortcut: "ctrl+b" };
+						throw failure;
+					},
+				};
+				const notifications: string[] = [];
+				const coordinator = new KeybindingsReloadCoordinator<typeof session>(
+					keybindings,
+					(state) => {
+						notifications.push(`${state.effectiveBindings["app.tools.expand"]}:${state.shortcuts[0]?.key}`);
+						if (notification === "fails") throw new Error("notification failed");
+					},
+					(current) => [{ key: current.extensionRunner.shortcut }],
+				);
+
+				await assert.rejects(coordinator.reload(session), (error) => error === failure);
+				assert.deepEqual(keybindings.getKeys("app.tools.expand"), ["ctrl+y"]);
+				assert.deepEqual(notifications, ["ctrl+y:ctrl+b"]);
+			} finally {
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
 
 	test("serializes overlapping success/failure transactions without rolling back the committed state", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "atomic-rpc-keybinding-overlap-"));

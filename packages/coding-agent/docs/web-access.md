@@ -227,7 +227,7 @@ The following table lists interactive slash commands provided by the bundled web
 | `/search` | Browses, inspects, or deletes stored `web_search` and `fetch_content` results from the current session. |
 | `/google-account` | Prints the active Google account used for Gemini Web when browser cookie access is enabled, without starting a model turn. |
 
-The following table lists keyboard shortcuts for web access (customize them under `"shortcuts"` in `~/.atomic/web-search.json` and restart Atomic to apply):
+The following table lists keyboard shortcuts for web access (customize them under `"shortcuts"` in `~/.atomic/web-search.json` and run `/reload` to apply):
 
 | Shortcut | Config key | Action |
 | --- | --- | --- |
@@ -247,7 +247,7 @@ The following table lists every supported field in `web-search.json`:
 | `curatorTimeoutSeconds` | number (`1`–`600`) | `20` | Immediate | Curator wait timeout in seconds (floored; `< 1` falls back to `20`; `> 600` clamps to `600`). |
 | `summaryModel` | string | auto | Immediate | `"provider/model"` for curator summary drafts (prefers `anthropic/claude-haiku-4-5` or `openai-codex/gpt-6.1-sol`). |
 | `searchModel` | string | `"gemini-3-flash-preview"` | `/reload` | Gemini API model used for Gemini search queries (ignored by Gemini Web). |
-| `shortcuts` | `{ curate?, activity? }` | `ctrl+shift+s` and `ctrl+shift+w` | Restart | Keyboard shortcuts for the curator and activity widget. |
+| `shortcuts` | `{ curate?, activity? }` | `ctrl+shift+s` and `ctrl+shift+w` | `/reload` | Keyboard shortcuts for the curator and activity widget. |
 | `exaApiKey` | string | Unset | `/reload` | Exa API key (overridden by `EXA_API_KEY`). |
 | `perplexityApiKey` | string | Unset | `/reload` | Perplexity API key (overridden by `PERPLEXITY_API_KEY`). |
 | `geminiApiKey` | string | Unset | `/reload` | Gemini API key (overridden by `GEMINI_API_KEY`). |

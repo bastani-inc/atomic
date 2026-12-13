@@ -18,6 +18,11 @@ export class RemoteCommandCatalog {
 		return this.commands;
 	}
 
+	invalidate(): void {
+		this.generation++;
+		this.commands = [];
+	}
+
 	onChange(listener: RemoteCommandsListener): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);

@@ -15,23 +15,27 @@ export interface AsyncOwnerState<T> {
 	reset(): void;
 }
 
+const configState = createOwnerState(() => ({ generation: {} }));
+
+export function resetWebSearchConfig(): void {
+	configState().generation = {};
+}
+
 export function createAsyncOwnerState<T>(load: () => Promise<T>): AsyncOwnerState<T> {
-	const state = createOwnerState<{ generation: number; promise?: Promise<T> }>(() => ({ generation: 0 }));
+	const cache = new WeakMap<object, Promise<T>>();
 	const get = (() => {
-		const holder = state();
-		if (holder.promise) return holder.promise;
-		const generation = holder.generation;
+		const { generation } = configState();
+		const cached = cache.get(generation);
+		if (cached) return cached;
 		const pending = load().catch((err) => {
-			if (holder.generation === generation) holder.promise = undefined;
+			if (cache.get(generation) === pending) cache.delete(generation);
 			throw err;
 		});
-		holder.promise = pending;
+		cache.set(generation, pending);
 		return pending;
 	}) as AsyncOwnerState<T>;
 	get.reset = () => {
-		const holder = state();
-		holder.generation += 1;
-		holder.promise = undefined;
+		cache.delete(configState().generation);
 	};
 	return get;
 }
@@ -59,9 +63,8 @@ export async function readWebSearchConfigFile<T extends object>(): Promise<T | n
 		}
 		try {
 			return JSON.parse(rawText) as T;
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			throw new Error(`Failed to parse ${configPath}: ${message}`);
+		} catch {
+			throw new Error(`Failed to parse ${configPath}: invalid JSON`);
 		}
 	}
 	return null;

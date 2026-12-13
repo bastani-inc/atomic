@@ -50,10 +50,13 @@ test("GitHub clone settings follow legacy fallback and current-file precedence a
 	resetGitHubConfig();
 	assert.deepEqual(await loadGitHubConfig(), legacy);
 
-	writeFileSync(legacyPath, "{ invalid JSON");
+	writeFileSync(legacyPath, "fake-secret");
 	resetGitHubConfig();
 	await assert.rejects(
 		loadGitHubConfig,
-		(error: unknown) => error instanceof Error && error.message.startsWith(`Failed to parse ${legacyPath}: `),
+		(error: unknown) =>
+			error instanceof Error &&
+			error.message.startsWith(`Failed to parse ${legacyPath}: `) &&
+			!error.message.includes("fake-secret"),
 	);
 });
