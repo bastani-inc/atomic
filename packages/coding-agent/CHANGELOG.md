@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.12.9-alpha.1] - 2026-12-13
+
+Atomic 0.12.9-alpha.1 refreshes more settings without a restart and adds a Claude token command.
+
+- **Live configuration.** Run `/reload` to apply web search keys and shortcuts, themes, editor and queue settings, transport, and completions. New subagents read the latest skills. ([#8185](https://github.com/bastani-inc/atomic/pull/8185))
+- **Model selection.** Cycling and `/login` reflect provider changes. The RPC model catalog reports configuration errors without including raw provider messages. ([#8185](https://github.com/bastani-inc/atomic/pull/8185))
+- **Claude tokens.** Use `atomic claude setup-token` or the AI package's `requestAnthropicSetupToken` to request one year of inference access without replacing your saved login. ([#8186](https://github.com/bastani-inc/atomic/pull/8186))
+
 ### Added
 
 - `atomic claude setup-token` opens browser approval for a one-year Claude subscription token. It prints the token once in an interactive terminal without saving it or changing your Atomic login.
