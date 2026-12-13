@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.12.9-alpha.1] - 2026-12-13
+
 ### Added
 
 - `requestAnthropicSetupToken` from `@bastani/atomic-ai/lazy-oauth` requests a one-year, inference-only token without storing or refreshing credentials.

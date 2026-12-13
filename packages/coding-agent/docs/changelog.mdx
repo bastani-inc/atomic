@@ -10,6 +10,16 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
+<Update label="December 13, 2026" description="0.12.9-alpha.1">
+
+Atomic 0.12.9-alpha.1 refreshes more settings without a restart and adds a Claude token command.
+
+- **Live configuration.** Run `/reload` to apply web search keys and shortcuts, themes, editor and queue settings, transport, and completions. New subagents read the latest skills. ([#8185](https://github.com/bastani-inc/atomic/pull/8185))
+- **Model selection.** Cycling and `/login` reflect provider changes, and configuration errors no longer expose raw provider messages over RPC. ([#8185](https://github.com/bastani-inc/atomic/pull/8185))
+- **Claude tokens.** Use `atomic claude setup-token` or the AI package's `requestAnthropicSetupToken` to request one year of inference access without replacing your saved login. ([#8186](https://github.com/bastani-inc/atomic/pull/8186))
+
+</Update>
+
 <Update label="December 12, 2026" description="0.12.8">
 
 Atomic 0.12.8 restores your saved extension model on startup.
