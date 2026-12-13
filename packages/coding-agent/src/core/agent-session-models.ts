@@ -13,8 +13,8 @@ import {
 import { formatNoApiKeyFoundMessage } from "./auth-guidance.ts";
 import { cancelFirstPromptModel } from "./first-prompt-model.ts";
 import { prewarmModelApi } from "./model-api-prewarm.ts";
-import type { ScopedModel } from "./model-resolver-types.js";
-import { snapshotModelKey } from "./model-runtime-snapshot.js";
+import type { ScopedModel } from "./model-resolver-types.ts";
+import { snapshotModelKey } from "./model-runtime-snapshot.ts";
 import { requestedThinkingLevelForModelSwitch } from "./model-switch-thinking-level.ts";
 import { clearProviderRateLimits } from "./provider-rate-limits.js";
 import { assertSessionOpen, trackSessionWork } from "./session-lifecycle-work.ts";

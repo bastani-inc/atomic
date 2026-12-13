@@ -2,7 +2,7 @@ import { reportOwnedWebDiagnostic } from "./diagnostics.js";
 import { isStaleExtensionContextError, type ExtensionAPI, type ExtensionContext } from "@bastani/atomic";
 import type { KeyId } from "@bastani/atomic-tui";
 import { fetchAllContent } from "./extract.js";
-import { resetWebSearchConfig } from "./gemini-web-config.js";
+import { resetWebSearchConfig } from "./gemini-web-config.ts";
 import { clearCloneCache } from "./github-extract.js";
 import { registerContentTools } from "./content-tools.js";
 import { createResultStorage, generateId, type ResultStorage, type StoredSearchData } from "./storage.js";
