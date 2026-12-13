@@ -24,7 +24,7 @@ A subcommand does one job and exits without starting a session. For worktree sna
 | [`atomic list`](#package-commands) | List installed packages |
 | [`atomic config [-l]`](#package-commands) | Turn extensions, skills, prompts, and themes on or off |
 | [`atomic auth <command>`](#credential-commands) | Sign in or out, check a provider, or print a credential |
-| [`atomic claude setup-token`](#claude-setup-token) | Create a one-year Claude subscription token for Claude Code |
+| [`atomic claude setup-token`](#claude-setup-token) | Print a one-year Claude subscription token without saving it |
 | [`atomic usage [--json]`](#subscription-usage) | Show usage for signed-in accounts |
 | [`atomic mcp <command>`](#mcp-commands) | Configure MCP servers, check connections, and sign in |
 | [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions; free disk space |
