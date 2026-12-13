@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `atomic claude setup-token` opens browser approval for a one-year Claude subscription token. It prints the token once in an interactive terminal without saving it or changing your Atomic login.
+
+### Fixed
+
+- `/reload` now refreshes editor settings, themes, completions, queue modes, and transport. Model cycling and `/login` reflect changes to configured providers.
+
 ## [0.12.8] - 2026-12-12
 
 Atomic 0.12.8 restores your saved extension model on startup.
