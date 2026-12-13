@@ -5,6 +5,7 @@ import { clampThinkingLevel, resetApiProviders } from "@bastani/atomic-ai/compat
 import { isPowerShellAvailableAsync } from "../utils/shell.ts";
 import { sessionCloseReason } from "./agent-session-events.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
+import { refreshScopedModelsFromRegistry } from "./agent-session-models.ts";
 import { executeNestedToolCall, getCallableTools } from "./agent-session-nested-tools.js";
 import {
 	activatesAfterRecordedLoadout,
@@ -73,6 +74,8 @@ import { defaultToolSelectionFor } from "./tools/index.js";
 class ExtensionPublicationGate {
 	readonly resourceLoader: ResourceLoader;
 	readonly defaultToolRemovals: ReadonlySet<string>;
+	readonly settingsManager: SettingsManager;
+	readonly activeTools: readonly string[];
 	private readonly effects: Array<() => void | Promise<void>> = [];
 	private readonly startEffects: Array<() => void | Promise<void>> = [];
 	private readonly commitEffects: Array<() => void> = [];
@@ -91,7 +94,11 @@ class ExtensionPublicationGate {
 		isClosed: () => boolean,
 		replacedProviderIds: Iterable<string>,
 		defaultToolRemovals: ReadonlySet<string>,
+		settingsManager: SettingsManager,
+		activeTools: readonly string[],
 	) {
+		this.settingsManager = settingsManager;
+		this.activeTools = activeTools;
 		this.defaultToolRemovals = defaultToolRemovals;
 		this.isClosed = isClosed;
 		this.resourceLoader = resourceLoader;
@@ -478,6 +485,7 @@ export async function refreshCurrentModelFromRegistry(this: AgentSession): Promi
 
 export async function _refreshCurrentModelFromRegistry(this: AgentSession): Promise<void> {
 	const changedThinking = await serializeSessionMutation(this, async () => {
+		refreshScopedModelsFromRegistry(this);
 		const currentModel = this.model;
 		if (!currentModel) {
 			return;
@@ -548,7 +556,8 @@ export function _bindExtensionCore(
 		}
 		return definitions;
 	};
-	let candidateActiveTools = startupToolNames ? [...startupToolNames] : this.getActiveToolNames();
+	const settings = publication?.settingsManager ?? this.settingsManager;
+	let candidateActiveTools = [...(startupToolNames ?? publication?.activeTools ?? this.getActiveToolNames())];
 	const candidateRegistryNames = new Set(this._baseToolDefinitions.keys());
 	const refreshCandidateTools = () => {
 		const definitions = candidateDefinitions();
@@ -753,7 +762,7 @@ export function _bindExtensionCore(
 			getModel: () => this.model,
 			executeTool: (callerId, name, args, options) => executeNestedToolCall(this, callerId, name, args, options),
 			getCallableTools: () => getCallableTools(this),
-			getSettings: () => this.settingsManager.getSettings(),
+			getSettings: () => settings.getSettings(),
 			// Read through the public accessor, not `_scopedModels`: in the isolated
 			// engine the host-side facade session has `scopedModels` redefined by
 			// RemoteModelCatalog to the engine's catalogue, and the private field it
@@ -768,7 +777,7 @@ export function _bindExtensionCore(
 				else this.abort();
 			},
 			hasPendingMessages: () => this.pendingMessageCount > 0,
-			isSessionSummaryEnabled: () => this.settingsManager.getSessionSummarySettings().enabled,
+			isSessionSummaryEnabled: () => settings.getSessionSummarySettings().enabled,
 			shutdown: () => {
 				if (publication) publication.defer(() => this._extensionShutdownHandler?.());
 				else this._extensionShutdownHandler?.();
@@ -795,8 +804,8 @@ export function _bindExtensionCore(
 				else void compact();
 			},
 			getSystemPrompt: () => this.systemPrompt,
-			getDecisionModel: () => this.settingsManager.getDecisionModel(),
-			getHttpIdleTimeoutMs: () => this.settingsManager.getHttpIdleTimeoutMs(),
+			getDecisionModel: () => settings.getDecisionModel(),
+			getHttpIdleTimeoutMs: () => settings.getHttpIdleTimeoutMs(),
 			getSkillCatalog: () => getSkillCatalog(publication?.resourceLoader ?? this._resourceLoader),
 			getPackageAgents: () => (publication?.resourceLoader ?? this._resourceLoader).getPackageAgents?.() ?? [],
 			getSystemPromptOptions: () => this._baseSystemPromptOptions,
@@ -1113,6 +1122,12 @@ async function completeDeferredStartupInPlace(
 	return true;
 }
 
+function applyAgentSettings(session: AgentSession): void {
+	session.agent.steeringMode = session.settingsManager.getSteeringMode();
+	session.agent.followUpMode = session.settingsManager.getFollowUpMode();
+	session.agent.transport = session.settingsManager.getTransport();
+}
+
 async function reloadOwnedGeneration(
 	this: AgentSession,
 	retainedRuntimes: Set<ExtensionRuntime>,
@@ -1146,6 +1161,7 @@ async function reloadOwnedGeneration(
 		await this.settingsManager.reload();
 		resetApiProviders();
 		await this._resourceLoader.reload();
+		if (reason === "reload") applyAgentSettings(this);
 		const powerShellAvailable = await isPowerShellAvailableAsync();
 		const builtinDefaultToolNames = defaultToolSelectionFor(powerShellAvailable, this._resourceLoader);
 		const defaultTools = applyToolModifiers(
@@ -1248,6 +1264,8 @@ async function reloadOwnedGeneration(
 		sessionClosedProbe(this),
 		this._extensionProviderIds,
 		settingsTransaction.settingsManager.getDefaultToolRemovals(this._defaultToolModifiers),
+		settingsTransaction.settingsManager,
+		activeToolsAfterReload(defaultTools),
 	);
 	let commitPreparedResources: (() => void) | undefined;
 	let rollbackPreparedResources: (() => void) | undefined;
@@ -1336,6 +1354,7 @@ async function reloadOwnedGeneration(
 	// Publication transferred ownership: keep the started candidate reachable even
 	// when reconstruction fails, and retain retiring cleanup through every step.
 	this._extensionRunner = candidateRunner;
+	if (reason === "reload") applyAgentSettings(this);
 	notifyAgentPanelSourceHubRebound(this);
 	retainedRuntimes.add(extensionsResult.runtime);
 	const failures: unknown[] = [];

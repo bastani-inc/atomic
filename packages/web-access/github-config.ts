@@ -113,9 +113,8 @@ export async function loadGitHubConfig(): Promise<GitHubCloneConfig> {
 	let raw: { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };
 	try {
 		raw = JSON.parse(rawText) as { githubClone?: { enabled?: unknown; maxRepoSizeMB?: unknown; cloneTimeoutSeconds?: unknown; clonePath?: unknown } };
-	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
-		throw new Error(`Failed to parse ${configPath}: ${message}`);
+	} catch {
+		throw new Error(`Failed to parse ${configPath}: invalid JSON`);
 	}
 
 	const gc = raw.githubClone ?? {};

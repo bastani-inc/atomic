@@ -182,6 +182,7 @@ class MandatoryResourceLoader implements ResourceLoader {
 
 	async reload(options?: ResourceLoaderReloadOptions): Promise<void> {
 		await this.delegate.reload(options);
+		if (this.toolOnly && options?.deferExtensions) return;
 		this.extensionsResult = await restoreMandatoryExtensions(this.delegate.getExtensions(), this.cwd, this.agentDir);
 		if (this.toolOnly) this.removeLocalInteractionSurfaces();
 	}

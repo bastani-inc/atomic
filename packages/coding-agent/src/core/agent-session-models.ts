@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { StreamFn, ThinkingLevel } from "@bastani/atomic-agent-core";
 import type { ProviderHeaders } from "@bastani/atomic-ai";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
@@ -12,6 +13,8 @@ import {
 import { formatNoApiKeyFoundMessage } from "./auth-guidance.ts";
 import { cancelFirstPromptModel } from "./first-prompt-model.ts";
 import { prewarmModelApi } from "./model-api-prewarm.ts";
+import type { ScopedModel } from "./model-resolver-types.js";
+import { snapshotModelKey } from "./model-runtime-snapshot.js";
 import { requestedThinkingLevelForModelSwitch } from "./model-switch-thinking-level.ts";
 import { clearProviderRateLimits } from "./provider-rate-limits.js";
 import { assertSessionOpen, trackSessionWork } from "./session-lifecycle-work.ts";
@@ -124,11 +127,41 @@ export async function _emitModelSelect(
 	});
 }
 
+const scopedOverrides = new WeakSet<ScopedModel>();
+
+export function bindScopedModels(runtime: AgentSession["_modelRuntime"], scope: ScopedModel[]): ScopedModel[] {
+	if (!scope.length) return scope;
+	const available = new Set(runtime.getAvailableSnapshot());
+	return scope.map((entry) => {
+		const { model } = entry;
+		if (available.has(model) || isDeepStrictEqual(runtime.getModel(model.provider, model.id), model)) return entry;
+		const override = { ...entry };
+		scopedOverrides.add(override);
+		return override;
+	});
+}
+
+export function refreshScopedModelsFromRegistry(session: AgentSession): ScopedModel[] {
+	if (!session._scopedModels.length) return [];
+	const available = new Map(
+		session._modelRuntime.getAvailableSnapshot().map((model) => [snapshotModelKey(model), model]),
+	);
+	const candidates: ScopedModel[] = [];
+	session._scopedModels = session._scopedModels.map((entry) => {
+		const model = scopedOverrides.has(entry) ? entry.model : available.get(snapshotModelKey(entry.model));
+		if (!model) return entry;
+		const refreshed = model === entry.model ? entry : { ...entry, model };
+		candidates.push(refreshed);
+		return refreshed;
+	});
+	return candidates;
+}
+
 function addPersistedDefaultToNonEmptyScope(session: AgentSession, model: Model<Api>): void {
 	if (session._scopedModels.length === 0) return;
 	if (session._scopedModels.some((scoped) => modelsAreEqual(scoped.model, model))) return;
 
-	session._scopedModels = [...session._scopedModels, { model }];
+	session._scopedModels = [...session._scopedModels, ...bindScopedModels(session._modelRuntime, [{ model }])];
 	const enabledModels = session.settingsManager.getGlobalSettings().enabledModels;
 	if (!enabledModels?.length) return;
 
@@ -229,7 +262,7 @@ export async function _cycleScopedModel(
 	direction: "forward" | "backward",
 	options: ModelMutationOptions,
 ): Promise<ModelCycleResult | undefined> {
-	const scopedModels = this._scopedModels.filter((scoped) =>
+	const scopedModels = refreshScopedModelsFromRegistry(this).filter((scoped) =>
 		this._modelRuntime.hasConfiguredAuth(scoped.model.provider),
 	);
 	const currentModel = this.model;

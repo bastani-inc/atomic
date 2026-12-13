@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,6 +95,31 @@ describe("--use-theme run flag persistence", () => {
 		expect(theme.name).toBe("light");
 		const saved = JSON.parse(readSettingsFile(agentDir) ?? "{}") as { theme?: string };
 		expect(saved.theme).toBe("light");
+	});
+
+	it("keeps --use-theme on reload until a /settings choice, then follows disk edits", async () => {
+		const manager = SettingsManager.create(cwd, agentDir);
+		const controller = new InteractiveThemeController(createUi().ui, {
+			getSettingsManager: () => manager,
+			showError: assert.fail,
+			onChanged: () => {},
+			initialThemeSetting: "light",
+		});
+		try {
+			await manager.reload();
+			await controller.applyFromSettings({ reload: true });
+			assert.equal(theme.name, "light");
+			manager.setTheme("dark");
+			await controller.setThemeSetting("dark");
+			await manager.flush();
+			assert.equal(theme.name, "dark");
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "catppuccin-latte" }));
+			await manager.reload();
+			await controller.applyFromSettings({ reload: true });
+			assert.equal(theme.name, "catppuccin-latte");
+		} finally {
+			controller.dispose();
+		}
 	});
 
 	it("keeps the startup settings override out of the settings file", async () => {

@@ -232,12 +232,8 @@ export class RpcSessionBinding {
 						return this.runtimeHost.switchSession(sessionPath, { ...options, history: "tail" });
 					},
 					reload: async () => {
-						const steeringMode = this.session.steeringMode;
-						const followUpMode = this.session.followUpMode;
 						if (this.reloadCoordinator) await this.reloadCoordinator.reload(this.session);
 						else await this.session.reload();
-						this.session.setSteeringMode(steeringMode);
-						this.session.setFollowUpMode(followUpMode);
 					},
 				},
 				shutdownHandler: this.requestShutdown,

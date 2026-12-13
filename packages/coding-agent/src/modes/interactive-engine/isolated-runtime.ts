@@ -645,10 +645,10 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	async initializeFromEngine(
 		generation = this.client.getGeneration?.(),
 		preview?: (lines: string[]) => void,
+		reason?: "reload",
 	): Promise<void> {
-		const run = this.initializationTail
-			? this.initializationTail.then(() => this.initializeFromEngineGeneration(generation, preview))
-			: this.initializeFromEngineGeneration(generation, preview);
+		const initialize = () => this.initializeFromEngineGeneration(generation, preview, reason);
+		const run = this.initializationTail ? this.initializationTail.then(initialize) : initialize();
 		const tail = run.catch(() => {});
 		this.initializationTail = tail;
 		void tail.then(() => {
@@ -835,6 +835,7 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	private async initializeFromEngineGeneration(
 		generation: number | undefined,
 		preview?: (lines: string[]) => void,
+		reason?: "reload",
 	): Promise<void> {
 		if (this.disposed || (generation !== undefined && !this.isCurrentResourceGeneration(generation))) return;
 		try {
@@ -902,17 +903,15 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			// `engine_trust_decision` or in the final report (#5693).
 			const resourcesTrusted =
 				state.projectTrusted ?? (state.pendingProjectResourcesTrusted === false ? false : undefined);
-			if (resourcesTrusted !== undefined && session.settingsManager.isProjectTrusted() !== resourcesTrusted) {
-				// The child owns trust hooks/decisions. The host only mirrors their result.
-				await session.settingsManager.setProjectTrustedAsync(resourcesTrusted);
-				if (followsRestrictedCatalog || state.pendingProjectResourcesTrusted !== undefined) {
-					await session.resourceLoader.reload({ useLoadedSettings: true });
-				} else {
-					await session.settingsManager.reload();
-					await session.resourceLoader.reload();
-				}
+			const trustChanged = resourcesTrusted !== undefined && trustBefore[0] !== resourcesTrusted;
+			if (trustChanged) await session.settingsManager.setProjectTrustedAsync(resourcesTrusted);
+			if (trustChanged || reason === "reload") {
+				const heldAtStartup = followsRestrictedCatalog || state.pendingProjectResourcesTrusted !== undefined;
+				if (reason === "reload" || !heldAtStartup) await session.settingsManager.reload();
+				await session.resourceLoader.reload({ useLoadedSettings: true, deferExtensions: true });
 				if (generation !== undefined && !this.isCurrentResourceGeneration(generation)) return;
 			}
+			if (reason === "reload") this.remoteCommands.invalidate();
 			// A pending report keeps the project's resources out until the engine decides; it is no decision to warn about.
 			this.engineProjectTrustReported = state.projectTrusted !== undefined;
 			if (this.engineProjectTrustReported) session.settingsManager.trackEditsWhileProjectTrustPending(false);
@@ -1954,8 +1953,9 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 			reload: {
 				configurable: true,
 				value: async () => {
+					const generation = this.client.getGeneration?.();
 					await this.client.requestInternal<void>({ type: "reload" });
-					await this.initializeFromEngine();
+					await this.initializeFromEngine(generation, undefined, "reload");
 				},
 			},
 			startPendingRecovery: {

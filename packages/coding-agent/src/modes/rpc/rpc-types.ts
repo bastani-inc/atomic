@@ -71,6 +71,7 @@ export interface RpcResumeNotice {
 
 export interface RpcModelCatalog {
 	models: Model<Api>[];
+	modelError?: string;
 	scopedModels: Array<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }>;
 	/** Dedicated compactor models registered in the engine (built-in, `models.json`, and extensions). */
 	compactorModels?: CompactorModel[];
@@ -79,7 +80,8 @@ export interface RpcModelCatalog {
 	/** Extension-registered providers that offer API-key login (`login_provider`). */
 	customAuthProviders: Array<{ id: string; name: string }>;
 	oauthProviders?: OAuthProviderMetadata[];
-	/** Auth status of extension-registered providers that is not a stored credential (environment, configured key, runtime key). */
+	apiKeyLoginProviders?: Array<{ id: string; name: string }>;
+	/** Non-stored auth for configured login providers and extension registrations. */
 	providerAuthStatuses?: Array<{ provider: string; status: AuthStatus }>;
 }
 

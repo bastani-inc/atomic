@@ -156,8 +156,8 @@ function getInitialShortcutConfig(): { curate: string; activity: string } {
 				curate: parsed.shortcuts?.curate?.trim() || defaults.curate,
 				activity: parsed.shortcuts?.activity?.trim() || defaults.activity,
 			};
-		} catch (error) {
-			if (!reportOwnedWebDiagnostic()) console.error(`[pi-web-access] Failed to inspect shortcuts in ${configPath}:`, error);
+		} catch {
+			if (!reportOwnedWebDiagnostic()) console.error(`[pi-web-access] Failed to inspect shortcuts in ${configPath}`);
 			return defaults;
 		}
 	}

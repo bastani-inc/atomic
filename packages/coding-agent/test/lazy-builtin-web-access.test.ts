@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import webAccessEagerFactory from "../../../packages/web-access/index.js";
 import webAccessHeavyFactory from "../../../packages/web-access/index-heavy.js";
 import { getBuiltinPackageLocations } from "../src/core/builtin-packages.ts";
@@ -143,6 +143,27 @@ describe("lazy builtin web-access", () => {
 		assert.deepEqual(lazyLoaded.errors, []);
 		const shortcuts = [...lazyLoaded.extensions[0]!.shortcuts.keys()];
 		assert.deepEqual(shortcuts, ["alt+shift+c", "alt+shift+a"]);
+	});
+
+	test("invalid shortcut configuration falls back without logging credential text", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-web-invalid-"));
+		tempDirs.push(dir);
+		process.env.HOME = dir;
+		process.env.USERPROFILE = dir;
+		mkdirSync(join(dir, ".atomic"));
+		writeFileSync(join(dir, ".atomic", "web-search.json"), '{"exaApiKey":K9}');
+		const location = getBuiltinPackageLocations(true).find((loc) => loc.distDirName === "web-access");
+		assert.ok(location);
+		const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
+		try {
+			const loaded = await loadExtensions([join(location.packageDir, "index.ts")], dir);
+			assert.deepEqual([...loaded.extensions[0]!.shortcuts.keys()], ["ctrl+shift+s", "ctrl+shift+w"]);
+			const output = diagnostic.mock.calls.flat().map(String).join(" ");
+			assert.match(output, /web-search\.json/);
+			assert.doesNotMatch(output, /exaApiKey|K9/);
+		} finally {
+			diagnostic.mockRestore();
+		}
 	});
 
 	test("marks all_failed web_search and fetch_content tool_result as isError without activating", async () => {

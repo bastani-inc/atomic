@@ -79,7 +79,7 @@ InteractiveModeBase.prototype.handleReloadCommand = async function (this: Intera
 			}
 			setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
 			this.applyRuntimeSettings();
-			await this.themeController.applyFromSettings();
+			await this.themeController.applyFromSettings({ reload: true });
 			this.setupAutocompleteProvider();
 			const runner = this.session.extensionRunner;
 			this.setupExtensionShortcuts(runner);

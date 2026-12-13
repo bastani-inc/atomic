@@ -1,23 +1,30 @@
 import type { AgentSession } from "../../core/agent-session.js";
 import type { RpcModelCatalog } from "./rpc-types.ts";
 
-/**
- * The engine's model catalog, plus what a host without the engine's extensions needs to show their providers in
- * `/login` and `/logout`: which offer API-key login, and their auth status. Stored credentials are left out because
- * the host reads the shared credential store itself.
- */
 export function createRpcModelCatalog(session: Pick<AgentSession, "modelRuntime" | "scopedModels">): RpcModelCatalog {
 	const runtime = session.modelRuntime;
+	const error = runtime.getError?.();
 	const registered = new Set(runtime.getRegisteredProviderIds());
+	const apiKeyLoginProviders = runtime.getApiKeyLoginProviderMetadata();
+	const oauthProviders = runtime.getOAuthProviderMetadata();
+	const providers = new Set([
+		...registered,
+		...apiKeyLoginProviders.map(({ id }) => id),
+		...oauthProviders.map(({ id }) => id),
+	]);
 	return {
 		models: [...runtime.getAvailableSnapshot()],
+		modelError: error?.startsWith("Failed to parse models.json:") ? "Failed to parse models.json" : error,
 		scopedModels: [...session.scopedModels],
 		compactorModels: typeof runtime.getModelsOfType === "function" ? [...runtime.getModelsOfType("compactor")] : [],
 		classifierModels: typeof runtime.getModelsOfType === "function" ? [...runtime.getModelsOfType("classifier")] : [],
-		customAuthProviders: runtime.getApiKeyLoginProviderMetadata().filter((provider) => registered.has(provider.id)),
-		oauthProviders: runtime.getOAuthProviderMetadata(),
-		providerAuthStatuses: [...registered]
-			.map((provider) => ({ provider, status: runtime.getProviderAuthStatus(provider) }))
-			.filter(({ status }) => status.source !== "stored"),
+		customAuthProviders: apiKeyLoginProviders.filter((provider) => registered.has(provider.id)),
+		apiKeyLoginProviders,
+		oauthProviders,
+		providerAuthStatuses: [...providers]
+			.map((provider) => ({ provider, status: runtime.getProviderAuthStatus(provider, { refresh: false }) }))
+			.filter(
+				({ provider, status }) => status.source !== "stored" && (status.configured || registered.has(provider)),
+			),
 	};
 }

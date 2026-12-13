@@ -2,6 +2,7 @@ import { reportOwnedWebDiagnostic } from "./diagnostics.js";
 import { isStaleExtensionContextError, type ExtensionAPI, type ExtensionContext } from "@bastani/atomic";
 import type { KeyId } from "@bastani/atomic-tui";
 import { fetchAllContent } from "./extract.js";
+import { resetWebSearchConfig } from "./gemini-web-config.js";
 import { clearCloneCache } from "./github-extract.js";
 import { registerContentTools } from "./content-tools.js";
 import { createResultStorage, generateId, type ResultStorage, type StoredSearchData } from "./storage.js";
@@ -53,6 +54,7 @@ export function registerWebSearchFeatures(atomic: ExtensionAPI, initConfig: WebS
 	async function handleSessionChange(ctx: ExtensionContext): Promise<void> {
 		abortPendingFetches();
 		closeCurator();
+		resetWebSearchConfig();
 		const clearing = clearCloneCache();
 		runtimeState.sessionActive = true;
 		restoreFromSession(ctx);
@@ -60,8 +62,10 @@ export function registerWebSearchFeatures(atomic: ExtensionAPI, initConfig: WebS
 		await clearing;
 	}
 
-	const curateKey = initConfig.shortcuts?.curate || DEFAULT_SHORTCUTS.curate;
-	const activityKey = initConfig.shortcuts?.activity || DEFAULT_SHORTCUTS.activity;
+	const { curate, activity } = initConfig.shortcuts ?? {};
+	const valid = (curate == null || typeof curate === "string") && (activity == null || typeof activity === "string");
+	const curateKey = (valid && curate?.trim()) || DEFAULT_SHORTCUTS.curate;
+	const activityKey = (valid && activity?.trim()) || DEFAULT_SHORTCUTS.activity;
 
 	function startBackgroundFetch(urls: string[]): string | null {
 		if (urls.length === 0) return null;

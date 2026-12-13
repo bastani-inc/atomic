@@ -21,6 +21,7 @@ import {
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
 import { discoverAgents } from "../agents/agents.js";
+import { clearSkillCache } from "../agents/skills.js";
 import { trackOwnIntercomSession } from "../intercom/own-intercom-session.js";
 import {
 	deliverSubagentAttemptNotice,
@@ -522,6 +523,7 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 		atomic.on("agent_start", () => taskResumer?.ensure());
 		atomic.on("session_start", async (event, ctx) => {
 			if (!lifecycle.isCurrent()) return;
+			if (event.reason === "reload") clearSkillCache();
 			restoredSessionChildren = false;
 			if (releaseStartupCleanup === undefined && !isSubagentChildSession(ctx))
 				releaseStartupCleanup = claimStartupCleanup(maintenance);

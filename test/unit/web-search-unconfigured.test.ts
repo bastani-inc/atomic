@@ -3,7 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
-import { getUserConfigPaths } from "@bastani/atomic";
+import {
+	AuthStorage,
+	createAgentSession,
+	DefaultResourceLoader,
+	getUserConfigPaths,
+	ModelRuntime,
+	SessionManager,
+	SettingsManager,
+} from "@bastani/atomic";
 import { afterAll, afterEach, beforeEach, test, vi } from "vitest";
 
 // The web-access modules resolve their config paths from the home directory
@@ -145,6 +153,65 @@ test("web_search with no provider configured returns raw results through Exa's k
 	assert.match(result.content[0]?.text ?? "", /https:\/\/example\.test\/atomic/);
 	assert.equal(result.details.cancelled, undefined);
 	assert.deepEqual(execCalls, []);
+});
+
+test("shortcut registration does not include malformed web-search.json contents in diagnostics", async () => {
+	mkdirSync(dirname(configPath), { recursive: true });
+	writeFileSync(configPath, "fake-secret");
+	const { default: webAccess } = await import("../../packages/web-access/index.js");
+	webAccess(createPi());
+	const diagnostic = vi.mocked(console.error).mock.calls.flat().join(" ");
+	assert.match(diagnostic, /Failed to inspect shortcuts/);
+	assert.doesNotMatch(diagnostic, /fake-secret/);
+});
+
+test("/reload switches a keyless Exa search to the configured API and drops removed credentials", async () => {
+	const requests: Array<[string, string | null]> = [];
+	vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+		const host = new URL(url).hostname;
+		requests.push([host, new Headers(init.headers).get("x-api-key")]);
+		if (host === "mcp.exa.ai") return new Response(EXA_MCP_BODY);
+		return Response.json({ answer: "Keyed Exa", citations: [{ title: "Docs", url: "https://example.test/docs" }] });
+	});
+	const { default: webAccess } = await import("../../packages/web-access/index.js");
+	const settingsManager = SettingsManager.inMemory();
+	const roots = { cwd: home, agentDir: join(home, ".atomic", "agent"), settingsManager };
+	const resourceLoader = new DefaultResourceLoader({ ...roots, extensionFactories: [webAccess] });
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({
+		...roots,
+		resourceLoader,
+		modelRuntime: await ModelRuntime.create({ credentials: AuthStorage.inMemory(), modelsPath: null }),
+		sessionManager: SessionManager.inMemory(home),
+		builtins: { "web-access": false, subagents: false, intercom: false, mcp: false },
+	});
+	const query = async () => {
+		const search = session.agent.state.tools.find((tool) => tool.name === "web_search");
+		assert.ok(search);
+		await search.execute(`search-${requests.length}`, { query: "atomic" });
+	};
+	try {
+		await query();
+		writeConfig({ provider: "exa", exaApiKey: "fake-key", shortcuts: { curate: " alt+c ", activity: "alt+w" } });
+		await session.reload();
+		await query();
+		const shortcuts = session.extensionRunner.getShortcuts({});
+		assert.ok(shortcuts.has("alt+w"));
+		const curate = shortcuts.get("alt+c");
+		assert.ok(curate);
+		await curate.handler(session.extensionRunner.createContext());
+		rmSync(configPath);
+		await session.reload();
+		await session.extensionRunner.emit({ type: "session_tree", oldLeafId: null, newLeafId: "branch" });
+		await query();
+		assert.deepEqual(requests, [
+			["mcp.exa.ai", null],
+			["api.exa.ai", "fake-key"],
+			["mcp.exa.ai", null],
+		]);
+	} finally {
+		await session.dispose();
+	}
 });
 
 test("web_search with the curator enabled skips it when the session has no human to answer it (#4087)", async () => {

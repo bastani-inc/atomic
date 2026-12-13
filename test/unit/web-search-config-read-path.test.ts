@@ -114,12 +114,15 @@ test("loadConfig returns defaults when neither config file exists", async () => 
 });
 
 // Regression for #3058.
-test("malformed config JSON still throws from loadConfig and is swallowed by the extension init path", async () => {
-	writeConfig(atomicConfigPath, "{ not json");
+test("malformed config JSON throws without exposing credentials in web access diagnostics", async () => {
+	writeConfig(atomicConfigPath, "fake-secret");
 
 	await assert.rejects(
 		() => loadConfig(),
-		(err: unknown) => err instanceof Error && err.message.startsWith(`Failed to parse ${atomicConfigPath}: `),
+		(err: unknown) =>
+			err instanceof Error &&
+			err.message.startsWith(`Failed to parse ${atomicConfigPath}: `) &&
+			!err.message.includes("fake-secret"),
 	);
 
 	const errors: string[] = [];
@@ -134,6 +137,7 @@ test("malformed config JSON still throws from loadConfig and is swallowed by the
 	}
 	assert.equal(errors.length, 1);
 	assert.ok(errors[0]?.startsWith(`[pi-web-access] Failed to parse ${atomicConfigPath}: `));
+	assert.doesNotMatch(errors[0], /fake-secret/);
 });
 
 test("searchWithExa serializes concurrent usage budget writes", async () => {

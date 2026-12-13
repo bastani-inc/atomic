@@ -242,7 +242,7 @@ export function getInteractiveEngineResourceIssues(runtime: AgentSessionRuntime)
 
 /**
  * The context and system prompt files the engine's last (re)load could not read; undefined without an engine, where the
- * session's own resource loader read them. The host's loader is not reloaded with the engine, so it would go stale.
+ * session's own resource loader read them. Only the engine knows which files made it into the model's context.
  */
 export function getInteractiveEngineContextWarnings(runtime: AgentSessionRuntime): readonly string[] | undefined {
 	return runtime instanceof IsolatedInteractiveRuntime ? runtime.getResourceIssues().contextWarnings : undefined;

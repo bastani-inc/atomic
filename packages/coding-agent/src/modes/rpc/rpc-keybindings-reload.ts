@@ -7,6 +7,7 @@ import type {
 } from "../interactive-engine/protocol.ts";
 
 export interface ReloadableSession {
+	readonly extensionRunner?: object;
 	reload(options?: AgentSessionReloadOptions): Promise<void>;
 }
 
@@ -26,7 +27,7 @@ type ShortcutCatalogResolver<TSession extends ReloadableSession> = (
 /**
  * Serializes the full keybinding/session reload transaction for one shared
  * manager. The queue survives rejection, mutates the manager in place, and
- * publishes only state from a committed successful reload.
+ * publishes committed bindings even if the retiring runner fails to shut down.
  */
 export class KeybindingsReloadCoordinator<TSession extends ReloadableSession = ReloadableSession> {
 	private tail: Promise<void> = Promise.resolve();
@@ -78,6 +79,7 @@ export class KeybindingsReloadCoordinator<TSession extends ReloadableSession = R
 			return undefined;
 		}
 
+		const previousRunner = session.extensionRunner;
 		const previousUserBindings = this.keybindings.getUserBindings();
 		let keybindingsApplied = false;
 		try {
@@ -87,11 +89,20 @@ export class KeybindingsReloadCoordinator<TSession extends ReloadableSession = R
 					keybindingsApplied = true;
 				},
 			});
-			return this.publishCurrentState(session);
 		} catch (error) {
-			if (keybindingsApplied) this.keybindings.setUserBindings(previousUserBindings);
+			if (!keybindingsApplied) throw error;
+			if (session.extensionRunner === previousRunner) {
+				this.keybindings.setUserBindings(previousUserBindings);
+			} else {
+				try {
+					this.publishCurrentState(session);
+				} catch {
+					// Preserve the original cleanup error if notification also fails.
+				}
+			}
 			throw error;
 		}
+		return this.publishCurrentState(session);
 	}
 }
 

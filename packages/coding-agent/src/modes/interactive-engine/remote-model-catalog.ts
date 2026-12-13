@@ -35,12 +35,13 @@ interface RemoteModelRefreshOptions {
 export class RemoteModelCatalog {
 	private readonly client: RpcClient;
 	private models: Model<Api>[] = [];
+	private modelError: string | undefined;
 	private scopedModels: Array<{ model: Model<Api>; thinkingLevel?: AgentSession["thinkingLevel"] }> = [];
 	private compactorModels: CompactorModel[] | undefined;
 	private classifierModels: ClassifierModel<ClassifierApi>[] | undefined;
 	private oauthProviders: NonNullable<RpcModelCatalog["oauthProviders"]> = [];
-	/** Extension providers live only in the engine; the host learns their API-key login and auth status from it. */
-	private apiKeyLoginProviders: RpcModelCatalog["customAuthProviders"] = [];
+	private apiKeyLoginProviders: RpcModelCatalog["apiKeyLoginProviders"];
+	private customAuthProviders: RpcModelCatalog["customAuthProviders"] = [];
 	private readonly providerAuthStatuses = new Map<string, AuthStatus>();
 	private refreshGeneration = 0;
 	private scopeEpoch = 0;
@@ -73,10 +74,12 @@ export class RemoteModelCatalog {
 
 	apply(catalog: RpcModelCatalog, scope = this.getScopeSnapshot()): void {
 		this.applyModels(catalog, scope);
+		this.modelError = catalog.modelError;
 		if (catalog.compactorModels) this.compactorModels = catalog.compactorModels;
 		if (catalog.classifierModels) this.classifierModels = catalog.classifierModels;
 		if (catalog.oauthProviders) this.oauthProviders = catalog.oauthProviders;
-		if (catalog.customAuthProviders) this.apiKeyLoginProviders = catalog.customAuthProviders;
+		this.apiKeyLoginProviders = catalog.apiKeyLoginProviders;
+		if (catalog.customAuthProviders) this.customAuthProviders = catalog.customAuthProviders;
 		if (catalog.providerAuthStatuses) {
 			this.providerAuthStatuses.clear();
 			for (const { provider, status } of catalog.providerAuthStatuses)
@@ -99,10 +102,9 @@ export class RemoteModelCatalog {
 		else this.providerAuthStatuses.set(provider, status);
 	}
 
-	/** Whether only the engine can run this provider's API-key login. */
 	hasEngineApiKeyLogin(provider: string): boolean {
 		provider = normalizeProviderId(provider);
-		return this.apiKeyLoginProviders.some((entry) => entry.id === provider);
+		return (this.apiKeyLoginProviders ?? this.customAuthProviders).some((entry) => entry.id === provider);
 	}
 
 	patch(session: AgentSession): void {
@@ -127,6 +129,7 @@ export class RemoteModelCatalog {
 		Object.defineProperties(runtime, {
 			refresh: { configurable: true, value: (options = {}) => this.refresh(options) },
 			getAvailableSnapshot: { configurable: true, value: () => [...this.models] },
+			getError: { configurable: true, value: () => this.modelError },
 			getModels: {
 				configurable: true,
 				value: (provider?: string) =>
@@ -178,7 +181,8 @@ export class RemoteModelCatalog {
 				value: (provider: string): AuthStatus => {
 					const local = localAuthStatus(provider);
 					if (local.source === "stored" || local.source === "runtime") return local;
-					return this.providerAuthStatuses.get(normalizeProviderId(provider)) ?? local;
+					const remote = this.providerAuthStatuses.get(normalizeProviderId(provider));
+					return remote ?? (this.apiKeyLoginProviders ? { configured: false } : local);
 				},
 			},
 			hasConfiguredAuth: {
@@ -191,9 +195,10 @@ export class RemoteModelCatalog {
 			getApiKeyLoginProviderMetadata: {
 				configurable: true,
 				value: () => {
+					if (this.apiKeyLoginProviders) return [...this.apiKeyLoginProviders];
 					const local = localApiKeyLoginProviders();
 					const localIds = new Set(local.map((provider) => provider.id));
-					return [...local, ...this.apiKeyLoginProviders.filter((provider) => !localIds.has(provider.id))];
+					return [...local, ...this.customAuthProviders.filter((provider) => !localIds.has(provider.id))];
 				},
 			},
 		});

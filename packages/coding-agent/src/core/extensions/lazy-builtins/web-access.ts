@@ -43,8 +43,8 @@ async function getInitialShortcutConfig(): Promise<{ curate: string; activity: s
 				curate: parsed.shortcuts?.curate?.trim() || defaults.curate,
 				activity: parsed.shortcuts?.activity?.trim() || defaults.activity,
 			};
-		} catch (error) {
-			console.error(`[pi-web-access] Failed to inspect shortcuts in ${configPath}:`, error);
+		} catch {
+			console.error(`[pi-web-access] Failed to inspect shortcuts in ${configPath}`);
 			return defaults;
 		}
 	}
