@@ -12,6 +12,7 @@ export interface OAuthCallbackServerOptions<T> {
 	redirectHost?: string;
 	state?: string;
 	complete: (code: string) => Promise<T>;
+	authorizationOnly?: boolean;
 	signal?: AbortSignal;
 	timeoutMs?: number;
 }
@@ -82,7 +83,10 @@ export async function startOAuthCallbackServer<T>(
 			claimed = true;
 			try {
 				const value = await options.complete(code);
-				sendPage(response, 200, oauthSuccessHtml(`Signed in to ${providerName}. You may now close this page.`));
+				const page = options.authorizationOnly
+					? oauthSuccessHtml("Return to the terminal for the result.", "Authorization received")
+					: oauthSuccessHtml(`Signed in to ${providerName}. You may now close this page.`);
+				sendPage(response, 200, page);
 				finish({ value });
 			} catch (error) {
 				const failure = error instanceof Error ? error : new Error(String(error));

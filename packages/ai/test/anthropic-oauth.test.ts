@@ -38,14 +38,17 @@ function getJsonBody(init?: RequestInit): Record<string, string> {
 	return JSON.parse(init.body) as Record<string, string>;
 }
 
-function manualSetupInteraction(): ProviderAuthInteraction {
-	let state: string | null = null;
+function manualSetupInteraction(format?: (redirect: string, state: string) => string): ProviderAuthInteraction {
+	let state = "";
 	return {
 		signal: neverAbortedSignal,
 		notify: (event) => {
-			if (event.type === "auth_url") state = new URL(event.url).searchParams.get("state");
+			if (event.type === "auth_url") state = new URL(event.url).searchParams.get("state") ?? "";
 		},
-		prompt: async () => `manual-code#${state}`,
+		prompt: async (prompt) => {
+			assert.equal(prompt.type, "manual_code");
+			return format ? format(prompt.placeholder!, state) : `manual-code#${state}`;
+		},
 	};
 }
 
@@ -109,6 +112,7 @@ describe("Anthropic OAuth", () => {
 		let state = "";
 		let manualSignal: AbortSignal | undefined;
 		let wrongStateStatus: number | undefined;
+		let callbackPage: Promise<Response> | undefined;
 		const token = await requestAnthropicSetupToken({
 			signal: neverAbortedSignal,
 			notify: (event) => {
@@ -122,12 +126,17 @@ describe("Anthropic OAuth", () => {
 				callback.search = "code=wrong-code&state=wrong-state";
 				wrongStateStatus = (await loopback(callback)).status;
 				callback.search = `code=browser-code&state=${state}`;
-				await loopback(callback);
+				callbackPage = loopback(callback);
+				await callbackPage;
 				return "";
 			},
 		});
 		assert.equal(token, "setup-token");
 		assert.equal(wrongStateStatus, 400);
+		const page = await (await callbackPage!).text();
+		assert.match(page, /Authorization received/);
+		assert.match(page, /Return to the terminal for the result/);
+		assert.doesNotMatch(page, /signed in|authentication successful/i);
 		assert.equal(manualSignal?.aborted, true);
 		assert.equal(exchange.mock.calls.length, 1);
 		assert.equal(getJsonBody(exchange.mock.calls[0][1]).code, "browser-code");
@@ -163,6 +172,41 @@ describe("Anthropic OAuth", () => {
 			assert.equal(exchange.mock.calls.length, 0);
 		},
 	);
+
+	it.each([
+		"https://other.example/callback?code=code&state=STATE",
+		"REDIRECT/other?code=code&state=STATE",
+		"REDIRECT?code=code&state=STATE#fragment",
+		"REDIRECT?code=code&state=STATE&code=other",
+		"REDIRECT?code=code&state=STATE&state=other",
+		"REDIRECT?code=code&state=STATE&error=access_denied",
+		"REDIRECT?code=code&state=STATE&error_description=denied",
+		"REDIRECT?code=%ZZ&state=STATE",
+		"REDIRECT?code=code&state=STATE&",
+		"code=code&state=STATE",
+		"code#STATE#other",
+		"https://other.example/#STATE",
+	] as const)("rejects malformed or untrusted setup input with matching state: %s", async (input) => {
+		const exchange = vi.fn(async () => jsonResponse({ access_token: "token" }));
+		vi.stubGlobal("fetch", exchange);
+		const interaction = manualSetupInteraction((redirect, state) =>
+			input.replace("REDIRECT", redirect).replace("STATE", state),
+		);
+		await assert.rejects(requestAnthropicSetupToken(interaction));
+		assert.equal(exchange.mock.calls.length, 0);
+	});
+
+	it("rejects a manual setup callback with userinfo even when its origin matches", async () => {
+		const exchange = vi.fn(async () => jsonResponse({ access_token: "token" }));
+		vi.stubGlobal("fetch", exchange);
+		const interaction = manualSetupInteraction((redirect, state) => {
+			const url = new URL(redirect);
+			url.username = "user";
+			return `${url}?code=code&state=${state}`;
+		});
+		await assert.rejects(requestAnthropicSetupToken(interaction));
+		assert.equal(exchange.mock.calls.length, 0);
+	});
 
 	it("does not open a browser or prompt for an already cancelled setup request", async () => {
 		const notify = vi.fn();

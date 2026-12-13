@@ -92,6 +92,24 @@ function parseAuthorizationInput(input: string): { code?: string; state?: string
 	return { code: value };
 }
 
+function parseSetupAuthorizationCode(input: string, redirectUri: string, state: string): string | undefined {
+	const value = input.trim();
+	const prefix = `${redirectUri}?`;
+	let code: string | null;
+	if (value.startsWith(prefix)) {
+		const query = value.slice(prefix.length);
+		if (/[#?\s]/.test(query) || query.split("&").length !== 2) return undefined;
+		const params = new URLSearchParams(query);
+		if (params.get("state") !== state) return undefined;
+		code = params.get("code");
+	} else {
+		const parts = value.split("#");
+		if (parts.length !== 2 || parts[1] !== state) return undefined;
+		code = parts[0];
+	}
+	return code && /^[A-Za-z0-9._~+/-]+=*$/.test(code) ? code : undefined;
+}
+
 function formatErrorDetails(error: unknown): string {
 	if (error instanceof Error) {
 		const details: string[] = [`${error.name}: ${error.message}`];
@@ -220,6 +238,7 @@ async function authorizeInBrowser(
 			redirectHost: "localhost",
 			state,
 			complete: async (code) => code,
+			authorizationOnly: purpose === "setup-token",
 			signal: interaction.signal,
 		});
 	const callback = await startCallbackServer(CALLBACK_PORT)
@@ -256,11 +275,11 @@ async function authorizeInBrowser(
 		let code: string | undefined;
 		if (result.type === "callback") {
 			code = result.value;
+		} else if (purpose === "setup-token") {
+			code = parseSetupAuthorizationCode(result.input, redirectUri, state);
 		} else {
 			const parsed = parseAuthorizationInput(result.input);
-			if ((purpose === "setup-token" || parsed.state) && parsed.state !== state) {
-				throw new Error("OAuth state mismatch");
-			}
+			if (parsed.state && parsed.state !== state) throw new Error("OAuth state mismatch");
 			code = parsed.code;
 		}
 
