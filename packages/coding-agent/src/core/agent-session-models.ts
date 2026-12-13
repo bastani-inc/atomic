@@ -262,9 +262,9 @@ export async function _cycleScopedModel(
 	direction: "forward" | "backward",
 	options: ModelMutationOptions,
 ): Promise<ModelCycleResult | undefined> {
-	const scopedModels = refreshScopedModelsFromRegistry(this).filter((scoped) =>
-		this._modelRuntime.hasConfiguredAuth(scoped.model.provider),
-	);
+	const providers = new Set(this._scopedModels.map(({ model }) => model.provider));
+	const configured = new Set([...providers].filter((provider) => this._modelRuntime.hasConfiguredAuth(provider)));
+	const scopedModels = refreshScopedModelsFromRegistry(this).filter(({ model }) => configured.has(model.provider));
 	const currentModel = this.model;
 	const currentIndex = scopedModels.findIndex((sm) => modelsAreEqual(sm.model, currentModel));
 	const nextIndex = getNextCycleIndex(currentIndex, scopedModels.length, direction);

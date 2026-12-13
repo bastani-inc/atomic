@@ -205,6 +205,21 @@ describe("agent session service model paths", () => {
 		}
 	});
 
+	it("cycles to a scoped model on the first attempt after a shared credential is added", async () => {
+		const harness = await createHarness();
+		try {
+			const { session, authStorage } = harness;
+			const model = session.modelRuntime.getModels("groq")[0];
+			assert.ok(model);
+			session.setScopedModels([{ model }]);
+			assert.equal(await session.cycleModel(), undefined);
+			await authStorage.modify("groq", async () => ({ type: "api_key", key: "test-key" }));
+			assert.equal((await session.cycleModel())?.model.id, model.id);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("does not cycle to a removed scoped model or fall back to unrelated available models", async () => {
 		const home = mkdtempSync(join(tmpdir(), "atomic-removed-model-scope-"));
 		tempDirs.push(home);
