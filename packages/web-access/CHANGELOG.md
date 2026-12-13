@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.12.9] - 2026-12-13
+
+### Fixed
+
+- `/reload` now picks up changes to web search keys, providers, and shortcuts without restarting Atomic. Invalid JSON diagnostics no longer include configuration text.
+
 ## [0.12.9-alpha.1] - 2026-12-13
 
 ### Fixed

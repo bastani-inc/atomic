@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.12.9] - 2026-12-13
+
+### Fixed
+
+- After `/reload`, new subagents read updated skills even when an edit preserves the file timestamp.
+
 ## [0.12.9-alpha.1] - 2026-12-13
 
 ### Fixed
