@@ -91,12 +91,8 @@ function renderPage(options: { title: string; heading: string; message: string; 
 </html>`;
 }
 
-export function oauthSuccessHtml(message: string): string {
-	return renderPage({
-		title: "Authentication successful",
-		heading: "Authentication successful",
-		message,
-	});
+export function oauthSuccessHtml(message: string, heading = "Authentication successful"): string {
+	return renderPage({ title: heading, heading, message });
 }
 
 export function oauthErrorHtml(message: string, details?: string): string {

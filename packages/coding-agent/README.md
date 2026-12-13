@@ -590,6 +590,7 @@ A subcommand does one job and exits without starting a session. `atomic --help` 
   atomic list                      List installed packages
   atomic config [-l]               Turn extensions, skills, prompts, and themes on or off
   atomic auth <command>            Sign in or out, check a provider, or print a credential
+  atomic claude setup-token        Print a one-year Claude subscription token without saving it
   atomic usage [--json]            Show usage for signed-in accounts
   atomic mcp <command>             Configure MCP servers, check connections, and sign in
   atomic storage <command>         Check and set up session storage; export and import sessions; free disk space

@@ -31,6 +31,8 @@ const ANTHROPIC_BROWSER_LOGIN_METHOD = "browser";
 const ANTHROPIC_COPY_CODE_LOGIN_METHOD = "copy_code";
 /** Tokens count as expired this long before Anthropic says they do. */
 const EXPIRY_SKEW_MS = 5 * 60 * 1000;
+const SETUP_TOKEN_SCOPE = "user:inference";
+const SETUP_TOKEN_LIFETIME_SECONDS = 31_536_000;
 const SCOPES =
 	"org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 
@@ -90,6 +92,24 @@ function parseAuthorizationInput(input: string): { code?: string; state?: string
 	return { code: value };
 }
 
+function parseSetupAuthorizationCode(input: string, redirectUri: string, state: string): string | undefined {
+	const value = input.trim();
+	const prefix = `${redirectUri}?`;
+	let code: string | null;
+	if (value.startsWith(prefix)) {
+		const query = value.slice(prefix.length);
+		if (/[#?\s]/.test(query) || query.split("&").length !== 2) return undefined;
+		const params = new URLSearchParams(query);
+		if (params.get("state") !== state) return undefined;
+		code = params.get("code");
+	} else {
+		const parts = value.split("#");
+		if (parts.length !== 2 || parts[1] !== state) return undefined;
+		code = parts[0];
+	}
+	return code && /^[A-Za-z0-9._~+/-]+=*$/.test(code) ? code : undefined;
+}
+
 function formatErrorDetails(error: unknown): string {
 	if (error instanceof Error) {
 		const details: string[] = [`${error.name}: ${error.message}`];
@@ -107,9 +127,15 @@ function formatErrorDetails(error: unknown): string {
 	return String(error);
 }
 
-async function postJson(url: string, body: Record<string, string | number>, signal: AbortSignal): Promise<string> {
+async function postJson(
+	url: string,
+	body: Record<string, string | number>,
+	signal: AbortSignal,
+	redirect: "follow" | "error" = "follow",
+): Promise<string> {
 	const response = await fetch(url, {
 		method: "POST",
+		redirect,
 		headers: {
 			"Content-Type": "application/json",
 			Accept: "application/json",
@@ -135,30 +161,41 @@ async function postJson(url: string, body: Record<string, string | number>, sign
 	return responseBody;
 }
 
-async function exchangeAuthorizationCode(
-	code: string,
-	state: string,
-	verifier: string,
-	redirectUri: string,
+interface AuthorizationCode {
+	code: string;
+	state: string;
+	verifier: string;
+	redirectUri: string;
+}
+
+function postAuthorizationCode(
+	auth: AuthorizationCode,
 	signal: AbortSignal,
-): Promise<OAuthCredential> {
+	purpose: "login" | "setup-token",
+): Promise<string> {
+	return postJson(
+		TOKEN_URL,
+		{
+			grant_type: "authorization_code",
+			client_id: CLIENT_ID,
+			code: auth.code,
+			state: auth.state,
+			redirect_uri: auth.redirectUri,
+			code_verifier: auth.verifier,
+			...(purpose === "setup-token" ? { expires_in: SETUP_TOKEN_LIFETIME_SECONDS } : {}),
+		},
+		AbortSignal.any([signal, AbortSignal.timeout(AUTHORIZATION_CODE_EXCHANGE_TIMEOUT_MS)]),
+		purpose === "setup-token" ? "error" : "follow",
+	);
+}
+
+async function exchangeAuthorizationCode(auth: AuthorizationCode, signal: AbortSignal): Promise<OAuthCredential> {
 	let responseBody: string;
 	try {
-		responseBody = await postJson(
-			TOKEN_URL,
-			{
-				grant_type: "authorization_code",
-				client_id: CLIENT_ID,
-				code,
-				state,
-				redirect_uri: redirectUri,
-				code_verifier: verifier,
-			},
-			AbortSignal.any([signal, AbortSignal.timeout(AUTHORIZATION_CODE_EXCHANGE_TIMEOUT_MS)]),
-		);
+		responseBody = await postAuthorizationCode(auth, signal, "login");
 	} catch (error) {
 		throw new Error(
-			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatErrorDetails(error)}`,
+			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${auth.redirectUri}; response_type=authorization_code; details=${formatErrorDetails(error)}`,
 		);
 	}
 
@@ -186,8 +223,12 @@ async function exchangeAuthorizationCode(
 	};
 }
 
-async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+async function authorizeInBrowser(
+	interaction: ProviderAuthInteraction,
+	purpose: "login" | "setup-token",
+): Promise<AuthorizationCode> {
 	const { verifier, challenge } = await generatePKCE();
+	const state = purpose === "setup-token" ? crypto.randomUUID() : verifier;
 	const startCallbackServer = (port: number) =>
 		startOAuthCallbackServer({
 			providerName: "Anthropic",
@@ -195,8 +236,9 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 			port,
 			path: CALLBACK_PATH,
 			redirectHost: "localhost",
-			state: verifier,
+			state,
 			complete: async (code) => code,
+			authorizationOnly: purpose === "setup-token",
 			signal: interaction.signal,
 		});
 	const callback = await startCallbackServer(CALLBACK_PORT)
@@ -205,15 +247,16 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 	const redirectUri = callback?.redirectUri ?? REDIRECT_URI;
 
 	try {
+		interaction.signal.throwIfAborted();
 		const authParams = new URLSearchParams({
 			code: "true",
 			client_id: CLIENT_ID,
 			response_type: "code",
 			redirect_uri: redirectUri,
-			scope: SCOPES,
+			scope: purpose === "setup-token" ? SETUP_TOKEN_SCOPE : SCOPES,
 			code_challenge: challenge,
 			code_challenge_method: "S256",
-			state: verifier,
+			state,
 		});
 		interaction.notify({
 			type: "auth_url",
@@ -223,26 +266,56 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 		});
 
 		const result = await waitForCallbackOrManualInput(interaction, callback, {
-			message: "Complete login in your browser, or paste the authorization code / redirect URL here:",
+			message:
+				purpose === "setup-token"
+					? "Approve the request in your browser, or paste the final redirect URL or code#state here:"
+					: "Complete login in your browser, or paste the authorization code / redirect URL here:",
 			placeholder: redirectUri,
 		});
 		let code: string | undefined;
-		let state = verifier;
 		if (result.type === "callback") {
 			code = result.value;
+		} else if (purpose === "setup-token") {
+			code = parseSetupAuthorizationCode(result.input, redirectUri, state);
 		} else {
 			const parsed = parseAuthorizationInput(result.input);
-			if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
+			if (parsed.state && parsed.state !== state) throw new Error("OAuth state mismatch");
 			code = parsed.code;
-			state = parsed.state ?? verifier;
 		}
 
 		if (!code) throw new Error("Missing authorization code");
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-		return await exchangeAuthorizationCode(code, state, verifier, redirectUri, interaction.signal);
+		return { code, state, verifier, redirectUri };
 	} finally {
 		callback?.close();
 	}
+}
+
+export async function requestAnthropicSetupToken(interaction: ProviderAuthInteraction): Promise<string> {
+	const { signal } = interaction;
+	let grant: Record<string, unknown> | null;
+	try {
+		const auth = await authorizeInBrowser(interaction, "setup-token");
+		signal.throwIfAborted();
+		const response = await postAuthorizationCode(auth, signal, "setup-token");
+		signal.throwIfAborted();
+		grant = JSON.parse(response);
+	} catch {
+		if (signal.aborted) throw new Error("Anthropic setup token request cancelled.");
+		throw new Error("Anthropic setup token exchange failed.");
+	}
+	if (
+		typeof grant?.access_token !== "string" ||
+		!/^[A-Za-z0-9._~+/-]+=*$/.test(grant.access_token) ||
+		grant.error !== undefined ||
+		(grant.token_type !== undefined &&
+			(typeof grant.token_type !== "string" || grant.token_type.toLowerCase() !== "bearer")) ||
+		(grant.scope !== undefined && grant.scope !== SETUP_TOKEN_SCOPE) ||
+		(grant.expires_in !== undefined && grant.expires_in !== SETUP_TOKEN_LIFETIME_SECONDS)
+	) {
+		throw new Error("Invalid Anthropic setup token response.");
+	}
+	return grant.access_token;
 }
 
 async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
@@ -273,11 +346,8 @@ async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Pro
 	if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
 	if (!parsed.code) throw new Error("Missing authorization code");
 	interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-	return await exchangeAuthorizationCode(
-		parsed.code,
-		parsed.state ?? verifier,
-		verifier,
-		COPY_CODE_REDIRECT_URI,
+	return exchangeAuthorizationCode(
+		{ code: parsed.code, state: parsed.state ?? verifier, verifier, redirectUri: COPY_CODE_REDIRECT_URI },
 		interaction.signal,
 	);
 }
@@ -347,7 +417,7 @@ export const anthropicOAuth: OAuthAuth = {
 			throw new Error(`Unknown Anthropic login method: ${method}`);
 		}
 
-		return loginAnthropic(interaction);
+		return exchangeAuthorizationCode(await authorizeInBrowser(interaction, "login"), interaction.signal);
 	},
 
 	refresh: (credential, signal) => refreshAnthropicToken(credential, signal),

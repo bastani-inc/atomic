@@ -1,4 +1,10 @@
 import { registerBundledOAuthFlowLoaders } from "./auth/oauth/load.ts";
+import type { ProviderAuthInteraction } from "./auth/types.js";
+
+export async function requestAnthropicSetupToken(interaction: ProviderAuthInteraction): Promise<string> {
+	const anthropic = await import("./auth/oauth/anthropic.ts");
+	return anthropic.requestAnthropicSetupToken(interaction);
+}
 
 /**
  * Registers OAuth flow loaders with literal dynamic imports, for Node bundles

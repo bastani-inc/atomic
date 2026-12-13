@@ -99,6 +99,26 @@ afterEach(() => {
 	rmSync(agentDir, { recursive: true, force: true });
 });
 
+test("claude setup-token prints a new credential without replacing a saved login or starting a session", async () => {
+	const saved = { anthropic: { type: "api_key", key: "test-existing" } };
+	writeAuth(saved);
+	const { stdoutText, stderrText } = terminal();
+	const listeners = sigintListeners();
+	const create = vi.spyOn(ModelRuntime, "create");
+	vi.doMock("@bastani/atomic-ai/lazy-oauth", () => ({ requestAnthropicSetupToken: async () => "test-issued" }));
+	try {
+		const exit = await runMain(["claude", "setup-token"]);
+		assert.equal(exit.code, 0);
+		assert.match(stdoutText(), /\ntest-issued\n$/);
+		assert.equal(stderrText(), "");
+		assert.deepEqual(readAuth(), saved);
+		assert.deepEqual(sigintListeners(), listeners);
+		assert.equal(create.mock.calls.length, 0);
+	} finally {
+		vi.doUnmock("@bastani/atomic-ai/lazy-oauth");
+	}
+});
+
 describe("atomic auth login and logout from main", () => {
 	test("logs out without starting a session and ignores --offline", async () => {
 		writeAuth({
