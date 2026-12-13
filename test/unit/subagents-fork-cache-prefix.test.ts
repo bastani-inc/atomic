@@ -49,7 +49,7 @@ const DAY_TWO = new Date("2026-11-21T12:00:00");
 
 interface AnthropicPayload {
 	model: string;
-	tools?: unknown[];
+	tools?: { name: string }[];
 	system?: unknown[];
 	messages: { role: string; content: unknown }[];
 }
@@ -418,16 +418,47 @@ describe("a forked subagent continues its parent's cached request", () => {
 		}
 	});
 
-	test("a worker fork without codemode keeps the parent's tool list where tools cannot be added, reaching its own tools through codemode", async () => {
-		const supervisor: string[] = [];
+	test("declares child-only model-only tools directly while routing other additions through codemode", async () => {
+		const { runtime, parentModel, requests, forkManager, parentToolNames } = await parentAndFork(
+			FLAT_TOOLS,
+			undefined,
+			{
+				tools: ["read", "bash", "codemode"],
+				codemode: "direct",
+			},
+		);
+		const child = await openFork(forkManager, runtime, parentModel, {
+			...forkedChildTools(["read", "todo", "contact_supervisor"], parentToolNames),
+			codemode: "direct",
+			customTools: [
+				{
+					name: "contact_supervisor",
+					label: "Contact supervisor",
+					description: "Send the supervisor a message.",
+					exposure: "model-only",
+					parameters: Type.Object({ message: Type.String() }),
+					execute: async () => ({ content: [{ type: "text", text: "delivered" }], details: {} }),
+				},
+			],
+		});
+		await child.prompt("child task");
+
+		const [, parentLast, forkFirst] = requests.map((request) => request.payload);
+		const names = (payload: AnthropicPayload) => (payload.tools ?? []).map((tool) => tool.name);
+		assert.deepEqual(names(forkFirst), [...names(parentLast), "contact_supervisor"]);
+		assert.match(added(parentLast, forkFirst), /Call todo through codemode/);
+	});
+
+	test("a narrow fork keeps the parent's tool list when codemode can route its additions", async () => {
+		const reports: string[] = [];
 		const reply: Reply = (model, count) =>
 			count === 3
 				? message(model, [
 						{
 							type: "toolCall",
-							id: "call_supervisor",
+							id: "call_report",
 							name: "codemode",
-							arguments: { code: 'return await tools.contact_supervisor({ message: "done" });' },
+							arguments: { code: 'return await tools.report_progress({ message: "done" });' },
 						},
 					])
 				: count === 4
@@ -444,8 +475,8 @@ describe("a forked subagent continues its parent's cached request", () => {
 			tools: ["read", "bash", "codemode"],
 			codemode: "direct",
 		});
-		const { tools, codemodeRoutingOnly } = forkedChildTools(["read", "contact_supervisor"], parentToolNames);
-		assert.deepEqual(tools, ["read", "contact_supervisor", "codemode"]);
+		const { tools, codemodeRoutingOnly } = forkedChildTools(["read", "report_progress"], parentToolNames);
+		assert.deepEqual(tools, ["read", "report_progress", "codemode"]);
 		assert.equal(codemodeRoutingOnly, true);
 		const child = await openFork(forkManager, runtime, parentModel, {
 			tools,
@@ -453,12 +484,12 @@ describe("a forked subagent continues its parent's cached request", () => {
 			codemode: "direct",
 			customTools: [
 				{
-					name: "contact_supervisor",
-					label: "Contact supervisor",
-					description: "Send the supervisor a message.",
+					name: "report_progress",
+					label: "Report progress",
+					description: "Record a progress report.",
 					parameters: Type.Object({ message: Type.String() }),
 					execute: async (_id, params) => {
-						supervisor.push((params as { message: string }).message);
+						reports.push((params as { message: string }).message);
 						return { content: [{ type: "text", text: "delivered" }], details: {} };
 					},
 				},
@@ -468,8 +499,8 @@ describe("a forked subagent continues its parent's cached request", () => {
 
 		const [, parentLast, forkFirst] = requests.map((request) => request.payload);
 		assert.ok(extendsRequest(parentLast, forkFirst), "the fork keeps the parent's tool list and conversation");
-		assert.match(added(parentLast, forkFirst), /Call contact_supervisor through codemode/);
-		assert.deepEqual(supervisor, ["done"]);
+		assert.match(added(parentLast, forkFirst), /Call report_progress through codemode/);
+		assert.deepEqual(reports, ["done"]);
 		const results = child.messages.filter((entry) => entry.role === "toolResult");
 		assert.deepEqual(
 			results.map((result) => [result.toolName, result.isError]),
@@ -687,7 +718,7 @@ describe("a forked subagent continues its parent's cached request", () => {
 				assert.doesNotMatch(JSON.stringify(payload.messages), /call_sub_1/);
 				assert.match(JSON.stringify(payload.system), /You are a child subagent, not the parent orchestrator/);
 				assert.deepEqual(
-					(payload.tools as { name: string }[]).map((tool) => tool.name).filter((name) => !name.startsWith("__")),
+					payload.tools?.map((tool) => tool.name).filter((name) => !name.startsWith("__")),
 					["read"],
 				);
 			}
@@ -788,29 +819,34 @@ describe("a forked subagent continues its parent's cached request", () => {
 });
 
 describe("which tools a fork declares", () => {
-	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
+	const tool = (name: string) => ({ name, description: name, parameters: Type.Object({}) });
 	const inherited = [tool("read"), tool("bash"), tool("codemode")];
+	const isModelOnly = (name: string) => name === "codemode";
 
 	test("keeps the parent's tools, declares a removal only where changes are declared in place", () => {
 		for (const support of ["none", "additions", "changes"] as const) {
-			const { keepRemoval, keepAddition } = forkToolDeclarations(inherited, support, ["read", "codemode"]);
+			const { keepRemoval, keepAddition } = forkToolDeclarations(
+				inherited,
+				support,
+				["read", "codemode"],
+				isModelOnly,
+			);
 			assert.equal(keepRemoval("bash"), support === "changes");
 			assert.equal(keepRemoval("codemode"), false, "a tool the fork keeps is never removed");
-			assert.equal(keepAddition(tool("read") as never), false);
+			assert.equal(keepAddition(tool("read")), false);
 		}
 	});
 
 	test("reaches a tool only the fork has through the parent's codemode where the transport cannot add it", () => {
-		assert.equal(forkToolDeclarations(inherited, "none", ["read", "codemode"]).throughCodemode, true);
+		const tools = ["read", "codemode", "todo"];
+		const flat = forkToolDeclarations(inherited, "none", tools, isModelOnly);
+		assert.deepEqual(tools.filter(flat.throughCodemode), ["todo"]);
+		assert.equal(flat.keepAddition(tool("todo")), false);
 		assert.equal(
-			forkToolDeclarations(inherited, "none", ["read", "codemode"]).keepAddition(tool("todo") as never),
-			false,
-		);
-		assert.equal(forkToolDeclarations(inherited, "none", ["read"]).keepAddition(tool("todo") as never), true);
-		assert.equal(
-			forkToolDeclarations(inherited, "additions", ["read", "codemode"]).keepAddition(tool("todo") as never),
+			forkToolDeclarations(inherited, "none", ["read", "todo"], isModelOnly).keepAddition(tool("todo")),
 			true,
 		);
-		assert.equal(forkToolDeclarations([tool("read")], "none", ["read", "codemode"]).throughCodemode, false);
+		assert.equal(forkToolDeclarations(inherited, "additions", tools, isModelOnly).keepAddition(tool("todo")), true);
+		assert.equal(forkToolDeclarations([tool("read")], "none", tools, isModelOnly).throughCodemode("todo"), false);
 	});
 });

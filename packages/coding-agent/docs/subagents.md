@@ -58,6 +58,8 @@ The following table lists each bundled agent, its default context, whether it ed
 | `code-simplifier` | Simplify recent changes while preserving behavior. | `fresh` | Yes | `tdd`, `qlty`, `no-comments`, `how`, `why` |
 | `worker` | Implement an approved task, validate the change, and escalate scope decisions. | `fork` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, `no-comments` |
 
+The `worker`, `debugger`, and `code-simplifier` agents inherit the tools of the parent session, including codemode and MCP. Parent exclusions and explicit agent tool lists still apply. Read-only agents keep their tool lists.
+
 `worker` also enables `defaultProgress: true` (isolated run-scoped `progress.md`), `inheritProjectContext: true`, and `inheritSkills: false`.
 
 ### Browse agents with `/agents`
@@ -112,7 +114,7 @@ Use `fork` when a subagent needs decisions already made in your main chat. A for
 In a fork, `inheritProjectContext` and `inheritSkills` do not hide what the main session already sent. Those flags apply only to `fresh` subagents. The tool allowlist of the subagent still applies:
 
 - A call to a tool that is not allowed returns an error that names the allowed tools.
-- Child-only tools that are not exposed directly run through `codemode`, which is limited to the allowed tools of the subagent.
+- Call model-only tools such as `contact_supervisor` directly. Use `codemode` for other child tools that the provider cannot add to the initial tool list.
 
 Fresh subagents inherit the main session's model registry, authentication, and workspace discovery settings. A subagent's tool list can only narrow permissions, never widen them beyond the main session.
 

@@ -394,6 +394,7 @@ export function _installAgentNextTurnRefresh(this: AgentSession): void {
 						toolChangeSupport(this.model?.compat),
 						this.getActiveToolNames(),
 						(name) => isToolDeclarationHidden(this, name),
+						(name) => this.getToolDefinition(name)?.exposure === "model-only",
 					)
 				: undefined;
 		if (recorded) return keepStrictToolRecord(guarded, recorded);

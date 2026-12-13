@@ -14,7 +14,9 @@ import { createCodemodeExtension } from "../../packages/coding-agent/src/extensi
 import { LATEST_PROTOCOL_VERSION } from "../../packages/coding-agent/src/extensions/mcp/client/index.js";
 import { loadMcpConfig, type McpExposure } from "../../packages/coding-agent/src/extensions/mcp/config.js";
 import { createMcpExtension } from "../../packages/coding-agent/src/extensions/mcp/index.js";
+import { assistant } from "../../packages/coding-agent/test/helpers/agent-view-screen.js";
 import { closeServers, listen, readBody } from "../../packages/coding-agent/test/mcp-client/helpers.js";
+import { discoverAgents } from "../../packages/subagents/src/agents/agents.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.ts";
 
 const NATIVE_CHILD_SESSION_TIMEOUT_MS = 120_000;
@@ -113,7 +115,7 @@ async function nativeChild(
 							}),
 						},
 					]),
-			createCodemodeExtension({ models: false }),
+			{ name: "codemode", builtin: true, factory: createCodemodeExtension({ models: false }) },
 		],
 	});
 	await resourceLoader.reload();
@@ -227,6 +229,39 @@ test(
 				session.getAllTools().some((tool) => tool.name === "mcp__github__delete_repo"),
 				false,
 			);
+		} finally {
+			session.dispose();
+		}
+	},
+	NATIVE_CHILD_SESSION_TIMEOUT_MS,
+);
+
+test.each(["worker", "debugger", "code-simplifier"])(
+	"the built-in %s can call a codemode MCP tool without a settings override",
+	async (name) => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-builtin-agent-"));
+		roots.push(root);
+		process.env.ATOMIC_CODING_AGENT_DIR = root;
+		const { agents } = await discoverAgents(root, "user", { projectTrusted: false });
+		const agent = agents.find((candidate) => candidate.name === name && candidate.source === "builtin");
+		assert.ok(agent);
+		const { session, calls } = await nativeChild({
+			tools: agent.tools,
+			mcpDirectTools: agent.mcpDirectTools,
+			exposure: "codemode",
+			excludedTools: ["ask_user_question"],
+		});
+		try {
+			assert.ok(!session.getActiveToolNames().includes("ask_user_question"));
+			const codemode = session.agent.state.tools.find((tool) => tool.name === "codemode");
+			assert.ok(codemode);
+			session.agent.state.messages.push(assistant("Search the repository"));
+			await codemode.execute(
+				"builtin-mcp",
+				{ code: "await tools.mcp__github__search_code({})" },
+				new AbortController().signal,
+			);
+			assert.deepEqual(calls, ["search_code"]);
 		} finally {
 			session.dispose();
 		}

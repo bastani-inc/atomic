@@ -227,8 +227,8 @@ describe("subagent skill resolution", () => {
 		}
 		assert.doesNotMatch(debuggerRow, /`browser`/);
 		assert.match(guidance, /`tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills/);
-		assert.match(guidance, /Every builtin agent declares `intercom` for live coordination/);
-		assert.match(guidance, /`debugger` and `worker` also declare `contact_supervisor`/);
+		assert.match(guidance, /including codemode and MCP/);
+		assert.match(guidance, /Call `contact_supervisor` directly/);
 		assert.match(guidance, /Parent tool restrictions and disabled Intercom still apply/);
 		assert.doesNotMatch(guidance, /None of the builtin specialists carry the `intercom` tool/);
 		assert.doesNotMatch(guidance, /Builtin specialists do not have `intercom`/);

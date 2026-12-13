@@ -7,7 +7,6 @@ description: |
   - Cleanup right after implementing a feature ("clean up the payment module").
   - Production-quality refinement of a working draft ("ugly but working CSV parser").
   - Code that has gotten messy after several iterations.
-tools: read, edit, write, search, find, ls, bash, todo, intercom
 model: auto
 skills: tdd, qlty, no-comments, how, why
 ---

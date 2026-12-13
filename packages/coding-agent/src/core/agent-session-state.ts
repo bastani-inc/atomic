@@ -567,8 +567,12 @@ function forkOf(
 	const hidden = new Set(fork.hiddenTools ?? []);
 	const inherited = getCurrentTools(messages).filter((tool) => !hidden.has(tool.name));
 	const callable = session.getActiveToolNames();
-	const { throughCodemode } = forkToolDeclarations(inherited, toolChangeSupport(session.model?.compat), callable);
-	const declared = new Set(inherited.map((tool) => tool.name));
+	const { throughCodemode } = forkToolDeclarations(
+		inherited,
+		toolChangeSupport(session.model?.compat),
+		callable,
+		(name) => session.getToolDefinition(name)?.exposure === "model-only",
+	);
 	const sections = Object.entries(getCurrentSystemMessage(messages)?.sections ?? {}).flatMap(([name, text]) =>
 		text === null ? [] : [[name, text] as const],
 	);
@@ -577,7 +581,7 @@ function forkOf(
 		...(fork.hiddenTools?.length ? { hidden: fork.hiddenTools } : {}),
 		note: fork.note({
 			tools: callable,
-			throughCodemode: throughCodemode ? callable.filter((name) => !declared.has(name)) : [],
+			throughCodemode: callable.filter(throughCodemode),
 		}),
 	};
 }

@@ -229,24 +229,26 @@ export function carriedTransformedPrompt(messages: readonly AgentMessage[]): Tra
  * Which tools a fork that continues a conversation declares: the conversation's own declarations are kept, whatever
  * the fork may call (it refuses a call to a tool it lacks). The removal of a tool the fork cannot call (`callable`
  * names the tools it can) is declared only where the transport declares changes in place. A tool only the fork has
- * is declared where the transport can add it in place; otherwise it is reached through the conversation's codemode
- * when the fork has codemode too, and declared (changing the top-level tool list) when not.
+ * is declared where the transport can add it in place; otherwise shared codemode routes it unless it is model-only.
+ * Model-only tools and tools without a shared codemode must change the top-level tool list.
  */
 export function forkToolDeclarations(
 	inherited: readonly Tool[],
 	support: ToolChangeSupport,
 	callable: readonly string[],
+	isModelOnly: (name: string) => boolean,
 ): {
 	readonly keepRemoval: (name: string) => boolean;
 	readonly keepAddition: (tool: Tool) => boolean;
-	readonly throughCodemode: boolean;
+	readonly throughCodemode: (name: string) => boolean;
 } {
 	const declared = new Set(inherited.map((tool) => tool.name));
 	const own = new Set(callable);
-	const throughCodemode = support === "none" && own.has("codemode") && declared.has("codemode");
+	const routeAdditions = support === "none" && own.has("codemode") && declared.has("codemode");
+	const throughCodemode = (name: string) => routeAdditions && !declared.has(name) && !isModelOnly(name);
 	return {
 		keepRemoval: (name) => support === "changes" && !own.has(name),
-		keepAddition: (tool) => !declared.has(tool.name) && !throughCodemode,
+		keepAddition: (tool) => !declared.has(tool.name) && !throughCodemode(tool.name),
 		throughCodemode,
 	};
 }
@@ -279,6 +281,7 @@ export function projectTransformedPrompt(
 	toolSupport: ToolChangeSupport,
 	callable: readonly string[],
 	isHidden: (name: string) => boolean,
+	isModelOnly: (name: string) => boolean,
 ): AgentMessage[] | undefined {
 	const index = headIndex(messages, owner);
 	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
@@ -289,6 +292,7 @@ export function projectTransformedPrompt(
 				getCurrentTools(messages.slice(0, index)).filter((tool) => !inheritedHidden.has(tool.name)),
 				toolSupport,
 				callable,
+				isModelOnly,
 			)
 		: undefined;
 	const shown = (hidden: (name: string) => boolean) => (tool: { readonly name: string }) => !hidden(tool.name);

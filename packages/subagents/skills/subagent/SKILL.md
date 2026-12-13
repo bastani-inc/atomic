@@ -39,7 +39,7 @@ Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, 
 
 Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses your configured default model at its default thinking level, else the launching session's model). Concrete model overrides run as named and fall back only to the agent's own `fallbackModels`. Inspect effective config with `subagent({ action: "get", agent: "debugger" })` or customize persistently under `subagents.agentOverrides` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
 
-Every builtin agent declares `intercom` for live coordination with the supervisor and same-group peers; `debugger` and `worker` also declare `contact_supervisor`. While Atomic's Intercom bridge is active (the default, `intercomBridge.mode: "always"`), Atomic adds both `intercom` and `contact_supervisor` to every subagent, so any child can escalate. Parent tool restrictions and disabled Intercom still apply.
+`worker`, `debugger`, and `code-simplifier` inherit the parent’s tools, including codemode and MCP. Read-only specialists keep their tool lists. While Atomic's Intercom bridge is active (the default, `intercomBridge.mode: "always"`), Atomic adds both `intercom` and `contact_supervisor` to every subagent, so any child can escalate. Parent tool restrictions and disabled Intercom still apply.
 
 ## Prompt specialist subagents
 
@@ -99,7 +99,7 @@ subagent({ action: "resume", id: childId, message: "Focus on the failing test fi
 
 ## Intercom and peer coordination
 
-All builtin specialists declare `intercom`; `debugger` and `worker` also declare `contact_supervisor`. While the Intercom bridge is active (the default), every subagent gets both tools, within parent tool restrictions.
+With the default Intercom bridge, each subagent can call `intercom` and `contact_supervisor` within parent tool restrictions. Call `contact_supervisor` directly, not through codemode.
 
 - **Default to peer-to-peer (swarm) coordination:** children in the same parallel batch or named `group` share an Intercom group. Siblings discover each other with `intercom({ action: "list" })` and `send`/`ask` directly to exchange file paths, reproductions, ownership claims, and evidence-backed challenges rather than routing through the supervisor.
 - **Escalate decisions upward:** reserve `contact_supervisor` (`need_decision`, `interview_request`, `progress_update`) for supervisor decisions; answer inbound asks with `intercom({ action: "reply", message })`.
