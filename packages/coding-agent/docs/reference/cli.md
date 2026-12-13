@@ -24,6 +24,7 @@ A subcommand does one job and exits without starting a session. For worktree sna
 | [`atomic list`](#package-commands) | List installed packages |
 | [`atomic config [-l]`](#package-commands) | Turn extensions, skills, prompts, and themes on or off |
 | [`atomic auth <command>`](#credential-commands) | Sign in or out, check a provider, or print a credential |
+| [`atomic claude setup-token`](#claude-setup-token) | Create a one-year Claude subscription token for Claude Code |
 | [`atomic usage [--json]`](#subscription-usage) | Show usage for signed-in accounts |
 | [`atomic mcp <command>`](#mcp-commands) | Configure MCP servers, check connections, and sign in |
 | [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions; free disk space |
@@ -405,6 +406,15 @@ In these cases, Atomic writes auth help to **stderr**, and exits `0`:
 - You run bare `atomic auth` or `atomic auth help`.
 
 An unknown subcommand exits `1`, and lists all five valid commands. Help never writes to stdout, so raw credential export stdout is always a credential or empty.
+
+### `claude setup-token`
+
+Run `atomic claude setup-token` in a private interactive terminal to request a [one-year Claude Code token](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token) for CI or scripts. You need an eligible Claude subscription.
+
+1. Approve access in the browser. If it doesn't open, visit the URL in your terminal. If the browser can't connect back, paste the final redirect URL at the hidden prompt.
+2. Copy the token from the last line into your secret manager. Expose it to Claude Code as `CLAUDE_CODE_OAUTH_TOKEN`.
+
+The token grants inference access only. Atomic prints it once, refuses redirected input or output, and doesn't save it or change your existing login. Keep terminal recordings and scrollback private. To sign in to Atomic instead, run `atomic auth login anthropic`.
 
 ### `auth login` and `auth logout`
 

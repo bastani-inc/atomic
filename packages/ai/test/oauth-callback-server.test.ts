@@ -97,6 +97,24 @@ test("shared OAuth callback rejects an already-cancelled login before binding", 
 	);
 });
 
+test("cancelling login aborts the manual prompt even when no callback server is running", async () => {
+	const controller = new AbortController();
+	const pending = waitForCallbackOrManualInput(
+		{
+			signal: controller.signal,
+			notify: () => {},
+			prompt: async ({ signal }) => {
+				controller.abort();
+				signal?.throwIfAborted();
+				return "pasted-code";
+			},
+		},
+		undefined,
+		{ message: "Paste code", placeholder: "code" },
+	);
+	await assert.rejects(pending, { name: "AbortError" });
+});
+
 test("waitForCallbackOrManualInput propagates manual prompt rejection when no callback server is running", async () => {
 	let rejectPrompt!: (error: Error) => void;
 	const interaction = {

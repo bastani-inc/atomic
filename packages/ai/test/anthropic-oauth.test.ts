@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { Server } from "node:net";
 import { afterEach, describe, it, vi } from "vitest";
 import { anthropicOAuth } from "../src/auth/oauth/anthropic.js";
-import type { AuthEvent, AuthPrompt } from "../src/auth/types.js";
+import type { AuthEvent, AuthPrompt, ProviderAuthInteraction } from "../src/auth/types.js";
+import { requestAnthropicSetupToken } from "../src/lazy-oauth.js";
 
 const neverAbortedSignal = new AbortController().signal;
 
@@ -36,9 +38,144 @@ function getJsonBody(init?: RequestInit): Record<string, string> {
 	return JSON.parse(init.body) as Record<string, string>;
 }
 
+function manualSetupInteraction(): ProviderAuthInteraction {
+	let state: string | null = null;
+	return {
+		signal: neverAbortedSignal,
+		notify: (event) => {
+			if (event.type === "auth_url") state = new URL(event.url).searchParams.get("state");
+		},
+		prompt: async () => `manual-code#${state}`,
+	};
+}
+
 describe("Anthropic OAuth", () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it("exchanges a browser code for a one-year inference-only setup token without a refresh token", async () => {
+		const exchange = vi.fn(async (_input: string, _init: RequestInit) =>
+			jsonResponse({
+				access_token: "setup-token",
+				expires_in: 31536000,
+				scope: "user:inference",
+				token_type: "Bearer",
+			}),
+		);
+		vi.stubGlobal("fetch", exchange);
+		let url = "";
+		const token = await requestAnthropicSetupToken({
+			signal: neverAbortedSignal,
+			notify: (event) => {
+				if (event.type === "auth_url") url = event.url;
+			},
+			prompt: async (prompt) => {
+				assert.equal(prompt.type, "manual_code");
+				return `${prompt.placeholder}?code=setup-code&state=${new URL(url).searchParams.get("state")}`;
+			},
+		});
+		assert.equal(token, "setup-token");
+		const { origin, pathname, searchParams } = new URL(url);
+		assert.equal(origin + pathname, "https://claude.ai/oauth/authorize");
+		assert.equal(searchParams.get("scope"), "user:inference");
+		assert.equal(searchParams.get("code_challenge_method"), "S256");
+		assert.equal(exchange.mock.calls.length, 1);
+		const [endpoint, init] = exchange.mock.calls[0];
+		assert.equal(endpoint, "https://platform.claude.com/v1/oauth/token");
+		assert.equal(init.method, "POST");
+		assert.equal(init.redirect, "error");
+		const body = getJsonBody(init);
+		assert.equal(body.grant_type, "authorization_code");
+		assert.equal(body.code, "setup-code");
+		assert.equal(body.client_id, searchParams.get("client_id"));
+		assert.equal(body.redirect_uri, searchParams.get("redirect_uri"));
+		assert.equal(body.expires_in, 31536000);
+		assert.ok(body.state);
+		assert.equal(body.state, searchParams.get("state"));
+		assert.ok(!url.includes(body.code_verifier));
+		assert.equal(
+			createHash("sha256").update(body.code_verifier).digest("base64url"),
+			searchParams.get("code_challenge"),
+		);
+	});
+
+	it("accepts only the matching setup callback and dismisses the manual prompt", async () => {
+		const loopback = globalThis.fetch;
+		const exchange = vi.fn(async (_input: string, _init: RequestInit) =>
+			jsonResponse({ access_token: "setup-token", refresh_token: "not-returned" }),
+		);
+		vi.stubGlobal("fetch", exchange);
+		let state = "";
+		let manualSignal: AbortSignal | undefined;
+		let wrongStateStatus: number | undefined;
+		const token = await requestAnthropicSetupToken({
+			signal: neverAbortedSignal,
+			notify: (event) => {
+				if (event.type === "auth_url") state = new URL(event.url).searchParams.get("state") ?? "";
+			},
+			prompt: async (prompt) => {
+				assert.equal(prompt.type, "manual_code");
+				manualSignal = prompt.signal;
+				const callback = new URL(prompt.placeholder!);
+				callback.hostname = "127.0.0.1";
+				callback.search = "code=wrong-code&state=wrong-state";
+				wrongStateStatus = (await loopback(callback)).status;
+				callback.search = `code=browser-code&state=${state}`;
+				await loopback(callback);
+				return "";
+			},
+		});
+		assert.equal(token, "setup-token");
+		assert.equal(wrongStateStatus, 400);
+		assert.equal(manualSignal?.aborted, true);
+		assert.equal(exchange.mock.calls.length, 1);
+		assert.equal(getJsonBody(exchange.mock.calls[0][1]).code, "browser-code");
+	});
+
+	it.each([
+		["missing token", { refresh_token: "private-token" }],
+		["terminal escapes", { access_token: "private-token\x1b[2J" }],
+		["scope escalation", { access_token: "private-token", scope: "user:inference user:profile" }],
+		["short lifetime", { access_token: "private-token", expires_in: 3600 }],
+		["wrong token type", { access_token: "private-token", token_type: "Basic" }],
+		["error response", { access_token: "private-token", error: "invalid_grant" }],
+	] as const)("rejects setup grants with %s without disclosing the response", async (_case, grant) => {
+		vi.stubGlobal("fetch", async () => jsonResponse(grant));
+		await assert.rejects(requestAnthropicSetupToken(manualSetupInteraction()), {
+			message: "Invalid Anthropic setup token response.",
+		});
+	});
+
+	it.each([200, 400])("does not disclose the token endpoint's HTTP %i error body", async (status) => {
+		vi.stubGlobal("fetch", async () => new Response("private-token: not JSON", { status }));
+		await assert.rejects(requestAnthropicSetupToken(manualSetupInteraction()), {
+			message: "Anthropic setup token exchange failed.",
+		});
+	});
+
+	it.each(["code", "code#other-state", "http://localhost/callback?code=code"])(
+		"does not exchange setup input without a matching state: %s",
+		async (input) => {
+			const exchange = vi.fn(async () => jsonResponse({ access_token: "token" }));
+			vi.stubGlobal("fetch", exchange);
+			await assert.rejects(requestAnthropicSetupToken({ ...manualSetupInteraction(), prompt: async () => input }));
+			assert.equal(exchange.mock.calls.length, 0);
+		},
+	);
+
+	it("does not open a browser or prompt for an already cancelled setup request", async () => {
+		const notify = vi.fn();
+		const prompt = vi.fn(async () => "manual-code");
+		const exchange = vi.fn();
+		vi.stubGlobal("fetch", exchange);
+		await assert.rejects(
+			requestAnthropicSetupToken({ signal: AbortSignal.abort("private-reason"), notify, prompt }),
+			{ message: "Anthropic setup token request cancelled." },
+		);
+		assert.equal(notify.mock.calls.length, 0);
+		assert.equal(prompt.mock.calls.length, 0);
+		assert.equal(exchange.mock.calls.length, 0);
 	});
 
 	it("keeps the localhost redirect_uri for manual callback login (#10194)", async () => {
@@ -49,6 +186,8 @@ describe("Anthropic OAuth", () => {
 			const body = getJsonBody(init);
 			assert.equal(body.grant_type, "authorization_code");
 			assert.equal(body.code, "manual-code");
+			assert.equal(Object.hasOwn(body, "expires_in"), false);
+			assert.match(new URL(authUrl).searchParams.get("scope") ?? "", /user:profile/);
 			const redirectUri = new URL(authUrl).searchParams.get("redirect_uri");
 			assert.ok(redirectUri);
 			assert.equal(new URL(redirectUri).hostname, "localhost");

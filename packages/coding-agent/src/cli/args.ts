@@ -423,6 +423,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} list                      List installed packages
   ${APP_NAME} config [-l]               Turn extensions, skills, prompts, and themes on or off
   ${APP_NAME} auth <command>            Sign in or out, check a provider, or print a credential
+  ${APP_NAME} claude setup-token        Print a one-year Claude subscription token without saving it
   ${APP_NAME} usage [--json]            Show usage for signed-in accounts
   ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
   ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions; free disk space

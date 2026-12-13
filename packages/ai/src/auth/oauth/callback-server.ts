@@ -135,7 +135,7 @@ export async function waitForCallbackOrManualInput<T>(
 	const manualAbort = new AbortController();
 	let manualError: Error | undefined;
 	const manual = interaction
-		.prompt({ type: "manual_code", ...prompt, signal: manualAbort.signal })
+		.prompt({ type: "manual_code", ...prompt, signal: AbortSignal.any([interaction.signal, manualAbort.signal]) })
 		.then((input) => {
 			callback?.cancel();
 			return { ok: true as const, input };

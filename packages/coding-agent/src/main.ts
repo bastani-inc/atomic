@@ -296,6 +296,12 @@ export async function main(argv: string[], options?: MainOptions) {
 			return;
 		}
 	}
+	if (args[0] === "claude") {
+		const { handleClaudeCommand } = await import("./cli/claude-command.js");
+		process.exitCode = await handleClaudeCommand(args.slice(1));
+		await exitAfterCommand();
+		return;
+	}
 	if (args[0] === "auth") {
 		const { runAuthCommand } = await import("./cli/auth-cli.js");
 		if (await runAuthCommand(args)) {
