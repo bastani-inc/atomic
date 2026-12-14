@@ -563,6 +563,9 @@ describe("settings.json schema", () => {
 			{ httpIdleTimeoutMs: "bogus" },
 			{ streamDeadlineMs: "bogus" },
 			{ codemode: { inlineBudget: -1 } },
+			{ subagents: { maxDepth: 0 } },
+			{ subagents: { maxDepth: 1.5 } },
+			{ subagents: { maxDepth: 256 } },
 		];
 		for (const invalid of invalidSettings) {
 			assert.equal(validator.Check(invalid), false, JSON.stringify(invalid));
@@ -583,6 +586,7 @@ describe("settings.json schema", () => {
 				httpIdleTimeoutMs: 0,
 				websocketConnectTimeoutMs: "disabled",
 				codemode: { inlineBudget: 0 },
+				subagents: { maxDepth: 255, agentOverrides: {} },
 			}),
 			true,
 		);

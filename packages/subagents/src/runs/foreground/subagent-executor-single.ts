@@ -264,6 +264,7 @@ export async function runSinglePath(
 			outputPath,
 			outputMode: effectiveOutputMode,
 			parentDepth: data.parentDepth,
+			maxDepth: data.maxDepth,
 			onUpdate: forwardSingleUpdate,
 			controlConfig,
 			onControlEvent,

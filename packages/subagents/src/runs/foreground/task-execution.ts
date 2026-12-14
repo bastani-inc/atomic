@@ -33,6 +33,7 @@ import type {
 	SingleResult,
 	SubagentToolResult,
 } from "../../shared/types.js";
+import { DEFAULT_SUBAGENT_MAX_DEPTH } from "../../shared/types-depth.js";
 import { getSingleResultOutput } from "../../shared/utils.js";
 import { launchRequestedModel } from "../shared/model-fallback.js";
 import { type ExecutionScheduler, isExecutionTicket } from "../shared/parallel-utils.js";
@@ -447,6 +448,8 @@ export interface QueuedSubagentChildStart {
 	start(launch: {
 		readonly host: AgentTaskHost;
 		readonly recordChild: SubagentChildRecordSink;
+		readonly parentDepth: number;
+		readonly maxDepth: number;
 		/** Delivered after its original task, which it never started. */
 		readonly message?: string;
 		readonly supervisorAuthorization?: RunSyncOptions["supervisorAuthorization"];
@@ -719,7 +722,7 @@ export async function runAgentTask(input: {
 	let childSession: Pick<SubagentChildRecordInput, "childSessionId" | "childSessionFile" | "worktreeCapturedAt"> = {};
 	let childLaunch: Pick<
 		SubagentChildRecordInput,
-		"launchModel" | "launchThinkingLevel" | "launchLeafId" | "launchLeafSeq"
+		"launchModel" | "launchThinkingLevel" | "launchLeafId" | "launchLeafSeq" | "launchTools"
 	> = {};
 	const agentConfig = input.agents.find((agent) => agent.name === input.agent);
 	const agentSource = agentConfig?.source;
@@ -748,6 +751,8 @@ export async function runAgentTask(input: {
 		const record: SubagentChildRecordInput = {
 			runId: input.options.runId,
 			index: input.options.index ?? 0,
+			depth: (input.options.parentDepth ?? 0) + 1,
+			maxDepth: input.options.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH,
 			agent: input.agent,
 			...(agentSource ? { agentSource } : {}),
 			forked,
@@ -878,6 +883,8 @@ export async function runAgentTask(input: {
 				...(input.intentTask === undefined ? {} : { intentTask: input.intentTask }),
 				options: {
 					...queuedResumeStart(input.task, input.options, launch.message).options,
+					parentDepth: launch.parentDepth,
+					maxDepth: launch.maxDepth,
 					cwdVerdict: undefined,
 					signal: undefined,
 					interruptSignal: undefined,
@@ -1094,6 +1101,7 @@ export async function runAgentTask(input: {
 								},
 								bindChildLaunch: (launch) => {
 									childLaunch = {
+										...(launch.tools ? { launchTools: launch.tools } : {}),
 										...(launch.model ? { launchModel: launch.model } : {}),
 										...(launch.thinking ? { launchThinkingLevel: launch.thinking } : {}),
 										launchLeafId: launch.leafId,

@@ -193,6 +193,7 @@ export interface RunSyncOptions {
 	onChildSession?: (session: { sessionId: string; sessionFile: string | undefined }) => void;
 	/** Told the model and thinking level the child's session started on, and its leaf entry then, as `onChildSession`. */
 	onChildLaunch?: (launch: {
+		tools?: readonly string[];
 		model: string | undefined;
 		thinking: string | undefined;
 		leafId: string | null;
@@ -202,6 +203,7 @@ export interface RunSyncOptions {
 	outputMode?: OutputMode;
 	/** Current session depth passed to the in-process admission door. */
 	parentDepth?: number;
+	maxDepth?: number;
 	/** Override the agent's default model (format: "provider/id" or just "id") */
 	modelOverride?: string;
 	/**

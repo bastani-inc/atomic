@@ -40,6 +40,7 @@ import { CacheWarmer } from "./cache-warmer.ts";
 import { inheritChildSessionOptionsWithDefaults } from "./child-session-options.ts";
 import { getClientIdentity } from "./client-identity.ts";
 import { migrateCompactionModelSettings } from "./compaction/model-resolver.js";
+import { findUnansweredToolCall } from "./compaction/turn-safety.js";
 import { markTrustedContextTransform } from "./context-tool-pairing.js";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { startupCleanupFailureMessage } from "./extension-startup-failure.ts";
@@ -504,6 +505,10 @@ async function constructAgentSession(
 		: repairedMessages;
 	const hasExistingSession = existingMessages.length > 0;
 	const branch = sessionManager.getBranch();
+	const recoveringToolCall =
+		repairedMessages !== existingSession.messages &&
+		findUnansweredToolCall(branch) !== undefined &&
+		!isForkHeader(physicalForkHeader(sessionManager));
 	const hasThinkingEntry = branch.some((entry) => entry.type === "thinking_level_change");
 	// Only the matching built-in filter opts in. A caller's filter remains an ordinary unary method.
 	const filter: ForkReplayFilter | undefined =
@@ -1144,6 +1149,9 @@ async function constructAgentSession(
 			} else if (needsThinking) {
 				await sessionManager.appendThinkingLevelChange(thinkingLevel);
 			}
+		}
+		if (!subagentPolicy && !recoveringToolCall) {
+			await sessionManager.pinSubagentMaxDepth(settingsManager.getSubagentMaxDepth());
 		}
 	}
 

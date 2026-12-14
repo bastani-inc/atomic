@@ -44,7 +44,7 @@ const runSyncMock = vi.fn(
 		_agents: MinimalAgentConfig[],
 		agentName: string,
 		task: string,
-		options: { parentDepth?: number },
+		options: { parentDepth?: number; maxDepth?: number },
 	) => {
 		runSyncCalls.push(agentName);
 		runSyncParentDepths.push(options.parentDepth);
@@ -258,8 +258,8 @@ describe("subagent child policy gates fanout, not management", () => {
 		assert.deepEqual(runSyncCalls, []);
 	});
 
-	test("a fanout-authorized child reaches the delegation path", async () => {
-		const executor = makeExecutor(policyFor({ fanoutAuthorized: true, managementActions: "full" }));
+	test("a fanout-authorized second-layer child reaches the delegation path", async () => {
+		const executor = makeExecutor(policyFor({ fanoutAuthorized: true, depth: 2 }));
 
 		const result = await runAction(executor, { agent: "alpha", task: "do work" });
 
@@ -267,8 +267,10 @@ describe("subagent child policy gates fanout, not management", () => {
 		assert.deepEqual(runSyncCalls, ["alpha"]);
 	});
 
-	test("an admitted child is refused every subagent execution action", async () => {
-		const executor = makeExecutor(policyFor({ fanoutAuthorized: true, managementActions: "full", depth: 1 }));
+	test("a child at the configured limit is refused every subagent execution action", async () => {
+		const executor = makeExecutor(
+			policyFor({ fanoutAuthorized: true, managementActions: "restricted", depth: 1, maxDepth: 1 }),
+		);
 
 		const executionActions: Parameters<ExecutorForTest["execute"]>[1][] = [
 			{ agent: "alpha", task: "do work" },
@@ -297,7 +299,7 @@ describe("subagent child policy gates fanout, not management", () => {
 		assert.deepEqual(runSyncCalls, []);
 	});
 
-	test("a child admitted deeper than the single permitted level is refused too", async () => {
+	test("a child at the default third layer cannot delegate", async () => {
 		const executor = makeExecutor(policyFor({ fanoutAuthorized: true, managementActions: "full", depth: 3 }));
 
 		const result = await runAction(executor, { agent: "alpha", task: "do work" });
@@ -307,12 +309,20 @@ describe("subagent child policy gates fanout, not management", () => {
 		assert.deepEqual(runSyncCalls, []);
 	});
 
-	test("a top-level session delegates from depth zero", async () => {
+	test("a top-level session delegates from depth zero under its pinned limit", async () => {
 		const executor = makeExecutor(policyFor({ fanoutAuthorized: true, managementActions: "full" }));
-
-		const result = await runAction(executor, { agent: "alpha", task: "do work" });
+		const ctx = makeContext(process.cwd());
+		ctx.sessionManager.getSubagentMaxDepth = () => 6;
+		const result = await executor.execute(
+			"subagent",
+			{ agent: "alpha", task: "do work" },
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
 
 		assert.equal(result.isError, undefined);
 		assert.deepEqual(runSyncParentDepths, [0]);
+		assert.equal(runSyncMock.mock.calls.at(-1)?.[4].maxDepth, 6);
 	});
 });

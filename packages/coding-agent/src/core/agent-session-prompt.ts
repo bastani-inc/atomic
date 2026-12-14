@@ -24,7 +24,7 @@ import {
 import { retryIsCurrent } from "./agent-session-retry.ts";
 import { cancelShellStartupPreload, preloadShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordPromptSections } from "./agent-session-state.ts";
-import { deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
+import { checkPendingTasksAfterSettlement, deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
 import { settleTurnPause } from "./agent-session-turn-pause.ts";
 import { flushTurnWriteHold } from "./agent-session-turn-writes.ts";
 import type {
@@ -1157,7 +1157,8 @@ async function settleSubagentMessages(session: AgentSession, keepMessageAdmissio
 			keepMessageAdmissionOpen ||
 			session._subagentPolicy?.taskPending?.() === true ||
 			(session._deferredSettledActions?.length ?? 0) > 0 ||
-			messageAdmissionHolds.has(session)
+			messageAdmissionHolds.has(session) ||
+			checkPendingTasksAfterSettlement(session)
 		);
 	};
 	await drain();
@@ -1234,6 +1235,7 @@ export function _sealMessageAdmissionIfDrained(this: AgentSession): boolean {
 		void this._runAgentContinuation(async () => {}, "settle").catch(() => {});
 		return false;
 	}
+	if (checkPendingTasksAfterSettlement(this)) return false;
 	if (canHoldSettledChildShells(this, admission) && hasSettledChildShells(this)) {
 		const release = holdSubagentMessageAdmission(this);
 		this._activePromptCount += 1;

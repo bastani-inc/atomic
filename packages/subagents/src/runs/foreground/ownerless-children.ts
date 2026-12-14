@@ -61,6 +61,8 @@ export interface OwnerlessChildLaunch {
 /** How a child that pause or quit stopped before it was dispatched starts later, on its original launch. */
 export type OwnerlessQueuedStart = (launch: {
 	readonly recordChild: SubagentChildRecordSink;
+	readonly parentDepth: number;
+	readonly maxDepth: number;
 	/** The resuming session's lifetime: closing it stops the child, which reopening that session restores. */
 	readonly ownerSignal?: AbortSignal;
 	/** Delivered after its original task, which it never started. */
@@ -140,7 +142,7 @@ export function runOwnerlessChild(input: {
 	let childSession: Pick<SubagentChildRecordInput, "childSessionId" | "childSessionFile" | "worktreeCapturedAt"> = {};
 	let childLaunch: Pick<
 		SubagentChildRecordInput,
-		"launchModel" | "launchThinkingLevel" | "launchLeafId" | "launchLeafSeq"
+		"launchModel" | "launchThinkingLevel" | "launchLeafId" | "launchLeafSeq" | "launchTools"
 	> = {};
 	let elapsedSpan: TaskElapsedSpan | undefined;
 	let exitTime: number | undefined;
@@ -160,6 +162,8 @@ export function runOwnerlessChild(input: {
 		input.recordChild.record({
 			runId,
 			index,
+			depth: (input.options.parentDepth ?? 0) + 1,
+			maxDepth: input.options.maxDepth,
 			agent: input.agent,
 			...(input.agentSource ? { agentSource: input.agentSource } : {}),
 			forked,
@@ -221,6 +225,8 @@ export function runOwnerlessChild(input: {
 					...queuedResumeStart(input.task, input.options, resumed.message),
 					options: {
 						...queuedResumeStart(input.task, input.options, resumed.message).options,
+						parentDepth: resumed.parentDepth,
+						maxDepth: resumed.maxDepth,
 						cwdVerdict: undefined,
 						signal: undefined,
 						supervisorAuthorization: resumed.supervisorAuthorization,
@@ -334,6 +340,7 @@ export function runOwnerlessChild(input: {
 				},
 				onChildLaunch: (started) => {
 					childLaunch = {
+						...(started.tools ? { launchTools: started.tools } : {}),
 						...(started.model ? { launchModel: started.model } : {}),
 						...(started.thinking ? { launchThinkingLevel: started.thinking } : {}),
 						launchLeafId: started.leafId,

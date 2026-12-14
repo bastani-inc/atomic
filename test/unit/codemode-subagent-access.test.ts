@@ -44,12 +44,13 @@ test("unavailable actions and definition mutations never reach subagent permissi
 	}
 });
 
-test("a subagent child's script cannot launch or control another child", async () => {
+test("a script at the configured depth limit cannot launch or control another child", async () => {
 	const h = await createHarness({
 		extensionFactories: [createCodemodeExtension(), registerSubagentExtension],
 		initialActiveToolNames: ["codemode", "subagent"],
 		subagentPolicy: {
 			depth: 1,
+			maxDepth: 1,
 			managementActions: "restricted",
 			fanoutAuthorized: true,
 			inheritProjectContext: false,
@@ -61,7 +62,7 @@ test("a subagent child's script cannot launch or control another child", async (
 			h,
 			`return await Promise.all([{agent:'worker',task:'nested'},{action:'quit',all:true}].map(args=>tools.subagent(args).then(()=>null,e=>e.message)))`,
 		);
-		for (const error of messages) assert.match(error, /delegation is not available inside a subagent/i);
+		for (const error of messages) assert.match(error, /depth limit/i);
 	} finally {
 		await h.cleanup();
 	}

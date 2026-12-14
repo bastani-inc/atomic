@@ -233,7 +233,12 @@ async function continueFolder(directory: string, cwd: string, includeInternal: b
  * one store write each.
  */
 function isStartEntry(entry: SessionEntry): boolean {
-	return entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "session_info";
+	return (
+		entry.type === "model_change" ||
+		entry.type === "thinking_level_change" ||
+		entry.type === "session_info" ||
+		(entry.type === "custom" && entry.customType === "subagent-depth")
+	);
 }
 
 function isReversibleTurnEntry(entry: SessionEntry): boolean {
@@ -1810,6 +1815,28 @@ export class SessionManager {
 
 	getSessionId(): string {
 		return this.sessionId;
+	}
+
+	private pinnedSubagentMaxDepth(): number | undefined {
+		for (const entry of this.fileEntries) {
+			if (entry.type !== "custom" || entry.customType !== "subagent-depth") continue;
+			const data = entry.data as { sessionId?: string; maxDepth?: number } | undefined;
+			if (data?.sessionId !== this.sessionId) continue;
+			const limit = data.maxDepth;
+			if (typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 255) return limit;
+		}
+		return undefined;
+	}
+
+	/** A session started before nested delegation was available keeps direct children only. */
+	getSubagentMaxDepth(): number {
+		return this.pinnedSubagentMaxDepth() ?? 1;
+	}
+
+	/** @internal A new root, including a fork, chooses its own limit when its agent starts. */
+	async pinSubagentMaxDepth(maxDepth: number): Promise<void> {
+		if (!this.startedSession() || this.pinnedSubagentMaxDepth() !== undefined) return;
+		await this.appendCustomEntry("subagent-depth", { sessionId: this.sessionId, maxDepth });
 	}
 
 	getSessionFile(): string | undefined {

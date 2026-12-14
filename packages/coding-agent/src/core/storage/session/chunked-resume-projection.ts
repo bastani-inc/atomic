@@ -57,6 +57,7 @@ const childFields = {
 const customFields: Fields = {
 	"atomic.tool-output": { hash: "hash" },
 	"subagent-child": "child",
+	"subagent-depth": { sessionId: true, maxDepth: true },
 	"atomic-pooled-delivery-op": { op: "op" },
 	intercom_session_identity: { sessionId: true, intercomSessionId: "short" },
 	intercom_session_memberships: { sessionId: true, homeGroup: "short", groups: "groups" },
@@ -810,6 +811,7 @@ export async function chunkedChildHeading(chunks: AsyncIterable<Uint8Array>): Pr
 					state: "short",
 					owner: { kind: "short", sessionId: "string" },
 					terminalStatus: "string",
+					transferGeneration: "number",
 					taskId: "string",
 					childSessionId: "string",
 					childSessionFile: "string",

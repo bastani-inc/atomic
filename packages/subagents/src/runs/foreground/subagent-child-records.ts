@@ -53,7 +53,8 @@ export interface SubagentChildOwner {
  * their first held message keeps the handling it had then (see {@link heldTaskExpands}).
  */
 export interface SubagentChildHeldMessages {
-	readonly taskId: string;
+	/** A transfer carries unread messages into a new owner before its first task is admitted. */
+	readonly taskId?: string;
 	readonly messages: readonly string[];
 	readonly taskExpands?: boolean;
 	/**
@@ -168,6 +169,8 @@ export interface SubagentChildRecord {
 	readonly elapsedSpan?: TaskElapsedSpan | null;
 	readonly cwd: string;
 	readonly owner: SubagentChildOwner;
+	readonly depth?: number;
+	readonly maxDepth?: number;
 	readonly taskId?: string;
 	/** Id of the child's own session; with no `childSessionFile` it is reopened by id from the owner's session store. */
 	readonly childSessionId?: string;
@@ -181,6 +184,11 @@ export interface SubagentChildRecord {
 	/** The model (`provider/id`) and thinking level the child actually started on, once its session was created. */
 	readonly launchModel?: string;
 	readonly launchThinkingLevel?: string;
+	readonly launchTools?: readonly string[];
+	readonly transferredFrom?: string;
+	/** Number of completed handoffs. The original owner is generation zero. */
+	readonly transferGeneration?: number;
+	readonly transfer?: { readonly to: string; readonly previousStatus: string };
 	/**
 	 * The leaf entry of the child's own session when its launch model and thinking level were recorded (`null`
 	 * for an empty session). Model and thinking changes the child's session records after it are the child's own.
@@ -728,6 +736,18 @@ export async function saveUnsavedSubagentChildRecords(
 /** Settles once every record of this owner handed to a sink so far has been appended. */
 export function subagentChildRecordsAppended(ownerSessionId: string): Promise<void> {
 	return appendChains.get(ownerSessionId) ?? Promise.resolve();
+}
+
+export function saveChildTransfer(
+	atomic: RecordWriter,
+	record: SubagentChildRecord,
+	current: () => boolean,
+): Promise<void> {
+	return inOrder(record.owner.sessionId, async () => {
+		if (!current()) throw new Error("Subagent ownership changed before the transfer completed.");
+		await atomic.appendEntry(SUBAGENT_CHILD_RECORD_TYPE, record);
+		observeSubagentChildRecord(record, false, findAppendedSubagentChildRecord(record));
+	});
 }
 
 /** Append child records to the owning session in launch order. */

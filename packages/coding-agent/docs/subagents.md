@@ -322,13 +322,13 @@ A background subagent is **released** when it waits more than one minute on one 
 The operation continues to run. The subagent releases its session resources, and wakes automatically when the result arrives. Released subagents behave as follows:
 
 - **What you see.**
-  - Main chat shows a dim notice (`◌ SUBAGENT_NAME is waiting on TOOL_NAME (CALL_ID)`) without starting a model turn. `/tasks`, the agent panel, and the launch card list it under **Waiting** with `◌`, and `subagent({ action: "status" })` reports `released · waiting on TOOL_NAME (CALL_ID)`.
+  - The launching session shows a dim notice (`◌ SUBAGENT_NAME is waiting on TOOL_NAME (CALL_ID)`) without starting a model turn. `/tasks`, the agent panel, and the launch card list it under **Waiting** with `◌`, and `subagent({ action: "status" })` reports `released · waiting on TOOL_NAME (CALL_ID)`.
   - The subagent can wait on an Intercom question (`supervisor` or `ask`). Then the notice that the model sees also names the pending ask ID for `intercom` `reply` (`replyTo`). The call ID is not an ask ID. To see that ID, expand the card of the question in chat.
 - **Questions are already sent.**
   - Atomic releases a subagent only after Intercom delivers the question or queues a `supervisor` request for an absent parent. An `intercom` `ask` to an away recipient returns immediately with the question queued and does not release the subagent.
   - Do not send the question again because the subagent was released. It wakes automatically in these cases: the answer or a failure arrives, the deadline passes, a different message arrives, or you resume it.
 - **When it runs again.**
-  - A woken subagent runs as a new task under the same child ID and Intercom name. Main chat shows one notice, and does not start a model turn: `◯ NAME resumed · REASON`. `NAME` is its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`. To see the new task, the task it replaces, the child ID, and the Intercom target, press `Ctrl+O`. The model gets the same facts.
+  - A woken subagent runs as a new task under the same child ID and Intercom name. The launching session shows one notice without starting a model turn: `◯ NAME resumed · REASON`. `NAME` is its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`. To see the new task, the task it replaces, the child ID, and the Intercom target, press `Ctrl+O`. The model gets the same facts.
   - `REASON` is `result arrived`, `message arrived`, `resume requested` (from its own chat), or `session restored` (on session reopen). Subagents waking within 250 ms share one notice, and calling `resume` directly returns the replacement task in its tool result without adding a notice.
   - Notices that arrive one after the other fold into one summary line that names who sent the message, such as `▸ builder-6cdcd805-1 resumed — message from build-bot`. See [Interact with the transcript](/usage#interact-with-the-transcript).
 - **Inspecting, waking, or holding.** Opening a released subagent shows its saved transcript without waking it. Press `Alt+W` (or click `· alt+w opens it`) to inspect its newest waited shell in `/tasks`. Sending a message in its view or calling `resume` wakes it immediately. Pressing `x` twice or calling `pause` or `quit` disables auto-wake and holds arriving results until you `resume`.
@@ -360,7 +360,7 @@ While the guard is tripped, Atomic does these actions:
 
 Finished, paused, quit, and permanently cancelled subagents do not auto-relaunch, and session forks (`/fork`, `--fork`) never relaunch the original session's subagents. If Atomic cannot restore a subagent, it shows one recovery notice. The notice has its IDs, worktree or branch, `git` inspection commands, and relaunch call. Then Atomic marks it gone.
 
-Each subagent keeps its session in the own [session storage](/storage) of the launching session. This storage is local SQLite by default, shared PostgreSQL, a JSON Lines (JSONL) directory, or in-memory. This is true for all `cwd` values, worktrees, forks, and codemode launches. Subagents resume, wake, and export wherever the launching session opens, including [another machine sharing the same database](/guides/resume-on-any-machine):
+Subagents use the same [session storage](/storage) as the chat that started them. This storage is local SQLite by default, shared PostgreSQL, a JSON Lines (JSONL) directory, or in-memory. This is true for all `cwd` values, worktrees, forks, and codemode launches. Subagents resume, wake, and export wherever the launching session opens, including [another machine sharing the same database](/guides/resume-on-any-machine):
 
 - **Visibility and `history://`.** Subagent sessions are marked internal, so `/resume`, `atomic -r`, `-c`, and `history://sessions` omit them. You can still read a subagent session directly with `history://sessions/SESSION_ID` (add `?project=PROJECT_DIR` if it ran in another directory or worktree). In SQLite and PostgreSQL session storage, forked subagents share their parent's conversation history instead of copying it (see [Shared-history forks](/storage#shared-history-forks)).
 - **Unsaved sessions.** Sessions started with `--no-session` or in-memory session storage keep subagent sessions in memory and move finished transcripts to a temporary file cleaned on exit.
@@ -431,7 +431,7 @@ Tune parallel limits and group boundaries when running large subagent batches:
 
 ### Launch subagents from codemode scripts {#from-codemode-scripts}
 
-When both `codemode` and `subagent` are active, `tools.subagent()` launches the same background subagents and resolves at admission, not completion. Admitted subagents belong to the main session and keep running even if the script returns, throws, or times out. Separate `tools.subagent()` calls are not merged automatically; pass `tasks: [...]` for a parallel batch.
+When both `codemode` and `subagent` are active, `tools.subagent()` launches the same background subagents and resolves at admission, not completion. Admitted subagents belong to the launching session and keep running even if the script returns, throws, or times out. Separate `tools.subagent()` calls are not merged automatically; pass `tasks: [...]` for a parallel batch.
 
 The following script launches two workers in a shared Intercom group and saves their launch receipts:
 
@@ -456,7 +456,7 @@ Keep these script-mode rules in mind:
   - `wait` returns `outcome: "settled"`, `"running"`, or `"stopped-waiting"` (when the script's signal aborts; script timeouts cancel `wait`, not the subagent). On settled results, non-released `pause` and `quit` stops resolve to `result.status: "paused"` (`result.reason: "pause"` or `"quit"`), while a released child resolves to `result.status: "cancelled"`.
   - A released attempt keeps no output of its own, because its session continues in the waking attempt. Its `result.reason` names `/tasks TASK_ID`, where you can read its transcript.
   - `wait` reports only the named task. When the child has moved to a newer task, the settled result keeps the `result` of the earlier attempt. It adds `currentTaskId` and `currentState` (such as `"running"`). A direct `wait` also adds them on its last line.
-- **Inspect and control.** Call `list`, `get`, `models`, and `status`. After you open a session again, compare `children` in `status`, and read the current `taskId` of each subagent there. Call `pause`, `quit`, or `resume` with `id`. For `pause` and `quit`, you can also use `all: true`. Creating, updating, or deleting agent definitions requires a direct tool call.
+- **Inspect and control.** Call `list`, `get`, `models`, and `status`. After you open a session again, compare `children` in `status`, and read the current `taskId` of each subagent there. Call `pause`, `quit`, or `resume` with `id`. For `pause` and `quit`, you can also use `all: true`. Only the main session can create, update, or delete agent definitions through a direct tool call.
 - **Temporary worktrees.** `status` can report `finishing` while `wait` still returns `running`. Check `worktreeNote` or `worktreeNotes` in script results before deleting any temporary worktree directory.
 
 ## Configure defaults and start timeouts
@@ -486,7 +486,21 @@ For SDK configuration (`createAgentSession`, `builtins: { subagents: false }`, `
 
 ## Delegation boundaries
 
-Delegation is fixed at one level. Only the main session can launch, `pause`, `resume`, or `quit` subagents. Restricted subagents cannot `create`, `update`, or `delete` agent definitions. Subagents can still run background shells (nested beneath them in the agent panel) and inspect status with `list`, `get`, `status`, and `wait`. Subagent prompts omit parent orchestration artifacts and prior control traffic.
+By default, you can delegate three levels deep. For example, your chat can ask a worker to implement a change. The worker can ask a reviewer to check it. The reviewer can ask a researcher to look up a detail. The researcher must finish that work without delegating again.
+
+Set `subagents.maxDepth` before you start a new chat. Changing the setting does not affect existing chats, even if you reopen them. Chats from before this setting was available keep their original limit of one level.
+
+To let your main chat delegate but prevent its subagents from delegating, add this to `~/.atomic/agent/settings.json` or `.atomic/settings.json`:
+
+```json
+{ "subagents": { "maxDepth": 1 } }
+```
+
+A subagent needs the `subagent` tool and room below the limit to delegate. Only the main chat can create, update, or delete agent definitions.
+
+**Where do updates go?** The session that starts a run receives status and completion notices in its own chat. If a worker asks a reviewer for help, open the worker in `/tasks` to see the reviewer's updates. Your main chat gets the worker's result.
+
+**Can I continue the review in my chat?** Yes. Once the reviewer has stopped, use its exact `childId` with `resume`. Both chats must be open in the same Atomic instance, working directory, and session store. The reviewer needs a saved session and no work still running. The new run reports only to your chat. Moving the review cannot restore a tool or bypass either chat's depth limit.
 
 <Note>
 **Removed acceptance-gate fields.** Remove `acceptance` or `completionGuard: false` from older calls or agent files. Tool-based updates remove `completionGuard` automatically. Put the required tests, commands, or evidence checks directly in the task prompt.

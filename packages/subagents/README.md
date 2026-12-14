@@ -169,7 +169,9 @@ A standard implementation loop runs in five steps:
 
 Packaged `worker` defaults to forked context when a launch omits `context`. Every other built-in runs with fresh context. Pass `context: "fresh"` when you want a fresh `worker` run.
 
-Delegation is strictly one level deep. Child sessions can use `list`, `get`, `status`, and `wait`, while launches and run control (`pause`, `resume`, and `quit`) are refused for every child. Management-restricted children are also refused `create`, `update`, and `delete`. The parent-only `subagent` skill is stripped from every child prompt.
+A fresh or forked subagent can delegate only if it has the `subagent` tool and its depth is below `subagents.maxDepth`. The default permits three levels below the main session. To disable nesting but keep direct children, set `subagents.maxDepth` to `1` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
+
+Each session receives status and completion notices in its own chat. Use the exact `childId` to resume another open chat's stopped subagent in the same workspace. The new run reports to the chat that resumed it. Both depth limits apply. Subagents cannot create, update, or delete agent definitions. See [Delegation boundaries](https://docs.bastani.ai/subagents#delegation-boundaries).
 
 ## Intercom coordination
 
@@ -344,7 +346,7 @@ Injected skills appear inside `<skill name="...">...</skill>` blocks with frontm
 
 ### Bundled skills
 
-This package ships 21 of Atomic's 22 bundled skills (covering research, specs, TDD, browser and desktop automation, terminal control, code quality, comment audits, visual explanations, technical documentation, and workflow migration; `@bastani/intercom` ships the `intercom` skill). The bundled `subagent` skill stays parent-only and is stripped from every child prompt.
+This package ships 21 of Atomic's 22 bundled skills (covering research, specs, TDD, browser and desktop automation, terminal control, code quality, comment audits, visual explanations, technical documentation, and workflow migration; `@bastani/intercom` ships the `intercom` skill). Atomic omits the `subagent` skill from fresh child prompts. A fork retains the skills in the inherited conversation, but they grant no tools or control over inherited tasks.
 
 ## Programmatic tool usage
 

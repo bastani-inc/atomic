@@ -1079,6 +1079,18 @@
         }
       }
     },
+    "subagents": {
+      "type": "object",
+      "properties": {
+        "maxDepth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 255,
+          "default": 3,
+          "description": "Maximum subagent depth. Direct children have depth 1. Set 1 to disable nesting."
+        }
+      }
+    },
     "tasks": {
       "type": "object",
       "properties": {

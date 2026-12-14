@@ -693,7 +693,13 @@ describe("automatic subagent admission without fixed default cap", () => {
 		const restart = takeStoppedQueuedSubagentChild(taskId, subagentChildId(runId, 0));
 		assert.ok(restart);
 		occupied.resolve();
-		const resumed = await restart.start({ host, recordChild: { record() {} }, onTerminal() {} });
+		const resumed = await restart.start({
+			host,
+			parentDepth: 0,
+			maxDepth: 3,
+			recordChild: { record() {} },
+			onTerminal() {},
+		});
 		assert.equal(resumed.kind, "admitted");
 		await firstTurn.promise;
 
@@ -948,7 +954,9 @@ describe("automatic subagent admission without fixed default cap", () => {
 			},
 			runtime: {
 				runSync: async (_cwd, _agents, agent, task, opts) => {
-					ran.resolve(opts?.sessionManager);
+					assert.equal(opts?.parentDepth, 1);
+					assert.equal(opts.maxDepth, 2);
+					ran.resolve(opts.sessionManager);
 					return makeOkResult(agent, task);
 				},
 			},
@@ -962,7 +970,13 @@ describe("automatic subagent admission without fixed default cap", () => {
 		const restart = takeStoppedQueuedSubagentChild(taskId, subagentChildId(runId, 0));
 		assert.ok(restart);
 		occupied.resolve();
-		const resumed = await restart.start({ host, recordChild: { record() {} }, onTerminal() {} });
+		const resumed = await restart.start({
+			host,
+			parentDepth: 1,
+			maxDepth: 2,
+			recordChild: { record() {} },
+			onTerminal() {},
+		});
 		assert.equal(resumed.kind, "admitted");
 		const manager = await ran.promise;
 		assert.equal(opens, 1);

@@ -277,7 +277,9 @@ describe("createAgentSession start writes (#7133)", () => {
 			builtins: NO_BUILTINS,
 		});
 		try {
-			assert.deepEqual(store.appends, [["model_change", "thinking_level_change", "session_info", "custom"]]);
+			assert.deepEqual(store.appends, [
+				["model_change", "thinking_level_change", "custom", "session_info", "custom"],
+			]);
 			const reopened = await SessionManager.open(store, sessionManager.getSessionId(), cwd);
 			assert.deepEqual(saved(reopened.getEntries()), saved(sessionManager.getEntries()));
 			assert.equal(reopened.getSessionName(), "worker");

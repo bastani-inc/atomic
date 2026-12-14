@@ -56,9 +56,9 @@ import { namedWorktreesByIndex, prepareNamedWorktrees } from "./subagent-executo
 import {
 	controlSubagentChildren,
 	subagentChildrenAwaitingResume,
-	subagentRunsLaunchedBy,
 	subagentScriptChildren,
 	subagentStatusChildren,
+	subagentStatusScope,
 	subagentWaitTaskId,
 	unknownSubagentWaitTarget,
 } from "./subagent-run-control.js";
@@ -125,7 +125,6 @@ async function handleManagementRequest(input: {
 			details: { mode: "management" as const, results: [] },
 		};
 	}
-	// Delegation is one level deep: a child may never control another child.
 	if (!READ_ONLY_MANAGEMENT_ACTIONS.has(action)) {
 		const childRefusal = refuseSubagentChildDelegation(ctx, "management");
 		if (childRefusal) return childRefusal;
@@ -329,10 +328,8 @@ async function handleManagementRequest(input: {
 	if (action === "status") {
 		const targetRunId = paramsWithResolvedCwd.id;
 		const foreground = getForegroundControl(deps.state, targetRunId);
-		// Only runs this session launched: another session's children are not its to pause or quit.
-		const launched = await subagentRunsLaunchedBy(ctx);
 		const live =
-			inspectInProcessChildStatus(targetRunId, (runId) => launched.has(runId)) ??
+			inspectInProcessChildStatus(targetRunId, await subagentStatusScope(ctx)) ??
 			(foreground ? foregroundStatusResult(foreground) : undefined);
 		if (awaitingResume.length > 0 || identity?.text) {
 			const liveText = live?.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");

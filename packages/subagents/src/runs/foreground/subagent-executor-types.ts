@@ -140,6 +140,7 @@ export interface ExecutionContextData {
 	artifactConfig: ArtifactConfig;
 	artifactsDir: string;
 	parentDepth?: number;
+	maxDepth?: number;
 	controlConfig: ResolvedControlConfig;
 	intercomBridge: IntercomBridgeState;
 }

@@ -273,6 +273,40 @@ describe("lazy builtin subagents", () => {
 		assert.deepEqual(res.content, [{ type: "text", text: "seen:1" }]);
 	});
 
+	test.each([true, false])("respects fanoutAuthorized=%s during nested recovery (#8196)", async (fanoutAuthorized) => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-subagents-recovery-"));
+		tempDirs.push(dir);
+		const sessionManager = SessionManager.inMemory(dir);
+		await sessionManager.appendCustomEntry("subagent-child", {
+			childId: "nested:0",
+			owner: { sessionId: sessionManager.getSessionId() },
+			state: "running",
+		});
+		const factory = createLazyBuiltinFactory(subagentsLazyBuiltinSpec, async () => (atomic) => {
+			atomic.on("session_recovery_restore", () => ({ notices: ["restored nested:0"] }));
+		});
+		const runtime = createExtensionRuntime();
+		const ext = await loadExtensionFromFactory(factory, dir, createEventBus(), runtime, "builtin:subagents");
+		const runner = new ExtensionRunner(
+			[ext],
+			runtime,
+			dir,
+			sessionManager,
+			new ModelRegistry(AuthStorage.inMemory()),
+			undefined,
+			{
+				managementActions: "restricted",
+				fanoutAuthorized,
+				inheritProjectContext: false,
+				inheritSkills: false,
+				depth: 1,
+			},
+		);
+		await runner.emit({ type: "session_start", reason: "resume" });
+		const result = await runner.emitSessionRecovery({ type: "session_recovery_restore", reason: "resume" });
+		assert.deepEqual(result.notices, fanoutAuthorized ? ["restored nested:0"] : []);
+	});
+
 	test("activates on session_start when tail-loaded session has archived subagent children", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-subagents-archived-"));
 		tempDirs.push(dir);

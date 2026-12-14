@@ -99,6 +99,7 @@ export class ChildCatalog {
 			"cwd",
 			"state",
 			"elapsedMs",
+			"transferGeneration",
 			"worktreeCapturedAt",
 			...strings,
 		])
@@ -170,10 +171,11 @@ export class ChildCatalog {
 				if (typeof d[k] === "string") extras[k] = d[k];
 				else valid = false;
 			}
-		if (Object.hasOwn(d, "elapsedMs")) {
-			if (typeof d.elapsedMs === "number") extras.elapsedMs = d.elapsedMs;
-			else valid = false;
-		}
+		for (const k of ["elapsedMs", "transferGeneration"])
+			if (Object.hasOwn(d, k)) {
+				if (typeof d[k] === "number") extras[k] = d[k];
+				else valid = false;
+			}
 		if (Object.hasOwn(d, "elapsedSpan")) {
 			const span = obj(d.elapsedSpan);
 			if (d.elapsedSpan === null) extras.elapsedSpan = null;

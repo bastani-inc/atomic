@@ -86,6 +86,29 @@ describe("settings type validation (#4902)", () => {
 		for (const { error } of errors) assert.match(error.message, /finite non-negative number/);
 	});
 
+	test("SDK subagent depth defaults to 3 and accepts both limits", () => {
+		assert.equal(SettingsManager.inMemory().getSubagentMaxDepth(), 3);
+		for (const maxDepth of [1, 255]) {
+			const manager = SettingsManager.inMemory({ subagents: { maxDepth } });
+			assert.equal(manager.getSubagentMaxDepth(), maxDepth);
+			manager.applyOverrides({ subagents: { maxDepth: 256 } });
+			assert.equal(manager.getSettings().subagents?.maxDepth, maxDepth);
+		}
+	});
+
+	test("an invalid project subagent depth preserves the global limit and other project options", () => {
+		writeJson(globalPath, { subagents: { maxDepth: 1 } });
+		for (const maxDepth of [0, 1.5, 256, "2"]) {
+			writeJson(projectPath, { subagents: { maxDepth, disableBuiltins: true } });
+			const manager = SettingsManager.create(projectDir, agentDir);
+			assert.deepEqual(manager.getSettings().subagents, { maxDepth: 1, disableBuiltins: true });
+			assert.deepEqual(
+				manager.drainErrors().map(({ invalidKey }) => invalidKey),
+				["subagents.maxDepth"],
+			);
+		}
+	});
+
 	test("a wrong-typed project value falls back to the global value (#4902)", () => {
 		writeJson(globalPath, { extensions: ["./global.ts"] });
 		writeJson(projectPath, { extensions: "./project.ts" });

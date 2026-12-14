@@ -298,6 +298,7 @@ export interface ArchivedChildCatalogEntry {
 	readonly cwd: string;
 	readonly state: "running" | "terminal";
 	readonly terminalStatus?: string;
+	readonly transferGeneration?: number;
 	readonly taskId?: string;
 	readonly taskIds: readonly string[];
 	readonly releasedTaskIds?: readonly string[];

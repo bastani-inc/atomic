@@ -446,6 +446,7 @@ Subagent child sessions inherit the parent's `ModelRuntime`, settings, `agentDir
 Subagent child sessions follow these additional rules:
 
 - **Permission narrowing:** Child tool lists can only narrow parent permissions, never expand them (`builtins`, `excludedTools`, `tools: []`, and `noTools: "all"` stay enforced).
+- **Nested delegation:** Children need the `subagent` tool and a depth below `subagents.maxDepth`. The chat that starts or resumes a run gets its updates. See [Delegation boundaries](/subagents#delegation-boundaries).
 - **Human input overrides:** Pass explicit child `extensionBindings.humanInput` to override the parent adapter, or pass `null` to withdraw it. Shared callbacks distinguish children by `sessionId`.
 
 ### Drive a session {#driving-a-session}

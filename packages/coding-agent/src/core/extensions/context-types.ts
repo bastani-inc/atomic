@@ -108,6 +108,7 @@ export interface SubagentChildPolicy {
 	readonly startup?: SubagentStartupHooks;
 	/** Current admitted in-process nesting depth; absent for top-level sessions. */
 	readonly depth?: number;
+	readonly maxDepth?: number;
 	/** SDK-resolved exact child tool allowlist; undefined leaves ordinary tools unrestricted. */
 	readonly tools?: readonly string[];
 	/** Server or server/tool selections. Undefined preserves MCP defaults; [] disables selector-based access. */

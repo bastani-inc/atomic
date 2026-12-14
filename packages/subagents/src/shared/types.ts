@@ -36,6 +36,7 @@ export interface TaskExecutionHooks {
 	bindChildSession?(session: { sessionId: string; sessionFile: string | undefined }): void;
 	/** The model and thinking level the child's session started on, and the session's leaf entry at that moment. */
 	bindChildLaunch?(launch: {
+		tools?: readonly string[];
 		model: string | undefined;
 		thinking: string | undefined;
 		leafId: string | null;

@@ -8,6 +8,7 @@ import {
 	type SubagentRunControlDetails,
 	type SubagentToolResult,
 } from "../../shared/types.js";
+import { resolveResumedSubagentDepth } from "../../shared/types-depth.js";
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { subagentStartStatus } from "../shared/start-progress.js";
@@ -54,9 +55,11 @@ import {
 	readableSubagentChildRecordOf,
 	type SubagentChildRecordHold,
 	type SubagentChildStanding,
+	subagentChildIndexEntry,
+	wouldCycleChildOwnership,
 } from "./subagent-child-card-state.js";
 import { childHoldKey, holdChildTargets, parkPausedChildHold, releasePausedChildHold } from "./subagent-child-hold.js";
-import { subagentChildOwnerOperations } from "./subagent-child-owner.js";
+import { liveChildOwner, pendingChildTransfers, subagentChildOwnerOperations } from "./subagent-child-owner.js";
 import {
 	currentWakeFailure,
 	findSubagentChildRecord,
@@ -71,6 +74,8 @@ import {
 	type SubagentChildOwner,
 	type SubagentChildRecord,
 	type SubagentChildStopStatus,
+	saveChildTransfer,
+	subagentChildId,
 	subagentChildOwner,
 	subagentChildRecordsAppended,
 	takeChildRecordFailure,
@@ -90,6 +95,7 @@ export const SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT =
 
 /** Settled children that can never be resumed: cancelled for good or reported gone (#3760). */
 const NON_RESUMABLE_STATUSES: ReadonlyMap<string, string> = new Map([
+	["transferred", "a different chat now owns it"],
 	["killed", "it was cancelled for good (an owner or batch cancellation, or the removed kill action)"],
 	[SUBAGENT_CHILD_GONE_STATUS, "it did not survive a restart and was reported gone"],
 ]);
@@ -554,6 +560,7 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 		else if (stoppedAs(record) || record.terminalStatus === "interrupted") state = "awaiting-resume";
 		else if (isReleased(record)) state = "released";
 		else if (record.terminalStatus === SUBAGENT_CHILD_GONE_STATUS) state = "gone";
+		else if (record.terminalStatus === "transferred") state = "transferred";
 		else if (record.terminalStatus === "ok") state = "completed";
 		else if (record.terminalStatus === "error") state = "failed";
 		else state = "cancelled";
@@ -581,13 +588,19 @@ export async function subagentStatusChildren(ctx: ExtensionContext, id?: string)
 	});
 }
 
-/** Run ids of the children this session launched: the only runs its `status` shows and its run control reaches. */
-export async function subagentRunsLaunchedBy(ctx: ExtensionContext): Promise<Set<string>> {
+export async function subagentStatusScope(ctx: ExtensionContext) {
 	const owner = subagentChildOwner(ctx).sessionId;
 	await subagentChildRecordsAppended(owner);
 	const runIds = observedSubagentRunIds(owner);
-	for (const record of ownedRecords(ctx).values()) runIds.add(record.runId);
-	return runIds;
+	const records = ownedRecords(ctx);
+	for (const record of records.values()) if (record.terminalStatus !== "transferred") runIds.add(record.runId);
+	return (runId: string, childId?: string): boolean => {
+		if (!runIds.has(runId)) return false;
+		if (!childId) return true;
+		const record = records.get(childId);
+		if (record) return record.terminalStatus !== "transferred";
+		return subagentChildIndexEntry(childId)?.ownerSessionId === owner;
+	};
 }
 
 /**
@@ -1088,6 +1101,122 @@ function liveResumeAdmissions(
 	return live;
 }
 
+async function transferChild(ctx: ExtensionContext, id: string, signal?: AbortSignal): Promise<boolean> {
+	const entry = subagentChildIndexEntry(id);
+	const from = entry?.ownerSessionId;
+	const to = ctx.sessionManager.getSessionId();
+	if (
+		!from ||
+		from === to ||
+		!entry.entryId ||
+		entry.copied ||
+		entry.state !== "terminal" ||
+		pendingChildTransfers.has(id)
+	)
+		return false;
+	const source = liveChildOwner(from);
+	const caller = liveChildOwner(to);
+	if (!source || !caller || caller.ctx.sessionManager !== ctx.sessionManager || !canOwnSubagentChildren(ctx))
+		return false;
+	const store = ctx.sessionManager.getSessionStore();
+	if (!store || source.ctx.sessionManager.getSessionStore() !== store || source.ctx.cwd !== ctx.cwd) return false;
+	const wakeKey = subagentWakeKey(from, id);
+	const available = (childSessionId: string) =>
+		!signal?.aborted &&
+		liveChildOwner(from) === source &&
+		liveChildOwner(to) === caller &&
+		!ownedRecords(ctx).has(id) &&
+		!liveResumeAdmissions(ctx, to).has(id) &&
+		!liveResumeAdmissions(source.ctx, from).has(id) &&
+		!source.ctx
+			.getAgentTaskHost?.()
+			.taskRecords()
+			.some(
+				(task) =>
+					task.kind === "command" && task.launchedBy === childSessionId && task.execution.kind !== "settled",
+			) &&
+		!subagentChildRestoring(from, id) &&
+		!isReleasedChildWakeActive(wakeKey) &&
+		!isReleasedChildStopPending(wakeKey);
+	pendingChildTransfers.add(id);
+	let held: SubagentChildRecordHold | undefined;
+	try {
+		held = await holdSubagentChildRecord(from, id);
+		const record = held?.record;
+		if (
+			!record ||
+			record.owner.sessionId !== from ||
+			record.childId !== id ||
+			subagentChildId(record.runId, record.index) !== id ||
+			!record.childSessionId ||
+			wouldCycleChildOwnership(to, record.childSessionId) ||
+			liveChildOwner(record.childSessionId) ||
+			!record.launchTools ||
+			record.launchTools.some((name) => name.includes("*") || /^[+-]/.test(name)) ||
+			record.waitingOn?.length ||
+			record.stillRunning?.length ||
+			pendingChildWorktreeRelease(record)
+		)
+			return false;
+		const depth = resolveResumedSubagentDepth(ctx, record);
+		const previousStatus =
+			record.terminalStatus === "transferred"
+				? record.transfer?.to === to
+					? record.transfer.previousStatus
+					: undefined
+				: record.terminalStatus;
+		if (
+			!depth ||
+			!previousStatus ||
+			NON_RESUMABLE_STATUSES.has(previousStatus) ||
+			previousStatus === SUBAGENT_CHILD_RELEASED_STATUS
+		)
+			return false;
+		const childSessionId = record.childSessionId;
+		const current = () => {
+			const saved = ownedRecords(source.ctx).get(id);
+			return (
+				available(childSessionId) &&
+				subagentChildIndexEntry(id) === entry &&
+				saved?.state === "terminal" &&
+				saved.childSessionId === childSessionId &&
+				saved.taskId === record.taskId &&
+				saved.terminalStatus === record.terminalStatus
+			);
+		};
+		if (!current()) return false;
+		// The durable intent fences the old owner first. If the second append fails, only this caller can retry it.
+		if (record.terminalStatus !== "transferred") {
+			await saveChildTransfer(
+				source.pi,
+				{ ...record, terminalStatus: "transferred", transfer: { to, previousStatus } },
+				current,
+			);
+			releasePausedChildHold(childHoldKey(from, id));
+		}
+		const { taskId, transfer: _transfer, heldMessages, ...child } = record;
+		const unread =
+			heldMessages && heldMessages.taskId === taskId ? { ...heldMessages, taskId: undefined } : undefined;
+		await saveChildTransfer(
+			caller.pi,
+			{
+				...child,
+				...depth,
+				owner: subagentChildOwner(ctx),
+				transferredFrom: from,
+				transferGeneration: (record.transferGeneration ?? 0) + 1,
+				...(unread ? { heldMessages: unread } : {}),
+				terminalStatus: previousStatus,
+			},
+			() => available(childSessionId) && readableSubagentChildRecordOf(from, id)?.transfer?.to === to,
+		);
+		return true;
+	} finally {
+		held?.release();
+		pendingChildTransfers.delete(id);
+	}
+}
+
 async function resumeChild(
 	deps: SubagentChildRestoreDeps,
 	ctx: ExtensionContext,
@@ -1110,9 +1239,19 @@ async function resumeChild(
 	if (typeof resolved === "string") return errorResult(action, resolved);
 	if (!resolved) {
 		const unknown = errorResult(action, `Unknown subagent '${request.id}': this session launched no such child.`);
+		if (/^[^:]+:\d+$/.test(request.id)) {
+			if (request.reason !== undefined) return unknown;
+			try {
+				if (!(await transferChild(ctx, request.id, signal))) return unknown;
+			} catch {
+				return errorResult(action, "Could not confirm the subagent transfer. Check status here before retrying.");
+			}
+			return resumeChild(deps, ctx, request, signal, notify);
+		}
 		// #5999: a subagent another session launched resumes through that session, for a message sent to it.
 		return (await resumePeerChild(deps, request.id, request.message, unknown)) ?? unknown;
 	}
+	if (pendingChildTransfers.has(resolved.childId)) return errorResult(action, "This subagent is changing owners.");
 	if ("ownerSessionId" in resolved) {
 		const saved = ownedRecords(ctx).get(resolved.childId);
 		const closing = saved && saved.taskId === resolved.taskId && pendingChildWorktreeRelease(saved);
@@ -1596,6 +1735,10 @@ export function controlSubagentChildren(
 	);
 }
 
+export function canOwnSubagentChildren(ctx: ExtensionContext): boolean {
+	return !isSubagentChildSession(ctx) || ctx.subagentPolicy?.fanoutAuthorized === true;
+}
+
 /**
  * Recovery, when a session is opened at startup or by resume, of the paused and quit children it launched, as
  * `resumeInFlight` selects: `ask` confirms once and lists them, `auto` resumes them, and each resumes through the
@@ -1609,7 +1752,7 @@ export async function resumeAwaitingSubagentChildren(
 	isCurrent: () => boolean,
 ): Promise<void> {
 	if (mode === "never" || ctx.isPresentationOnly === true) return;
-	if (isSubagentChildSession(ctx)) return;
+	if (!canOwnSubagentChildren(ctx)) return;
 	if (mode === "ask" && (ctx.hasUI === false || typeof ctx.ui?.confirm !== "function")) return;
 	const notify = (message: string, type: "info" | "warning"): void => {
 		try {

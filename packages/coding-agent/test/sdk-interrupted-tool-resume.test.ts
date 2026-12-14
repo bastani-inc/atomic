@@ -16,7 +16,7 @@ describe("interrupted tool-call session recovery", () => {
 		while (cleanups.length > 0) await cleanups.pop()?.();
 	});
 
-	it("reopens a trailing admitted tool call with a derived error result and leaves JSONL unchanged", async () => {
+	it("recovers a trailing tool call in memory and keeps the legacy depth and journal unchanged (#8196)", async () => {
 		const tempDir = join(tmpdir(), `atomic-interrupted-tool-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const faux = registerFauxProvider();
 		cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
@@ -83,6 +83,7 @@ describe("interrupted tool-call session recovery", () => {
 			toolName: "bash",
 			isError: true,
 		});
+		assert.equal(session.sessionManager.getSubagentMaxDepth(), 1);
 		expect(readFileSync(sessionFile!, "utf8")).toBe(before);
 	});
 });
