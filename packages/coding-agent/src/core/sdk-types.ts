@@ -160,7 +160,7 @@ export interface CreateAgentSessionOptions {
 	 * reaches them), so a fork of its conversation sends that conversation as the parent did.
 	 */
 	parentHiddenTools?: readonly string[];
-	/** Internal: in options from `getChildSessionOptions()`, the tools the parent's requests declare. */
+	/** Internal: the parent's visible active tools, including activations since its last request. */
 	parentToolNames?: readonly string[];
 	parentToolPolicy?: {
 		readonly codemodeRoutingOnly?: boolean;
@@ -211,6 +211,7 @@ export interface SystemPromptSectionsTransform {
 		readonly sessionId: string;
 		/** The tools the other session's requests declared but hid; see `parentHiddenTools`. */
 		readonly hiddenTools?: readonly string[];
+		readonly activeTools?: readonly string[];
 		/** The note that opens what the fork adds: the tools it may call, and those it reaches through codemode. */
 		readonly note: (tools: {
 			readonly tools: readonly string[];

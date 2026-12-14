@@ -136,6 +136,7 @@ import { createToolNameMatcher, isMcpToolName } from "./tool-selection.ts";
 import { refreshConfig as refreshAskUserQuestionConfig } from "./tools/ask-user-question/config.ts";
 import type { ProjectHistory } from "./tools/history-protocol.ts";
 import { allToolNames, defaultToolSelectionFor } from "./tools/index.js";
+import { forkCacheSessionId } from "./transformed-system-prompt.ts";
 import {
 	assertSessionManagerInWorktreeAsync,
 	bindSessionWorkspace,
@@ -848,7 +849,10 @@ async function constructAgentSession(
 		preparePayload(payload, model);
 	(onPayload as unknown as Record<symbol, () => boolean>)[READONLY_PAYLOAD_HOOK] = isPreparePayloadReadonly;
 	// A forked subagent keeps the prompt-cache key of the session whose conversation it continues.
-	const requestSessionId = () => options.systemPromptSections?.fork?.sessionId ?? sessionManager.getSessionId();
+	const sections = options.systemPromptSections;
+	const fork = sections?.fork;
+	const cacheSessionId = fork && forkCacheSessionId(existingMessages, fork.sessionId);
+	const requestSessionId = () => cacheSessionId ?? sessionManager.getSessionId();
 
 	agent = new Agent({
 		initialState: {
@@ -1286,7 +1290,10 @@ async function constructAgentSession(
 			inheritedHistory: options.inheritedHistory,
 			resourceAdmission: options.resourceAdmission ?? undefined,
 			systemPromptTransform: options.systemPromptTransform,
-			systemPromptSections: options.systemPromptSections,
+			systemPromptSections:
+				fork && options.parentToolNames
+					? { ...sections, fork: { ...fork, activeTools: options.parentToolNames } }
+					: sections,
 			contextProjectionTransform: options.initialContextTransform,
 			workspace,
 		});

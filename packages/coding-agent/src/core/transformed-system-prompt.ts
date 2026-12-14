@@ -12,14 +12,7 @@
  */
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
-import {
-	type Api,
-	getCurrentTools,
-	type Model,
-	type SystemMessage,
-	type Tool,
-	type ToolReference,
-} from "@bastani/atomic-ai";
+import { getCurrentTools, type SystemMessage } from "@bastani/atomic-ai";
 import type { SystemPromptSections } from "./system-prompt.ts";
 
 export interface TransformedPromptHead {
@@ -29,12 +22,19 @@ export interface TransformedPromptHead {
 	 * A fork: the conversation before this row is sent as it was, with the tools its requests hid (`hidden`) left
 	 * out, and `note` opens what the fork adds.
 	 */
-	readonly fork?: { readonly note: string; readonly hidden?: readonly string[] };
+	readonly fork?: {
+		readonly cacheSessionId?: string;
+		readonly note: string;
+		readonly hidden?: readonly string[];
+		readonly pending?: readonly string[];
+	};
 	/** A digest of each section the model is told at this row, before its `sections` changes. */
 	readonly digests: Record<string, string>;
 	readonly owner: string;
 	/** The session started as a fork: kept on every later head, also across compactions. */
 	readonly forked?: true;
+	/** The original conversation's cache key, even after the fork can no longer replay its prefix. */
+	readonly cacheSessionId?: string;
 }
 
 export interface TransformedPromptRecord {
@@ -55,26 +55,14 @@ export interface TransformedPrompt {
 
 /** How a fork that continues a conversation adds its own prompt. */
 export interface TransformedPromptFork {
+	readonly cacheSessionId: string;
+	readonly parentSessionId: string;
 	/** The sections of the conversation's prompt it continues, as the model was told them. */
 	readonly sections: SystemPromptSections;
 	readonly note: string;
 	/** The tools the conversation's requests declared but hid. */
 	readonly hidden?: readonly string[];
-}
-
-/** Which tool changes the transport can declare after the first message; see `TranscriptToolSupport`. */
-export type ToolChangeSupport = "none" | "additions" | "changes";
-
-/** The tool changes a model's transport declares in place, from the compatibility flags its transports read. */
-export function toolChangeSupport(compat: Model<Api>["compat"]): ToolChangeSupport {
-	if (!compat || !("supportsMidConvoSystemMessages" in compat) || !compat.supportsMidConvoSystemMessages)
-		return "none";
-	if (
-		("supportsMidConvoToolChanges" in compat && compat.supportsMidConvoToolChanges) ||
-		("supportsAdditionalTools" in compat && compat.supportsAdditionalTools)
-	)
-		return "changes";
-	return "supportsMidConvoToolAdditions" in compat && compat.supportsMidConvoToolAdditions ? "additions" : "none";
+	readonly pending?: readonly string[];
 }
 
 /** The sections a fork keeps as the conversation it continues was sent: it never changes or removes them. */
@@ -95,6 +83,14 @@ export function transformedPromptOwner(sessionId: string, key: string): string {
 	return JSON.stringify([sessionId, key]);
 }
 
+function recordedCacheSessionId(head: TransformedPromptHead | undefined): string | undefined {
+	return head?.cacheSessionId ?? head?.fork?.cacheSessionId;
+}
+
+function isReplayable(head: TransformedPromptHead): boolean {
+	return head.content !== undefined || head.fork !== undefined;
+}
+
 function latestHeadIndex(messages: readonly AgentMessage[]): number {
 	return messages.findLastIndex((message) => transformedPromptOf(message)?.head !== undefined);
 }
@@ -106,7 +102,7 @@ function latestHeadIndex(messages: readonly AgentMessage[]): number {
 function headIndex(messages: readonly AgentMessage[], owner: string): number {
 	const index = latestHeadIndex(messages);
 	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
-	return head?.owner === owner && (head.content !== undefined || head.fork !== undefined) ? index : -1;
+	return head?.owner === owner && isReplayable(head) ? index : -1;
 }
 
 function digest(text: string): string {
@@ -196,28 +192,43 @@ export function nextTransformedPromptRecord(
 		const sections = changedSections(state.digests, forked ? forkOwnSections(desired) : desired, own);
 		return sections ? { sections } : undefined;
 	}
-	if (fork !== undefined && latestHeadIndex(messages) < 0) {
-		const digests = digestsOf(fork.sections);
+	const previous = latestHeadIndex(messages);
+	const prior = previous < 0 ? undefined : stateFrom(messages, previous);
+	if (
+		fork &&
+		(!prior || (isReplayable(prior.head) && prior.head.owner.startsWith(`[${JSON.stringify(fork.parentSessionId)},`)))
+	) {
+		const digests = prior ? Object.fromEntries(prior.digests) : digestsOf(fork.sections);
 		const sections = changedSections(new Map(Object.entries(digests)), forkOwnSections(desired), () => false);
-		const forked = { note: fork.note, ...(fork.hidden?.length ? { hidden: [...fork.hidden] } : {}) };
-		return { head: { fork: forked, digests, owner }, ...(sections ? { sections } : {}) };
+		const forked = {
+			note: fork.note,
+			...(fork.hidden?.length ? { hidden: [...fork.hidden] } : {}),
+			...(fork.pending?.length ? { pending: fork.pending } : {}),
+		};
+		const head = { fork: forked, cacheSessionId: fork.cacheSessionId, digests, owner };
+		return { head, ...(sections ? { sections } : {}) };
 	}
 	const digests = digestsOf(prompt.sections);
 	const sections = changedSections(new Map(Object.entries(digests)), desired, () => true);
-	const forked = startedAsFork(messages) ? ({ forked: true } as const) : {};
+	const forked = startedAsFork(messages)
+		? ({ forked: true, cacheSessionId: recordedCacheSessionId(prior?.head) ?? fork?.cacheSessionId } as const)
+		: {};
 	return { head: { content: prompt.content, digests, owner, ...forked }, ...(sections ? { sections } : {}) };
 }
 
 /**
  * Carry the transformed prompt into a compaction's system message: the same leading text, with every change made
  * since as one update, so the prompt stays what the model was told. A fork's prompt is the conversation the
- * compaction replaces, so it carries only its owner: the next request records the session's current prompt.
+ * compaction replaces, so it carries only its owner and cache identity: the next request records the current prompt.
  */
 export function carriedTransformedPrompt(messages: readonly AgentMessage[]): TransformedPromptRecord | undefined {
 	const index = latestHeadIndex(messages);
 	const state = index < 0 ? undefined : stateFrom(messages, index);
 	if (state === undefined) return undefined;
-	if (state.head.content === undefined) return { head: { digests: {}, owner: state.head.owner, forked: true } };
+	if (state.head.content === undefined) {
+		const cacheSessionId = recordedCacheSessionId(state.head);
+		return { head: { digests: {}, owner: state.head.owner, forked: true, cacheSessionId } };
+	}
 	const sections: Record<string, string | null> = {};
 	for (const [name, text] of state.changed) {
 		if (text === null ? name in state.head.digests : state.head.digests[name] !== digest(text)) sections[name] = text;
@@ -225,30 +236,22 @@ export function carriedTransformedPrompt(messages: readonly AgentMessage[]): Tra
 	return { head: state.head, ...(Object.keys(sections).length > 0 ? { sections } : {}) };
 }
 
-/**
- * Which tools a fork that continues a conversation declares: the conversation's own declarations are kept, whatever
- * the fork may call (it refuses a call to a tool it lacks). The removal of a tool the fork cannot call (`callable`
- * names the tools it can) is declared only where the transport declares changes in place. A tool only the fork has
- * is declared where the transport can add it in place; otherwise it is reached through the conversation's codemode
- * when the fork has codemode too, and declared (changing the top-level tool list) when not.
- */
-export function forkToolDeclarations(
-	inherited: readonly Tool[],
-	support: ToolChangeSupport,
-	callable: readonly string[],
-): {
-	readonly keepRemoval: (name: string) => boolean;
-	readonly keepAddition: (tool: Tool) => boolean;
-	readonly throughCodemode: boolean;
-} {
-	const declared = new Set(inherited.map((tool) => tool.name));
-	const own = new Set(callable);
-	const throughCodemode = support === "none" && own.has("codemode") && declared.has("codemode");
-	return {
-		keepRemoval: (name) => support === "changes" && !own.has(name),
-		keepAddition: (tool) => !declared.has(tool.name) && !throughCodemode,
-		throughCodemode,
-	};
+export function forkCacheSessionId(messages: readonly AgentMessage[], parentSessionId: string): string {
+	const index = latestHeadIndex(messages);
+	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
+	return recordedCacheSessionId(head) ?? parentSessionId;
+}
+
+export function projectForkParent(messages: readonly AgentMessage[], hidden: ReadonlySet<string>): AgentMessage[] {
+	const index = latestHeadIndex(messages);
+	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
+	if (head) {
+		const projected = projectTransformedPrompt(messages, head.owner, (name) => hidden.has(name));
+		if (projected) return projected;
+	}
+	return messages.map((message) =>
+		message.role === "system" && hidden.size ? withoutHidden(message, (name) => hidden.has(name)) : message,
+	);
 }
 
 /** A system message as a request that hides `hidden` declarations sends it (as `projectToolLoadout` does). */
@@ -276,23 +279,14 @@ function withoutHidden(message: SystemMessage, hidden: (name: string) => boolean
 export function projectTransformedPrompt(
 	messages: readonly AgentMessage[],
 	owner: string,
-	toolSupport: ToolChangeSupport,
-	callable: readonly string[],
 	isHidden: (name: string) => boolean,
 ): AgentMessage[] | undefined {
 	const index = headIndex(messages, owner);
 	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
 	if (head === undefined) return undefined;
 	const inheritedHidden = new Set(head.fork?.hidden ?? []);
-	const declarations = head.fork
-		? forkToolDeclarations(
-				getCurrentTools(messages.slice(0, index)).filter((tool) => !inheritedHidden.has(tool.name)),
-				toolSupport,
-				callable,
-			)
-		: undefined;
 	const shown = (hidden: (name: string) => boolean) => (tool: { readonly name: string }) => !hidden(tool.name);
-	const projected: AgentMessage[] = [];
+	const projected = head.fork ? projectForkParent(messages.slice(0, index), inheritedHidden) : [];
 	if (!head.fork) {
 		const tools = getCurrentTools(messages.slice(0, index + 1)).filter(shown(isHidden));
 		projected.push({
@@ -302,28 +296,19 @@ export function projectTransformedPrompt(
 			timestamp: messages.find((message) => message.role === "system")?.timestamp ?? Date.now(),
 		});
 	}
-	for (const [position, message] of messages.entries()) {
+	for (let position = head.fork ? index : 0; position < messages.length; position++) {
+		const message = messages[position];
 		if (message.role !== "system") {
 			projected.push(message);
 			continue;
 		}
-		if (position < index) {
-			if (head.fork) projected.push(withoutHidden(message, (name) => inheritedHidden.has(name)));
-			continue;
-		}
+		if (position < index) continue;
 		const sections = transformedPromptOf(message)?.sections;
 		const content = position === index ? (head.fork?.note ?? "") : "";
-		const ownHead = position === index && !head.fork;
-		let toolsAdded: Tool[] | undefined = ownHead ? undefined : message.toolsAdded?.filter(shown(isHidden));
-		let toolsRemoved: ToolReference[] | undefined = ownHead
-			? undefined
-			: message.toolsRemoved?.filter(shown(isHidden));
-		if (declarations) {
-			toolsAdded = toolsAdded?.filter(declarations.keepAddition);
-			toolsRemoved = toolsRemoved?.filter(
-				(tool) => declarations.keepRemoval(tool.name) && !inheritedHidden.has(tool.name),
-			);
-		}
+		const toolsAdded = message.toolsAdded?.filter(
+			(tool) => (position > index || head.fork?.pending?.includes(tool.name)) && !isHidden(tool.name),
+		);
+		const toolsRemoved = position > index ? message.toolsRemoved?.filter(shown(isHidden)) : undefined;
 		if (!content && !sections && !toolsAdded?.length && !toolsRemoved?.length) continue;
 		projected.push({
 			role: "system",

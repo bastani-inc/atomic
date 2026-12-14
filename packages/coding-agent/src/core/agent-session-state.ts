@@ -52,13 +52,13 @@ import {
 	type ToolStatusReport,
 } from "./tool-status.js";
 import {
-	forkToolDeclarations,
+	forkCacheSessionId,
 	hasTransformedPrompt,
 	nextTransformedPromptRecord,
+	projectForkParent,
 	type SystemMessageWithTransformedPrompt,
 	type TransformedPromptFork,
 	type TransformedPromptRecord,
-	toolChangeSupport,
 	transformedPromptOwner,
 } from "./transformed-system-prompt.ts";
 
@@ -566,19 +566,28 @@ function forkOf(
 	fork: NonNullable<SystemPromptSectionsTransform["fork"]>,
 ): TransformedPromptFork {
 	const hidden = new Set(fork.hiddenTools ?? []);
-	const inherited = getCurrentTools(messages).filter((tool) => !hidden.has(tool.name));
-	const callable = session.getActiveToolNames();
-	const { throughCodemode } = forkToolDeclarations(inherited, toolChangeSupport(session.model?.compat), callable);
-	const declared = new Set(inherited.map((tool) => tool.name));
+	const declared = new Set(getCurrentTools(projectForkParent(messages, hidden)).map((tool) => tool.name));
+	const active = session.getActiveToolNames();
+	const pending = fork.activeTools?.filter(
+		(name) => !declared.has(name) && active.includes(name) && !isToolDeclarationHidden(session, name),
+	);
+	for (const name of pending ?? []) declared.add(name);
+	const canRoute = declared.has("codemode") && active.includes("codemode");
+	const throughCodemode = canRoute
+		? active.filter((name) => !declared.has(name) && session.getToolDefinition(name)?.exposure !== "model-only")
+		: [];
 	const sections = Object.entries(getCurrentSystemMessage(messages)?.sections ?? {}).flatMap(([name, text]) =>
 		text === null ? [] : [[name, text] as const],
 	);
 	return {
+		cacheSessionId: forkCacheSessionId(messages, fork.sessionId),
+		parentSessionId: fork.sessionId,
 		sections: Object.fromEntries(sections),
 		...(fork.hiddenTools?.length ? { hidden: fork.hiddenTools } : {}),
+		pending,
 		note: fork.note({
-			tools: callable,
-			throughCodemode: throughCodemode ? callable.filter((name) => !declared.has(name)) : [],
+			tools: active.filter((name) => declared.has(name) || throughCodemode.includes(name)),
+			throughCodemode,
 		}),
 	};
 }

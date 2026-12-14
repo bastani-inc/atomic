@@ -31,7 +31,7 @@ import { sessionBlobOutput } from "./session-tool-output.ts";
 import { returnedSettlementsOf } from "./tasks/agent-adapter.js";
 import { isToolDeclarationHidden, projectToolLoadout } from "./tool-loadout.js";
 import { redirectOversizedToolResult } from "./tools/oversized-tool-result.js";
-import { projectTransformedPrompt, toolChangeSupport, transformedPromptOwner } from "./transformed-system-prompt.ts";
+import { projectTransformedPrompt, transformedPromptOwner } from "./transformed-system-prompt.ts";
 import { workspaceSandboxDenial } from "./workspace/session.ts";
 
 export function _installAgentToolHooks(this: AgentSession): void {
@@ -408,8 +408,6 @@ export function _installAgentNextTurnRefresh(this: AgentSession): void {
 				? projectTransformedPrompt(
 						guarded,
 						transformedPromptOwner(this.sessionManager.getSessionId(), sections.key),
-						toolChangeSupport(this.model?.compat),
-						this.getActiveToolNames(),
 						(name) => isToolDeclarationHidden(this, name),
 					)
 				: undefined;

@@ -380,9 +380,9 @@ export function forkedParentSessionId(session: {
 	if (header?.parentSessionId === undefined) return undefined;
 	const { messages } = session.buildSessionContext();
 	if (startedAsFork(messages)) return header.parentSessionId;
-	if (hasRecordedTransformedPrompt(messages)) return undefined;
 	const branch = session.getBranch();
 	const forkStart = subagentForkStartIndex(branch, header.id);
+	if (hasRecordedTransformedPrompt(messages) && forkStart === -1) return undefined;
 	const ownTurns =
 		forkStart === -1
 			? messages.some((message) => message.role === "assistant" && message.timestamp > Date.parse(header.createdAt))

@@ -25,8 +25,8 @@ import { SessionManager } from "../../packages/coding-agent/src/core/session-man
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
 import type { Skill } from "../../packages/coding-agent/src/core/skills.js";
 import { createSyntheticSourceInfo } from "../../packages/coding-agent/src/core/source-info.js";
-import { forkToolDeclarations } from "../../packages/coding-agent/src/core/transformed-system-prompt.js";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
+import { createToolSearchExtension } from "../../packages/coding-agent/src/extensions/tool-search/index.js";
 import { createTestExtensionsResult } from "../../packages/coding-agent/test/utilities.js";
 import {
 	createInProcessChildPromptBehavior,
@@ -49,7 +49,7 @@ const DAY_TWO = new Date("2026-11-21T12:00:00");
 
 interface AnthropicPayload {
 	model: string;
-	tools?: unknown[];
+	tools?: { name: string }[];
 	system?: unknown[];
 	messages: { role: string; content: unknown }[];
 }
@@ -174,20 +174,36 @@ async function recordingRuntime(compat: object, reply: Reply = textReply) {
 	return { runtime, parentModel, otherModel, requests };
 }
 
+const deferredLookup: NonNullable<CreateAgentSessionOptions["customTools"]>[number] = {
+	name: "mcp__docs__lookup",
+	label: "Lookup",
+	description: "Look up documentation.",
+	exposure: "deferred",
+	parameters: Type.Object({ topic: Type.String() }),
+	execute: async () => ({ content: [], details: {} }),
+};
+
 type Codemode = "only" | "direct";
 
-async function codemode(mode: Codemode | undefined) {
-	if (mode === undefined) return undefined;
-	return createTestExtensionsResult([
-		{ path: "builtin:codemode", factory: createCodemodeExtension(mode === "only" ? { mode: "only" } : {}) },
-	]);
+async function toolExtensions({ codemode, tools }: { codemode?: Codemode; tools?: string[] }) {
+	const extensions = [];
+	if (codemode) {
+		extensions.push({
+			path: "builtin:codemode",
+			factory: createCodemodeExtension(codemode === "only" ? { mode: "only" } : {}),
+		});
+	}
+	if (tools?.includes("tool_search")) {
+		extensions.push({ path: "builtin:tool-search", factory: createToolSearchExtension() });
+	}
+	return extensions.length ? createTestExtensionsResult(extensions) : undefined;
 }
 
 async function openParent(
 	manager: SessionManager,
 	runtime: ModelRuntime,
 	model: Model<"anthropic-messages">,
-	options: { tools?: string[]; codemode?: Codemode } = {},
+	options: { tools?: string[]; codemode?: Codemode; customTools?: CreateAgentSessionOptions["customTools"] } = {},
 ) {
 	const cwd = manager.getCwd();
 	const { session } = await createAgentSession({
@@ -199,9 +215,10 @@ async function openParent(
 		modelRuntime: runtime,
 		settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
 		sessionManager: manager,
-		resourceLoader: resourceLoader(undefined, await codemode(options.codemode)),
+		resourceLoader: resourceLoader(undefined, await toolExtensions(options)),
 		builtins: { subagents: false, intercom: false, mcp: false, "web-access": false },
 		tools: options.tools ?? ["read", "bash", "edit"],
+		customTools: options.customTools,
 	});
 	cleanups.push(() => session.dispose());
 	return session;
@@ -217,6 +234,7 @@ async function openFork(
 		policy?: typeof narrow;
 		codemode?: Codemode;
 		parentHiddenTools?: readonly string[];
+		parentToolNames?: readonly string[];
 		customTools?: CreateAgentSessionOptions["customTools"];
 		codemodeRoutingOnly?: boolean;
 		/** The parent the runner found the session continues (`forkedParentSessionId`); by default its header's. */
@@ -240,7 +258,7 @@ async function openFork(
 		modelRuntime: runtime,
 		settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
 		sessionManager: manager,
-		resourceLoader: resourceLoader("You review changes.", await codemode(options.codemode)),
+		resourceLoader: resourceLoader("You review changes.", await toolExtensions(options)),
 		subagentPolicy: {
 			...policy,
 			managementActions: "restricted",
@@ -249,6 +267,7 @@ async function openFork(
 		},
 		builtins: { subagents: false, intercom: false, mcp: false, "web-access": false },
 		tools: options.tools ?? ["read"],
+		parentToolNames: options.parentToolNames,
 		...(options.customTools ? { customTools: options.customTools } : {}),
 		...behavior,
 	});
@@ -354,33 +373,155 @@ describe("a forked subagent continues its parent's cached request", () => {
 			const appended = added(parentLast.payload, forkFirst.payload);
 			assert.match(appended, /You are now a subagent started from the conversation above/);
 			assert.match(appended, /You are a child subagent, not the parent orchestrator/);
+			assert.match(appended, /This session cannot launch or control subagents/);
 			assert.match(appended, /Run the checks/);
 			assert.match(appended, /child task/);
 			assert.doesNotMatch(appended, /Removed system prompt section/);
-			if (compat === NATIVE) assert.match(appended, /tool_removal/);
-			else assert.equal(cachedPrefix(forkFirst.payload)[0], cachedPrefix(parentLast.payload)[0]);
+			assert.doesNotMatch(appended, /tool_removal|tool_addition/);
+			assert.deepEqual(forkFirst.payload.tools, parentLast.payload.tools);
+		});
+
+		test(`a fork declares a tool activated after the parent's last request (${mode}) (#8195)`, async () => {
+			const dir = makeTempDirectory("atomic-fork-activation-");
+			cleanups.push(() => removeTempDirectory(dir));
+			const { runtime, parentModel, requests } = await recordingRuntime(compat);
+			const manager = SessionManager.inMemory(dir);
+			const options = { tools: ["read", "tool_search", deferredLookup.name], customTools: [deferredLookup] };
+			const parent = await openParent(manager, runtime, parentModel, options);
+			parent.setActiveToolsByName(["read", "tool_search"]);
+			await parent.prompt("parent task");
+			parent.setActiveToolsByName(options.tools);
+			const fork = await createForkContextResolver(manager, "fork").sessionManagerForIndex(0);
+			assert.ok(fork);
+			const inherited = (parent as unknown as AgentSessionInternalSurface)._childSessionOptions?.({});
+			assert.ok(inherited?.tools);
+			const child = await openFork(fork, runtime, parentModel, {
+				tools: [...inherited.tools, "todo"],
+				customTools: inherited.customTools,
+				parentToolNames: inherited.parentToolNames,
+			});
+			await child.prompt("child task");
+			await child.prompt("follow-up");
+
+			const [last, first, next] = requests.map((request) => request.payload);
+			assert.ok(child.getActiveToolNames().includes(deferredLookup.name));
+			assert.doesNotMatch(JSON.stringify(last), /"name":"mcp__docs__lookup"/);
+			if (compat === NATIVE) {
+				assert.ok(extendsRequest(last, first));
+				assert.match(added(last, first), /"type":"tool_addition".*"name":"mcp__docs__lookup"/);
+				assert.doesNotMatch(added(last, first), /"name":"todo"/);
+			} else {
+				assert.deepEqual(
+					first.tools?.map((tool) => tool.name),
+					["read", "tool_search", deferredLookup.name],
+				);
+			}
+			assert.match(added(last, first), /may call: read, tool_search, mcp__docs__lookup\./);
+			assert.ok(extendsRequest(first, next));
+		});
+
+		test(`a fork declares a deferred tool after tool_search loads it (${mode}) (#8195)`, async () => {
+			const reply: Reply = (model, count) =>
+				count === 3
+					? message(model, [{ type: "toolCall", id: "load", name: "tool_search", arguments: { query: "lookup" } }])
+					: textReply(model, count);
+			const { runtime, parentModel, requests, forkManager } = await parentAndFork(compat, reply, {
+				tools: ["read", "bash", "tool_search"],
+			});
+			const child = await openFork(forkManager, runtime, parentModel, {
+				tools: ["read", "tool_search", "mcp__docs__lookup"],
+				customTools: [deferredLookup],
+			});
+			child.setActiveToolsByName(["read", "tool_search"]);
+			await child.prompt("find documentation");
+
+			const [, parentLast, first, next] = requests.map((request) => request.payload);
+			assert.ok(extendsRequest(parentLast, first));
+			assert.doesNotMatch(added(parentLast, first), /tool_addition|tool_removal/);
+			assert.ok(child.getActiveToolNames().includes("mcp__docs__lookup"));
+			if (compat === NATIVE) {
+				assert.ok(extendsRequest(first, next));
+				assert.match(added(first, next), /"type":"tool_addition".*"name":"mcp__docs__lookup"/);
+			} else {
+				assert.deepEqual(
+					next.tools?.map((tool) => tool.name),
+					["read", "bash", "tool_search", "mcp__docs__lookup"],
+				);
+			}
 		});
 	}
 
-	test("declares a tool only it has after the parent's request, or changes the tool list where it cannot", async () => {
+	test("nested forks keep the parent's declarations, request prefix and cache key (#8191)", async () => {
 		for (const compat of [NATIVE, FLAT_TOOLS]) {
 			const { runtime, parentModel, requests, forkManager } = await parentAndFork(compat);
 			const child = await openFork(forkManager, runtime, parentModel, { tools: ["read", "todo"] });
 			await child.prompt("child task");
-
-			const [, parentLast, forkFirst] = requests.map((request) => request.payload);
-			if (compat === NATIVE) {
-				assert.ok(extendsRequest(parentLast, forkFirst));
-				assert.match(added(parentLast, forkFirst), /tool_addition[\s\S]*"name":"todo"/);
-			} else {
-				assert.notEqual(cachedPrefix(forkFirst)[0], cachedPrefix(parentLast)[0]);
-				assert.deepEqual(
-					cachedPrefix(forkFirst).slice(1, cachedPrefix(parentLast).length),
-					cachedPrefix(parentLast).slice(1),
+			const nested = await createForkContextResolver(forkManager, "fork").sessionManagerForIndex(0);
+			assert.ok(nested);
+			const leaf = await openFork(nested, runtime, parentModel);
+			await leaf.prompt("leaf task");
+			for (const index of [2, 3]) {
+				const previous = requests[index - 1];
+				const current = requests[index];
+				assert.deepEqual(current.payload.tools, previous.payload.tools);
+				assert.equal(current.sessionId, previous.sessionId);
+				assert.ok(extendsRequest(previous.payload, current.payload));
+				assert.doesNotMatch(
+					added(previous.payload, current.payload),
+					/tool_addition|tool_removal|may call: read, todo/,
 				);
 			}
 		}
 	});
+
+	test("a nested fork uses its own prompt and the original cache key immediately after parent compaction (#8195)", async () => {
+		const { runtime, parentModel, requests, parentManager, forkManager } = await parentAndFork(NATIVE);
+		const child = await openFork(forkManager, runtime, parentModel);
+		await child.prompt("child task");
+		await child.compact();
+
+		const nested = await createForkContextResolver(forkManager, "fork").sessionManagerForIndex(0);
+		assert.ok(nested);
+		const leaf = await openFork(nested, runtime, parentModel);
+		await leaf.prompt("leaf task");
+
+		const { sessionId, payload } = requests.at(-1)!;
+		assert.equal(sessionId, parentManager.getSessionId());
+		assert.doesNotMatch(JSON.stringify(payload), /PROJECT_CONTEXT_SENTINEL|PARENT_SKILL_SENTINEL/);
+		assert.match(JSON.stringify(payload.system), /You are a child subagent, not the parent orchestrator/);
+	});
+
+	for (const change of ["compaction", "a policy change"]) {
+		test(`a nested fork keeps the original cache key across reopens after ${change} (#8195)`, async () => {
+			const { runtime, parentModel, requests, parentManager, forkManager } = await parentAndFork(NATIVE);
+			const child = await openFork(forkManager, runtime, parentModel);
+			await child.prompt("child task");
+			const nested = await createForkContextResolver(forkManager, "fork").sessionManagerForIndex(0);
+			assert.ok(nested);
+			const leaf = await openFork(nested, runtime, parentModel);
+			await leaf.prompt("leaf task");
+			assert.equal(requests.at(-1)!.sessionId, parentManager.getSessionId());
+			if (change === "compaction") await leaf.compact();
+			await leaf.dispose();
+
+			const policy = change === "compaction" ? narrow : { ...narrow, fanoutAuthorized: true };
+			for (const task of ["follow-up", "another follow-up"]) {
+				const manager = await SessionManager.open(nested.getSessionStore(), nested.getSessionId());
+				const forkedFrom = forkedParentSessionId(manager);
+				assert.equal(forkedFrom, forkManager.getSessionId());
+				const reopened = await openFork(manager, runtime, parentModel, { forkedFrom, policy });
+				await reopened.prompt(task);
+				await reopened.dispose();
+				const { sessionId, payload } = requests.at(-1)!;
+				assert.equal(
+					sessionId,
+					parentManager.getSessionId(),
+					`${task} must keep the original cache key, not ${forkedFrom}`,
+				);
+				assert.doesNotMatch(JSON.stringify(payload.system), /PROJECT_CONTEXT_SENTINEL|PARENT_SKILL_SENTINEL/);
+			}
+		});
+	}
 
 	test("keeps the project context and skills its parent was sent, whatever its own inheritance", async () => {
 		const { runtime, parentModel, requests, forkManager } = await parentAndFork(NATIVE);
@@ -418,16 +559,48 @@ describe("a forked subagent continues its parent's cached request", () => {
 		}
 	});
 
-	test("a worker fork without codemode keeps the parent's tool list where tools cannot be added, reaching its own tools through codemode", async () => {
-		const supervisor: string[] = [];
+	test("does not advertise child-only model-only tools or route them through codemode (#8191)", async () => {
+		const { runtime, parentModel, requests, forkManager, parentToolNames } = await parentAndFork(
+			FLAT_TOOLS,
+			undefined,
+			{
+				tools: ["read", "bash", "codemode"],
+				codemode: "direct",
+			},
+		);
+		const child = await openFork(forkManager, runtime, parentModel, {
+			...forkedChildTools(["read", "todo", "private_decision"], parentToolNames),
+			codemode: "direct",
+			customTools: [
+				{
+					name: "private_decision",
+					label: "Private decision",
+					description: "Make a private decision.",
+					exposure: "model-only",
+					parameters: Type.Object({ message: Type.String() }),
+					execute: async () => ({ content: [{ type: "text", text: "delivered" }], details: {} }),
+				},
+			],
+		});
+		await child.prompt("child task");
+
+		const [, parentLast, forkFirst] = requests.map((request) => request.payload);
+		const names = (payload: AnthropicPayload) => (payload.tools ?? []).map((tool) => tool.name);
+		assert.deepEqual(names(forkFirst), names(parentLast));
+		assert.doesNotMatch(added(parentLast, forkFirst), /may call: .*private_decision/);
+		assert.match(added(parentLast, forkFirst), /Call todo through codemode/);
+	});
+
+	test("a narrow fork keeps the parent's tool list when codemode can route its additions", async () => {
+		const reports: string[] = [];
 		const reply: Reply = (model, count) =>
 			count === 3
 				? message(model, [
 						{
 							type: "toolCall",
-							id: "call_supervisor",
+							id: "call_report",
 							name: "codemode",
-							arguments: { code: 'return await tools.contact_supervisor({ message: "done" });' },
+							arguments: { code: 'return await tools.report_progress({ message: "done" });' },
 						},
 					])
 				: count === 4
@@ -444,8 +617,8 @@ describe("a forked subagent continues its parent's cached request", () => {
 			tools: ["read", "bash", "codemode"],
 			codemode: "direct",
 		});
-		const { tools, codemodeRoutingOnly } = forkedChildTools(["read", "contact_supervisor"], parentToolNames);
-		assert.deepEqual(tools, ["read", "contact_supervisor", "codemode"]);
+		const { tools, codemodeRoutingOnly } = forkedChildTools(["read", "report_progress"], parentToolNames);
+		assert.deepEqual(tools, ["read", "report_progress", "codemode"]);
 		assert.equal(codemodeRoutingOnly, true);
 		const child = await openFork(forkManager, runtime, parentModel, {
 			tools,
@@ -453,12 +626,12 @@ describe("a forked subagent continues its parent's cached request", () => {
 			codemode: "direct",
 			customTools: [
 				{
-					name: "contact_supervisor",
-					label: "Contact supervisor",
-					description: "Send the supervisor a message.",
+					name: "report_progress",
+					label: "Report progress",
+					description: "Record a progress report.",
 					parameters: Type.Object({ message: Type.String() }),
 					execute: async (_id, params) => {
-						supervisor.push((params as { message: string }).message);
+						reports.push((params as { message: string }).message);
 						return { content: [{ type: "text", text: "delivered" }], details: {} };
 					},
 				},
@@ -468,8 +641,8 @@ describe("a forked subagent continues its parent's cached request", () => {
 
 		const [, parentLast, forkFirst] = requests.map((request) => request.payload);
 		assert.ok(extendsRequest(parentLast, forkFirst), "the fork keeps the parent's tool list and conversation");
-		assert.match(added(parentLast, forkFirst), /Call contact_supervisor through codemode/);
-		assert.deepEqual(supervisor, ["done"]);
+		assert.match(added(parentLast, forkFirst), /Call report_progress through codemode/);
+		assert.deepEqual(reports, ["done"]);
 		const results = child.messages.filter((entry) => entry.role === "toolResult");
 		assert.deepEqual(
 			results.map((result) => [result.toolName, result.isError]),
@@ -557,7 +730,7 @@ describe("a forked subagent continues its parent's cached request", () => {
 			modelRuntime: freshRecorded.runtime,
 			settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
 			sessionManager: SessionManager.inMemory(dir),
-			resourceLoader: resourceLoader("You review changes.", await codemode("direct")),
+			resourceLoader: resourceLoader("You review changes.", await toolExtensions({ codemode: "direct" })),
 			subagentPolicy: { ...narrow, managementActions: "restricted", depth: 1 },
 			builtins: { subagents: false, intercom: false, mcp: false, "web-access": false },
 			tools: ["read", "secret"],
@@ -687,7 +860,7 @@ describe("a forked subagent continues its parent's cached request", () => {
 				assert.doesNotMatch(JSON.stringify(payload.messages), /call_sub_1/);
 				assert.match(JSON.stringify(payload.system), /You are a child subagent, not the parent orchestrator/);
 				assert.deepEqual(
-					(payload.tools as { name: string }[]).map((tool) => tool.name).filter((name) => !name.startsWith("__")),
+					payload.tools?.map((tool) => tool.name).filter((name) => !name.startsWith("__")),
 					["read"],
 				);
 			}
@@ -788,33 +961,5 @@ describe("a forked subagent continues its parent's cached request", () => {
 			JSON.stringify(afterPolicy.system),
 			/resume a stopped subagent from another open chat, use its exact childId/,
 		);
-	});
-});
-
-describe("which tools a fork declares", () => {
-	const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
-	const inherited = [tool("read"), tool("bash"), tool("codemode")];
-
-	test("keeps the parent's tools, declares a removal only where changes are declared in place", () => {
-		for (const support of ["none", "additions", "changes"] as const) {
-			const { keepRemoval, keepAddition } = forkToolDeclarations(inherited, support, ["read", "codemode"]);
-			assert.equal(keepRemoval("bash"), support === "changes");
-			assert.equal(keepRemoval("codemode"), false, "a tool the fork keeps is never removed");
-			assert.equal(keepAddition(tool("read") as never), false);
-		}
-	});
-
-	test("reaches a tool only the fork has through the parent's codemode where the transport cannot add it", () => {
-		assert.equal(forkToolDeclarations(inherited, "none", ["read", "codemode"]).throughCodemode, true);
-		assert.equal(
-			forkToolDeclarations(inherited, "none", ["read", "codemode"]).keepAddition(tool("todo") as never),
-			false,
-		);
-		assert.equal(forkToolDeclarations(inherited, "none", ["read"]).keepAddition(tool("todo") as never), true);
-		assert.equal(
-			forkToolDeclarations(inherited, "additions", ["read", "codemode"]).keepAddition(tool("todo") as never),
-			true,
-		);
-		assert.equal(forkToolDeclarations([tool("read")], "none", ["read", "codemode"]).throughCodemode, false);
 	});
 });
