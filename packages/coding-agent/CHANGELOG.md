@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.12.10-alpha.1] - 2026-12-13
+
+Atomic 0.12.10-alpha.1 lets subagents delegate work and lets you manage their runs from the SDK or RPC.
+
+- **Nested delegation.** New chats allow three levels by default. Set `subagents.maxDepth` to `1` before starting a chat to disable nesting. Older chats keep their one-level limit. ([#8196](https://github.com/bastani-inc/atomic/pull/8196))
+- **Run updates.** Use a stopped subagent’s exact `childId` to resume it and receive updates in another chat. Both chats must be open in the same Atomic process and share a working directory and session store. Intercom messages still go directly between peers. ([#8196](https://github.com/bastani-inc/atomic/pull/8196), [#8197](https://github.com/bastani-inc/atomic/pull/8197))
+- **Programmatic control.** Launch, inspect, pause, resume and stop subagents with `session.subagents`, `rpcClient.subagents` or the `subagent` RPC command. ([#8198](https://github.com/bastani-inc/atomic/pull/8198))
+- **Fork caching.** Forks preserve tool order and the prompt cache key across generations so providers can reuse cached conversations. ([#8195](https://github.com/bastani-inc/atomic/pull/8195))
+- **Tool permissions.** Codemode and MCP selectors cannot give a nested subagent tools its parent lacks. ([#8193](https://github.com/bastani-inc/atomic/pull/8193))
+- **Impeccable 4.13.13.** The bundled skill asks before trusting user-level Codex hooks. Manage sharing in account settings instead of using `impeccable uploads`. ([#8192](https://github.com/bastani-inc/atomic/pull/8192))
+
+**Breaking change:** Forks inherit all enabled parent tools. Use `context: "fresh"` to apply an agent's own tool list. Replace `contact_supervisor` with a direct `intercom({ action: "supervisor", reason, ... })` call, outside codemode. ([#8193](https://github.com/bastani-inc/atomic/pull/8193), [#8194](https://github.com/bastani-inc/atomic/pull/8194))
+
 ### Added
 
 - Launch and control subagents directly from the SDK or RPC with `session.subagents`, `rpcClient.subagents`, or the `subagent` RPC command.
