@@ -203,7 +203,12 @@ async function openParent(
 	manager: SessionManager,
 	runtime: ModelRuntime,
 	model: Model<"anthropic-messages">,
-	options: { tools?: string[]; codemode?: Codemode; customTools?: CreateAgentSessionOptions["customTools"] } = {},
+	options: {
+		tools?: string[];
+		codemode?: Codemode;
+		customTools?: CreateAgentSessionOptions["customTools"];
+		promptKey?: string;
+	} = {},
 ) {
 	const cwd = manager.getCwd();
 	const { session } = await createAgentSession({
@@ -216,6 +221,10 @@ async function openParent(
 		settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
 		sessionManager: manager,
 		resourceLoader: resourceLoader(undefined, await toolExtensions(options)),
+		...(options.promptKey && {
+			systemPromptTransform: (prompt) => prompt,
+			systemPromptSections: { key: options.promptKey, transform: (sections) => sections },
+		}),
 		builtins: { subagents: false, intercom: false, mcp: false, "web-access": false },
 		tools: options.tools ?? ["read", "bash", "edit"],
 		customTools: options.customTools,
@@ -473,6 +482,44 @@ describe("a forked subagent continues its parent's cached request", () => {
 			}
 		}
 	});
+
+	for (const [source, policy, promptKey] of [
+		["the root", undefined],
+		["an SDK session with a custom prompt", undefined, "custom-prompt"],
+		["a fresh subagent", narrow],
+		["a fresh fanout subagent", { ...narrow, fanoutAuthorized: true }],
+	] as const) {
+		test(`a fork of ${source} replays only the messages its parent sent (#8195)`, async () => {
+			const dir = makeTempDirectory("atomic-fresh-fork-");
+			cleanups.push(() => removeTempDirectory(dir));
+			const reply: Reply = (model, count) =>
+				count === 1
+					? message(model, [{ type: "toolCall", id: "call_sub", name: "subagent", arguments: {} }])
+					: textReply(model, count);
+			const { runtime, parentModel, requests } = await recordingRuntime(NATIVE, reply);
+			const manager = SessionManager.inMemory(dir);
+			const parent = policy
+				? await openFork(manager, runtime, parentModel, { policy })
+				: await openParent(manager, runtime, parentModel, { promptKey });
+			await parent.prompt("first task");
+			await parent.sendCustomMessage({ customType: "subagent-notify", content: "WORKER NOTICE", display: true });
+			await parent.prompt("second task");
+			const last = requests.at(-1)!.payload;
+
+			const fork = await createForkContextResolver(manager, "fork").sessionManagerForIndex(0);
+			assert.ok(fork);
+			const child = await openFork(fork, runtime, parentModel);
+			await child.prompt("leaf task");
+			const first = requests.at(-1)!.payload;
+			for (const payload of [last, first]) {
+				const messages = JSON.stringify(payload.messages);
+				assert.equal(messages.includes("WORKER NOTICE"), !policy);
+				assert.equal(messages.includes("call_sub"), !policy || policy.fanoutAuthorized);
+			}
+			assert.ok(extendsRequest(last, first));
+			assert.match(added(last, first), /leaf task/);
+		});
+	}
 
 	test("a nested fork uses its own prompt and the original cache key immediately after parent compaction (#8195)", async () => {
 		const { runtime, parentModel, requests, parentManager, forkManager } = await parentAndFork(NATIVE);

@@ -409,6 +409,7 @@ export function _installAgentNextTurnRefresh(this: AgentSession): void {
 						guarded,
 						transformedPromptOwner(this.sessionManager.getSessionId(), sections.key),
 						(name) => isToolDeclarationHidden(this, name),
+						sections.fork?.projectParentContext,
 					)
 				: undefined;
 		if (recorded) {

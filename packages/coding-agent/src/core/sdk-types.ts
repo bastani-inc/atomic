@@ -212,6 +212,8 @@ export interface SystemPromptSectionsTransform {
 		/** The tools the other session's requests declared but hid; see `parentHiddenTools`. */
 		readonly hiddenTools?: readonly string[];
 		readonly activeTools?: readonly string[];
+		/** Reapply a fresh ancestor's context transform under its recorded key, before appending fork turns. */
+		readonly projectParentContext?: (messages: AgentMessage[], key: string) => AgentMessage[];
 		/** The note that opens what the fork adds: the tools it may call, and those it reaches through codemode. */
 		readonly note: (tools: {
 			readonly tools: readonly string[];

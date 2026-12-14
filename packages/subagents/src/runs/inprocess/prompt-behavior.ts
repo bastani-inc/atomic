@@ -292,6 +292,7 @@ export interface InProcessChildPromptBehavior {
 		readonly fork?: {
 			readonly sessionId: string;
 			readonly hiddenTools?: readonly string[];
+			readonly projectParentContext: (messages: AgentMessage[], key: string) => AgentMessage[];
 			readonly note: (tools: {
 				readonly tools: readonly string[];
 				readonly throughCodemode: readonly string[];
@@ -429,6 +430,10 @@ export function createInProcessChildPromptBehavior(
 				fork: {
 					sessionId: fork.parentSessionId,
 					...(fork.parentHiddenTools?.length ? { hiddenTools: fork.parentHiddenTools } : {}),
+					projectParentContext(messages, key) {
+						const policy = /^\[(?:true|false),(?:true|false),(true|false)\]$/.exec(key);
+						return policy ? stripParentOnlySubagentMessages(messages, policy[1] === "true") : messages;
+					},
 					note: forkedChildNote,
 				},
 			},

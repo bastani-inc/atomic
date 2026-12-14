@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import { getCurrentTools, type SystemMessage } from "@bastani/atomic-ai";
+import type { SystemPromptSectionsTransform } from "./sdk-types.ts";
 import type { SystemPromptSections } from "./system-prompt.ts";
 
 export interface TransformedPromptHead {
@@ -81,6 +82,18 @@ function transformedPromptOf(message: AgentMessage): TransformedPromptRecord | u
 /** The owner a session records its transformed prompt under: the session and the transform's key. */
 export function transformedPromptOwner(sessionId: string, key: string): string {
 	return JSON.stringify([sessionId, key]);
+}
+
+function recordedTransformKey(owner: string): string | undefined {
+	try {
+		const pair = JSON.parse(owner);
+		if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+			return pair[1];
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
 }
 
 function recordedCacheSessionId(head: TransformedPromptHead | undefined): string | undefined {
@@ -242,11 +255,26 @@ export function forkCacheSessionId(messages: readonly AgentMessage[], parentSess
 	return recordedCacheSessionId(head) ?? parentSessionId;
 }
 
-export function projectForkParent(messages: readonly AgentMessage[], hidden: ReadonlySet<string>): AgentMessage[] {
+type ProjectParentContext = NonNullable<SystemPromptSectionsTransform["fork"]>["projectParentContext"];
+
+export function projectForkParent(
+	messages: readonly AgentMessage[],
+	hidden: ReadonlySet<string>,
+	projectParentContext?: ProjectParentContext,
+): AgentMessage[] {
 	const index = latestHeadIndex(messages);
 	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
 	if (head) {
-		const projected = projectTransformedPrompt(messages, head.owner, (name) => hidden.has(name));
+		const projected = projectTransformedPrompt(
+			messages,
+			head.owner,
+			(name) => hidden.has(name),
+			projectParentContext,
+		);
+		if (projected && projectParentContext && !head.fork && !head.forked) {
+			const key = recordedTransformKey(head.owner);
+			if (key !== undefined) return projectParentContext(projected, key);
+		}
 		if (projected) return projected;
 	}
 	return messages.map((message) =>
@@ -280,13 +308,16 @@ export function projectTransformedPrompt(
 	messages: readonly AgentMessage[],
 	owner: string,
 	isHidden: (name: string) => boolean,
+	projectParentContext?: ProjectParentContext,
 ): AgentMessage[] | undefined {
 	const index = headIndex(messages, owner);
 	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
 	if (head === undefined) return undefined;
 	const inheritedHidden = new Set(head.fork?.hidden ?? []);
 	const shown = (hidden: (name: string) => boolean) => (tool: { readonly name: string }) => !hidden(tool.name);
-	const projected = head.fork ? projectForkParent(messages.slice(0, index), inheritedHidden) : [];
+	const projected = head.fork
+		? projectForkParent(messages.slice(0, index), inheritedHidden, projectParentContext)
+		: [];
 	if (!head.fork) {
 		const tools = getCurrentTools(messages.slice(0, index + 1)).filter(shown(isHidden));
 		projected.push({
