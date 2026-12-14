@@ -306,6 +306,7 @@ export function forkContextPath(
 					parentId: source.parentId,
 					timestamp: source.timestamp,
 					customType: "atomic.inherited-context",
+					details: { inheritedCustomType: source.customType },
 					content: source.content,
 					display: false,
 				};
