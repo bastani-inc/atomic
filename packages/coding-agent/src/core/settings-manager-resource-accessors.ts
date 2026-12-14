@@ -30,6 +30,7 @@ interface SettingsManagerResourceAccessors {
 	getShellEnvironmentPolicy(): ShellEnvironmentPolicy | undefined;
 	getSearchContextBefore(): number;
 	getSearchContextAfter(): number;
+	getSubagentMaxDepth(): number;
 	/** Default task heartbeat cadence in milliseconds; `0` disables. Invalid values use the default. */
 	getTaskHeartbeatMs(): number;
 	/** Whether a heartbeat arriving after an interrupt starts a turn in the idle chat. */
@@ -156,6 +157,10 @@ const resourceAccessors: SettingsManagerResourceAccessors = {
 
 	getSearchContextAfter() {
 		return settingsInternals(this).settings.search?.contextAfter ?? SETTINGS_DEFAULTS.search.contextAfter;
+	},
+
+	getSubagentMaxDepth() {
+		return settingsInternals(this).settings.subagents?.maxDepth ?? SETTINGS_DEFAULTS.subagents?.maxDepth ?? 3;
 	},
 
 	getTaskHeartbeatMs() {

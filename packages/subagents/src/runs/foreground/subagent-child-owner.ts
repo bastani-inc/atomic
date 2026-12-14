@@ -35,6 +35,25 @@ const processState = globalThis as {
 processState[KEY] ??= { owners: new WeakMap(), apis: new WeakMap() };
 const bindings = processState[KEY];
 
+const TRANSFERS = Symbol.for("@bastani/subagents/child-transfers@1");
+type Generation = NonNullable<OwnerBinding["current"]>;
+interface ChildTransfers {
+	readonly sessions: Map<string, Set<WeakRef<Generation>>>;
+	readonly pending: Set<string>;
+}
+const transferState = globalThis as { [TRANSFERS]?: ChildTransfers };
+transferState[TRANSFERS] ??= { sessions: new Map(), pending: new Set<string>() };
+const transfers = transferState[TRANSFERS];
+
+export function liveChildOwner(id: string): Generation | undefined {
+	const owners = transfers.sessions.get(id);
+	if (owners?.size !== 1) return undefined;
+	const owner = owners.values().next().value?.deref();
+	return owner?.hostWriter?.writable() === false ? undefined : owner;
+}
+
+export const pendingChildTransfers = transfers.pending;
+
 function createOwnerBinding(sessionId: string): OwnerBinding {
 	const append = async (type: string, record: unknown): Promise<void> => {
 		const active = binding.current;
@@ -85,8 +104,14 @@ export function bindSubagentChildOwner(atomic: ChildOwnerAPI, ctx: ExtensionCont
 	binding.current = generation;
 	binding.fallback = hostWriter?.save;
 	binding.sealed = hostWriter?.sealed;
+	const owners = transfers.sessions.get(sessionId) ?? new Set<WeakRef<Generation>>();
+	const reference = new WeakRef(generation);
+	owners.add(reference);
+	transfers.sessions.set(sessionId, owners);
 	const retire = () => {
 		if (binding.current === generation) binding.current = undefined;
+		owners.delete(reference);
+		if (!owners.size && transfers.sessions.get(sessionId) === owners) transfers.sessions.delete(sessionId);
 	};
 	const unregister = registerExtensionContextRetirementEffect(ctx, retire);
 	return () => {
@@ -140,6 +165,9 @@ export function subagentChildOwnerOperations(
 			},
 			events,
 			getSessionName: () => live().pi.getSessionName(),
+			get getSettings() {
+				return live().pi.getSettings;
+			},
 			get getResourceLoaderInheritanceSnapshot() {
 				return live().pi.getResourceLoaderInheritanceSnapshot;
 			},

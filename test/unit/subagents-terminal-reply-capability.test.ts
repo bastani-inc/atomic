@@ -84,6 +84,8 @@ for (const outcome of ["completed", "failed", "interrupted", "cancelled"] as con
 				abort: async () => {
 					release.resolve();
 				},
+				getActiveToolNames: () => [],
+				getCallableToolNames: () => [],
 				getLastAssistantText: () => "result",
 				getPersistenceFailure: () => undefined,
 				getSteeringMessages: () => [],

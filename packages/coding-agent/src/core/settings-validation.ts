@@ -1,6 +1,6 @@
 import type { TSchema } from "@bastani/atomic-ai/utils/typebox/index";
 import { parseHttpIdleTimeoutMs } from "./settings-duration.js";
-import { SettingsSchema } from "./settings-schema.ts";
+import { MAX_SUBAGENT_DEPTH, SettingsSchema } from "./settings-schema.ts";
 
 /** A setting, or one of its list entries, removed from a loaded file because the schema does not accept its JSON type. */
 export interface InvalidSettingValue {
@@ -96,6 +96,20 @@ function collect(
 	}
 }
 
+export function dropInvalidSubagentDepth(subagents: JsonValue | undefined): InvalidSettingValue | undefined {
+	if (!subagents || typeof subagents !== "object" || Array.isArray(subagents)) return;
+	const value = subagents.maxDepth;
+	if (value === undefined) return;
+	if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_SUBAGENT_DEPTH) return;
+	delete subagents.maxDepth;
+	return {
+		setting: "subagents",
+		key: "subagents.maxDepth",
+		expected: `an integer from 1 to ${MAX_SUBAGENT_DEPTH}`,
+		actual: typeof value === "number" ? String(value) : jsonTypeOf(value),
+	};
+}
+
 const DURATION_PATHS = [
 	["retry", "baseDelayMs"],
 	["retry", "maxAgentDelayMs"],
@@ -151,6 +165,8 @@ function collectInvalidDurations(settings: Record<string, JsonValue>, invalid: I
 export function dropWrongTypedSettings(settings: Record<string, JsonValue>): InvalidSettingValue[] {
 	const invalid: InvalidSettingValue[] = [];
 	collect((SettingsSchema as TSchema & SchemaNode).properties!, settings, invalid);
+	const depthError = dropInvalidSubagentDepth(settings.subagents);
+	if (depthError) invalid.push(depthError);
 	collectInvalidDurations(settings, invalid);
 	return invalid;
 }

@@ -42,6 +42,21 @@ const details: VerbatimCompactionDetails = {
 	rung: "planned",
 };
 
+it("a compacted root retains its own depth limit, while a fork starts with a new one", async () => {
+	const store = await sqlStore();
+	const original = await SessionManager.create(store, "/project");
+	await original.pinSubagentMaxDepth(4);
+	await original.appendMessage({ role: "user", content: "earlier", timestamp: 1 });
+	await original.appendCompaction("summary", null, 1000, details);
+	const leaf = await original.appendMessage({ role: "user", content: "now", timestamp: 2 });
+	const reopened = await SessionManager.open(store, original.getSessionId(), "/project");
+	expect(reopened.hasFullHistory()).toBe(false);
+	expect(reopened.getSubagentMaxDepth()).toBe(4);
+	await reopened.createBranchedSession(leaf);
+	await reopened.pinSubagentMaxDepth(2);
+	expect(reopened.getSubagentMaxDepth()).toBe(2);
+});
+
 function usage(tokens: number): Usage {
 	return {
 		input: tokens,

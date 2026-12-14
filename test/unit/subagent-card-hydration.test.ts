@@ -339,6 +339,82 @@ test("a resumed child continues in its original card and the run-control calls r
 	await store.close();
 });
 
+test("a transferred child's old launch card cannot follow the new owner's attempt or transcript (#8196)", async () => {
+	initTheme("dark");
+	const store = new MemorySessionStore();
+	try {
+		const original = await SessionManager.create(store, process.cwd());
+		const next = await SessionManager.create(store, process.cwd());
+		const childSession = await SessionManager.create(store, process.cwd());
+		const first = new TranscriptBuilder(original, process.cwd());
+		const second = new TranscriptBuilder(next, process.cwd());
+		const shared = { childId: "hytransfer:0", runId: "hytransfer", childSessionId: childSession.getSessionId() };
+		await first.launch(shared.runId, "before-transfer");
+		await first.record({
+			...shared,
+			taskId: "before-transfer",
+			state: "terminal",
+			terminalStatus: "transferred",
+			transfer: { to: next.getSessionId(), previousStatus: "paused" },
+		});
+		bindSubagentChildCards({ sessionManager: original });
+		const oldCards = buildCards(original, true);
+		assert.match(paint(oldCards)[0]!, /Transferred/);
+		await childSession.appendMessage({ role: "user", content: "Private transcript", timestamp: Date.now() });
+		await second.launch(shared.runId, "after-transfer");
+		await second.record({
+			...shared,
+			taskId: "after-transfer",
+			task: "Private attempt",
+			state: "running",
+			transferredFrom: original.getSessionId(),
+		});
+		bindSubagentChildCards({ sessionManager: next });
+		paint(oldCards);
+		const newCards = buildCards(next, true);
+		await eventually(() => paint(newCards)[0]!, /Private attempt.*Running.*Private transcript/);
+		for (const card of [paint(oldCards)[0]!, rebuildCards(original)[0]!]) {
+			assert.match(card, /Transferred/);
+			assert.doesNotMatch(card, /Private|Running/);
+		}
+	} finally {
+		await store.close();
+	}
+});
+
+test.each([
+	{ when: "after the nested session shuts down", runId: "hynested", shutdown: true },
+	{ when: "while another store is bound", runId: "hyconcurrent", shutdown: false },
+])("a parent can expand its launch card $when (#8196)", async ({ runId, shutdown }) => {
+	initTheme("dark");
+	const store = new MemorySessionStore();
+	const parent = await SessionManager.create(store, process.cwd());
+	const nested = await SessionManager.create(store, process.cwd());
+	const t = new TranscriptBuilder(parent, process.cwd());
+	await nested.appendMessage({ role: "user", content: "Check nested shutdown", timestamp: Date.now() });
+	await t.launch(runId, `task-${runId}`);
+	await t.record({
+		childId: `${runId}:0`,
+		runId,
+		taskId: `task-${runId}`,
+		state: "terminal",
+		terminalStatus: "ok",
+		childSessionId: nested.getSessionId(),
+	});
+	const releaseParent = bindSubagentChildCards({ sessionManager: parent });
+	const other = shutdown ? nested : SessionManager.inMemory(process.cwd());
+	const releaseOther = bindSubagentChildCards({ sessionManager: other });
+	try {
+		if (shutdown) releaseOther();
+		const cards = buildCards(parent, true);
+		await eventually(() => paint(cards)[0]!, /Prompt Check nested shutdown/);
+	} finally {
+		if (!shutdown) releaseOther();
+		releaseParent();
+		await store.close();
+	}
+});
+
 test("an expanded launch card shows the child's own saved transcript (#3760)", async () => {
 	initTheme("dark");
 	const store = new MemorySessionStore();

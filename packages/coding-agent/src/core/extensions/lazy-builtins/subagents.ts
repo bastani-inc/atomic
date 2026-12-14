@@ -82,7 +82,8 @@ const INTERCEPTED_BUS_EVENTS: readonly string[] = [
 
 const MANAGED_EVENTS: readonly string[] = ["session_recovery_restore"];
 
-const SUBAGENT_TOOL_DESCRIPTION = `Delegate bounded specialist work to subagents or manage agent definitions while the parent remains in control.
+const SUBAGENT_TOOL_DESCRIPTION = `Delegate bounded specialist work to subagents. Only the root session can create, update, or delete agent definitions.
+A child can delegate only with this tool enabled and below subagents.maxDepth (default 3 levels below the root; 1 disables nesting). Each session receives status and completion notices in its own chat for runs it starts or resumes. To resume another open chat's stopped subagent in the same workspace, use its exact childId. Both depth limits apply.
 EXECUTION (use exactly ONE mode):
 • Execution calls always start non-interactively, and every child runs in the background: the call returns once each child is admitted, with its childId, taskId, intercomTarget and intercomGroup (an intercomTarget without one means the launching session's home group), and the child reports by a completion notice when it ends.
 • Before executing, use { action: "list" } to inspect configured agents. Only execute agents listed as executable/non-disabled.
@@ -108,6 +109,7 @@ CONTROL:
 
 const DEFAULT_PROMPT_GUIDANCE: string[] = [
 	`**Subagent orchestration**: Delegate bounded specialist work to subagents. For multi-step work with verifiable objectives, coordinate children from codemode: record each child's childId and outstanding work with store(), and continue from their completion notices. The children persist; the script does not replay.
+  - A child can delegate only with the subagent tool enabled and below subagents.maxDepth (default 3 levels below the root; 1 disables nesting). Each session receives status and completion notices in its own chat for runs it starts or resumes. To resume another open chat's stopped subagent in the same workspace, use its exact childId. Both depth limits apply. Subagents cannot create, update, or delete agent definitions.
   - Honor requests to work inline. Keep appropriate testing, review and evidence inline, without hidden delegation or pressure to reapprove. When switching to inline work, account for children already launched and their results so you don't duplicate their work. Do not claim completed work was undone.
   - Use a single subagent for a focused specialty or parallel tasks for independent work. Keep substantial-overlap tasks together rather than duplicating investigation across agents.
   - Keep immediately blocking work local unless specialist expertise, context isolation, or an explicit user request justifies delegation. Delegate independent work that can usefully overlap your own next steps; do not spawn a child merely to wait immediately. Delegate noisy or context-heavy command investigation when isolation helps, but run concise commands inline when that is simpler.
@@ -403,8 +405,8 @@ const subagentScriptAccess: ToolScriptAccess<{
 	all?: boolean;
 	budgetMs?: number;
 }> = {
-	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, wait, pause, quit and resume, also after a restart. taskId names one attempt and a wait by it observes only that attempt; a wait by childId or intercomTarget follows the child's latest attempt. After a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
-Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id, child id or intercomTarget and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
+	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, wait, pause, quit and resume, also after a restart. taskId names one attempt and a wait by it observes only that attempt; a wait by childId or intercomTarget follows the child's latest attempt. After a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends. Each session receives status and completion notices in its own chat for runs it starts or resumes. To resume another open chat's stopped subagent in the same workspace, use its exact childId. Both depth limits apply. A child can delegate only with the subagent tool enabled and below subagents.maxDepth (default 3 levels below the root; 1 disables nesting).
+Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id, child id or intercomTarget and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete require a direct tool call from the root session.`,
 	outputSchema: Type.Union([
 		Type.Object({
 			action: Type.Literal("launch"),
@@ -606,7 +608,7 @@ export const subagentsLazyBuiltinSpec: LazyBuiltinSpec = {
 		});
 
 		atomic.on("session_recovery_restore", async (event, ctx) => {
-			if (ctx.subagentPolicy !== undefined) return undefined;
+			if (ctx.subagentPolicy !== undefined && ctx.subagentPolicy.fanoutAuthorized !== true) return undefined;
 			let hasRecords = sessionHadChildRecords;
 			if (!hasRecords) {
 				try {

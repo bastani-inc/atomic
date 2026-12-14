@@ -40,9 +40,15 @@ import { agentForContext } from "../../shared/fork-context.js";
 import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
-import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
+import {
+	type IntercomEventBus,
+	type RunSyncOptions,
+	resolveResumedSubagentDepth,
+	SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE,
+} from "../../shared/types.js";
 import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
+import { resolveMcpDirectToolNames } from "../shared/mcp-direct-tool-allowlist.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
 import {
@@ -83,7 +89,7 @@ import {
 } from "./subagent-child-card-state.js";
 import { type ChildTargetHold, childHoldKey, holdChildTargets, takeEarlyChildHold } from "./subagent-child-hold.js";
 import { describeLostSubagentChild } from "./subagent-child-lost.js";
-import { type ChildOwnerAPI, subagentChildOwnerOperations } from "./subagent-child-owner.js";
+import { type ChildOwnerAPI, pendingChildTransfers, subagentChildOwnerOperations } from "./subagent-child-owner.js";
 import {
 	bindSubagentChildHeldToolResults,
 	clearSubagentChildHeldNotices,
@@ -1054,7 +1060,7 @@ function waitingOutsideWakeSlot(
 async function relaunchChild(
 	deps: SubagentChildRestoreDeps,
 	ctx: ExtensionContext,
-	record: SubagentChildRecord,
+	record: SubagentChildRecord & { depth: number; maxDepth: number },
 	hold: ChildTargetHold | undefined,
 	release: () => void,
 	onReopened: (previousIntercomId: string | undefined) => void,
@@ -1083,6 +1089,8 @@ async function relaunchChild(
 		const intercomGroup = launchIntercomGroup(record, ctx);
 		const launched = queuedOwnerless({
 			recordChild,
+			parentDepth: record.depth - 1,
+			maxDepth: record.maxDepth,
 			...(ownerSignal ? { ownerSignal } : {}),
 			...(resume?.message ? { message: resume.message } : {}),
 			...(supervisorAuthorization ? { supervisorAuthorization } : {}),
@@ -1159,8 +1167,22 @@ async function relaunchChild(
 				cwd,
 			})
 		: undefined;
-	const selected = agentForContext(discovered, record.forked ? "fork" : "fresh");
-	const agent = bridge?.active ? applyIntercomBridgeToAgent(selected, bridge) : selected;
+	let agent = agentForContext(discovered, record.forked ? "fork" : "fresh");
+	// Resolve patterns and modifiers before the bridge can append a literal tool name.
+	const selection = record.transferredFrom ? ctx.getChildSessionOptions?.({ tools: agent.tools }) : undefined;
+	if (selection?.tools) agent = { ...agent, tools: selection.tools };
+	if (bridge?.active) agent = applyIntercomBridgeToAgent(agent, bridge);
+	if (record.transferredFrom) {
+		const { tools, mcpDirectTools } = agent;
+		const selectedMcp = resolveMcpDirectToolNames(mcpDirectTools, selection?.parentToolPolicy?.mcpTools ?? []);
+		agent = {
+			...agent,
+			tools: (record.launchTools ?? []).filter(
+				(name) => !tools || tools.includes(name) || selectedMcp.includes(name),
+			),
+			mcpDirectTools: [],
+		};
+	}
 	// The owner as it was when it admitted the child, not as it is now (#3784); an older record has only the latter.
 	const inherited = record.inherited ?? {
 		...(ctx.model ? { model: currentModelFullId(ctx.model), modelProvider: ctx.model.provider } : {}),
@@ -1472,7 +1494,8 @@ async function relaunchChild(
 		...(taskFallback ? { resumeTaskFallback: true } : {}),
 		...(redispatch ? { redispatchDetachedCalls: true } : {}),
 		intercomEvents: deps.pi.events,
-		parentDepth: getCurrentSubagentDepth(ctx),
+		parentDepth: record.depth - 1,
+		maxDepth: record.maxDepth,
 		...(record.intercomTarget ? { intercomSessionName: record.intercomTarget } : {}),
 		...(supervisorAuthorization ? { supervisorAuthorization } : {}),
 		...(bridge?.active && bridge.orchestratorTarget && !redispatch
@@ -1495,10 +1518,9 @@ async function relaunchChild(
 	};
 	const recordChild = createSubagentChildRecordSink(deps.pi, ctx);
 	const runtime = resolveSubagentExecutorRuntimeDeps(deps.runtime);
-	// It waits for a slot in its run, as its original launch did: its own scheduler, a sibling's (#4856), or, with no
-	// child of the run holding one here, a new one under the run's recorded limit. Restored and woken children share the
-	// same process-wide start batches as fresh tasks.
-	const existingRunSchedule = subagentRunSchedule(record.runId);
+	// Share slots with siblings of this owner only (#4856). After a transfer, the new owner may itself
+	// hold the last slot in the original batch while waiting for this attempt (#8196).
+	const existingRunSchedule = subagentRunSchedule(record.runId, recordChild.ownerSessionId);
 	const perRunSchedule =
 		existingRunSchedule ??
 		(record.runConcurrency === undefined ? undefined : createExecutionScheduler(record.runConcurrency));
@@ -1646,7 +1668,7 @@ async function startQueuedChild(
 	deps: SubagentChildRestoreDeps,
 	ctx: ExtensionContext,
 	host: AgentTaskHost,
-	record: SubagentChildRecord,
+	record: SubagentChildRecord & { depth: number; maxDepth: number },
 	queued: QueuedSubagentChildStart,
 	hold: ChildTargetHold | undefined,
 	release: () => void,
@@ -1662,6 +1684,8 @@ async function startQueuedChild(
 	const response = await queued.start({
 		host,
 		recordChild,
+		parentDepth: record.depth - 1,
+		maxDepth: record.maxDepth,
 		...(resume?.message ? { message: resume.message } : {}),
 		...(supervisorAuthorization ? { supervisorAuthorization } : {}),
 		onTerminal: () => {
@@ -1821,7 +1845,17 @@ export async function restoreSubagentChild(
 		findSubagentChildRecord(readSubagentChildRecords(ctx.sessionManager.getEntries(), ownerSessionId), id) ??
 		(await archivedChildRecord(ctx, ownerSessionId, id));
 	if (!record) return { kind: "unrestorable", childId: id, reason: "this session has no record of that subagent" };
+	if (record.terminalStatus === "transferred" || pendingChildTransfers.has(record.childId))
+		return { kind: "terminal", record };
 	if (!isRestorableSubagentChild(record) && !resume) return { kind: "terminal", record };
+	const limits = resolveResumedSubagentDepth(ctx, record);
+	if (!limits)
+		return {
+			kind: "unrestorable",
+			childId: record.childId,
+			record,
+			reason: SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE,
+		};
 	const automatic = resume?.explicitUserResume !== true;
 	const key = childHoldKey(ownerSessionId, record.childId);
 	const active = activeRestorations.get(key);
@@ -1949,7 +1983,17 @@ export async function restoreSubagentChild(
 		if (signal?.aborted) throw new RestoreAbortedError();
 		await noticeEarlierRestores(ctx, record, signal);
 		if (signal?.aborted) throw new RestoreAbortedError();
-		return relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted);
+		return relaunchChild(
+			deps,
+			ctx,
+			{ ...record, ...limits },
+			hold,
+			release,
+			onReopened,
+			resume,
+			refuseRelaunch,
+			onAdmitted,
+		);
 	})().then(
 		async (outcome) => {
 			previousIntercomId.resolve(undefined);

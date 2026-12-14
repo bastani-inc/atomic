@@ -1,11 +1,3 @@
-/**
- * Foreground run and extension state public types.
- *
- * Delegation is one level deep, so a parent tracks only its own direct children.
- * The multi-level run address, route, and recursive summary types this file once
- * carried are gone with the pipeline that produced them.
- */
-
 import type { ExtensionContext } from "@bastani/atomic";
 import type { LongTimeout } from "@bastani/atomic-timers";
 import type { ParentAskHandoffRequest } from "./types-config.js";

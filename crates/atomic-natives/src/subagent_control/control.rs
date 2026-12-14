@@ -225,7 +225,7 @@ impl SubagentControl {
 		parent: super::ParentContext,
 	) -> Result<AdmittedChild, AdmissionRefusal> {
 		let _dispatch = self.enter_dispatch()?;
-		let child_depth = parent.depth.child()?;
+		let child_depth = parent.depth.child_with_limit(parent.max_depth)?;
 		if let Some(cwd) = spec.cwd.as_deref() {
 			super::validate_cwd(cwd).map_err(AdmissionRefusal::InvalidCwd)?;
 		}
@@ -1011,8 +1011,8 @@ mod tests {
 	}
 
 	#[test]
-	fn depth_two_is_unconstructible_and_each_refusal_is_typed() {
-		assert_eq!(Depth::new(2), Err(AdmissionRefusal::DepthExceeded(1)));
+	fn default_depth_limit_and_other_refusals_are_typed() {
+		assert_eq!(Depth::new(4), Err(AdmissionRefusal::DepthExceeded(3)));
 		let control = SubagentControl::new("parent").expect("control");
 		let _dispatch = control.enter_dispatch().expect("dispatch");
 		assert!(matches!(control.enter_dispatch(), Err(AdmissionRefusal::DispatchGuardBusy)));
@@ -1025,8 +1025,8 @@ mod tests {
 		);
 		let registry = control.registry();
 		assert!(matches!(
-			registry.reserve_spawn("parent", "analysis", 2),
-			Err(AdmissionRefusal::DepthExceeded(1))
+			registry.reserve_spawn("parent", "analysis", 4),
+			Err(AdmissionRefusal::DepthExceeded(3))
 		));
 		assert!(matches!(
 			registry.reserve_spawn_typed(
@@ -1042,11 +1042,16 @@ mod tests {
 	#[test]
 	fn admitted_depth_is_derived_and_persisted() {
 		let control = SubagentControl::new("parent").expect("control");
-		let parent = ParentContext::new("parent", 0).expect("parent depth");
-		let child =
-			control.admit_child_session(ChildSpec::new("analysis"), parent).expect("admit depth one");
-		assert_eq!(child.depth().value(), 1);
-		let too_deep = ParentContext::new("parent", 1).expect("parent depth");
+		let parent = ParentContext::new("parent", 2).expect("parent depth");
+		let child = control
+			.admit_child_session(ChildSpec::new("analysis"), parent)
+			.expect("admit depth three");
+		assert_eq!(child.depth().value(), 3);
+		assert_eq!(
+			Depth(u8::MAX).child_with_limit(u8::MAX),
+			Err(AdmissionRefusal::DepthExceeded(u8::MAX))
+		);
+		let too_deep = ParentContext::with_limit("parent", 1, 1).expect("parent depth");
 		assert!(matches!(
 			control.admit_child_session(ChildSpec::new("analysis"), too_deep),
 			Err(AdmissionRefusal::DepthExceeded(1))

@@ -74,7 +74,11 @@ function tempDir(): string {
  * - changes model to `claude-opus-5` and thinking level to `high` after launch,
  * - then clears context so both post-launch setting changes lie before the held window.
  */
-async function setupCompactedChild(cwd: string, transformChildResume?: (resume: SessionResume) => SessionResume) {
+async function setupCompactedChild(
+	cwd: string,
+	transformChildResume?: (resume: SessionResume) => SessionResume,
+	limits?: { depth: number; maxDepth: number },
+) {
 	const backingStore = new MemorySessionStore();
 	const parent = await SessionManager.create(backingStore, cwd);
 	const child = await SessionManager.create(backingStore, cwd, { internal: true });
@@ -100,6 +104,7 @@ async function setupCompactedChild(cwd: string, transformChildResume?: (resume: 
 		cwd,
 		owner: { kind: "session", sessionId: parent.getSessionId() },
 		childSessionId,
+		...limits,
 		launchModel: "anthropic/claude-sonnet-5-5",
 		launchThinkingLevel: "medium",
 		launchLeafId,
@@ -181,6 +186,54 @@ async function setupCompactedChild(cwd: string, transformChildResume?: (resume: 
 		storeReads: () => ({ readRangeCalls, loadCalls }),
 	};
 }
+
+function caller(ctx: ExtensionContext, depth: number, maxDepth: number): ExtensionContext {
+	return {
+		...ctx,
+		subagentPolicy: {
+			fanoutAuthorized: true,
+			managementActions: "restricted",
+			inheritProjectContext: false,
+			inheritSkills: false,
+			depth,
+			maxDepth,
+		},
+	};
+}
+
+test("a shallower caller cannot reset a resumed child's depth or raise its original limit", async () => {
+	const { ctx, deps, observedOptions } = await setupCompactedChild(tempDir(), undefined, { depth: 3, maxDepth: 3 });
+	const outcome = await restoreSubagentChild(deps, caller(ctx, 1, 4), "prov1:0", { prompt: "continue" });
+	assert.equal(outcome.kind, "restored");
+	assert.equal(observedOptions[0]?.parentDepth, 2);
+	assert.equal(observedOptions[0]?.maxDepth, 3);
+});
+
+test("recovery also applies the new parent's deeper position and lower limit", async () => {
+	const { ctx, deps, observedOptions } = await setupCompactedChild(tempDir(), undefined, { depth: 1, maxDepth: 4 });
+	const outcome = await restoreSubagentChild(deps, caller(ctx, 1, 2), "prov1:0");
+	assert.equal(outcome.kind, "restored");
+	assert.equal(observedOptions[0]?.parentDepth, 1);
+	assert.equal(observedOptions[0]?.maxDepth, 2);
+});
+
+test.each([
+	{ depth: 1.5, maxDepth: 3 },
+	{ depth: 1, maxDepth: 256 },
+])("a malformed saved depth budget cannot start a new attempt: %o", async (limits) => {
+	const { ctx, deps, observedOptions } = await setupCompactedChild(tempDir(), undefined, limits);
+	const outcome = await restoreSubagentChild(deps, caller(ctx, 1, 3), "prov1:0", { prompt: "continue" });
+	assert.equal(outcome.kind, "unrestorable");
+	assert.equal(observedOptions.length, 0);
+});
+
+test("a child cannot resume beyond its own limit, even under a caller allowed to delegate", async () => {
+	const { ctx, deps, observedOptions } = await setupCompactedChild(tempDir(), undefined, { depth: 1, maxDepth: 1 });
+	const outcome = await restoreSubagentChild(deps, caller(ctx, 1, 3), "prov1:0", { prompt: "continue" });
+	assert.equal(outcome.kind, "unrestorable");
+	assert.match(outcome.reason, /depth limit/);
+	assert.equal(observedOptions.length, 0);
+});
 
 test("normal partial-history restore recovers post-launch model and thinking with zero diagnostics and zero extra store reads", async () => {
 	const cwd = tempDir();

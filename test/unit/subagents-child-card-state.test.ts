@@ -4,6 +4,7 @@ import { describe, test } from "vitest";
 import type { VerbatimCompactionDetails } from "../../packages/coding-agent/src/core/compaction/compaction-types.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import {
+	bindSubagentChildCards,
 	holdSubagentChildRecord,
 	indexSubagentChildOwner,
 	keepSubagentChildRecord,
@@ -86,6 +87,41 @@ describe("the child index", () => {
 });
 
 describe("indexing an owner session", () => {
+	test.each([
+		{ order: [0, 1], archived: false },
+		{ order: [1, 0], archived: true },
+		{ order: [0, 2, 1], archived: false },
+		{ order: [0, 2, 1], archived: true },
+	])("retry after reload order $order (archived: $archived) (#8196)", async ({ order, archived }) => {
+		const owners = order.map(() => SessionManager.inMemory("/repo"));
+		const runId = `cs-chain-${order.join("")}-${archived}`;
+		const child = record({ childId: `${runId}:0`, runId, state: "terminal", terminalStatus: "transferred" });
+		for (const [generation, session] of owners.entries()) {
+			const previous = owners[generation - 1];
+			const next = owners[generation + 1];
+			await session.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, {
+				...child,
+				owner: { kind: "session", sessionId: session.getSessionId() },
+				...(previous ? { transferredFrom: previous.getSessionId(), transferGeneration: generation } : {}),
+				transfer: { to: next?.getSessionId() ?? "cs-recipient", previousStatus: "paused" },
+			});
+			if (archived) await session.appendCompaction("clear", null, 10, CLEARED);
+		}
+
+		for (const i of order) indexSubagentChildOwner({ sessionManager: owners[i]! });
+		const latest = owners.at(-1)!.getSessionId();
+		assert.equal(subagentChildIndexEntry(child.childId)?.ownerSessionId, latest);
+
+		// A stale copy of the original session still shows the child before the handoff.
+		const original = owners[0]!.getSessionId();
+		observeSubagentChildRecord({ ...child, owner: { kind: "session", sessionId: original }, terminalStatus: "ok" });
+		assert.deepEqual((await loadSubagentChildRecord(latest, child.childId))?.transfer, {
+			to: "cs-recipient",
+			previousStatus: "paused",
+		});
+		assert.equal(subagentChildRecordOf(original, child.childId), undefined);
+	});
+
 	test("a session is read once, however often it is indexed (#4326)", async () => {
 		const sessionManager = SessionManager.inMemory("/repo");
 		const sessionId = sessionManager.getSessionId();
@@ -133,6 +169,39 @@ const CLEARED: VerbatimCompactionDetails = {
 };
 
 describe("a child whose records a clear moved out of its owner's window (#5554)", () => {
+	test("reloading the original owner preserves the recipient's next child update (#8196)", async () => {
+		const original = SessionManager.inMemory("/repo");
+		const recipient = SessionManager.inMemory("/repo");
+		const from = original.getSessionId();
+		const to = recipient.getSessionId();
+		const child = { childId: "cs-transfer:0", runId: "cs-transfer" };
+		const completed = record({
+			...child,
+			owner: { kind: "session", sessionId: from },
+			state: "terminal",
+			terminalStatus: "ok",
+		});
+		await original.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, completed);
+		await original.appendCompaction("clear", null, 10, CLEARED);
+		await original.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, {
+			...completed,
+			terminalStatus: "transferred",
+			transfer: { to, previousStatus: "ok" },
+		});
+		const running = record({ ...child, owner: { kind: "session", sessionId: to } });
+		await recipient.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, { ...running, transferredFrom: from });
+		indexSubagentChildOwner({ sessionManager: recipient });
+
+		const unbind = bindSubagentChildCards({ sessionManager: original });
+		try {
+			assert.equal(subagentChildRecordOf(to, child.childId)?.transferredFrom, from);
+			const finished = observeSubagentChildRecord({ ...running, state: "terminal", terminalStatus: "ok" });
+			assert.equal(finished.transferredFrom, from);
+		} finally {
+			unbind();
+		}
+	});
+
 	test("is read from the owner's session on demand, and an action on it acts as on the record it read", async () => {
 		const sessionManager = SessionManager.inMemory("/repo");
 		const sessionId = sessionManager.getSessionId();

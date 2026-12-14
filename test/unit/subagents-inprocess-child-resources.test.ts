@@ -274,9 +274,6 @@ describe("in-process child session resources", () => {
 		"a non-fanout child still registers the subagent tool but is refused delegation by policy",
 		async () => {
 			const { cwd, agentDir } = sessionCwd("atomic-inprocess-child-nonfanout-cwd-");
-			// resolveChildModePolicy grants fanout only when the admitted tool
-			// allowlist names `subagent`; an omitted allowlist still registers the
-			// bundled tool through normal discovery. Registration is not authority.
 			const { session } = await createChildSession({
 				cwd,
 				agentDir,
@@ -320,13 +317,13 @@ describe("in-process child session resources", () => {
 	);
 
 	test(
-		"an admitted child is refused delegation by its own subagent tool",
+		"a child at the configured depth is refused delegation by its own subagent tool",
 		async () => {
 			const { cwd, agentDir } = sessionCwd("atomic-inprocess-child-admitted-depth-cwd-");
 			const { session } = await createChildSession({
 				cwd,
 				agentDir,
-				policy: { depth: 1 },
+				policy: { depth: 1, maxDepth: 1 },
 			});
 			try {
 				const tool = session.getToolDefinition("subagent");

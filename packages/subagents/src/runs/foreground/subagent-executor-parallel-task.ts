@@ -66,6 +66,7 @@ interface ForegroundParallelRunInput {
 	maxOutput?: MaxOutputConfig;
 	paramsCwd: string;
 	parentDepth?: number;
+	maxDepth?: number;
 	availableModels: ModelInfo[];
 	knownModelProviders: string[];
 	allowedModels?: readonly string[];
@@ -309,6 +310,7 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			outputPath,
 			outputMode: behavior?.outputMode,
 			parentDepth: input.parentDepth,
+			maxDepth: input.maxDepth,
 			controlConfig: input.controlConfig,
 			onControlEvent: input.onControlEvent,
 			intercomSessionName: childIntercomTarget,

@@ -459,6 +459,19 @@ const WarningSettingsSchema = Type.Object({
 	anthropicExtraUsage: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.warnings.anthropicExtraUsage })),
 });
 
+export const MAX_SUBAGENT_DEPTH = 255;
+
+const SubagentSettingsSchema = Type.Object({
+	maxDepth: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: MAX_SUBAGENT_DEPTH,
+			default: SETTINGS_DEFAULTS.subagents?.maxDepth ?? 3,
+			description: "Maximum subagent depth. Direct children have depth 1. Set 1 to disable nesting.",
+		}),
+	),
+});
+
 const TaskSettingsSchema = Type.Object({
 	heartbeatMs: Type.Optional(
 		Type.Union([Type.Literal(0), Type.Number({ minimum: 60_000 })], {
@@ -867,6 +880,7 @@ export const SettingsSchema = Type.Object(
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		markdown: Type.Optional(MarkdownSettingsSchema),
 		warnings: Type.Optional(WarningSettingsSchema),
+		subagents: Type.Optional(SubagentSettingsSchema),
 		tasks: Type.Optional(TaskSettingsSchema),
 		httpProxy: Type.Optional(
 			Type.String({

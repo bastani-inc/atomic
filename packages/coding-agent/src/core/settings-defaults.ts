@@ -83,6 +83,9 @@ export const SETTINGS_DEFAULTS = {
 	},
 	httpIdleTimeoutMs: 600_000,
 	cacheWarming: "idle",
+	subagents: {
+		maxDepth: 3,
+	},
 	tasks: {
 		heartbeatMs: 15 * 60_000,
 		/** A task heartbeat starts a turn in an idle chat, including after an interrupt. */

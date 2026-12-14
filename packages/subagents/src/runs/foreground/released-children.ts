@@ -688,7 +688,7 @@ export function planReleasedChildWake(
 }
 
 /** Statuses after which a child takes nothing more. */
-const ENDED: ReadonlySet<string | undefined> = new Set(["killed", SUBAGENT_CHILD_GONE_STATUS]);
+const ENDED: ReadonlySet<string | undefined> = new Set(["killed", "transferred", SUBAGENT_CHILD_GONE_STATUS]);
 /** Statuses run control set: results wait in the record for `resume`, and messages do not wake the child. */
 const STOPPED: ReadonlySet<string | undefined> = new Set(["paused", "quit"]);
 

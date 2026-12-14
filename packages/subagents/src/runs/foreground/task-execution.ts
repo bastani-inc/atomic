@@ -33,6 +33,7 @@ import type {
 	SingleResult,
 	SubagentToolResult,
 } from "../../shared/types.js";
+import { DEFAULT_SUBAGENT_MAX_DEPTH } from "../../shared/types-depth.js";
 import { getSingleResultOutput } from "../../shared/utils.js";
 import { launchRequestedModel } from "../shared/model-fallback.js";
 import { type ExecutionScheduler, isExecutionTicket } from "../shared/parallel-utils.js";
@@ -447,6 +448,8 @@ export interface QueuedSubagentChildStart {
 	start(launch: {
 		readonly host: AgentTaskHost;
 		readonly recordChild: SubagentChildRecordSink;
+		readonly parentDepth: number;
+		readonly maxDepth: number;
 		/** Delivered after its original task, which it never started. */
 		readonly message?: string;
 		readonly supervisorAuthorization?: RunSyncOptions["supervisorAuthorization"];
@@ -553,19 +556,29 @@ type ExecutionSchedule = ExecutionScheduler;
  * in that run. A released child keeps no entry (#4395); its run's scheduler is found through a sibling that does
  * (#4856), and a run left with no entry has none here at all.
  */
-const runSchedules = new Map<string, Map<number, ExecutionSchedule>>();
+const runSchedules = new Map<string, Map<number, { ownerSessionId?: string; schedule: ExecutionSchedule }>>();
 let scheduleCount = 0;
 
 /**
  * The scheduler a child of the run still holds in this process, the child's own or a sibling's: a woken or resumed child
  * waits for its slots (#4856).
  */
-export function subagentRunSchedule(runId: string): ExecutionSchedule | undefined {
-	return runSchedules.get(runId)?.values().next().value;
+export function subagentRunSchedule(runId: string, ownerSessionId?: string): ExecutionSchedule | undefined {
+	const members = runSchedules.get(runId);
+	if (!members) return undefined;
+	for (const member of members.values()) {
+		if (ownerSessionId === undefined || member.ownerSessionId === ownerSessionId) return member.schedule;
+	}
+	return undefined;
 }
 
 /** Remember the scheduler the child's run dispatched it on, so its resume waits for a slot in that run. */
-export function rememberSubagentChildSchedule(runId: string, index: number, schedule: ExecutionSchedule): void {
+export function rememberSubagentChildSchedule(
+	runId: string,
+	index: number,
+	schedule: ExecutionSchedule,
+	ownerSessionId?: string,
+): void {
 	const shared = isExecutionTicket(schedule) ? schedule.scheduler : schedule;
 	let members = runSchedules.get(runId);
 	if (members === undefined) {
@@ -573,7 +586,7 @@ export function rememberSubagentChildSchedule(runId: string, index: number, sche
 		runSchedules.set(runId, members);
 	}
 	if (!members.has(index)) scheduleCount++;
-	members.set(index, shared);
+	members.set(index, { ownerSessionId, schedule: shared });
 }
 
 function forgetChildSchedule(runId: string, index: number): void {
@@ -719,7 +732,7 @@ export async function runAgentTask(input: {
 	let childSession: Pick<SubagentChildRecordInput, "childSessionId" | "childSessionFile" | "worktreeCapturedAt"> = {};
 	let childLaunch: Pick<
 		SubagentChildRecordInput,
-		"launchModel" | "launchThinkingLevel" | "launchLeafId" | "launchLeafSeq"
+		"launchModel" | "launchThinkingLevel" | "launchLeafId" | "launchLeafSeq" | "launchTools"
 	> = {};
 	const agentConfig = input.agents.find((agent) => agent.name === input.agent);
 	const agentSource = agentConfig?.source;
@@ -748,6 +761,8 @@ export async function runAgentTask(input: {
 		const record: SubagentChildRecordInput = {
 			runId: input.options.runId,
 			index: input.options.index ?? 0,
+			depth: (input.options.parentDepth ?? 0) + 1,
+			maxDepth: input.options.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH,
 			agent: input.agent,
 			...(agentSource ? { agentSource } : {}),
 			forked,
@@ -813,7 +828,7 @@ export async function runAgentTask(input: {
 	const ticket = passedTicket ?? input.schedule?.reserve?.();
 	const runId = input.options.runId;
 	const index = input.options.index ?? 0;
-	if (runSchedule) rememberSubagentChildSchedule(runId, index, runSchedule);
+	if (runSchedule) rememberSubagentChildSchedule(runId, index, runSchedule, input.recordChild?.ownerSessionId);
 	// The host skips a queued dispatch once its task was cancelled: record how a child that never started ended.
 	const settleSkipped = async (taskId: TaskId) => {
 		const queued = queuedChildren.get(taskId);
@@ -878,6 +893,8 @@ export async function runAgentTask(input: {
 				...(input.intentTask === undefined ? {} : { intentTask: input.intentTask }),
 				options: {
 					...queuedResumeStart(input.task, input.options, launch.message).options,
+					parentDepth: launch.parentDepth,
+					maxDepth: launch.maxDepth,
 					cwdVerdict: undefined,
 					signal: undefined,
 					interruptSignal: undefined,
@@ -1094,6 +1111,7 @@ export async function runAgentTask(input: {
 								},
 								bindChildLaunch: (launch) => {
 									childLaunch = {
+										...(launch.tools ? { launchTools: launch.tools } : {}),
 										...(launch.model ? { launchModel: launch.model } : {}),
 										...(launch.thinking ? { launchThinkingLevel: launch.thinking } : {}),
 										launchLeafId: launch.leafId,

@@ -46,8 +46,7 @@ describe("subagent delegation boundary", () => {
 		assert.equal(isSubagentChildSession(fractional), false);
 	});
 
-	test("the refusal message names no configurable ceiling", () => {
-		assert.match(SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE, /not available inside a subagent/);
-		assert.doesNotMatch(SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE, /max|depth=|\bdepth\b/i);
+	test("the refusal explains that the depth limit was reached", () => {
+		assert.match(SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE, /depth limit/);
 	});
 });

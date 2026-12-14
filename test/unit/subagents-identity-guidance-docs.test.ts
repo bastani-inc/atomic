@@ -14,7 +14,7 @@ type JsonSchema = {
 };
 
 function page(name: string): string {
-	return readFileSync(new URL(`../../packages/coding-agent/docs/${name}`, import.meta.url), "utf8");
+	return readFileSync(new URL(`../../packages/${name}`, import.meta.url), "utf8");
 }
 
 /** The ids a script launch reports for an admitted child, read from the script result schema. */
@@ -32,8 +32,21 @@ const surfaces = (): Record<string, string> => ({
 	"prompt guidance": DEFAULT_PROMPT_GUIDANCE.join("\n"),
 	"subagent tool description": SUBAGENT_TOOL_DESCRIPTION,
 	"script description": subagentScriptAccess.description,
-	"orchestration.md": page("orchestration.md"),
-	"subagents.md": page("subagents.md"),
+	"orchestration.md": page("coding-agent/docs/orchestration.md"),
+	"subagents.md": page("coding-agent/docs/subagents.md"),
+});
+
+test("delegation guidance limits nested runs to the launching session and its depth budget", () => {
+	const guides = {
+		...surfaces(),
+		"subagent skill": page("subagents/skills/subagent/SKILL.md"),
+		"workflow skill": page("subagents/skills/workflow/SKILL.md"),
+	};
+	for (const [surface, text] of Object.entries(guides)) {
+		assert.match(text, /subagents\.maxDepth/, surface);
+		assert.match(text, /status and completion notices in (?:its|your) own chat/i, surface);
+		assert.doesNotMatch(text, /one[- ]level (?:delegation|deep)|only the main session launches/i, surface);
+	}
 });
 
 test("the prompt guidance and the orchestration docs name every id a launch reports", () => {

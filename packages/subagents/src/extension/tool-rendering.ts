@@ -40,6 +40,7 @@ import { movedLaunchState, onMovedLaunchEnd } from "../runs/foreground/moved-lau
 import { currentChildWorktreeNote } from "../runs/foreground/run-worktrees.js";
 import {
 	clearSubagentChildTranscriptCache,
+	isTransferredChildCard,
 	onSubagentCardDiscard,
 	type SubagentChildIndexEntry,
 	type SubagentChildToolCallEntry,
@@ -1024,6 +1025,18 @@ function buildOutcomeToolBlock(input: {
 
 	const evaluate = (): DynamicToolBlockState => {
 		const record = subagentChildCardRecord(childId, observation.taskId);
+		if (record && isTransferredChildCard(record, result.details?.ownerSessionId)) {
+			return {
+				block: new ToolBlock({
+					status: "task-stopped",
+					title: "Agent",
+					args: formatAgentBlockArgs(identity?.agent ?? savedTask?.agentName, savedTask?.title ?? identity?.task),
+					details: new OneLine(statJoin(theme, ["Transferred"])),
+					outputPad: context.outputPad,
+				}),
+				working: false,
+			};
+		}
 		const activeTaskId = record?.taskId ?? observation.taskId;
 		const freshTask = context.getTaskRecord?.(activeTaskId as TaskId);
 		const task = freshTask ?? (savedTask?.ref.taskId === activeTaskId ? savedTask : undefined);

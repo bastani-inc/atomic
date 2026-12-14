@@ -17,10 +17,13 @@ import {
 	isSessionStartTimeoutError,
 	rehydrateSessionStartError,
 } from "@bastani/atomic";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { SubagentControl as NativeSubagentControl } from "@bastani/atomic-natives";
 import { test, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../packages/coding-agent/src/config.js";
+import { inheritChildSessionOptionsWithDefaults } from "../../packages/coding-agent/src/core/child-session-options.js";
 import { buildSessionContext, SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { createHarness } from "../../packages/coding-agent/test/suite/harness.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agent-types.ts";
 import { runSingleInProcess } from "../../packages/subagents/src/runs/foreground/inprocess-run-sync.ts";
 import {
@@ -136,23 +139,21 @@ test("a run's parent depth reaches admission and the door refuses the level past
 			cwd: root,
 			runId: "depth-parent-below-limit",
 			sessionDir: join(root, "sessions", "below-limit"),
-			parentDepth: 0,
+			parentDepth: 3,
+			maxDepth: 4,
 			testSession: { output: "deep result" },
 		});
 
 		assert.equal(deepestAllowed.status, "ok");
 		const deepestControl = findSubagentControl("depth-parent-below-limit");
-		assert.equal(
-			deepestControl?.native.listChildren()[0]?.depth,
-			1,
-			"a top-level parent admits its child at the single permitted level",
-		);
+		assert.equal(deepestControl?.native.listChildren()[0]?.depth, 4, "a configured limit can exceed the default");
 
 		const beyondLimit = await runSingleInProcess(root, sampleAgent(), "inspect fixture", {
 			cwd: root,
 			runId: "depth-parent-at-limit",
 			sessionDir: join(root, "sessions", "at-limit"),
 			parentDepth: 1,
+			maxDepth: 1,
 			testSession: { output: "deep result" },
 		});
 
@@ -315,6 +316,79 @@ test(
 	LIVE_CHILD_RESOURCE_RELOAD_TIMEOUT_MS,
 );
 
+test.each([
+	{ role: "+subagent", allowed: true },
+	{ role: "-write", allowed: true },
+	{ role: "-subagent", allowed: false },
+	{ role: "sub*", excludedTools: ["subagent"], allowed: false },
+])("fresh delegation follows the resolved $role selection (#8196)", async ({ role, excludedTools, allowed }) => {
+	const h = await createHarness({
+		childSessions: { builtins: { subagents: true, intercom: false, mcp: false, "web-access": false } },
+	});
+	try {
+		const enabled = ["read", "write", "subagent"];
+		const parent = h.session.extensionRunner.createContext().getChildSessionOptions!({
+			tools: enabled,
+			excludedTools,
+		});
+		let request = "";
+		let response = "";
+		h.setResponses([
+			({ messages }) => {
+				request = JSON.stringify(messages.find((message) => message.role === "system"));
+				if (!allowed) return fauxAssistantMessage("Done");
+				return fauxAssistantMessage(fauxToolCall("subagent", { action: "resume", id: "missing" }), {
+					stopReason: "toolUse",
+				});
+			},
+			({ messages }) => {
+				response = JSON.stringify(messages.at(-1));
+				return fauxAssistantMessage("Done");
+			},
+		]);
+		let tools: readonly string[] = [];
+		const result = await runSingleInProcess(h.tempDir, { ...sampleAgent(), tools: [role] }, "Inspect", {
+			runId: "fresh-modifier",
+			sessionDir: join(h.tempDir, "children"),
+			testSession: false,
+			getChildSessionOptions: (child) =>
+				inheritChildSessionOptionsWithDefaults(parent, child, enabled, ["read", "write"]),
+			onChildLaunch: (launch) => {
+				tools = launch.tools ?? [];
+			},
+		});
+		assert.equal(result.status, "ok", JSON.stringify(result));
+		assert.equal(tools.includes("subagent"), allowed, JSON.stringify(tools));
+		assert.match(request, allowed ? /You may launch and control subagents/ : /This session cannot launch/);
+		if (allowed) assert.match(response, /Unknown subagent/);
+	} finally {
+		clearSubagentControls();
+		await h.cleanup();
+	}
+});
+
+test("wildcard delegation respects exclusions and depth at admission (#8196)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-wildcard-"));
+	try {
+		const control = new SubagentControlRuntime({ path: "parent", depth: 0 }, root);
+		control.registerAgents([sampleAgent()]);
+		const admit = async (tools: string[], excludedTools: string[], maxDepth = 3) => {
+			const { admitted } = await control.admitChildSession(
+				{ ...sampleSpec(root), tools, excludedTools },
+				{ path: "parent", depth: 0, maxDepth },
+			);
+			assert.ok(admitted);
+			return admitted.policy.fanoutAuthorized;
+		};
+		assert.equal(await admit(["sub*"], []), true);
+		assert.equal(await admit(["sub*"], ["*agent"]), false);
+		assert.equal(await admit(["sub*"], [], 1), false);
+		assert.equal(await admit(["re*"], []), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("admission resolves restricted child management and explicit fanout policy", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-policy-"));
 	try {
@@ -328,7 +402,12 @@ test("admission resolves restricted child management and explicit fanout policy"
 		assert.equal(result.admitted.policy.managementActions, "restricted");
 		assert.equal(result.admitted.policy.depth, 1);
 		assert.equal(result.admitted.policy.fanoutAuthorized, true);
-		const noFanout = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 0 });
+		const inherited = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 1 });
+		assert.equal(inherited.admitted?.policy.fanoutAuthorized, true);
+		const noFanout = await control.admitChildSession(
+			{ ...sampleSpec(root), tools: ["read"] },
+			{ path: "parent", depth: 0 },
+		);
 		assert.ok(noFanout.admitted);
 		assert.equal(noFanout.admitted.policy.managementActions, "restricted");
 		assert.equal(noFanout.admitted.policy.fanoutAuthorized, false);
@@ -337,7 +416,7 @@ test("admission resolves restricted child management and explicit fanout policy"
 	}
 });
 
-test("admission refuses a child whose parent already sits at the single permitted level", async () => {
+test("admission refuses a fourth layer by default", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-depth-"));
 	try {
 		const control = new SubagentControlRuntime({ path: "parent", depth: 0 }, root);
@@ -346,10 +425,10 @@ test("admission refuses a child whose parent already sits at the single permitte
 		assert.ok(admitted.admitted);
 		assert.equal(admitted.admitted.policy.depth, 1);
 
-		const result = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 1 });
+		const result = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 3 });
 		assert.equal(result.admitted, undefined);
 		assert.equal(result.refusal?.kind, "depthExceeded");
-		assert.equal(result.refusal?.maxDepth, 1);
+		assert.equal(result.refusal?.maxDepth, 3);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

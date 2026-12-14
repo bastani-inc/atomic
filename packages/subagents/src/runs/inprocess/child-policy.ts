@@ -1,26 +1,37 @@
-import type { SubagentChildPolicy } from "@bastani/atomic";
+import * as atomicHost from "@bastani/atomic";
 
-export type ChildModePolicy = SubagentChildPolicy;
+export type ChildModePolicy = atomicHost.SubagentChildPolicy;
 
-/**
- * Resolve the child-mode capabilities at the in-process admission door.
- *
- * Every admitted child is management-restricted. Fanout is granted only when
- * the admitted tool allowlist explicitly includes the subagent tool; an
- * omitted allowlist cannot widen a descendant's capabilities.
- */
-export function resolveChildModePolicy(spec: {
-	readonly tools?: readonly string[];
-	readonly agent: {
+function selectsSubagent(tools: readonly string[]): boolean {
+	// An older host can reload this extension before it has the SDK's pattern matcher.
+	return atomicHost.createToolNameMatcher?.(tools)("subagent") ?? tools.includes("subagent");
+}
+
+export function resolveChildModePolicy(
+	spec: {
 		readonly tools?: readonly string[];
-		readonly inheritProjectContext: boolean;
-		readonly inheritSkills: boolean;
-	};
-}): ChildModePolicy {
-	const tools = spec.tools ?? spec.agent.tools;
+		readonly excludedTools?: readonly string[];
+		readonly agent: {
+			readonly tools?: readonly string[];
+			readonly inheritProjectContext: boolean;
+			readonly inheritSkills: boolean;
+		};
+	},
+	depth: number,
+	maxDepth: number,
+	selection?: Pick<atomicHost.CreateAgentSessionOptions, "tools" | "excludedTools" | "builtins" | "noTools">,
+): ChildModePolicy {
+	const tools = selection?.tools ?? spec.tools ?? spec.agent.tools;
+	const excluded = selection?.excludedTools ?? spec.excludedTools;
 	return {
 		managementActions: "restricted",
-		fanoutAuthorized: tools?.includes("subagent") === true,
+		maxDepth,
+		fanoutAuthorized:
+			depth < maxDepth &&
+			selection?.builtins?.subagents !== false &&
+			selection?.noTools !== "all" &&
+			(tools === undefined || selectsSubagent(tools)) &&
+			!(excluded && selectsSubagent(excluded)),
 		inheritProjectContext: spec.agent.inheritProjectContext,
 		inheritSkills: spec.agent.inheritSkills,
 	};

@@ -15,6 +15,7 @@ import { MessageAdmissionBoundary } from "./message-admission.js";
 import { finishSessionLifecycleCleanClose } from "./session-crash-loop.ts";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";
 import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-markers.js";
+import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import {
 	AgentTaskHost,
 	bindForegroundCalls,
@@ -75,6 +76,20 @@ export function isSubagentChildSession(session: Pick<AgentSession, "_subagentPol
 
 export function childCommandTaskHost(session: AgentSession): AgentTaskHost {
 	return session.getAgentTaskHost();
+}
+
+export function checkPendingTasksAfterSettlement(session: AgentSession): boolean {
+	const host = session._agentTaskHost;
+	if (
+		!host ||
+		!session._subagentPolicy?.fanoutAuthorized ||
+		session._disposed ||
+		sessionGenerationClosing.has(session)
+	)
+		return false;
+	if (host.taskRecords().some((task) => task.kind === "agent" && task.execution.kind !== "settled")) return true;
+	host.reportSettledTasks();
+	return session._taskCompletionOutbox?.pending.some((notice) => notice.taskKind === "agent") === true;
 }
 
 /** A finished task's notice, built and ready to deliver. */
@@ -326,6 +341,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			forgetChildDelivery(host, envelope.completionId, envelope.taskId);
 			host.forgetSettlementReturned(envelope.completionId);
 			host.releaseTaskRecord(envelope.taskId);
+			if (envelope.taskKind === "agent") this._subagentPolicy?.onTurnDrained?.();
 		},
 		// While the session reloads or resumes a detached turn, its own notices wait until the boundary settles.
 		() => !waitsOnDetachedResults(this) && !isResumingDetachedTurn(this) && !sessionGenerationClosing.has(this),
@@ -334,6 +350,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			forgetChildDelivery(host, envelope.completionId);
 			host.forgetSettlementReturned(envelope.completionId);
 			releaseDeliveredTaskRecord(host, envelope);
+			if (envelope.taskKind === "agent") this._subagentPolicy?.onTurnDrained?.();
 		},
 		{
 			admitBatch,
@@ -415,6 +432,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			await admission.admit(undefined, deliver, () => {
 				throw new Error("Task owner is closed");
 			});
+			this._subagentPolicy?.onTurnDrained?.();
 		},
 		targetForSession: (launchedBy) => childHeartbeatTarget(host, launchedBy),
 	};
@@ -424,7 +442,14 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		commandSlots: () => this.settingsManager?.getTaskCommandSlotSettings(),
 		authorizeLaunch: () => {
 			authorizeTaskLaunch(this, admission);
-			if (isSubagentChildSession(this)) throw new Error("Subagent delegation is not available inside a subagent");
+			if (!isSubagentChildSession(this)) return;
+			const policy = this._subagentPolicy;
+			if (
+				!policy?.fanoutAuthorized ||
+				(policy.depth ?? 0) >= (policy.maxDepth ?? SETTINGS_DEFAULTS.subagents?.maxDepth ?? 1)
+			)
+				throw new Error("Subagent delegation is not available in this session");
+			this.setToolDetachment(undefined);
 		},
 		onCommandBackground: (ref: C.NativeTaskRef, command: CommandInBackground) =>
 			outbox.saveInterruptedFallback(ref.ownerId, ref.taskId, command),

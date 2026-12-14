@@ -19,7 +19,7 @@ import { createAgentSession } from "../src/core/sdk.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
-import type { TaskId } from "../src/core/tasks/contracts.js";
+import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import type { TaskHeartbeatDetails } from "../src/core/tasks/heartbeat.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { linkSharedTranspileCache } from "./helpers/shared-transpile-cache.js";
@@ -330,6 +330,87 @@ function completionCardIds(session: AgentSession): string[] {
 				: [],
 		);
 }
+
+test("resuming a child in another chat keeps each attempt's heartbeats and delayed completion with its launcher", async () => {
+	const original = await sessionHarness({
+		subagentPolicy: {
+			depth: 1,
+			managementActions: "full",
+			fanoutAuthorized: true,
+			inheritProjectContext: false,
+			inheritSkills: false,
+		},
+	});
+	const { session: coordinator } = original;
+	const { session: caller } = await sessionHarness({ settings: { tasks: { heartbeatWakesIdleSession: false } } });
+	coordinator.pauseQueuedMessages();
+	caller.pauseQueuedMessages();
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"], shouldAdvanceTime: true });
+	const preparing = Promise.withResolvers<void>();
+	const releaseHistory = Promise.withResolvers<void>();
+	const start = async (owner: AgentSession) => {
+		const host = owner.getAgentTaskHost();
+		const result = Promise.withResolvers<TaskResult>();
+		const started = await host.startAgentTask(
+			{ kind: "agent", agent: "worker", task: "Inspect leaf", heartbeatMs: MINUTE },
+			crypto.randomUUID() as OperationId,
+			(context) => {
+				context.bindTranscript({
+					getSessionId: () => "same-child",
+					getEntries: () => [],
+					loadHistory: async () => {
+						if (owner === coordinator) {
+							preparing.resolve();
+							await releaseHistory.promise;
+						}
+						return { entries: [] };
+					},
+				});
+				return { result: result.promise, cleanup: Promise.resolve({ kind: "reaped" as const }) };
+			},
+		);
+		assert.ok(started.ok);
+		const { taskId } = started.value;
+		await host.observeAgentLaunch(taskId, { kind: "background" });
+		const finish = () => result.resolve({ kind: "failed", code: "fixture", message: "done" });
+		cleanups.push(finish);
+		return { taskId, finish };
+	};
+	const beats = (session: AgentSession) => heartbeatCards(session).flatMap((card) => card.tasks.map((t) => t.taskId));
+	try {
+		const first = await start(coordinator);
+		await vi.advanceTimersByTimeAsync(2 * MINUTE);
+		await vi.waitFor(() => assert.deepEqual(beats(coordinator), [first.taskId]));
+		first.finish();
+		await preparing.promise;
+		const resumed = await start(caller);
+		assert.notEqual(resumed.taskId, first.taskId);
+		await vi.advanceTimersByTimeAsync(2 * MINUTE);
+		await vi.waitFor(() => assert.deepEqual(beats(caller), [resumed.taskId]));
+		resumed.finish();
+		await vi.waitFor(() => assert.deepEqual(completionCardIds(caller), [resumed.taskId]));
+		assert.deepEqual(completionCardIds(coordinator), []);
+		releaseHistory.resolve();
+		await vi.waitFor(() => assert.deepEqual(completionCardIds(coordinator), [first.taskId]));
+		assert.deepEqual(completionCardIds(caller), [resumed.taskId]);
+		assert.deepEqual(beats(coordinator), [first.taskId]);
+
+		let received = "";
+		original.setResponses([
+			({ messages }) => {
+				received = JSON.stringify(messages);
+				return fauxAssistantMessage("Noted.");
+			},
+		]);
+		await coordinator.resumeQueuedMessages();
+		await coordinator.prompt("Review the pending notices.");
+		assert.ok(received.includes(`Task heartbeat (subagent ${first.taskId}`));
+		assert.ok(received.includes(`Task: ${first.taskId}`));
+		assert.ok(!received.includes(resumed.taskId));
+	} finally {
+		releaseHistory.resolve();
+	}
+});
 
 test.runIf(process.platform !== "win32")(
 	"routes a subagent's background shell heartbeats to the launching subagent chat, yields its wait, and never disrupts main (#6918)",

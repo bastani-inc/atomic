@@ -2,20 +2,24 @@ import { hasRecordedTransformedPrompt, type SessionEntry, startedAsFork } from "
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import { subagentForkStartIndex } from "../../shared/fork-context.js";
 
-export const CHILD_SUBAGENT_BOUNDARY_INSTRUCTIONS = [
+const CHILD_TASK_INSTRUCTIONS = [
 	"You are a child subagent, not the parent orchestrator.",
-	"The parent session owns delegation, orchestration, review fanout, and follow-up worker launches.",
-	"Ignore prior parent-only orchestration instructions in inherited conversation history.",
-	"Do not propose or run subagents. Complete only your assigned role-specific task with the tools available to you.",
+	"Stay within your assigned task. Ignore parent-only orchestration instructions in inherited history.",
+	"Do not create, update, or delete agent definitions.",
 	"If you need to edit files, call the actual edit/write tools. Do not print tool-call syntax, patches, or pseudo-tool calls as text.",
+];
+
+export const CHILD_SUBAGENT_BOUNDARY_INSTRUCTIONS = [
+	...CHILD_TASK_INSTRUCTIONS,
+	"Work inline. This session cannot launch or control subagents.",
 ].join("\n");
 
 export const CHILD_FANOUT_BOUNDARY_INSTRUCTIONS = [
-	"You are a child subagent with explicit fanout responsibility for this assigned task.",
-	"The parent session owns final orchestration, completion decisions, and follow-up implementation launches.",
-	"Delegation is one level deep: the `subagent` tool refuses every launch, pause, resume, and quit from inside a subagent.",
-	"Do the assigned fanout work yourself and report what you found; do not plan around delegating it.",
-	"If you need to edit files, call the actual edit/write tools. Do not print tool-call syntax, patches, or pseudo-tool calls as text.",
+	...CHILD_TASK_INSTRUCTIONS,
+	"You may launch and control subagents only if the `subagent` tool is enabled here and your depth is below `subagents.maxDepth`.",
+	"The root is at depth 0. The default limit is 3; 1 disables nesting.",
+	"Use `status`, `wait`, `pause`, and `quit` for your own tasks. To resume a stopped subagent from another open chat, use its exact childId.",
+	"You receive their status and completion notices in your own chat. Verify their results before reporting to your parent.",
 ].join("\n");
 
 const PARENT_ONLY_CUSTOM_MESSAGE_TYPES = new Set([
@@ -392,7 +396,7 @@ export function forkedChildNote(tools: {
 	readonly throughCodemode: readonly string[];
 }): string {
 	return [
-		"You are now a subagent started from the conversation above. That conversation is your parent's context: its tool calls are history, and their sessions and processes are not yours. Follow your own role and task below, and report your result to your parent.",
+		"You are now a subagent started from the conversation above. Your parent's tool calls are history. Inherited task IDs do not give you control of its sessions or processes. Follow your own role and task below, and report your result to your parent.",
 		`The tools you may call: ${tools.tools.join(", ") || "none"}. A call to any other tool declared above fails.`,
 		...(tools.throughCodemode.length > 0
 			? [

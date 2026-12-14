@@ -775,7 +775,8 @@ Configure built-in integrations in these places:
 
 - **Herdr:** Configure `herdr.enabled` (see [Herdr](#herdr)) to control terminal pane status reporting.
 - **MCP servers:** Configured separately in `mcp.json` (global and project); see [MCP servers](/mcp-servers).
-- **Subagents:** Configure built-in agent overrides under `subagents.agentOverrides` in `settings.json`; see [Subagent reference](/subagents/reference).
+- **Subagent depth:** `subagents.maxDepth` accepts integers from `1` to `255`. The default is `3` levels below the main session. Set it to `1` to allow direct children but disable nesting. Each chat keeps the limit it started with, even after you reopen it. Older chats without a saved limit use `1`. See [Delegation boundaries](/subagents#delegation-boundaries).
+- **Subagent overrides:** Configure built-in agent overrides under `subagents.agentOverrides` in `settings.json`; see [Subagent reference](/subagents/reference).
 - **Intercom:** Multi-node routing uses global `storage`; see [Intercom operations](/intercom/operations).
 - **Codemode:** Configure `codemode.mode` and `codemode.inlineBudget` under [Tools](#tools).
 

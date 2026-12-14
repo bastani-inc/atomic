@@ -4,10 +4,10 @@ import { findSubagentControl, listSubagentControls, subagentChildPath } from "./
 
 type Control = NonNullable<ReturnType<typeof findSubagentControl>>;
 /** Whether the session asking launched this run, so it may see and control its children. */
-export type OwnsSubagentRun = (runId: string) => boolean;
+export type OwnsSubagentRun = (runId: string, childId?: string) => boolean;
 
-function canonicalChildren(control: Control) {
-	return [...control.listChildren()].sort((left, right) => left.path.localeCompare(right.path));
+function visibleChildren(control: Control, owns?: OwnsSubagentRun) {
+	return control.listChildren().filter((child) => !owns || owns(control.parent.path, control.childIdOf(child.path)));
 }
 
 /** Why a settled child failed or stopped, as its delivered result says, on one line. */
@@ -22,11 +22,11 @@ function childModels(control: Control, path: string) {
 	return control.getChildMetadata(path) ?? control.getDeliveredResult(path);
 }
 
-function childLines(control: Control, id?: string): string[] {
+function childLines(control: Control, id?: string, owns?: OwnsSubagentRun): string[] {
 	if (id) {
 		const path = subagentChildPath(control, id);
 		const child = control.findChild(path);
-		if (!child) return [];
+		if (!child || (owns && !owns(control.parent.path, control.childIdOf(path)))) return [];
 		const delivered = control.getDeliveredResult(path);
 		const childId = control.childIdOf(path);
 		const cause = settledCause(control, path, child.status);
@@ -47,7 +47,7 @@ function childLines(control: Control, id?: string): string[] {
 				: []),
 		];
 	}
-	return control.listChildren().map((child) => {
+	return visibleChildren(control, owns).map((child) => {
 		const childId = control.childIdOf(child.path);
 		const cause = settledCause(control, child.path, child.status);
 		const ranOn = resultRanOnLine(childModels(control, child.path) ?? {});
@@ -56,11 +56,12 @@ function childLines(control: Control, id?: string): string[] {
 	});
 }
 
-function statusGroup(control: Control, id?: string): SubagentStatusGroup {
+function statusGroup(control: Control, id?: string, owns?: OwnsSubagentRun): SubagentStatusGroup {
 	const path = id === undefined ? undefined : subagentChildPath(control, id);
 	return {
 		parentPath: control.parent.path,
-		children: canonicalChildren(control)
+		children: visibleChildren(control, owns)
+			.sort((left, right) => left.path.localeCompare(right.path))
 			.filter((child) => !path || path === control.parent.path || child.path === path)
 			.map((child) => {
 				const delivered = control.getDeliveredResult(child.path);
@@ -92,19 +93,26 @@ export function inspectInProcessChildStatus(id?: string, ownsRun?: OwnsSubagentR
 		if (!control || !owned(control)) return undefined;
 		const text =
 			id === control.parent.path
-				? [`Parent: ${control.parent.path}`, ...childLines(control)].join("\n")
-				: childLines(control, id).join("\n");
+				? [`Parent: ${control.parent.path}`, ...childLines(control, undefined, ownsRun)].join("\n")
+				: childLines(control, id, ownsRun).join("\n");
 		if (!text) return undefined;
 		return {
 			content: [{ type: "text", text }],
-			details: { mode: "management", results: [], statusGroups: [statusGroup(control, id)] },
+			details: { mode: "management", results: [], statusGroups: [statusGroup(control, id, ownsRun)] },
 		};
 	}
 	const controls = listSubagentControls().filter(owned);
-	const lines = controls.flatMap((control) => [`Parent: ${control.parent.path}`, ...childLines(control)]);
+	const lines = controls.flatMap((control) => [
+		`Parent: ${control.parent.path}`,
+		...childLines(control, undefined, ownsRun),
+	]);
 	if (lines.length === 0) return undefined;
 	return {
 		content: [{ type: "text", text: lines.join("\n") }],
-		details: { mode: "management", results: [], statusGroups: controls.map((control) => statusGroup(control)) },
+		details: {
+			mode: "management",
+			results: [],
+			statusGroups: controls.map((control) => statusGroup(control, undefined, ownsRun)),
+		},
 	};
 }

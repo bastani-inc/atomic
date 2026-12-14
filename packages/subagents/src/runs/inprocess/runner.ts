@@ -93,6 +93,7 @@ import {
 	type TestSessionQueue,
 	truncateOutput,
 } from "../../shared/types.js";
+import { DEFAULT_SUBAGENT_MAX_DEPTH } from "../../shared/types-depth.js";
 import { issuingCallEntries } from "../foreground/branch-read-back.js";
 import {
 	issuedCallArguments,
@@ -130,6 +131,7 @@ export type TerminalStatus = "ok" | "error" | "skipped" | "interrupted" | "kille
 export interface ParentContext {
 	readonly path: string;
 	readonly depth: number;
+	readonly maxDepth?: number;
 	readonly sessionId?: string;
 	readonly intercomGroup?: string;
 	readonly getChildSessionOptions?: RunSyncOptions["getChildSessionOptions"];
@@ -141,12 +143,13 @@ export interface ParentContext {
  * its launching session, so it must not hold the closures and snapshots of
  * {@link ParentContext} that reach that session's history, extensions and tools. Each admission brings its own parent.
  */
-export type ParentIdentity = Pick<ParentContext, "path" | "depth" | "sessionId" | "intercomGroup">;
+export type ParentIdentity = Pick<ParentContext, "path" | "depth" | "maxDepth" | "sessionId" | "intercomGroup">;
 
 function parentIdentity(parent: ParentContext): ParentIdentity {
 	return {
 		path: parent.path,
 		depth: parent.depth,
+		...(parent.maxDepth === undefined ? {} : { maxDepth: parent.maxDepth }),
 		...(parent.sessionId === undefined ? {} : { sessionId: parent.sessionId }),
 		...(parent.intercomGroup === undefined ? {} : { intercomGroup: parent.intercomGroup }),
 	};
@@ -1060,6 +1063,8 @@ function createTestSession(sessionManager: SessionManager, spec: ChildSpec): Age
 		sessionFile: sessionManager.getSessionFile(),
 		model: sessionModel,
 		thinkingLevel: testOptions.sessionThinkingLevel,
+		getActiveToolNames: () => [],
+		getCallableToolNames: () => [],
 		messages,
 		get isStreaming() {
 			return streaming;
@@ -2336,12 +2341,6 @@ function appendRunHistory(file: string, line: string, ready: Promise<void>): Pro
 	return appended;
 }
 
-/**
- * A child identity whose constructor is private. Depth and path validation happen
- * at the Rust admission door, so callers cannot manufacture an admitted child
- * below the single permitted delegation level or bypass canonical identity
- * allocation.
- */
 interface AdmittedChildInput {
 	readonly identity: ChildIdentity;
 	readonly spec: ChildSpec;
@@ -2376,7 +2375,8 @@ export class AdmittedChild {
 	}
 
 	static create(input: AdmittedChildInput): AdmittedChild {
-		if (input.identity.depth > 1) throw new Error("child depth exceeds maximum 1");
+		const limit = input.policy.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH;
+		if (input.identity.depth > limit) throw new Error(`child depth exceeds maximum ${limit}`);
 		validatePath(input.identity.path);
 		return new AdmittedChild(input);
 	}
@@ -2493,14 +2493,15 @@ export class SubagentControlRuntime {
 				},
 			};
 		}
+		const maxDepth = parent.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH;
 		const native = this.native.admitChildSession(
 			{ taskName: spec.taskName, agentName: spec.agent.name, cwd: spec.cwd },
-			{ path: parent.path, depth: parent.depth },
+			{ path: parent.path, depth: parent.depth, maxDepth },
 		);
 		if (!native.child) return refusal(native);
 		const identity = native.child;
 		if (spec.childId !== undefined) this.childIds.set(identity.path, spec.childId);
-		const childModePolicy = resolveChildModePolicy(spec);
+		const childModePolicy = resolveChildModePolicy(spec, identity.depth, maxDepth);
 		const sessionDir = spec.sessionManager?.getSessionDir() || sessionDirectory(this.sessionRoot, identity.path);
 		return {
 			admitted: AdmittedChild.create({
@@ -3014,8 +3015,15 @@ export class SubagentControlRuntime {
 				const parentSessionId = forkedParentSessionId(sessionManager);
 				const forked =
 					parentSessionId === undefined ? undefined : forkedChildTools(inherited.tools, inherited.parentToolNames);
+				// The parent resolves role modifiers against its live tools after admission.
+				const childPolicy = resolveChildModePolicy(
+					admitted.spec,
+					admitted.policy.depth,
+					admitted.policy.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH,
+					inherited,
+				);
 				const promptBehavior = createInProcessChildPromptBehavior(
-					admitted.policy,
+					childPolicy,
 					skillInjection,
 					parentSessionId === undefined
 						? undefined
@@ -3033,6 +3041,7 @@ export class SubagentControlRuntime {
 					onResourceAdmissionWait: (waiting) => startBudget.admissionWait(waiting),
 					subagentPolicy: {
 						...admitted.policy,
+						...childPolicy,
 						...(forked?.codemodeRoutingOnly ? { codemodeRoutingOnly: true } : {}),
 						executionEnded: executionEnded.signal,
 						onTurnDrained: () => {
@@ -3293,6 +3302,7 @@ export class SubagentControlRuntime {
 			}
 			const currentLeafId = sessionManager.getLeafId();
 			const childLaunch = {
+				tools: [...new Set([...session.getActiveToolNames(), ...session.getCallableToolNames()])],
 				model: effectiveModelId === undefined ? undefined : splitKnownThinkingSuffix(effectiveModelId).baseModel,
 				thinking: effectiveThinking,
 				leafId: currentLeafId,

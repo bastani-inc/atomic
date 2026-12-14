@@ -267,6 +267,7 @@ const ATOMIC_CUSTOM_TYPES = new Set([
 	"rate-limit-retry",
 	"resume_timings",
 	"subagent-child",
+	"subagent-depth",
 	"subagent-fork-start",
 	"subagent-slash-final-snapshot",
 	"web-search-results",
@@ -293,6 +294,7 @@ export const FORK_UNCOPIED_RECORD_TYPES: readonly string[] = Object.freeze([
 	RETURNED_COMPLETIONS_TYPE,
 	SESSION_LIFECYCLE_TYPE,
 	"subagent-child",
+	"subagent-depth",
 	"intercom_ask",
 	"intercom_ask_closed",
 	"intercom_ask_settled",
@@ -352,6 +354,9 @@ function isLatestProtocol(kind: string, data: Record<string, unknown>, active: b
 				["sessionId", "homeGroup"].every((key) => typeof data[key] === "string") &&
 				(data.groups === null ||
 					(Array.isArray(data.groups) && data.groups.every((group) => typeof group === "string")));
+			break;
+		case "subagent-depth":
+			valid = typeof data.sessionId === "string" && typeof data.maxDepth === "number";
 			break;
 		case "workspace_binding":
 			valid = data.kind === "bound-workspace" && typeof data.worktree === "string";

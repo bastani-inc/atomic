@@ -183,6 +183,8 @@ When `worktreeSetupHook` is configured, Atomic runs the hook once for each tempo
 
 ## Tool parameters and actions
 
+A subagent can delegate only with the `subagent` tool and below the `subagents.maxDepth` limit in `settings.json`. The chat that starts or resumes a run gets its updates. Only the main session can use `create`, `update`, and `delete`. See [Delegation boundaries](/subagents#delegation-boundaries).
+
 The following table lists every `subagent` tool parameter and its scope:
 
 | Parameter | Scope | Description |

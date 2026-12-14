@@ -42,6 +42,7 @@ export interface SubagentChildIndexEntry {
 	readonly index: number;
 	readonly agent: string;
 	readonly ownerSessionId?: string;
+	readonly transferGeneration?: number;
 	readonly state: SubagentChildRecord["state"];
 	readonly elapsedMs?: number;
 	readonly elapsedSpan?: SubagentChildRecord["elapsedSpan"];
@@ -212,12 +213,9 @@ interface TranscriptCache {
 const transcripts = new WeakMap<object, Map<string, TranscriptCache>>();
 const transcriptGenerations = new WeakMap<object, number>();
 const loadedOwners = new Set<string>();
-/**
- * The session store cards read owners' records and children's transcripts from: the latest bound session's, never that
- * session itself, which ends while the process and its cards go on.
- */
-type CardSource = SessionStoreSource & { readonly expanded: Set<WeakRef<object>> };
-let source: CardSource | undefined;
+/** Keep stores, not sessions: nested sessions bind and shut down independently. */
+type CardSource = SessionStoreSource & { readonly sessionId: string; readonly expanded: Set<WeakRef<object>> };
+const cardSources: CardSource[] = [];
 const boundCards = new WeakMap<object, { owner: CardSource; ref: WeakRef<object> }>();
 const removedCards = new FinalizationRegistry<{ owner: WeakRef<CardSource>; ref: WeakRef<object> }>(({ owner, ref }) =>
 	owner.deref()?.expanded.delete(ref),
@@ -285,6 +283,7 @@ function projectionOf(
 		index: record.index,
 		agent: record.agent,
 		...(ownerSessionId === undefined ? {} : { ownerSessionId }),
+		...(record.transferGeneration === undefined ? {} : { transferGeneration: record.transferGeneration }),
 		state: record.state,
 		...(record.elapsedMs === undefined ? {} : { elapsedMs: record.elapsedMs }),
 		...(record.elapsedSpan === undefined ? {} : { elapsedSpan: record.elapsedSpan }),
@@ -309,6 +308,7 @@ function archivedProjectionOf(child: ArchivedChildCatalogEntry, sessionId: strin
 		index: child.index,
 		agent: child.agent,
 		ownerSessionId: child.ownerSessionId,
+		...(child.transferGeneration === undefined ? {} : { transferGeneration: child.transferGeneration }),
 		state: child.state,
 		...(child.elapsedMs === undefined ? {} : { elapsedMs: child.elapsedMs }),
 		...(child.elapsedSpan === undefined ? {} : { elapsedSpan: child.elapsedSpan }),
@@ -467,6 +467,17 @@ function acceptsObservation(existing: SubagentChildIndexEntry | undefined, copie
 	return !copied || existing === undefined || existing.copied === true;
 }
 
+function acceptsOwner(
+	existing: SubagentChildIndexEntry | undefined,
+	owner: string | undefined,
+	next: Pick<SubagentChildRecord, "terminalStatus" | "transferGeneration">,
+): boolean {
+	if (!existing || existing.copied || existing.ownerSessionId === owner) return true;
+	const current = existing.transferGeneration ?? 0;
+	const incoming = next.transferGeneration ?? 0;
+	return incoming > current || (incoming === current && next.terminalStatus !== "transferred");
+}
+
 function hasEveryKeyOf(record: SubagentChildRecord, merged: SubagentChildRecord): boolean {
 	return Object.keys(merged).every((key) => Object.hasOwn(record, key));
 }
@@ -498,7 +509,7 @@ export function observeSubagentChildRecord(
 	saved?: SubagentChildRecordLocation,
 ): SubagentChildRecord {
 	const existing = entries.get(record.childId);
-	if (!acceptsObservation(existing, copied)) return record;
+	if (!acceptsObservation(existing, copied) || !acceptsOwner(existing, record.owner?.sessionId, record)) return record;
 	const sameOwner = existing?.ownerSessionId === record.owner?.sessionId;
 	const previous = existing === undefined || !sameOwner ? undefined : readableRecordOf(existing);
 	const merged = previous ? mergeSubagentChildRecord(previous, record) : record;
@@ -626,14 +637,17 @@ function observeEntries(
 function observeArchivedChildren(
 	children: readonly ArchivedChildCatalogEntry[],
 	sessionId: string,
+	reader?: RecordReader,
 ): Map<string, SubagentChildIndexEntry> {
 	const indexed = new Map<string, SubagentChildIndexEntry>();
 	for (const child of children) {
 		const copied = child.ownerSessionId !== sessionId;
 		const existing = entries.get(child.childId);
-		if (!acceptsObservation(existing, copied)) continue;
+		if (!acceptsObservation(existing, copied) || !acceptsOwner(existing, child.ownerSessionId, child)) continue;
 		const released = new Set(child.releasedTaskIds ?? []);
 		for (const taskId of child.taskIds) indexChildTask(child.childId, taskId, released.has(taskId));
+		// A complete window record supersedes the archived state, but not its earlier task ids.
+		if (child.coveredBy && reader?.getEntry(child.coveredBy)) continue;
 		// This process observed a newer record of it, which is not saved yet or waits to be appended: that one stands.
 		if (unsavedRecords.has(child.childId)) continue;
 		const projection = archivedProjectionOf(child, sessionId);
@@ -710,27 +724,28 @@ function observeSession(sessionManager: RecordReader & { getEntries(): SessionEn
 	const sessionId = sessionManager.getSessionId();
 	const catalog =
 		typeof sessionManager.getArchivedChildCatalog === "function" ? sessionManager.getArchivedChildCatalog() : [];
-	const earlier = observeArchivedChildren(catalog, sessionId);
-	for (const child of catalog)
-		if (child.coveredBy && sessionManager.getEntry(child.coveredBy)) earlier.delete(child.childId);
+	const earlier = observeArchivedChildren(catalog, sessionId, sessionManager);
 	observeEntries(sessionManager.getEntries(), sessionId, earlier);
 }
 
 /** Read the child records of the session a card is shown in, and keep its store for records and transcripts. */
 export function bindSubagentChildCards(ctx: Pick<ExtensionContext, "sessionManager">): () => void {
 	const store = ctx.sessionManager.getSessionStore();
-	const bound: CardSource = { sessionManager: { getSessionStore: () => store }, expanded: new Set() };
-	source = bound;
+	const sessionId = ctx.sessionManager.getSessionId();
+	const bound: CardSource = { sessionId, sessionManager: { getSessionStore: () => store }, expanded: new Set() };
+	cardSources.push(bound);
 	registerSubagentChildRecordReader(ctx.sessionManager, true);
-	loadedOwners.add(ctx.sessionManager.getSessionId());
+	loadedOwners.add(sessionId);
 	observeSession(ctx.sessionManager);
 	return () => {
+		const index = cardSources.indexOf(bound);
+		if (index === -1) return;
+		cardSources.splice(index, 1);
 		for (const weak of bound.expanded) {
 			const card = weak.deref();
 			if (card) clearSubagentChildTranscriptCache(card);
 		}
 		bound.expanded.clear();
-		if (source === bound) source = undefined;
 	};
 }
 
@@ -977,6 +992,23 @@ export function subagentChildIndexEntry(childId: string): SubagentChildIndexEntr
 	return entries.get(childId);
 }
 
+export function wouldCycleChildOwnership(caller: string, target: string): boolean {
+	const ancestors = new Set<string>();
+	let current: string | undefined = caller;
+	while (current) {
+		if (current === target || ancestors.has(current)) return true;
+		ancestors.add(current);
+		let parent: string | undefined;
+		for (const entry of entries.values()) {
+			if (entry.childSessionId !== current || entry.copied || entry.terminalStatus === "transferred") continue;
+			if (parent && parent !== entry.ownerSessionId) return true;
+			parent = entry.ownerSessionId;
+		}
+		current = parent;
+	}
+	return false;
+}
+
 /**
  * What a launch card shows of a child, by its child id or any task id it ran as. A released child keeps no task id
  * entry, so its current task is found by walking the index.
@@ -994,10 +1026,18 @@ export function subagentChildCardRecord(
 	return undefined;
 }
 
+export function isTransferredChildCard(record: SubagentChildIndexEntry, ownerSessionId: string | undefined): boolean {
+	if (record.terminalStatus === "transferred") return true;
+	return ownerSessionId === undefined
+		? readableRecordOf(record)?.transferredFrom !== undefined
+		: record.ownerSessionId !== ownerSessionId;
+}
+
 /** Run ids of the children this process has seen records of whose owner is `ownerSessionId`. */
 export function observedSubagentRunIds(ownerSessionId: string): Set<string> {
 	const runIds = new Set<string>();
-	for (const entry of entries.values()) if (entry.ownerSessionId === ownerSessionId) runIds.add(entry.runId);
+	for (const entry of entries.values())
+		if (entry.ownerSessionId === ownerSessionId && entry.terminalStatus !== "transferred") runIds.add(entry.runId);
 	return runIds;
 }
 
@@ -1019,9 +1059,9 @@ export function watchSubagentChildCard(
 		cards.add(ref);
 		collectedCards.register(card, { key, cards, ref });
 	}
-	if (ownerSessionId === undefined || loadedOwners.has(ownerSessionId) || !source) return;
+	const from = cardSources.at(-1);
+	if (ownerSessionId === undefined || loadedOwners.has(ownerSessionId) || !from) return;
 	loadedOwners.add(ownerSessionId);
-	const from = source;
 	// Where the owner's children stand, never the owner's history: a card reads a child's details only when expanded.
 	void (async () => {
 		observeArchivedChildren(
@@ -1144,7 +1184,9 @@ export function subagentChildTranscriptDetails(
 	transcripts.set(card, cache);
 	const cached = cache.get(record.childId);
 	if (cached?.key === key) return cached.details;
-	const from = source;
+	const sessionId = record.recordedIn ?? record.ownerSessionId;
+	// A transcript viewed outside its owning session uses the latest live store.
+	const from = cardSources.findLast((source) => source.sessionId === sessionId) ?? cardSources.at(-1);
 	if (!from) return cached?.details;
 	const gen = transcriptGenerations.get(card) ?? 0;
 	if (!boundCards.has(card)) {

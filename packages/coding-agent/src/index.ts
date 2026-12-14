@@ -1111,6 +1111,7 @@ export {
 	type ToolDetachmentErrorCode,
 	type ToolDetachmentErrorFields,
 } from "./core/tool-detachment-errors.ts";
+export { createToolNameMatcher } from "./core/tool-selection.ts";
 export {
 	formatToolStatus,
 	type ToolSelectionSource,

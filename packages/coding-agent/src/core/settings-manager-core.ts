@@ -21,7 +21,12 @@ import type {
 	SettingsScope,
 	SettingsStorage,
 } from "./settings-types.ts";
-import { dropWrongTypedSettings, type InvalidSettingValue, invalidSettingMessage } from "./settings-validation.ts";
+import {
+	dropInvalidSubagentDepth,
+	dropWrongTypedSettings,
+	type InvalidSettingValue,
+	invalidSettingMessage,
+} from "./settings-validation.ts";
 import { ownedSettingsManagers, recordSettingsWrite, settingsWriteOwner } from "./settings-write-ownership.ts";
 
 /** A wrong-typed value removed from one settings file, with that file's path when the storage is file-backed. */
@@ -651,7 +656,9 @@ export class SettingsManager {
 	 * changes the same setting.
 	 */
 	applyOverrides(overrides: Partial<Settings>): void {
-		this.overrides.push(SettingsManager.migrateSettings(structuredClone(overrides) as Record<string, unknown>));
+		const layer = SettingsManager.migrateSettings(structuredClone(overrides) as Record<string, unknown>);
+		dropInvalidSubagentDepth(layer.subagents);
+		this.overrides.push(layer);
 		this.settings = this.mergeEffectiveSettings();
 	}
 

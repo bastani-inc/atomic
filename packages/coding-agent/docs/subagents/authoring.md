@@ -116,6 +116,7 @@ Atomic parses frontmatter with a strict YAML parser:
 Use `context: "fresh"` to apply the agent’s `tools` list. A fork always gets the parent’s tools. For example, a reviewer with `tools: read, search` can still edit files in a fork if its parent can edit.
 
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
+- **Nested delegation.** If you specify `tools`, include `subagent` to let the agent delegate within [the depth limit](/subagents#delegation-boundaries). This does not grant permission to create, update, or delete agent definitions.
 - **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.
 - **Parent restrictions still apply.** An agent's `tools` list can narrow what the subagent can use, never re-enable tools or packages excluded by the launching session.
 - **Tool declarations.** A fork preserves the parent's tool declarations, even when `tools` restricts which tools the child can call. A fresh subagent has its own declarations.

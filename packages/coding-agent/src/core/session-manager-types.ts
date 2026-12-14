@@ -379,6 +379,7 @@ export type ReadonlySessionManager = Pick<
 	| "getSessionDir"
 	| "usesDefaultSessionDir"
 	| "getSessionId"
+	| "getSubagentMaxDepth"
 	| "getSessionStore"
 	| "getSessionFile"
 	| "getLeafId"
