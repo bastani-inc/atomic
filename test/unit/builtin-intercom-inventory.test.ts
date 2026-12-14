@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "vitest";
 
-// #3111: cover shipped definitions, not SDK defaults that can mask narrow allowlists.
-test("every shipped subagent declares Intercom", () => {
+import { loadAgentsFromDirWithDiagnostics } from "../../packages/subagents/src/agents/agents.js";
+
+test("shipped writers inherit Intercom and specialist allowlists include it (#3111, #8191)", async () => {
 	const root = join(process.cwd(), "packages/subagents/agents");
-	const agents = readdirSync(root).filter((file) => file.endsWith(".md"));
+	const { agents, diagnostics } = await loadAgentsFromDirWithDiagnostics(root, "builtin");
+	assert.deepEqual(diagnostics, []);
 	assert.ok(agents.length >= 9);
-	for (const agent of agents) {
-		const tools = /^tools: (.+)$/m.exec(readFileSync(join(root, agent), "utf8"))?.[1]?.split(/,\s*/);
-		assert.ok(tools?.includes("intercom"), agent);
+	const inherited = [];
+	for (const { name, tools } of agents) {
+		if (tools === undefined) inherited.push(name);
+		else assert.ok(tools.includes("intercom"), name);
 	}
+	assert.deepEqual(inherited.sort(), ["code-simplifier", "debugger", "worker"]);
 });

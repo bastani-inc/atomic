@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, test } from "vitest";
 
+import { inheritChildSessionOptions } from "../../packages/coding-agent/src/core/child-session-options.js";
 import { discoverAgentsAll } from "../../packages/subagents/src/agents/agents.js";
 
 const tempDirs: string[] = [];
@@ -45,7 +46,7 @@ function restoreEnv(snapshot: ReadonlyMap<string, string | undefined>): void {
 }
 
 describe("workflow stage bundled resources", () => {
-	test("discovers bundled subagent definitions from the packaged repo", async () => {
+	test("discovers bundled agents and respects parent tools and specialist allowlists (#8191)", async () => {
 		const snapshot = snapshotEnv();
 		const cwd = tempDir("atomic-workflow-stage-agents-cwd-");
 		const agentDir = join(cwd, "agent");
@@ -55,32 +56,27 @@ describe("workflow stage bundled resources", () => {
 			delete process.env.PI_CODING_AGENT_DIR;
 
 			const builtinAgents = (await discoverAgentsAll(cwd, { projectTrusted: true })).builtin;
-			const builtinNames = new Set(builtinAgents.map((agent) => agent.name));
+			const writers = new Set(["code-simplifier", "debugger", "worker"]);
+			const parent = { cwd, tools: ["read", "edit", "write", "intercom", "codemode"] };
 			for (const name of [
-				"code-simplifier",
+				...writers,
 				"codebase-analyzer",
 				"codebase-locator",
 				"codebase-online-researcher",
 				"codebase-pattern-finder",
 				"codebase-research-analyzer",
 				"codebase-research-locator",
-				"debugger",
-				"worker",
 			]) {
-				assert.ok(builtinNames.has(name), `expected bundled subagent ${name}`);
 				const agent = builtinAgents.find((entry) => entry.name === name);
-				assert.ok(agent, name);
+				assert.ok(agent, `expected bundled subagent ${name}`);
 				assert.equal(agent.model, "auto", name);
 				assert.equal(agent.fallbackModels, undefined, name);
+				const child = inheritChildSessionOptions(parent, { tools: agent.tools });
+				assert.deepEqual(child.tools, writers.has(name) ? parent.tools : ["read", "intercom"], name);
+				if (name === "debugger") {
+					assert.match(agent.systemPrompt, /apply the smallest in-scope fix with `edit` or `write`/i);
+				}
 			}
-			const debuggerAgent = builtinAgents.find((agent) => agent.name === "debugger");
-			const workerAgent = builtinAgents.find((agent) => agent.name === "worker");
-			assert.ok(debuggerAgent, "expected bundled debugger definition");
-			assert.ok(workerAgent, "expected bundled worker definition");
-			assert.deepEqual(debuggerAgent.tools, workerAgent.tools);
-			assert.ok(debuggerAgent.tools?.includes("edit"));
-			assert.ok(debuggerAgent.tools?.includes("write"));
-			assert.match(debuggerAgent.systemPrompt, /apply the smallest in-scope fix with `edit` or `write`/i);
 		} finally {
 			restoreEnv(snapshot);
 		}
