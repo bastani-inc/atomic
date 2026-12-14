@@ -287,6 +287,7 @@ class RunningToolBlockComponent implements Component {
 export const renderIntercomCall: ToolCallRenderer = (args, _theme, context) => {
 	const input = (args && typeof args === "object" ? args : {}) as IntercomCallArgs;
 	const action = typeof input.action === "string" ? input.action.trim() : "";
+	if (action === "supervisor") return renderContactSupervisorCall(args, _theme, context);
 	const callArgs = formatIntercomArgs(input);
 	const attachmentMeta = attachmentCountMeta(input.attachments);
 	const extraMeta = attachmentMeta ? [attachmentMeta] : [];
@@ -313,8 +314,10 @@ export const renderContactSupervisorCall: ToolCallRenderer = (args, _theme, cont
 	});
 };
 
-export const renderIntercomResult: ToolResultRenderer = (result, { isPartial, expanded: optExpanded }, theme, context) => {
+export const renderIntercomResult: ToolResultRenderer = (result, options, theme, context) => {
 	const args = (context?.args && typeof context.args === "object" ? context.args : {}) as IntercomCallArgs;
+	if (args.action === "supervisor") return renderContactSupervisorResult(result, options, theme, context);
+	const { isPartial, expanded: optExpanded } = options;
 	const details = result.details as IntercomResultDetails | undefined;
 	const rawText = firstRawTextContent(result);
 

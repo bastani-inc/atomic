@@ -4,7 +4,7 @@ import { beforeAll, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { initTheme, theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
 import type { IntercomClient } from "../../packages/intercom/broker/client.ts";
-import { renderContactSupervisorResult, renderIntercomResult } from "../../packages/intercom/result-renderers.ts";
+import { renderIntercomResult } from "../../packages/intercom/result-renderers.ts";
 import type { Message, SessionInfo } from "../../packages/intercom/types.ts";
 import { ComposeOverlay } from "../../packages/intercom/ui/compose.ts";
 import { InlineMessageComponent } from "../../packages/intercom/ui/inline-message.ts";
@@ -179,15 +179,17 @@ test("Intercom tool result strips terminal sequences from an expanded delivery r
 	);
 });
 
-test("contact_supervisor result strips terminal sequences from the reply and its parse issue (#4889)", async () => {
-	const rendered = renderContactSupervisorResult(
+test("intercom supervisor result strips terminal sequences from the reply and its parse issue (#4889)", async () => {
+	const rendered = renderIntercomResult(
 		{
 			content: [{ type: "text", text: hostile("supervisor reply") }],
 			details: { delivered: true, structuredReplyParseError: hostile("parse issue") },
 		},
 		{ isPartial: false, expanded: false },
 		theme,
-		{ isError: false, expanded: false } as Parameters<typeof renderContactSupervisorResult>[3],
+		{ args: { action: "supervisor", reason: "interview_request" }, isError: false, expanded: false } as Parameters<
+			typeof renderIntercomResult
+		>[3],
 	);
 	const output = await renderOnScreen(rendered);
 	assertNoPayloadSequences(output);

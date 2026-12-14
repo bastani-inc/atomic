@@ -542,7 +542,7 @@ const waitForCi = defineTool({
 });
 ```
 
-`detachable` can also be a predicate on the call's arguments. Only calls returning `true` may detach. Built-in shell tools and Intercom use predicates so only a shell `wait` without a budget, an Intercom `ask`, and a `contact_supervisor` decision request can detach. Intercom reply waits stay live when multi-node routing is active.
+`detachable` can also be a predicate on the call's arguments. Only calls returning `true` may detach. Shell tools allow a `wait` without a budget to detach. Intercom allows `ask` and blocking `supervisor` requests (`need_decision` and `interview_request`) to detach. For the conditions, see [Released subagents](/intercom/reference#released-subagents).
 
 A detachable call follows its message's `concurrency` ordering before starting. If a tool must save a durable handoff first, set `detachmentRequiresReady: true`: check `toolCallNeedsDetachmentHandoff(signal)` while running, then call `markToolCallReadyForDetachment(signal)` after it is saved. The call detaches only after both that signal and the host's delay (or returns inline if it finishes sooner).
 

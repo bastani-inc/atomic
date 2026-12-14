@@ -322,15 +322,15 @@ A background subagent is **released** when it waits more than one minute on one 
 - A long-running detachable external tool call, such as a continuous integration (CI) run, or a deploy tool marked detachable.
 - A shell `wait` without a budget.
 - An `intercom` `ask`.
-- A blocking `contact_supervisor` (`need_decision` or `interview_request`).
+- A blocking `intercom` request with `action: "supervisor"` (`need_decision` or `interview_request`).
 
 The operation continues to run. The subagent releases its session resources, and wakes automatically when the result arrives. Released subagents behave as follows:
 
 - **What you see.**
   - Main chat shows a dim notice (`◌ SUBAGENT_NAME is waiting on TOOL_NAME (CALL_ID)`) without starting a model turn. `/tasks`, the agent panel, and the launch card list it under **Waiting** with `◌`, and `subagent({ action: "status" })` reports `released · waiting on TOOL_NAME (CALL_ID)`.
-  - The subagent can wait on a question (`contact_supervisor` or `intercom` `ask`). Then the notice that the model sees also names the pending ask ID for `intercom` `reply` (`replyTo`). The call ID is not an ask ID. To see that ID, expand the card of the question in chat.
+  - The subagent can wait on an Intercom question (`supervisor` or `ask`). Then the notice that the model sees also names the pending ask ID for `intercom` `reply` (`replyTo`). The call ID is not an ask ID. To see that ID, expand the card of the question in chat.
 - **Questions are already sent.**
-  - A subagent releases on a question only after the question is delivered to its recipient (or queued for an away supervisor in `contact_supervisor`). An `intercom` `ask` to an away recipient returns immediately with the question queued and does not release the subagent.
+  - Atomic releases a subagent only after Intercom delivers the question or queues a `supervisor` request for an absent parent. An `intercom` `ask` to an away recipient returns immediately with the question queued and does not release the subagent.
   - Do not send the question again because the subagent was released. It wakes automatically in these cases: the answer or a failure arrives, the deadline passes, a different message arrives, or you resume it.
 - **When it runs again.**
   - A woken subagent runs as a new task under the same child ID and Intercom name. Main chat shows one notice, and does not start a model turn: `◯ NAME resumed · REASON`. `NAME` is its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`. To see the new task, the task it replaces, the child ID, and the Intercom target, press `Ctrl+O`. The model gets the same facts.
@@ -377,21 +377,23 @@ Subagents coordinate directly with each other over Intercom and escalate scope d
 
 ### Supervisor coordination
 
-By default (`intercomBridge.mode: "always"` in `config.json`), Atomic injects both `intercom` and `contact_supervisor` into every subagent whose launching session has Intercom active. Tool frontmatter controls Intercom availability alone only when `intercomBridge.mode` is `"off"` (or `"fork-only"` for fresh subagents). A subagent without `read` or `search` also receives a read-only `session_history` tool after compaction to recover its own history (see [Agents without read or search](/compaction/memory-compaction#agents-without-read-or-search)). Supervisor coordination follows these rules:
+By default, a forked or fresh subagent can contact its launching parent as soon as it starts. Neither session needs to select a group or send a message first. Atomic uses the typed subagent policy to authorize this route, even across groups. Disabling the [Intercom bridge](/subagents/reference#subagent-config-json-reference) or excluding `intercom` prevents automatic access.
 
-- **Decision waits versus `intercom` `ask`.** `contact_supervisor({ reason: "need_decision", message })` and `interview_request` wait in the requesting subagent. When you answer with `intercom({ action: "reply", message: "..." })`, that same subagent continues. When many asks are open, use `pending` and `replyTo`. Never relaunch a subagent only to answer it. By contrast, `intercom` `ask` returns at delivery and delivers late replies as messages.
-- **Non-blocking updates.** `intercom` `send` and `contact_supervisor({ reason: "progress_update", message })` return immediately without interrupting siblings or worktrees.
-- **Escalating from a codemode script.** `contact_supervisor` is a direct tool call: a [codemode](/codemode) script cannot call it. Call it as its own tool call, outside the script. Inside a script, a subagent reaches its supervisor only with `tools.intercom({ action: "send", to: SUPERVISOR_TARGET, message })`, which does not wait for an answer, because scripts cannot `ask`. `SUPERVISOR_TARGET` stands for the supervisor's Intercom target, which the subagent's Intercom instructions name. A subagent without `contact_supervisor` in its tool list asks the same question with `intercom({ action: "ask", to: SUPERVISOR_TARGET, message })`.
+A subagent without `read` or `search` also receives a read-only `session_history` tool after compaction to recover its own history (see [Agents without read or search](/compaction/memory-compaction#agents-without-read-or-search)). Supervisor coordination follows these rules:
+
+- **Decision waits versus `intercom` `ask`.** `intercom({ action: "supervisor", reason: "need_decision", message })` waits in the requesting subagent. For structured questions, use `reason: "interview_request"` with `interview`. When you answer with `intercom({ action: "reply", message: "..." })`, that same subagent continues. When many asks are open, use `pending` and `replyTo`. Never relaunch a subagent only to answer it. By contrast, `intercom` `ask` returns at delivery and delivers late replies as messages.
+- **Non-blocking updates.** `intercom({ action: "supervisor", reason: "progress_update", message })` sends an update without waiting for a reply.
+- **Direct calls only.** If a [codemode](/codemode) script needs a decision, return the question from the script. Then call `intercom` directly with `action: "supervisor"`. Omit `to`. A script can use `send` under ordinary group rules, but it cannot use the authorized supervisor route.
 - **Messaging a running subagent.**
   - Subagents register on Intercom before their first turn. Address a subagent by its `intercomTarget` or ID from `intercom list`, and set `delivery` to `"steer"` (default), `"followUp"`, or `"interrupt"` (see [The `intercom` tool](/intercom/reference#the-intercom-tool)).
   - A subagent can start with `group: true`, or with a `group` name that the launching session did not join. Then you can answer its questions, and send a maximum of 3 messages in 30 minutes after its latest message to you. To send more, join its `intercomGroup`. A session with a host-set [reach policy](/intercom/reference#reach-policies) already reaches its subagents' groups and cannot join groups outside its reach (see [Message subagents in another group](/orchestration#message-subagents-in-another-group)).
-- **Embedded SDK sessions without background task management.** An SDK host can run a single subagent directly, without a background task host. Then `subagent` blocks until completion. A blocking `contact_supervisor` ends the subagent with `[TASK_CONTEXT]`. As a result, the caller can launch a new subagent with the answer of the supervisor.
+- **Embedded SDK sessions without background task management.** An SDK host can run a single subagent directly, without a background task host. Then `subagent` blocks until completion. A blocking `supervisor` request ends the subagent with `[TASK_CONTEXT]`. As a result, the caller can launch a new subagent with the answer of the supervisor.
 
 ### Peer coordination {#peer-coordination}
 
 Peer-to-peer coordination is the default. Siblings in a parallel batch, or in a shared explicit `group`, find each other with `intercom({ action: "list" })`. They communicate directly with `send` and `ask`, and do not send peer updates through the supervisor. Without `group`, subagents join the launching session's current Intercom group, so the launching session can message them too.
 
-Use peer coordination to share findings, divide file ownership or slow test runs, pass reproductions, and challenge disagreements with evidence. Each subagent still returns its own complete result. Reserve `contact_supervisor` for supervisor decisions. Peer asks and one blocking supervisor ask can wait concurrently. Run `/skill:intercom` for peer patterns.
+Use peer coordination to share findings, divide file ownership or slow test runs, pass reproductions, and challenge disagreements with evidence. Each subagent still returns its own complete result. Reserve the `supervisor` action for the launching parent. Peer asks and one blocking supervisor ask can wait concurrently. Run `/skill:intercom` for peer patterns.
 
 The following parallel launch instructs three reviewers to coordinate findings directly over Intercom:
 
@@ -430,7 +432,7 @@ Tune parallel limits and group boundaries when running large subagent batches:
     - `parallel.runningCapacity` sets no limit on running subagents.
   - Subagents start in batches that Atomic sizes for the machine, from the host CPU, memory, heap, and Linux open-file limits. Sessions take turns, with first-in, first-out (FIFO) order in each session. Extra subagents wait as queued (`○` in `/tasks` and the agent panel). A queued subagent starts after a subagent ahead of it begins its first turn. It never waits for running subagents to finish. When the event loop or heap has a high load, Atomic starts one subagent at a time.
   - To set an explicit limit, set `parallel.maxTasks`, `parallel.concurrency`, or `parallel.runningCapacity` in `config.json`. Or give `concurrency` in each call.
-- **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the supervisor through `contact_supervisor`. The supervisor is not a member of a team's group unless it joins the team's `intercomGroup`.
+- **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the parent through the `supervisor` action. The supervisor is not a member of a team's group unless it joins the team's `intercomGroup`.
 
 ### Launch subagents from codemode scripts {#from-codemode-scripts}
 

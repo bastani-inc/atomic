@@ -12,6 +12,7 @@ import { failureDebugFields, reportDebugAsync as reportDebug } from "./debug.ts"
 import type { ToolDefinition, ToolInfo } from "./extensions/index.js";
 import { legacyWorkflowSection } from "./legacy-workflows.js";
 import type { SystemPromptSectionsTransform } from "./sdk-types.ts";
+import { replayToolDeclarations } from "./session-entry-normalization.ts";
 import { applyToolModifiers } from "./settings-merge.js";
 import { getSkillCatalog } from "./skill-catalog.ts";
 import {
@@ -637,8 +638,9 @@ export function recordedToolLoadout(session: AgentSession): RecordedToolLoadout 
 					? entry.systemMessage
 					: undefined;
 		if (message) {
-			systemMessages.push(message);
-			for (const tool of message.toolsAdded ?? []) explicitlyRemoved.delete(tool.name);
+			const replayed = replayToolDeclarations(message);
+			systemMessages.push(replayed);
+			for (const tool of replayed.toolsAdded ?? []) explicitlyRemoved.delete(tool.name);
 		} else if (
 			entry.type === "custom" &&
 			entry.customType === TOOL_DEACTIVATION_ENTRY_TYPE &&

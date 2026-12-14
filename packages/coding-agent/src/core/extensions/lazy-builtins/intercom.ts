@@ -170,7 +170,7 @@ function refuseIntercomScriptCall(params: { action: string; to?: string; replyTo
 }
 
 const intercomScriptAccess: ToolScriptAccess<{ action: string; to?: string; replyTo?: string }> = {
-	description: `Coordinate with other local agent sessions that share an intercom group. Scripts may use these actions; the others (ask, reply, cancel, join, leave, groups) are model-only.
+	description: `Coordinate with other local agent sessions that share an intercom group. Scripts may use these actions; the others (ask, reply, cancel, join, leave, groups, supervisor) are model-only.
 - { action: "list", group? }: sessions visible through your groups, or one group's sessions with group, as { sessionId, name?, cwd, state, activity?, groups, replyCapability?, self }.
 - { action: "status", group? }: your session id, groups, the visible sessions, and how many of your asks await a reply.
 - { action: "pending" }: unanswered asks sent to you (inbound) and your asks awaiting a reply (outbound).
@@ -190,6 +190,7 @@ const INTERCOM_ACTIONS = [
 	"pending",
 	"cancel",
 	"status",
+	"supervisor",
 ] as const;
 const MISPLACED_INTERCOM_WAIT_FIELDS = ["budgetMs", "timeout"] as const;
 const INTERCOM_ASK_WAIT_EXAMPLE = 'wait: { kind: "foreground", budgetMs: 60000 }';
@@ -288,7 +289,14 @@ ${ASK_USAGE}
 
 The "join" action is additive. "default" is the shared default group; "true" and
 "auto" are reserved for subagent auto-groups. Ordinary delivery requires at least
-one shared membership; contact_supervisor remains the only cross-group path.`;
+one shared membership.
+
+Subagents only: intercom({ action: "supervisor", reason: "need_decision", message: "..." }) contacts
+the supervisor that delegated the task, even across groups. Omit \`to\`. Call it directly, never from a codemode script.
+Use "need_decision" for a decision or approval and "interview_request" for structured questions.
+Both wait for the supervisor's reply. Continue with the reply unless the result ends this child for a fresh-subagent handoff.
+One blocking supervisor request may coexist with ordinary asks. Use "progress_update" for a non-blocking update
+only when progress or a discovery changes the plan, not for routine completion handoffs.`;
 
 const INTERCOM_PROMPT_SNIPPET = `Use to coordinate with other local agent sessions that share an intercom group. ${ASK_PROMPT_SNIPPET} Send/ask/reply retry reconnects internally; do not automatically repeat an unknown delivery outcome.`;
 
@@ -297,7 +305,7 @@ function createIntercomParameters() {
 		action: Type.String({
 			enum: [...INTERCOM_ACTIONS],
 			description:
-				"Action: 'list', 'groups', 'join', 'leave', 'send', 'ask', 'reply', 'pending', 'cancel', or 'status'",
+				"Action: 'list', 'groups', 'join', 'leave', 'send', 'ask', 'reply', 'pending', 'cancel', 'status', or 'supervisor'",
 		}),
 		to: Type.Optional(
 			Type.String({
@@ -305,7 +313,12 @@ function createIntercomParameters() {
 					"Live session name, exact full session ID, or unique 8-hex session UUID prefix. Send also takes a session-name glob (`subagent-worker-*`, `*`) or `subagents:*` / `subagents:<runId>/*` for the subagents this session launched; ask needs one exact target (for 'send', 'ask', or targeted 'reply')",
 			}),
 		),
-		message: Type.Optional(Type.String({ description: "Message to send (for 'send', 'ask', or 'reply' action)" })),
+		message: Type.Optional(
+			Type.String({
+				description:
+					"Message for 'send', 'ask', or 'reply'. For 'supervisor', supply the question for need_decision or the update for progress_update. Optional note for interview_request.",
+			}),
+		),
 		broadcast: Type.Optional(
 			Type.Boolean({
 				description:
@@ -342,33 +355,11 @@ function createIntercomParameters() {
 					"Group name for 'join' or optional targeted 'leave'; read-only group filter for 'list'/'status'. 'send'/'ask' use shared memberships.",
 			}),
 		),
-	});
-}
-
-const CONTACT_SUPERVISOR_DESCRIPTION =
-	"Subagent-only tool for contacting the supervisor agent that delegated this task. need_decision and interview_request ask the supervisor over Intercom and wait for its reply, which this same child continues with; if the result instead ends the child with a fresh-subagent handoff, follow it. One blocking supervisor request is allowed per child and may coexist with ordinary intercom asks. progress_update is fire-and-forget. Do not use for routine completion handoffs. It is a direct tool: call it directly as a tool, never from a codemode script.";
-
-const CONTACT_SUPERVISOR_PROMPT_SNIPPET =
-	"Subagent-only: ask the supervisor for decisions or structured interviews and continue with its answers, or send meaningful plan-changing progress updates.";
-
-const CONTACT_SUPERVISOR_PROMPT_GUIDELINES = [
-	"Use contact_supervisor with reason='need_decision' when a subagent is blocked, uncertain, needs approval, or faces a product/API/scope decision. The supervisor's reply comes back to this child; follow the actual tool result.",
-	"Use contact_supervisor with reason='interview_request' when the child needs multiple structured answers. The answers come back to this child; follow the actual tool result.",
-	"Use contact_supervisor with reason='progress_update' only for meaningful progress or unexpected discoveries that change the plan.",
-	"Do not use contact_supervisor for routine completion handoffs; return the final subagent result normally.",
-];
-
-function createContactSupervisorParameters() {
-	return Type.Object({
-		reason: Type.String({
-			enum: ["need_decision", "progress_update", "interview_request"],
-			description:
-				"Contact reason: 'need_decision' and 'interview_request' wait for the supervisor's reply; 'progress_update' sends a non-blocking update",
-		}),
-		message: Type.Optional(
+		reason: Type.Optional(
 			Type.String({
+				enum: ["need_decision", "progress_update", "interview_request"],
 				description:
-					"Required for progress_update. For need_decision, the question for the supervisor; always supply one. For interview_request, an optional note.",
+					"Required for 'supervisor': 'need_decision' and 'interview_request' wait for a reply; 'progress_update' sends a non-blocking update.",
 			}),
 		),
 		interview: Type.Optional(
@@ -392,35 +383,27 @@ function createContactSupervisorParameters() {
 	});
 }
 
-function intercomCallMayDetach(params: { readonly action?: string }): boolean {
-	return params.action === "ask";
-}
-
-function contactSupervisorCallMayDetach(params: { readonly reason?: string }): boolean {
-	return params.reason === "need_decision" || params.reason === "interview_request";
+function intercomCallMayDetach(params: { readonly action?: string; readonly reason?: string }): boolean {
+	return (
+		params.action === "ask" ||
+		(params.action === "supervisor" && (params.reason === "need_decision" || params.reason === "interview_request"))
+	);
 }
 
 type ToolRenderCallArgs = Parameters<NonNullable<ToolDefinition["renderCall"]>>;
 type ToolRenderResultArgs = Parameters<NonNullable<ToolDefinition["renderResult"]>>;
 
-function renderCallFallback(
-	controller: LazyBuiltinController,
-	name: "intercom" | "contact_supervisor",
-	args: ToolRenderCallArgs,
-) {
-	const loaded = controller.active?.captured.tools.get(name)?.renderCall;
+function renderCallFallback(controller: LazyBuiltinController, args: ToolRenderCallArgs) {
+	const loaded = controller.active?.captured.tools.get("intercom")?.renderCall;
 	if (loaded) return loaded(...args);
 	const theme = args[1];
-	const label = name === "intercom" ? "Intercom" : "Supervisor";
+	const supervisor = isObjectRecord(args[0]) && args[0].action === "supervisor";
+	const label = supervisor ? "Supervisor" : "Intercom";
 	return new Text(theme.fg("toolTitle", theme.bold(label)), 0, 0);
 }
 
-function renderResultFallback(
-	controller: LazyBuiltinController,
-	name: "intercom" | "contact_supervisor",
-	args: ToolRenderResultArgs,
-) {
-	const loaded = controller.active?.captured.tools.get(name)?.renderResult;
+function renderResultFallback(controller: LazyBuiltinController, args: ToolRenderResultArgs) {
+	const loaded = controller.active?.captured.tools.get("intercom")?.renderResult;
 	if (loaded) return loaded(...args);
 	const [result, , theme] = args;
 	const firstText = result.content.find((block) => block.type === "text")?.text ?? "";
@@ -429,7 +412,12 @@ function renderResultFallback(
 
 interface ReleasedReplyFormatRequest {
 	readonly toolName: string;
-	readonly args: { readonly to?: string; readonly reason?: string; readonly interview?: object };
+	readonly args: {
+		readonly action?: string;
+		readonly to?: string;
+		readonly reason?: string;
+		readonly interview?: object;
+	};
 	readonly outcome:
 		| {
 				readonly kind: "reply";
@@ -479,8 +467,9 @@ function formatAttachments(attachments: ReadonlyArray<{ name: string; content: s
 
 function formatDormantReleasedReply(request: ReleasedReplyFormatRequest): ReleasedReplyFormatRequest["result"] {
 	const { toolName, args, outcome } = request;
+	const peerAsk = toolName === "intercom" && args.action !== "supervisor";
 	if (outcome.kind === "timeout") {
-		if (toolName === "intercom") {
+		if (peerAsk) {
 			return {
 				ok: true,
 				formatted: {
@@ -513,7 +502,7 @@ function formatDormantReleasedReply(request: ReleasedReplyFormatRequest): Releas
 		};
 	}
 	const attachments = reply.attachments?.length ? formatAttachments(reply.attachments) : "";
-	if (toolName === "intercom") {
+	if (peerAsk) {
 		return {
 			ok: true,
 			formatted: {
@@ -557,41 +546,11 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 	managedEvents: MANAGED_EVENTS,
 	interceptedBusEvents: INTERCEPTED_BUS_EVENTS,
 	register(atomic, controller) {
-		let typedContactSupervisorRegistered = false;
-
-		const heavyReplyWaitMayDetach = (name: string, params: { action?: string; reason?: string }): boolean => {
+		const heavyReplyWaitMayDetach = (params: { action?: string; reason?: string }): boolean => {
 			const active = controller.active;
 			if (!active) return true;
-			const predicate = active.captured.tools.get(name)?.detachable;
+			const predicate = active.captured.tools.get("intercom")?.detachable;
 			return typeof predicate === "function" ? predicate(params) : predicate !== false;
-		};
-
-		const activateTypedContactSupervisor = (): void => {
-			const activeTools = atomic.getActiveTools();
-			if (!activeTools.includes("contact_supervisor")) atomic.setActiveTools([...activeTools, "contact_supervisor"]);
-		};
-
-		const registerTypedContactSupervisor = (): void => {
-			if (!typedContactSupervisorRegistered) {
-				typedContactSupervisorRegistered = true;
-				controller.markStaticSurface("tool", "contact_supervisor");
-				atomic.registerTool({
-					name: "contact_supervisor",
-					exposure: "model-only",
-					detachable: (params) =>
-						contactSupervisorCallMayDetach(params) && heavyReplyWaitMayDetach("contact_supervisor", params),
-					detachmentRequiresReady: true,
-					label: "Contact Supervisor",
-					description: CONTACT_SUPERVISOR_DESCRIPTION,
-					promptSnippet: CONTACT_SUPERVISOR_PROMPT_SNIPPET,
-					promptGuidelines: CONTACT_SUPERVISOR_PROMPT_GUIDELINES,
-					parameters: createContactSupervisorParameters(),
-					execute: (...args) => controller.executeTool("contact_supervisor", args),
-					renderCall: (...args) => renderCallFallback(controller, "contact_supervisor", args),
-					renderResult: (...args) => renderResultFallback(controller, "contact_supervisor", args),
-				});
-			}
-			activateTypedContactSupervisor();
 		};
 
 		// Off-first-prompt startup join timer: activates packages/intercom in the background a few seconds
@@ -664,7 +623,6 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 				if (typedIdentity.sessionName && typeof atomic.setSessionName === "function") {
 					await atomic.setSessionName(typedIdentity.sessionName);
 				}
-				registerTypedContactSupervisor();
 				// Admitted subagent children register on Intercom before their first turn.
 				await controller.activate(ctx);
 				return;
@@ -803,7 +761,7 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			name: "intercom",
 			exposure: "model-only",
 			scriptAccess: intercomScriptAccess,
-			detachable: (params) => intercomCallMayDetach(params) && heavyReplyWaitMayDetach("intercom", params),
+			detachable: (params) => intercomCallMayDetach(params) && heavyReplyWaitMayDetach(params),
 			detachmentRequiresReady: true,
 			label: "Intercom",
 			description: INTERCOM_DESCRIPTION,
@@ -811,8 +769,8 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			parameters: createIntercomParameters(),
 			prepareArguments: prepareIntercomArguments,
 			execute: (...args) => controller.executeTool("intercom", args),
-			renderCall: (...args) => renderCallFallback(controller, "intercom", args),
-			renderResult: (...args) => renderResultFallback(controller, "intercom", args),
+			renderCall: (...args) => renderCallFallback(controller, args),
+			renderResult: (...args) => renderResultFallback(controller, args),
 		});
 
 		atomic.registerMessageRenderer(ENDED_CHILD_WAKE_MESSAGE_TYPE, (message, options, theme) => {
@@ -837,17 +795,25 @@ export const intercomLazyBuiltinSpec: LazyBuiltinSpec = {
 			if (registered?.renderCall || registered?.renderResult || registered?.renderShell === "self")
 				return registered;
 			if (toolName === "contact_supervisor") {
+				const supervisorArgs = (args: unknown) => ({ ...(isObjectRecord(args) ? args : {}), action: "supervisor" });
 				return {
 					...registered,
-					renderCall: (...args) => renderCallFallback(controller, "contact_supervisor", args),
-					renderResult: (...args) => renderResultFallback(controller, "contact_supervisor", args),
+					renderCall: (params, theme, context) =>
+						renderCallFallback(controller, [supervisorArgs(params), theme, context]),
+					renderResult: (result, options, theme, context) =>
+						renderResultFallback(controller, [
+							result,
+							options,
+							theme,
+							{ ...context, args: supervisorArgs(context?.args) },
+						]),
 				};
 			}
 			if (toolName === "intercom") {
 				return {
 					...registered,
-					renderCall: (...args) => renderCallFallback(controller, "intercom", args),
-					renderResult: (...args) => renderResultFallback(controller, "intercom", args),
+					renderCall: (...args) => renderCallFallback(controller, args),
+					renderResult: (...args) => renderResultFallback(controller, args),
 				};
 			}
 			return registered;

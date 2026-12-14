@@ -431,20 +431,16 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 		});
 
 		it("tells a script to call a model-only tool directly instead of saying it does not exist", async () => {
-			const sandbox = newSandbox({ tools: [echo], modelOnlyTools: ["contact_supervisor"], timeoutMs: 10_000 });
+			const sandbox = newSandbox({ tools: [echo], modelOnlyTools: ["ask_user_question"], timeoutMs: 10_000 });
 			const attempt = async (expression: string) => {
 				const result = await sandbox.execute(`return ${expression};`);
 				return result.ok ? result.value : result.error.message;
 			};
-			for (const expression of [
-				"tools.contact_supervisor",
-				"tools.contactSupervisor",
-				'tools["contact_supervisor"]',
-			])
+			for (const expression of ["tools.ask_user_question", "tools.askUserQuestion", 'tools["ask_user_question"]'])
 				expect(await attempt(expression)).toBe(
-					"contact_supervisor can't be called from a script; call it directly as a tool.",
+					"ask_user_question can't be called from a script; call it directly as a tool.",
 				);
-			expect(await attempt("['contact_supervisor' in tools, ALL_TOOLS.map((tool) => tool.name)]")).toEqual([
+			expect(await attempt("['ask_user_question' in tools, ALL_TOOLS.map((tool) => tool.name)]")).toEqual([
 				false,
 				["echo"],
 			]);

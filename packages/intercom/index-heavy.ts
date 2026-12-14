@@ -81,7 +81,6 @@ import { PendingInboundAsks, ReplyTracker } from "./reply-tracker.js";
 import { DEFAULT_REPLY_TIMEOUT_MS, ReplyWaiterRegistry } from "./reply-waiter.ts";
 import { frameOutboundAskReply, OutboundAsks, type OutboundAskRecord, recipientClosedAskEntry } from "./outbound-asks.js";
 import { RELEASED_CHILD_REPLY_EVENT, type ReleasedChildReplyRequest, replyWaitGates } from "./released-reply-wait.js";
-import { registerContactSupervisorTool } from "./contact-supervisor-tool.js";
 import { registerIntercomTool } from "./intercom-tool.js";
 import { registerIntercomOverlay } from "./overlay.js";
 import { registerIntercomLifecycle } from "./lifecycle.js";
@@ -196,12 +195,11 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   let client: IntercomClient | null = null;
   const replyCapability = registerSubagentReplyCapability(atomic, () => client);
   const config: IntercomConfig = defaultConfig();
-  const legacyChildOrchestratorMetadata = readChildOrchestratorMetadata();
   let runtimeContext: ExtensionContext | null = null;
   /**
    * Why the broker refused the supervisor capability this child registered with, after it kept refusing it for
    * {@link SUPERVISOR_REFUSAL_RETRY_MS}: the child then registers without it, so its start never fails on it, and
-   * reaches its supervisor by its orchestrator target with ordinary sends. A refusal is often a race: after a broker
+   * retries authorization on supervisor contact. A refusal is often a race: after a broker
    * restart a child can register before its supervisor has reconnected and restored the capability. So the next
    * connection tries the capability again.
    */
@@ -210,9 +208,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   let supervisorRefusedSince: number | undefined;
   let supervisorRefusalAttempts = 0;
   function currentChildOrchestratorMetadata() {
-    const metadata = runtimeContext?.subagentPolicy !== undefined
-      ? readChildOrchestratorMetadata(runtimeContext.subagentPolicy)
-      : legacyChildOrchestratorMetadata;
+    const metadata = readChildOrchestratorMetadata(runtimeContext?.subagentPolicy);
     if (metadata === null || supervisorRefusal === undefined || metadata.supervisor === undefined) return metadata;
     const { supervisor: _refused, ...unverified } = metadata;
     return { ...unverified, supervisorRefusal };
@@ -1914,7 +1910,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     await current?.disconnect().catch(() => undefined);
     await ensureConnected("tool");
   }
-  registerContactSupervisorTool(atomic, {
+  registerIntercomTool(atomic, {
     childOrchestratorMetadata: currentChildOrchestratorMetadata,
     retrySupervisorAuthorization,
     reportProgressUpdateOutcome: (from, message) => {
@@ -1923,14 +1919,6 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       // Built as a replay from the saved inbox builds it, so the card is the same before and after a restart.
       void showOwnMessage(buildInboundEntry(from, message), liveContext, runtimeGeneration).catch(() => {});
     },
-    ensureConnected,
-    syncPresenceIdentity,
-    resolveSessionTarget: resolveSessionTargetId,
-    beginReplyWait: (from, replyTo, signal) => replyWaiters.begin(from, replyTo, signal),
-    ...replyWaits,
-  });
-  registerIntercomTool(atomic, {
-    childOrchestratorMetadata: currentChildOrchestratorMetadata,
     ensureConnected,
     syncPresenceIdentity,
     beginReplyWait: (from, replyTo, signal, timeoutMs) => replyWaiters.begin(from, replyTo, signal, timeoutMs),

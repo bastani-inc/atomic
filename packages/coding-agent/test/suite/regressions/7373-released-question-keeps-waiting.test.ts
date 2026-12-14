@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test } from "vitest";
 import { drained } from "../../../../../test/helpers/wake-completion.js";
-import { registerContactSupervisorTool } from "../../../../intercom/contact-supervisor-tool.js";
 import intercom from "../../../../intercom/index.js";
 import { registerIntercomTool } from "../../../../intercom/intercom-tool.js";
 import { ReplyTracker } from "../../../../intercom/reply-tracker.js";
@@ -59,7 +58,7 @@ function intercomWithoutBroker(sent: PromiseWithResolvers<string>) {
 							listSessions: async () => [],
 						};
 						const common = {
-							childOrchestratorMetadata: identity,
+							childOrchestratorMetadata: { ...identity, index: String(identity.index) },
 							ensureConnected: async () => client as never,
 							syncPresenceIdentity() {},
 							resolveSessionTarget: async () => "supervisor-id",
@@ -67,7 +66,6 @@ function intercomWithoutBroker(sent: PromiseWithResolvers<string>) {
 								waiters.begin(from, id, signal),
 							mayDetachReplyWait: () => true,
 						};
-						registerContactSupervisorTool(heavy, common);
 						registerIntercomTool(heavy, {
 							...common,
 							confirmSend: false,
@@ -86,19 +84,19 @@ function intercomWithoutBroker(sent: PromiseWithResolvers<string>) {
 }
 
 const questions = [
-	{ tool: "contact_supervisor", args: { reason: "need_decision", message: "Which way?" } },
-	{ tool: "intercom", args: { action: "ask", to: "supervisor", message: "Which way?" } },
+	{ action: "supervisor", reason: "need_decision", message: "Which way?" },
+	{ action: "ask", to: "supervisor", message: "Which way?" },
 ] as const;
 
-for (const { tool, args } of questions) {
-	test(`a child released while it waits on ${tool} is not woken when its session ends, and its question keeps waiting (#7373)`, async () => {
+for (const args of questions) {
+	test(`a child released while it waits on intercom ${args.action} is not woken when its session ends, and its question keeps waiting (#7373)`, async () => {
 		const sent = Promise.withResolvers<string>();
 		// Loaded as Atomic loads its bundled Intercom, which alone may register the `intercom` tool.
 		const extensionsResult = await createTestExtensionsResult([intercomWithoutBroker(sent)]);
 		for (const extension of extensionsResult.extensions) markTrustedMandatoryRuntimeExtension(extension);
 		const harness = await createHarness({
 			resourceLoader: createTestResourceLoader({ extensionsResult }),
-			initialActiveToolNames: [tool],
+			initialActiveToolNames: ["intercom"],
 			subagentPolicy: {
 				managementActions: "restricted",
 				fanoutAuthorized: false,
@@ -111,7 +109,7 @@ for (const { tool, args } of questions) {
 		await harness.session.bindExtensions({});
 		harness.session.setToolDetachment({ afterMs: 0 });
 		harness.setResponses([
-			fauxAssistantMessage([fauxToolCall(tool, args, { id: "ask-1" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("intercom", args, { id: "ask-1" })], { stopReason: "toolUse" }),
 		]);
 		await harness.session.prompt("Ask your supervisor");
 		const questionId = await sent.promise;
@@ -129,7 +127,7 @@ for (const { tool, args } of questions) {
 		const waitingOn: SubagentChildWaitingCall[] = [
 			{
 				toolCallId: "ask-1",
-				toolName: tool,
+				toolName: "intercom",
 				replyWait: { questionId, deadline: Date.now() + 600_000, from: "supervisor-id" },
 			},
 		];

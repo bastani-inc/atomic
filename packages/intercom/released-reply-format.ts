@@ -29,7 +29,7 @@ export type ReleasedReplyFormatResult =
 
 export interface ReleasedReplyFormatRequest {
 	readonly toolName: string;
-	readonly args: { readonly to?: string; readonly reason?: string; readonly interview?: object };
+	readonly args: { readonly action?: string; readonly to?: string; readonly reason?: string; readonly interview?: object };
 	readonly outcome: ReleasedReplyOutcome;
 	result?: ReleasedReplyFormatResult;
 }
@@ -46,9 +46,9 @@ function isReleasedReplyFormatRequest(payload: unknown): payload is ReleasedRepl
 	);
 }
 
-function formatTimeout(toolName: string, from: string): FormattedReleasedReply {
+function formatTimeout(peerAsk: boolean, from: string): FormattedReleasedReply {
 	// #4751: an `ask` has no reply timeout; its wait ended and the ask stays pending.
-	if (toolName === "intercom")
+	if (peerAsk)
 		return {
 			content: [{ type: "text", text: `No reply from "${from}" yet; stopped waiting. The ask stays pending.` }],
 			details: { pending: true },
@@ -58,11 +58,11 @@ function formatTimeout(toolName: string, from: string): FormattedReleasedReply {
 	return { content: [{ type: "text", text: reason }], details: { error: true }, isError: true };
 }
 
-/** The result an `intercom` ask or a `contact_supervisor` request returns inline for the same reply or deadline. */
 export function formatReleasedReply(request: Omit<ReleasedReplyFormatRequest, "result">): ReleasedReplyFormatResult {
 	const { toolName, args, outcome } = request;
+	const peerAsk = toolName === "intercom" && args.action !== "supervisor";
 	if (outcome.kind === "timeout")
-		return { ok: true, formatted: formatTimeout(toolName, outcome.from) };
+		return { ok: true, formatted: formatTimeout(peerAsk, outcome.from) };
 	const reply = outcome.reply;
 	// #5188: a failed ask is a failure for every waiting tool, and is never read as the replier's answer.
 	if (reply.replyError !== undefined)
@@ -75,7 +75,7 @@ export function formatReleasedReply(request: Omit<ReleasedReplyFormatRequest, "r
 			},
 		};
 	const attachments = reply.attachments?.length ? formatAttachments(reply.attachments) : "";
-	if (toolName === "intercom") {
+	if (peerAsk) {
 		return {
 			ok: true,
 			formatted: {

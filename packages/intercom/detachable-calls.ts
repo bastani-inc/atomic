@@ -1,16 +1,14 @@
 import { type ExtensionAPI, isStaleExtensionContextError } from "@bastani/atomic";
 
-export function intercomCallMayDetach(params: { readonly action?: string }): boolean {
-	return params.action === "ask";
-}
-
-export function contactSupervisorCallMayDetach(params: { readonly reason?: string }): boolean {
-	return params.reason === "need_decision" || params.reason === "interview_request";
+export function intercomCallMayDetach(params: { readonly action?: string; readonly reason?: string }): boolean {
+	return (
+		params.action === "ask" ||
+		(params.action === "supervisor" && (params.reason === "need_decision" || params.reason === "interview_request"))
+	);
 }
 
 export function heavyToolCallMayDetach(toolName: string, params: { readonly action?: string; readonly reason?: string }): boolean {
-	if (toolName === "intercom") return intercomCallMayDetach(params);
-	return toolName === "contact_supervisor" && contactSupervisorCallMayDetach(params);
+	return toolName === "intercom" && intercomCallMayDetach(params);
 }
 
 export async function appendEntryUnlessReleased<T>(

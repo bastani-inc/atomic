@@ -58,8 +58,6 @@ export function maySupplyReplyContext(entry: InboundMessageEntry): boolean {
   return entry.historyOnly !== true;
 }
 
-export type ContactSupervisorReason = "need_decision" | "progress_update" | "interview_request";
-
 export interface SupervisorInterviewQuestion extends Record<string, unknown> {
   id: string;
   type: "single" | "multi" | "text" | "image" | "info";

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { test } from "vitest";
 import { createEventBus } from "../../packages/coding-agent/src/core/event-bus.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
@@ -38,43 +39,27 @@ const reply: Message = {
 	content: { text: '{"responses":[{"id":"choice","value":"yes"}]}' },
 };
 
-test("a released supervisor interview continues with the same structured reply as an inline wait (#4326)", async () => {
-	const session = SessionManager.inMemory("/repo");
-	await session.appendMessage({
-		role: "assistant",
-		content: [
-			{
-				type: "toolCall",
-				id: "call-1",
-				name: "contact_supervisor",
-				arguments: {
-					reason: "interview_request",
-					interview: { questions: [{ id: "choice", type: "text", question: "Proceed?" }] },
-				},
-			},
-		],
-		api: "faux",
-		provider: "faux",
-		model: "faux",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "toolUse",
-		timestamp: 1,
-	});
-	const held = releasedReplyToolResult({ toolCallId: "call-1", toolName: "contact_supervisor" }, reply);
-	const [formatted] = formatReleasedReplyResults(session, [held], intercomEvents);
-	assert.equal(formatted?.isError, false);
-	assert.deepEqual(formatted?.result.details, { structuredReply: { responses: [{ id: "choice", value: "yes" }] } });
-	assert.deepEqual(formatted?.result.content, [
-		{ type: "text", text: `**Reply from supervisor:**\n${reply.content.text}` },
-	]);
-});
+test.each(["intercom", "contact_supervisor"])(
+	"a released %s interview continues with the same structured reply as an inline wait (#4326)",
+	async (name) => {
+		const session = SessionManager.inMemory("/repo");
+		const args = {
+			...(name === "intercom" ? { action: "supervisor" } : {}),
+			reason: "interview_request",
+			interview: { questions: [{ id: "choice", type: "text", question: "Proceed?" }] },
+		};
+		await session.appendMessage(
+			fauxAssistantMessage([fauxToolCall(name, args, { id: "call-1" })], { stopReason: "toolUse" }),
+		);
+		const held = releasedReplyToolResult({ toolCallId: "call-1", toolName: name }, reply);
+		const [formatted] = formatReleasedReplyResults(session, [held], intercomEvents);
+		assert.equal(formatted?.isError, false);
+		assert.deepEqual(formatted?.result.details, { structuredReply: { responses: [{ id: "choice", value: "yes" }] } });
+		assert.deepEqual(formatted?.result.content, [
+			{ type: "text", text: `**Reply from supervisor:**\n${reply.content.text}` },
+		]);
+	},
+);
 
 test("a released ask preserves its target and attachment formatting, and returns a reply error as an error (#4326)", async () => {
 	const session = SessionManager.inMemory("/repo");
@@ -166,12 +151,36 @@ test("a released child whose supervisor ask failed wakes to a failure for decisi
 	}
 });
 
-test("a released reply is not delivered when Intercom is not loaded to format it: typed child-unrestorable (#4326)", () => {
+test("a supervisor deadline uses the pending action when a peer ask used the same call ID (#3274)", async () => {
+	const session = SessionManager.inMemory("/repo");
+	for (const call of [
+		fauxToolCall("intercom", { action: "ask", to: "peer" }, { id: "call-1" }),
+		fauxToolCall("intercom", { action: "supervisor", reason: "need_decision" }, { id: "call-1" }),
+	]) {
+		await session.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+	}
+	const timeout = releasedReplyTimeout({
+		toolName: "intercom",
+		toolCallId: "call-1",
+		replyWait: { questionId: "q-1", deadline: 1, from: "parent", retryCount: 0 },
+	});
+	const [formatted] = formatReleasedReplyResults(session, [timeout], intercomEvents);
+	assert.equal(formatted?.isError, true);
+	assert.match(JSON.stringify(formatted?.result.content), /Failed: No reply from/);
+});
+
+test("a released reply is not delivered when Intercom is not loaded to format it: typed child-unrestorable (#4326)", async () => {
 	const call = { toolCallId: "call-3", toolName: "intercom" };
+	const session = SessionManager.inMemory("/repo");
+	await session.appendMessage(
+		fauxAssistantMessage([fauxToolCall("intercom", { action: "ask", to: "peer" }, { id: call.toolCallId })], {
+			stopReason: "toolUse",
+		}),
+	);
 	assert.throws(
 		() =>
 			formatReleasedReplyResults(
-				SessionManager.inMemory("/repo"),
+				session,
 				[
 					releasedReplyTimeout({
 						...call,
@@ -180,7 +189,10 @@ test("a released reply is not delivered when Intercom is not loaded to format it
 				],
 				createEventBus(),
 			),
-		(error: Error) => isReleasedChildError(error) && error.code === "child-unrestorable",
+		(error: Error) =>
+			isReleasedChildError(error) &&
+			error.code === "child-unrestorable" &&
+			/Intercom is not loaded/.test(error.message),
 	);
 });
 

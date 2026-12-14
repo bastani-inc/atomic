@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test } from "vitest";
-import { registerContactSupervisorTool } from "../../intercom/contact-supervisor-tool.js";
 import { registerIntercomTool } from "../../intercom/intercom-tool.js";
 import { isReleasedReplyHandoffResult, RELEASED_REPLY_WAIT_ENTRY } from "../../intercom/released-reply-wait.js";
 import { routeIncomingReply } from "../../intercom/reply-routing.js";
@@ -14,8 +13,8 @@ import { harnessPool } from "./helpers/detached-tools.ts";
 const pool = harnessPool();
 afterEach(() => pool.cleanup());
 
-for (const name of ["intercom", "contact_supervisor"] as const) {
-	test(`${name} stays live until its reply when multi-node routing is active (#4326)`, async () => {
+for (const action of ["ask", "supervisor"] as const) {
+	test(`intercom ${action} stays live until its reply when multi-node routing is active (#4326)`, async () => {
 		const registered = new Map<string, ToolDefinition>();
 		const waiters = new ReplyWaiterRegistry();
 		const sent = Promise.withResolvers<string>();
@@ -52,26 +51,20 @@ for (const name of ["intercom", "contact_supervisor"] as const) {
 				setJoinedGroups() {},
 				clearJoinedGroups() {},
 				replyTracker: new ReplyTracker(),
-			} as never,
-		);
-		registerContactSupervisorTool(
-			pi as never,
-			{
-				...common,
 				childOrchestratorMetadata: { orchestratorTarget: "peer", runId: "run", agent: "worker", index: 0 },
 			} as never,
 		);
-		const definition = registered.get(name);
+		const definition = registered.get("intercom");
 		assert.ok(definition);
-		const sessionToolName = name === "intercom" ? "peer_ask" : name;
+		const sessionToolName = "test_intercom";
 		const harness = await pool.harnessWith([
 			{ ...definition, name: sessionToolName, detachmentRequiresReady: false },
 		]);
 		harness.session.setToolDetachment({ afterMs: 0 });
-		const args =
-			name === "intercom"
+		const args: Record<string, string> =
+			action === "ask"
 				? { action: "ask", to: "peer", message: "Question?" }
-				: { reason: "need_decision", message: "Question?" };
+				: { action: "supervisor", reason: "need_decision", message: "Question?" };
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall(sessionToolName, args, { id: "ask-1" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("Done"),
@@ -103,7 +96,7 @@ for (const name of ["intercom", "contact_supervisor"] as const) {
 		assert.deepEqual(harness.session.takeDetachedToolCalls(), []);
 	});
 
-	test(`${name} records its delivered question before releasing the waiter (#4326)`, async () => {
+	test(`intercom ${action} records its delivered question before releasing the waiter (#4326)`, async () => {
 		const registered = new Map<string, ToolDefinition>();
 		const entries: Array<{ type: string; data: object }> = [];
 		const waiters = new ReplyWaiterRegistry();
@@ -143,24 +136,18 @@ for (const name of ["intercom", "contact_supervisor"] as const) {
 				setJoinedGroups() {},
 				clearJoinedGroups() {},
 				replyTracker: new ReplyTracker(),
-			} as never,
-		);
-		registerContactSupervisorTool(
-			pi as never,
-			{
-				...common,
 				childOrchestratorMetadata: { orchestratorTarget: "peer", runId: "run", agent: "worker", index: 0 },
 			} as never,
 		);
-		const definition = registered.get(name);
+		const definition = registered.get("intercom");
 		assert.ok(definition);
-		const sessionToolName = name === "intercom" ? "peer_ask" : name;
+		const sessionToolName = "test_intercom";
 		const harness = await pool.harnessWith([{ ...definition, name: sessionToolName }]);
 		harness.session.setToolDetachment({ afterMs: 0 });
-		const args =
-			name === "intercom"
+		const args: Record<string, string> =
+			action === "ask"
 				? { action: "ask", to: "peer", message: "Question?" }
-				: { reason: "need_decision", message: "Question?" };
+				: { action: "supervisor", reason: "need_decision", message: "Question?" };
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall(sessionToolName, args, { id: "ask-1" })], { stopReason: "toolUse" }),
 		]);

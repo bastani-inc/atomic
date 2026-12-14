@@ -13,9 +13,7 @@ export interface SupervisorAuthorization {
 export function childAllowsIntercom(options: import("@bastani/atomic").CreateAgentSessionOptions): boolean {
 	if (options.builtins?.intercom === false || options.noTools === "all" || options.excludedTools?.includes("intercom"))
 		return false;
-	return ["intercom", "contact_supervisor"].some(
-		(name) => !options.excludedTools?.includes(name) && (options.tools === undefined || options.tools.includes(name)),
-	);
+	return options.tools === undefined || options.tools.includes("intercom");
 }
 /**
  * Ask the parent Intercom extension to mint a broker-issued child capability. #6980: `signal` is the launch's own

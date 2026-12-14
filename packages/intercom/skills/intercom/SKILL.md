@@ -5,7 +5,7 @@ description: "Coordinate live Atomic sessions and subagents through the Intercom
 
 # Intercom
 
-Coordinate directly between live Atomic sessions running on one machine, or across machines that share storage with multi-node routing on. This skill covers session-to-session delegation, named groups, peer-to-peer subagent swarms, and handling `contact_supervisor` escalations on the orchestrator side.
+Coordinate directly between live Atomic sessions running on one machine, or across machines that share storage with multi-node routing on. This skill covers session-to-session delegation, named groups, peer-to-peer subagent swarms, and handling `supervisor` requests on the orchestrator side.
 
 ## Actions at a glance
 
@@ -62,11 +62,13 @@ intercom({ action: "groups" })
 intercom({ action: "leave", group: "api-review" }) // or omit group to return home
 ```
 
-Ordinary `send`/`ask` requires a shared membership, with two exceptions: authorized `contact_supervisor` traffic, and answering a sender outside your groups whose message reached you. For that return path, reply directly to the sender's shown name or ID without joining a group — it allows up to 3 messages within 30 minutes of its latest message to you (reopening with a fresh count whenever it writes again; pattern sends and host-set reach policies never use it). Once exhausted, sends fail with `<sender> is outside your intercom groups and its return path has closed`.
+Ordinary `send` and `ask` require a shared group unless you answer a sender outside your groups whose message reached you. For that return path, reply directly to the sender's shown name or ID without joining a group — it allows up to 3 messages within 30 minutes of its latest message to you (reopening with a fresh count whenever it writes again; pattern sends and host-set reach policies never use it). Once exhausted, sends fail with `<sender> is outside your intercom groups and its return path has closed`.
 
 ### 3. Handle subagent escalations (orchestrator side)
 
-When the `subagent` runtime supplies child bridge metadata, children escalate via `contact_supervisor` with three types:
+By default, a fork can contact its launching parent immediately, even across groups. Only the runtime's typed subagent policy authorizes this route. Group membership alone does not grant access.
+
+Call `intercom({ action: "supervisor", reason: "need_decision", message })` directly, not through codemode. Omit `to`. For structured questions, pass `interview` with `reason: "interview_request"`. Handle each reason as follows:
 
 | Type | Meaning | Response |
 | --- | --- | --- |
@@ -76,7 +78,7 @@ When the `subagent` runtime supplies child bridge metadata, children escalate vi
 
 ### 4. Peer-to-peer subagent swarms
 
-Default to peer-to-peer coordination inside delegated batches: siblings launched in the same parallel set or named `group` share an Intercom group. The supervisor is not a message relay — siblings call `intercom({ action: "list" })` and message each other directly to broadcast confirmed findings (`to: "*", broadcast: true`), hand off file paths/reproductions, claim shared files or expensive test suites, and challenge disagreements with evidence. Decide on evidence rather than deference, keep `contact_supervisor` strictly for supervisor decisions, and organize large runs into named team groups.
+Default to peer-to-peer coordination inside delegated batches: siblings launched in the same parallel set or named `group` share an Intercom group. The supervisor is not a message relay — siblings call `intercom({ action: "list" })` and message each other directly to broadcast confirmed findings (`to: "*", broadcast: true`), hand off file paths/reproductions, claim shared files or expensive test suites, and challenge disagreements with evidence. Decide on evidence rather than deference, reserve the `supervisor` action for the launching parent, and organize large runs into named team groups.
 
 ### 5. Constructive quorum (multi-reviewer convergence)
 
@@ -87,7 +89,7 @@ Default to peer-to-peer coordination inside delegated batches: siblings launched
 ## Constraints and reliability
 
 - **Terminal noninteractive children:** completed, failed, interrupted, or cancelled subagents cannot answer `ask`, even if listed as `idle`. Use `subagent({ action: "resume", id, message })` or a fresh child. Live interactive idle sessions remain askable.
-- **Ask concurrency:** `ask` never blocks or expires; up to `maxPendingAsks` (default 6) wait inline at once, and excess asks still deliver their replies as messages. A session cannot target itself, and only one blocking `contact_supervisor` wait runs per child (`"Already waiting for a supervisor reply"`).
+- **Ask concurrency:** `ask` never blocks or expires; up to `maxPendingAsks` (default 6) wait inline at once, and excess asks still deliver their replies as messages. A session cannot target itself, and only one blocking `supervisor` wait runs per child (`"Already waiting for a supervisor reply"`).
 - **Confirmations:** `confirmSend: true` prompts interactive sessions on new sends; replies (`replyTo`) skip confirmation.
 - **Disconnect recovery:** a single `send`, `ask`, or `reply` retries recoverable disconnects internally up to 3 times (1s, 2s, 5s) with the same message ID and within the 11-minute deadline (broker retains acceptance for 12 minutes; 1,000 client slots / 10,000 live delivery records / 64 MiB broker authority cap). Each new tool call is a new operation — if recovery ends with `outcome: "unknown"`, do not automatically resend; check with the recipient first.
 - **Troubleshooting:** run `intercom({ action: "status" })` to verify broker connectivity, group memberships, and multi-node storage routing; run `intercom({ action: "pending" })` and `intercom({ action: "cancel", askId | replyTo })` to inspect or close stale asks.

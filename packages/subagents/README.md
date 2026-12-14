@@ -126,7 +126,7 @@ When orchestrating named agents that declare a model or fallback policy, omit th
 
 When a task needs a specific model, inspect the available catalog with `subagent({ action: "models" })` and pass only a returned `fullId` and a supported thinking level. If no catalog entry fits, leave the child unpinned instead of inventing a model ID.
 
-Children inherit the launching session's current Intercom group unless `group` is specified on the call or task. With `group: true` or a `group` name, the launching session isn't added to the children's group: launch and `status` results report it as `intercomGroup`, and the parent calls `intercom({ action: "join", group })` before sending the children more than replies. Under a host-set Intercom reach policy, the children's group is the parent's home group or a subgroup of it, which the parent already reaches. `contact_supervisor` crosses group boundaries for the authorized parent-child pair.
+Children inherit the launching session's current Intercom group unless `group` is specified on the call or task. With `group: true` or a `group` name, the launching session isn't added to the children's group: launch and `status` results report it as `intercomGroup`, and the parent calls `intercom({ action: "join", group })` before sending the children more than replies. Under a host-set Intercom reach policy, the children's group is the parent's home group or a subgroup of it, which the parent already reaches. The `supervisor` action crosses group boundaries only for the authorized parent-child pair.
 
 ## View and control running subagents
 
@@ -175,15 +175,17 @@ Delegation is strictly one level deep. Child sessions can use `list`, `get`, `st
 
 Atomic bundles `@bastani/intercom` alongside `@bastani/subagents`, so no separate install is needed for parent-child or sibling coordination. For full group and messaging rules, see [Intercom](https://docs.bastani.ai/intercom).
 
-When Intercom is active, subagents receive a private route back to the parent session through `contact_supervisor`:
+By default, a forked or fresh subagent can contact its launching parent immediately when Intercom is active. The typed subagent policy authorizes this route. Neither session needs to join a group or send a message first.
+
+Call `intercom({ action: "supervisor", reason: "need_decision", message })` directly, never from a codemode script. Omit `to`. Choose the reason for the request:
 
 - `reason: "need_decision"`: Asks the supervisor for a blocking decision when the child is blocked or faces an unapproved scope or API choice (include a clear `message` explaining the decision).
-- `reason: "interview_request"`: Sends structured questions to the supervisor and waits for a JSON reply.
+- `reason: "interview_request"`: Sends the structured questions in `interview` to the supervisor and waits for a JSON reply.
 - `reason: "progress_update"`: Sends a short non-blocking update when a discovery changes the plan.
 
-Don't ask for clarification when the only conflict is review-only/no-edit versus progress-writing or artifact-writing instructions; no-edit wins. Don't use `contact_supervisor` for routine completion handoffs; return the child's normal final result instead.
+If review-only instructions conflict only with progress or artifact updates, do not ask for clarification. Leave the files unchanged. For routine completion, return the child's normal final result instead of sending a supervisor request.
 
-In interactive and standard sessions, blocking `contact_supervisor` requests wait only in the requesting child. The supervisor replies through `intercom({ action: "reply", message: "..." })`, and that same child continues with its original context and run identity while siblings keep working. A parent's `subagent({ action: "wait", id })` yields when a child asks so the parent can respond without cancelling any child or worktree. In custom SDK sessions without background task support, a blocking supervisor request ends the child with a `[TASK_CONTEXT]` handoff.
+In interactive and standard sessions, blocking `supervisor` requests wait only in the requesting child. The supervisor replies through `intercom({ action: "reply", message: "..." })`, and that same child continues with its original context and run identity while siblings keep working. A parent's `subagent({ action: "wait", id })` yields when a child asks so the parent can respond without cancelling any child or worktree. In custom SDK sessions without background task support, a blocking supervisor request ends the child with a `[TASK_CONTEXT]` handoff.
 
 Children launched in one parallel set (or with the same explicit `group`) also share an Intercom group and coordinate peer-to-peer. Siblings call `intercom({ action: "list" })` and use `send` or `ask` directly to pass file paths, claim files or test suites, reuse reproductions, or challenge findings with evidence. Each sibling still returns its own result. For large parallel runs, organize swarms into named team groups; see [Scaling a swarm](https://docs.bastani.ai/subagents#scaling-a-swarm).
 
@@ -242,7 +244,7 @@ The following frontmatter fields control what a fresh child inherits:
 | `inheritSkills: true` | Include Atomic's discovered skills catalog. |
 | `defaultContext: fork` | Default to forked session context when a launch omits `context` (explicit `context: "fresh"` still wins). |
 
-`inheritProjectContext` and `inheritSkills` shape fresh children. A forked child continues the parent's conversation as the parent sent it, including project context and skills, so its first request reads from the parent's prompt cache while still respecting the child's own tool policy. Packaged `worker` sets `defaultContext: fork`, `inheritProjectContext: true`, and `defaultProgress: true`; other built-ins leave project instruction files out of fresh runs.
+A fresh child has its own tool declarations and uses `inheritProjectContext` and `inheritSkills`. A fork preserves the parent's project context, skills, and identical tool declarations so it can reuse the parent's prompt cache. The child's tool policy can still narrow its permissions in either context. Packaged `worker` sets `defaultContext: fork`, `inheritProjectContext: true`, and `defaultProgress: true`; other built-ins leave project instruction files out of fresh runs.
 
 ### Agent frontmatter
 
@@ -611,7 +613,7 @@ Set the startup timeout budget per child in milliseconds (default `300000`, 5 mi
 
 ### `intercomBridge`
 
-Configure runtime Intercom coordination guidance injected into child prompts and whether the bridge adds `intercom` and `contact_supervisor` to child tool allowlists:
+Use `intercomBridge` to control coordination instructions, automatic `intercom` access, and the authorized route to the launching parent:
 
 ```json
 {
@@ -622,7 +624,7 @@ Configure runtime Intercom coordination guidance injected into child prompts and
 }
 ```
 
-Setting `mode` to `"off"` disables both injected guidance and automatic tool allowlisting. The `intercomBridge` object supports the following fields:
+Setting `mode` to `"off"` disables the bridge. Adding `intercom` to a tool list alone does not authorize the `supervisor` action. The `intercomBridge` object supports the following fields:
 
 - `mode`: Accepts `"always"` (default), `"fork-only"`, or `"off"`.
 - `instructionFile`: Points to an optional Markdown template that replaces the default instructions. Atomic interpolates `{orchestratorTarget}`, and relative paths resolve from `~/.atomic/agent/extensions/subagent/`.

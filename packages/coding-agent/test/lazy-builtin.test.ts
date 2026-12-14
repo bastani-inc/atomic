@@ -203,7 +203,6 @@ describe("lazy builtin extension mechanism", () => {
 			});
 			atomic.registerCommand("static_cmd", { description: "Static cmd", handler: async () => {} });
 			atomic.registerShortcut("alt+m", { description: "Static shortcut", handler: async () => {} });
-			// Dynamic tool registered only when active (like mcp__* or contact_supervisor)
 			atomic.registerTool({
 				name: "dynamic_tool",
 				label: "Dynamic",

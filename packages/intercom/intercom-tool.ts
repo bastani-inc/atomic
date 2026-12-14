@@ -25,6 +25,7 @@ import {
   INTERCOM_TOOL_DESCRIPTION,
   INTERCOM_TOOL_PROMPT_SNIPPET,
 } from "./tool-metadata.js";
+import { type ContactSupervisorDeps, createSupervisorAction } from "./contact-supervisor-tool.js";
 import { PeerDisconnectedError } from "./peer-disconnect-routing.js";
 import { describeMultiNodeStatus } from "./broker/broker-status.js";
 import { appendEntryUnlessReleased, intercomCallMayDetach } from "./detachable-calls.js";
@@ -296,7 +297,7 @@ function automaticAskWaitBudgetMs(ctx: Pick<ExtensionContext, "getAgentTaskHost"
   return automaticWaitBudgetMs(undefined, true);
 }
 
-interface IntercomToolDeps {
+interface IntercomToolDeps extends Pick<ContactSupervisorDeps, "retrySupervisorAuthorization" | "reportProgressUpdateOutcome"> {
   childOrchestratorMetadata?: ChildOrchestratorMetadata | null | (() => ChildOrchestratorMetadata | null);
   /** #6980: `signal` is the call's cancellation, which ends its wait for the connection at once. */
   ensureConnected(reason: "tool", signal?: AbortSignal): Promise<IntercomClient>;
@@ -390,6 +391,16 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
   const getMetadata = typeof childOrchestratorMetadata === "function"
     ? childOrchestratorMetadata
     : () => childOrchestratorMetadata ?? null;
+  const supervisor = createSupervisorAction(atomic, {
+    childOrchestratorMetadata: getMetadata,
+    ensureConnected,
+    syncPresenceIdentity,
+    resolveSessionTarget: resolveTarget,
+    beginReplyWait,
+    mayDetachReplyWait: deps.mayDetachReplyWait,
+    retrySupervisorAuthorization: deps.retrySupervisorAuthorization,
+    reportProgressUpdateOutcome: deps.reportProgressUpdateOutcome,
+  });
   const activeReplyTracker = (): ReplyTracker =>
     typeof deps.replyTracker === "function" ? deps.replyTracker() : deps.replyTracker;
   const ownOutboundAsks = deps.outboundAsks === undefined
@@ -540,6 +551,7 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
           details: { error: true },
         };
       }
+      if (params.action === "supervisor") return supervisor(toolCallId, params, signal, _onUpdate, ctx);
       const toolSessionId = ctx.sessionManager.getSessionId();
       const { action, to, message, replyTo, group } = params;
       const deliveryOption = params.delivery === undefined || params.delivery === "steer" ? {} : { delivery: params.delivery };

@@ -37,7 +37,8 @@ test("model overrides use the configured catalog, never credentials or invented 
 
 test("children coordinate directly in their inherited group and can reach their supervisor across groups", () => {
 	assert.match(guidance, /inherit this session's Intercom group across single, parallel, and follow-up work/);
-	assert.match(guidance, /contact_supervisor always reaches you across groups/);
+	assert.match(guidance, /The Intercom supervisor action reaches you across groups by default/);
+	assert.doesNotMatch(guidance, /contact_supervisor/);
 	assert.match(guidance, /Default to peer-to-peer \(swarm\)/);
 	assert.match(
 		guidance,

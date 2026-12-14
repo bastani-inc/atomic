@@ -4,7 +4,7 @@ sidebarTitle: "Operate Intercom"
 description: "Configure Intercom connections, multi-machine routing, broker upgrades, delivery recovery, and troubleshooting."
 ---
 
-Use this guide to operate Intercom reliably across restarts, Atomic upgrades, and multiple machines sharing a PostgreSQL database, and to diagnose connection or delivery failures. For daily messaging patterns and `contact_supervisor`, see [Coordinate sessions with Intercom](/intercom). For the complete tool schema, `config.json` keys, and SDK errors, see [Intercom reference](/intercom/reference). For CLI subcommands, see [Storage and Intercom CLI commands](/reference/cli#storage-and-intercom-commands).
+Use this guide to operate Intercom reliably across restarts, Atomic upgrades, and multiple machines sharing a PostgreSQL database, and to diagnose connection or delivery failures. For daily messaging patterns and supervisor requests, see [Coordinate sessions with Intercom](/intercom). For the complete tool schema, `config.json` keys, and SDK errors, see [Intercom reference](/intercom/reference). For CLI subcommands, see [Storage and Intercom CLI commands](/reference/cli#storage-and-intercom-commands).
 
 The following table points directly to each operational topic:
 
@@ -132,7 +132,7 @@ Run results report each subagent's Intercom target as `Run intercom target` or `
 
 ### Delivery ordering
 
-In standard interactive and background sessions, single and parallel subagent launches run without cancelling siblings. An `intercom` `ask` returns at delivery, and delivers late replies as messages in the same subagent. A `contact_supervisor` decision or interview waits only in the requesting subagent, and resumes that subagent when it gets an answer.
+In standard interactive and background sessions, single and parallel subagent launches run without cancelling siblings. An `intercom` `ask` returns at delivery, and delivers late replies as messages in the same subagent. A `supervisor` decision request or interview pauses only the requesting subagent. The reply resumes that subagent.
 
 Sends and progress updates wait for no reply. These rules apply:
 
@@ -240,7 +240,7 @@ Before it registers, each session checks the routing mode of the running broker.
 Sessions on remote brokers appear in `intercom list` and behave like local sessions:
 
 - `send`, `ask`, and `reply` preserve sender identity, reply threads, and save-confirmed `delivered` receipts.
-- Group isolation, [return paths](/intercom/reference#answering-a-sender-outside-your-groups), supervisor routing with `contact_supervisor`, and retry deduplication work identically across machines.
+- Group isolation, [return paths](/intercom/reference#answering-a-sender-outside-your-groups), routing for the `supervisor` action, and retry deduplication work identically across machines.
 - Routing holds for restoring or released subagents work across machines with the same failure codes (see [Connection states and recovery](#connection-states-and-recovery)).
 
 If a local and a remote session share the same name, lookup prefers the local session. Give sessions distinct names or address remote peers by session ID.

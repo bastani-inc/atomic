@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { afterAll, beforeAll, describe, test } from "vitest";
-import { registerContactSupervisorTool } from "../../packages/intercom/contact-supervisor-tool.js";
 import { registerIntercomTool } from "../../packages/intercom/intercom-tool.js";
 import { routePeerDisconnect } from "../../packages/intercom/peer-disconnect-routing.js";
 import { routeIncomingReply } from "../../packages/intercom/reply-routing.js";
@@ -67,7 +66,6 @@ const from: SessionInfo = {
 	status: "idle",
 };
 
-/** Shared-runtime fixture: both blocking tools use one production-shaped registry. */
 function fixture(
 	options: {
 		send?: SendBehavior;
@@ -118,11 +116,12 @@ function fixture(
 		},
 		beginReplyWait: (from: string, replyTo: string, signal?: AbortSignal) => slot.begin(from, replyTo, signal),
 	};
-	registerIntercomTool(pi as never, { ...common, confirmSend: false, replyTracker: new ReplyTracker() } as never);
-	registerContactSupervisorTool(
+	registerIntercomTool(
 		pi as never,
 		{
 			...common,
+			confirmSend: false,
+			replyTracker: new ReplyTracker(),
 			childOrchestratorMetadata: {
 				orchestratorTarget: "parent",
 				runId: "run",
@@ -152,9 +151,15 @@ function fixture(
 			return tool.execute("call", params, signal, undefined, context);
 		},
 		supervise(signal?: AbortSignal) {
-			const tool = tools.get("contact_supervisor");
+			const tool = tools.get("intercom");
 			assert.ok(tool);
-			return tool.execute("call", { reason: "need_decision", message: "Choose" }, signal, undefined, context);
+			return tool.execute(
+				"call",
+				{ action: "supervisor", reason: "need_decision", message: "Choose" },
+				signal,
+				undefined,
+				context,
+			);
 		},
 		reply,
 		replyToPending() {
@@ -210,7 +215,7 @@ describe("concurrent blocking intercom requests", () => {
 		}
 	});
 
-	test("cross-tool concurrency admits a peer ask alongside one exclusive supervisor wait", async () => {
+	test("concurrent actions admit a peer ask alongside one exclusive supervisor wait", async () => {
 		let release!: () => void;
 		const resolveGate = new Promise<void>((resolve) => {
 			release = resolve;
@@ -320,7 +325,7 @@ describe("concurrent blocking intercom requests", () => {
 		assert.equal((await next).isError, false);
 	});
 
-	test("contact_supervisor cancellation also releases the shared reservation", async () => {
+	test("supervisor cancellation also releases the shared reservation", async () => {
 		const current = fixture();
 		const controller = new AbortController();
 		const execution = current.supervise(controller.signal);

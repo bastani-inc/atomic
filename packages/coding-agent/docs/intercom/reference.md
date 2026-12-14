@@ -11,7 +11,7 @@ This reference specifies these items:
 - `config.json`, codemode access, and reach policies.
 - SDK error classes exported from `@bastani/atomic`.
 
-For daily usage and `contact_supervisor`, see [Coordinate sessions with Intercom](/intercom). For multi-machine setup, broker upgrades, and troubleshooting, see [Operate Intercom](/intercom/operations). For programmatic group and reach setup, see [Intercom group and reach in the SDK](/sdk#intercom-group-and-reach).
+For daily usage and supervisor requests, see [Coordinate sessions with Intercom](/intercom). For multi-machine setup, broker upgrades, and troubleshooting, see [Operate Intercom](/intercom/operations). For programmatic group and reach setup, see [Intercom group and reach in the SDK](/sdk#intercom-group-and-reach).
 
 ## The `intercom` tool {#the-intercom-tool}
 
@@ -19,9 +19,11 @@ The following table lists every parameter accepted by the `intercom` tool:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `action` | string | The operation to perform: `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, or `"status"`. |
+| `action` | string | The operation to perform: `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, `"status"`, or `"supervisor"`. |
 | `to` | string | Optional. The target session: an exact session name, full session ID, or unique 8-hex universally unique identifier (UUID) prefix. `send` also accepts a session-name glob (`*` only) or `subagents:` target (see [Send to several sessions at once](#sending-to-several-sessions-at-once)). `ask` requires one exact target. |
-| `message` | string | Optional. The message text for `send`, `ask`, or `reply`. |
+| `message` | string | Message text for `send`, `ask`, or `reply`. For `supervisor`, supply a question, a progress update, or an optional interview note. |
+| `reason` | string | Required for `supervisor`. Use `"need_decision"`, `"interview_request"`, or `"progress_update"`. |
+| `interview` | object | Required for `reason: "interview_request"`. See [Structured interview replies](/intercom#structured-interview-replies). |
 | `broadcast` | boolean | Optional. For `send` to a session-name glob: if true, sends to every matching session; if false or omitted, a glob matching more than one session is refused with the match list. `subagents:` targets broadcast without this flag. |
 | `attachments` | array | Optional. An array of `file`, `snippet`, or `context` attachments (`{ type, name, content, language? }`). |
 | `delivery` | string | Optional. The case-sensitive delivery mode for `send` and `ask`: `"steer"` (arrives after active tool calls without cancelling work), `"followUp"` (arrives after the recipient finishes and stops), or `"interrupt"` (cancels the current model call or cancellable tool call immediately). Default: `"steer"`. |
@@ -42,6 +44,7 @@ The following table describes each `intercom` action:
 | `list` | Lists the current session and active sessions visible through your memberships. Pass `group` for a read-only view of one group. |
 | `send` | Sends a fire-and-forget message through ordinary Intercom. Requires `to` and `message`; cannot message the current session. |
 | `ask` | Sends a question to a live recipient and returns at delivery with `askId`, `delivered`, and `recipient` (`name`, `state`, and `currentAction` when known). A reply within `wait` returns inline; otherwise the ask stays pending with no expiry and its reply arrives later as a message (see [Compare `send`, `ask`, and `reply`](#send-vs-ask-vs-reply)). |
+| `supervisor` | Sends a decision request, interview, or progress update to the authorized parent. Call `intercom` directly. Omit `to`, `group`, `replyTo`, and `broadcast`. |
 | `reply` | Answers the Intercom message that triggered the current turn, or falls back to the sole unresolved inbound ask. With multiple pending asks, pass `to` or inspect with `pending` and pass `replyTo`. |
 | `pending` | Lists unresolved inbound asks (sender, message ID, elapsed time, and preview) and your pending outbound asks (ask ID, target, elapsed time, and question). |
 | `cancel` | Cancels one of your pending outbound asks when `askId` (any unique case-sensitive prefix) is passed (a late reply still appears once, marked late), or closes an inbound ask without replying when `replyTo` (exact full ID or exact 8-hex prefix) is passed; the closed ask leaves `pending`, stays closed across restarts, and sends nothing to the asker. If both `askId` and `replyTo` are passed, `askId` wins. |
@@ -131,7 +134,7 @@ Home group resolution follows this precedence (highest first):
 6. Project group `project:<path>` while multi-node routing is on
 7. `"default"`
 
-Supervisor authorization is granted by the launching parent and lets `contact_supervisor` cross groups only for that parent-child relationship. Joining a group never grants supervisor access.
+The launching parent grants supervisor authorization through the typed subagent policy. The `supervisor` action can cross groups only for that parent-child pair. Neither group membership nor access to `intercom` grants supervisor authorization.
 
 ### Answer a sender outside your groups {#answering-a-sender-outside-your-groups}
 
@@ -165,7 +168,7 @@ Pending asks follow these persistence and capacity rules:
 - Asks waiting on a session that stays away for more than seven days, or ends permanently, are dropped. Forked sessions do not inherit their parent's asks.
 - Each closed recipient holds at most 1,000 waiting asks; asks beyond that fail immediately with `Session "<name>" went away and its queue of asks waiting for its return is full (limit 1000); this ask was not kept`. Existing asks and held replies are never evicted.
 - Only the asked recipient can answer an ask; messages naming the ask from another session arrive as ordinary messages.
-- Up to `maxPendingAsks` asks (default `6`, shared with `contact_supervisor` blocking waits) can wait inline concurrently; further asks still send and deliver their replies as messages.
+- Up to `maxPendingAsks` asks (default `6`, shared with blocking `supervisor` requests) can wait inline concurrently; further asks still send and deliver their replies as messages.
 
 An inbound ask stays in `pending` until you reply to it or close it with `intercom({ action: "cancel", replyTo })`. It also closes automatically when no reply can reach the asker. For example, the asker was one of your subagents and ended, or the broker rejects the route.
 
@@ -177,7 +180,7 @@ An inbound ask stays in `pending` until you reply to it or close it with `interc
 
 The terminal refusal names the subagent, and when it finished, if the broker saw it end. It tells where its result goes. It gives the call that its launching session can make to continue it, with the Intercom name of the subagent as `id`. For example: `Subagent "subagent-scout-ab12cd34-2" finished at 2026-12-06T12:00:00.000Z and can't reply in this mode. Its result reaches the session that launched it as its completion notice; to ask it more, call subagent({ action: "resume", id: "subagent-scout-ab12cd34-2", message: "<your message>" }) from that session.` In-flight pending asks fail explicitly if the recipient stops permanently before replying. Live interactive idle sessions remain askable.
 
-**`contact_supervisor`** allows one blocking `need_decision` or `interview_request` wait for each subagent at a time. It can exist with ordinary peer asks, and shares the `maxPendingAsks` capacity. These rules apply to `message`:
+**`supervisor`** allows one blocking `need_decision` or `interview_request` wait for each subagent at a time. It can exist with ordinary peer asks, and shares the `maxPendingAsks` capacity. These rules apply to `message`:
 
 - Only `progress_update` always needs `message`.
 - `need_decision` allows you to omit `message`. Then it sends an empty question. For this reason, always give a clear question.
@@ -226,7 +229,7 @@ The following table lists all nine recognized settings in `config.json`:
 | --- | --- | --- |
 | `brokerStartupTimeoutMs` | `30000` | Integer from `1000` to `2147483647`. Milliseconds a spawn attempt waits for a newly started broker to answer on its socket. Sessions also wait this long for the broker's routing state (at least 5 seconds) and registration (at least 10 seconds). Raising it also lengthens how long an unresponsive broker holds up a connection before failing. |
 | `confirmSend` | `false` | If true, shows a confirmation dialog before single or broadcast non-reply sends in interactive sessions with a UI. If false, sends without prompting. |
-| `maxPendingAsks` | `6` | Integer `>= 1`. Maximum concurrent blocking reply waits per session (shared by `intercom` `ask` and `contact_supervisor`); further asks still send and deliver replies as messages. |
+| `maxPendingAsks` | `6` | Integer `>= 1`. Maximum concurrent blocking reply waits per session (shared by `ask` and `supervisor`); further asks still send and deliver replies as messages. |
 | `replyHint` | `true` | If true, the text the model reads for an incoming ask includes the `intercom({ action: "reply", ... })` hint and the ask's `Pending ask ID`. If false, that text omits both. Either way, the ask's card in the chat shows its reply line, and its ask ID when you expand it. |
 | `status` | None | Optional custom string suffix appended after automatic lifecycle status (for example `thinking · researching`). |
 | `group` | `"default"`, or project group with multi-node routing | Default home Intercom group (see [Groups](#groups)). An empty string `""` falls through to the project group or `"default"`. Overridden by `ATOMIC_INTERCOM_GROUP` / `PI_INTERCOM_GROUP`, SDK host `intercom` policy, and subagent group injection. |
@@ -255,9 +258,9 @@ Intercom tracks released, disconnected, completed, failed, and paused subagents 
 
 A [released subagent](/subagents#released-subagents) stays addressable through its launching session. That session asks the broker to hold sends targeting the subagent's name and IDs and wakes the subagent when a message arrives. Only the launching session owns that hold. If its connection closes, sends wait a maximum of 20 seconds. They fail with `recipient_owner_suspended` until the same Atomic session reconnects and gets the hold back.
 
-A background subagent can wait on an `ask`, or on `contact_supervisor` (`need_decision` or `interview_request`). Atomic can release it while its question stays open, under local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead.
+A background subagent can wait for an `ask` or a `supervisor` request (`need_decision` or `interview_request`). Atomic can release it while its question stays open, under local and [multi-node routing](/intercom/operations#running-intercom-across-machines). While multi-node routing is starting or unavailable, the subagent stays live instead.
 
-Atomic releases a subagent on a question only after the question was delivered. For `contact_supervisor`, Atomic also releases it after the question is queued for a supervisor that is away. Do not send the question again only because the subagent was released. An `ask` to a recipient that is away returns at once with the question queued, so its subagent is not released on it. Released-subagent delivery follows these rules:
+Atomic can release a subagent after Intercom delivers the question or queues a `supervisor` request for an absent parent. Do not send the question again only because the subagent was released. An `ask` to a recipient that is away returns at once with the question queued, so its subagent is not released on it. Released-subagent delivery follows these rules:
 
 - **Reply delivery.** Reply normally using `reply` or `send` with `replyTo`. The reply routes to the launching session, which wakes the subagent with the answer as its tool result.
 - **Exactly-once replies.** Each question accepts one reply across all nodes. Later replies to the same question are refused and never queued as ordinary messages. Retries with the same message ID return the first attempt's outcome.
@@ -381,7 +384,7 @@ Call Intercom from codemode scripts, enforce reach policies in embedded SDK sess
 
 Each session object is `{ sessionId, name?, cwd, state, activity?, groups, replyCapability?, self }` (`state` is `"idle"`, `"busy"`, or `"unknown"`). A `send` outcome is `"delivered"`, `"queued"`, `"refused"` (with `reason`), `"unknown"` (do not automatically resend), or `"cancelled"`; refused sends resolve with their outcome rather than throwing.
 
-Script `send` requires an exact target (session name, full session ID, or unique 8-hex prefix) and rejects globs, `*`, `subagents:`, and `replyTo`. Actions `ask`, `reply`, `cancel`, `join`, `leave`, and `groups` are model-only and fail if called from a script.
+Script `send` requires an exact target (session name, full session ID, or unique 8-hex prefix) and rejects globs, `*`, `subagents:`, and `replyTo`. Call `supervisor`, `ask`, `reply`, `cancel`, `join`, `leave`, and `groups` directly. Scripts cannot call these actions.
 
 The following script sends a rebase notice to every peer working in an `/api` directory:
 
@@ -446,7 +449,7 @@ Reach policies enforce these rules:
   - Atomic checks a send that group reach allowed again when it forwards it. A recipient whose current groups are now outside that reach does not get it. Replies to asks and supervisor sends do not depend on group reach, so this check does not apply to them.
   - Separately, no send reaches a recipient whose registration ended or was replaced while the send was being recorded.
   - Sends with unknown outcomes after a disconnect are never retried under a changed reach.
-- **Subagent confinement.** Subagents of a policy-constrained session get a reach policy with their own group as home, and no additional reachable groups. A custom group goes under the home group of the parent. Launching a subagent in a group equal to or parenting one of the parent's `reachable` groups throws `IntercomPolicyError`. `contact_supervisor` keeps its authorized route.
+- **Subagent confinement.** Subagents of a policy-constrained session get a reach policy with their own group as home, and no additional reachable groups. A custom group goes under the home group of the parent. Launching a subagent in a group equal to or parenting one of the parent's `reachable` groups throws `IntercomPolicyError`. The `supervisor` action keeps its authorized route.
 
 The broker enforces reach policies server-side. Sessions with a reach policy need a current broker. If Atomic cannot replace an older broker automatically, the connection fails with a reach-policy unsupported error (`code: "reach_policy_unsupported"`). It fails until you run `atomic intercom restart`.
 

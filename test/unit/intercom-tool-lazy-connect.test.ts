@@ -59,19 +59,17 @@ function fixture(options: { authorizationReject?: boolean; heavyMayDetach?: () =
 									childName: request.childName,
 								});
 					});
-					for (const name of ["intercom", "contact_supervisor"] as const) {
-						heavyPi.registerTool({
-							name,
-							label: name,
-							description: name,
-							parameters: EmptyParams,
-							detachable: () => options.heavyMayDetach?.() === true,
-							async execute() {
-								sequence.push(`${name}-connected`);
-								return { content: [{ type: "text", text: "connected" }], details: {} };
-							},
-						});
-					}
+					heavyPi.registerTool({
+						name: "intercom",
+						label: "Intercom",
+						description: "Intercom",
+						parameters: EmptyParams,
+						detachable: () => options.heavyMayDetach?.() === true,
+						async execute() {
+							sequence.push("intercom-connected");
+							return { content: [{ type: "text", text: "connected" }], details: {} };
+						},
+					});
 				},
 			};
 		},
@@ -122,15 +120,15 @@ describe("lightweight intercom tool-driven connection", () => {
 		await current.emit("session_start", { type: "session_start", reason: "startup" }, childContext);
 		assert.equal(mayDetach("intercom", { action: "ask" }), true, "a call may start before its connection exists");
 		assert.equal(mayDetach("intercom", { action: "send" }), false);
-		assert.equal(mayDetach("contact_supervisor", { reason: "need_decision", message: "?" }), true);
-		assert.equal(mayDetach("contact_supervisor", { reason: "interview_request" }), true);
-		assert.equal(mayDetach("contact_supervisor", { reason: "progress_update", message: "done" }), false);
+		assert.equal(mayDetach("intercom", { action: "supervisor", reason: "need_decision", message: "?" }), true);
+		assert.equal(mayDetach("intercom", { action: "supervisor", reason: "interview_request" }), true);
+		assert.equal(mayDetach("intercom", { action: "supervisor", reason: "progress_update", message: "done" }), false);
 		await current.executeTool("intercom");
 		assert.equal(mayDetach("intercom", { action: "ask" }), false, "multi-node routing keeps the call live");
-		assert.equal(mayDetach("contact_supervisor", { reason: "need_decision" }), false);
+		assert.equal(mayDetach("intercom", { action: "supervisor", reason: "need_decision" }), false);
 		local = true;
 		assert.equal(mayDetach("intercom", { action: "ask" }), true);
-		assert.equal(mayDetach("contact_supervisor", { reason: "need_decision" }), true);
+		assert.equal(mayDetach("intercom", { action: "supervisor", reason: "need_decision" }), true);
 		assert.equal(mayDetach("intercom", { action: "send" }), false);
 	});
 

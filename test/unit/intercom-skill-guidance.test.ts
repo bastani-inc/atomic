@@ -26,9 +26,18 @@ describe("bundled intercom skill", () => {
 		assert.ok(skill.includes(refusal), `the skill must name the refusal the broker sends: ${refusal}`);
 		assert.doesNotMatch(
 			skill,
-			/only authorized `contact_supervisor` traffic crosses group boundaries/u,
+			/only authorized `supervisor` traffic crosses group boundaries/u,
 			"answers to a sender outside the groups also cross them",
 		);
+	});
+
+	test("directs children to the direct Intercom supervisor action, not a separate tool or script", async () => {
+		const skill = await readSkill();
+		assert.match(
+			skill,
+			/intercom\(\{ action: "supervisor", reason: "need_decision", message \}\)` directly, not through codemode/u,
+		);
+		assert.doesNotMatch(skill, /contact_supervisor/u);
 	});
 
 	test("does not describe Intercom as limited to one machine", async () => {

@@ -3,7 +3,6 @@ import { EventEmitter } from "node:events";
 import { test, vi } from "vitest";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
-import { registerContactSupervisorTool } from "../../packages/intercom/contact-supervisor-tool.js";
 import intercomHeavy from "../../packages/intercom/index-heavy.js";
 import type { IntercomExtensionTestOverrides } from "../../packages/intercom/intercom-test-seams.js";
 import { registerIntercomTool } from "../../packages/intercom/intercom-tool.js";
@@ -225,7 +224,7 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 		watched.value.dispose();
 		return tasks;
 	}
-	function childTool(kind: "intercom" | "supervisor", index = 0) {
+	function childTool(index = 0) {
 		const options = optionsByIndex.get(index)!;
 		const waits = new ReplyWaiterRegistry();
 		let registered!: Tool;
@@ -295,16 +294,15 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 			async appendEntry() {},
 			async appendEntries() {},
 		};
-		if (kind === "intercom")
-			registerIntercomTool(
-				childPi as never,
-				{ ...common, confirmSend: false, replyTracker: new ReplyTracker() } as never,
-			);
-		else registerContactSupervisorTool(childPi as never, common as never);
+		registerIntercomTool(
+			childPi as never,
+			{ ...common, confirmSend: false, replyTracker: new ReplyTracker() } as never,
+		);
 		return {
 			waits,
 			execute(params: object) {
 				return registered.execute("communication", params, options.signal, undefined, {
+					subagentPolicy: { intercom: common.childOrchestratorMetadata },
 					sessionManager: { getSessionId: () => sender.id },
 					hasUI: false,
 				});
@@ -373,7 +371,7 @@ for (const wait of [undefined, { kind: "background" }] as const) {
 				await current.start();
 				await current.launch;
 				current.setIdle();
-				const child = current.childTool(operation === "ask" ? "intercom" : "supervisor");
+				const child = current.childTool();
 				let returned = false;
 				const execution = child
 					.execute(
@@ -384,6 +382,7 @@ for (const wait of [undefined, { kind: "background" }] as const) {
 									message: "Keep  spacing\nraw",
 								}
 							: {
+									action: "supervisor",
 									reason: operation,
 									message: "Keep  spacing\nraw",
 									...(operation === "interview_request"
@@ -436,11 +435,11 @@ for (const wait of [undefined, { kind: "background" }] as const) {
 				await current.start();
 				await current.launch;
 				current.setIdle();
-				const child = current.childTool(operation === "send" ? "intercom" : "supervisor");
+				const child = current.childTool();
 				const result = await child.execute(
 					operation === "send"
 						? { action: "send", to: current.optionsByIndex.get(0)!.orchestratorIntercomTarget, message: "Update" }
-						: { reason: "progress_update", message: "Update" },
+						: { action: "supervisor", reason: "progress_update", message: "Update" },
 				);
 				assert.equal(result.isError, false);
 				assert.equal(child.waits.has(), false);
@@ -472,13 +471,13 @@ test("parallel parent questions preserve empty text, omitted decision notes and 
 			{ type: "context", name: "same", content: "second  " },
 		];
 		for (const kind of ["intercom", "supervisor"] as const) {
-			const child = current.childTool(kind);
+			const child = current.childTool();
 			let returned = false;
 			const execution = child
 				.execute(
 					kind === "intercom"
 						? { action: "ask", to: "parent-id", message: "", attachments }
-						: { reason: "need_decision" },
+						: { action: "supervisor", reason: "need_decision" },
 				)
 				.then((result) => {
 					returned = true;
@@ -510,8 +509,8 @@ for (const wait of [{ kind: "background" }] as const) {
 				await current.start();
 				await current.launch;
 				current.setIdle();
-				const child = current.childTool("supervisor");
-				const execution = child.execute({ reason: "need_decision", message: "Choose" });
+				const child = current.childTool();
+				const execution = child.execute({ action: "supervisor", reason: "need_decision", message: "Choose" });
 				await current.until(() => current.surfaced.length >= 1);
 				assert.equal(current.surfaced.length, 1);
 				const question = current.surfaced[0]!.id;
@@ -545,7 +544,7 @@ for (const wait of [{ kind: "background" }] as const) {
 			await current.start();
 			await current.launch;
 			current.setIdle();
-			const child = current.childTool("intercom");
+			const child = current.childTool();
 			const execution = child.execute({ action: "ask", to: "parent-id", message: "Choose" });
 			await current.until(() => current.surfaced.length >= 1);
 			assert.equal(current.surfaced.length, 1);
@@ -571,7 +570,7 @@ test("unbound parallel Intercom yield keeps execution concurrency and queued sib
 	const current = fixture(undefined, false);
 	try {
 		await current.start();
-		const child = current.childTool("intercom");
+		const child = current.childTool();
 		const execution = child.execute({ action: "ask", to: "parent-id", message: "Choose" });
 		await current.until(() => current.surfaced.length >= 1);
 		assert.equal(current.surfaced.length, 1);
@@ -595,8 +594,8 @@ for (const replyFirst of [false, true]) {
 		const current = fixture(undefined, false);
 		try {
 			await current.start();
-			const child = current.childTool("supervisor");
-			const execution = child.execute({ reason: "need_decision", message: "Choose" });
+			const child = current.childTool();
+			const execution = child.execute({ action: "supervisor", reason: "need_decision", message: "Choose" });
 			await current.until(() => current.surfaced.length >= 1);
 			assert.equal(current.surfaced.length, 1);
 			await current.launch;
@@ -648,7 +647,7 @@ for (const wait of [undefined, { kind: "background" }] as const) {
 				const originalBranches = current.git("branch", "--format=%(refname)");
 				try {
 					await current.start();
-					const child = current.childTool("intercom");
+					const child = current.childTool();
 					assert.equal(
 						(await child.execute({ action: "send", to: "parent-id", message: "yield" })).isError,
 						false,

@@ -42,7 +42,7 @@ export interface SupervisedChildOwner {
 
 
 /**
- * Bounded record of `contact_supervisor` vertical-channel crossings. It lets the
+ * Bounded record of `supervisor` vertical-channel crossings. It lets the
  * broker permit a supervisor's reply back across peer-group isolation without
  * opening a general "any replyTo bypasses isolation" hole: a reply is only
  * allowed when it answers a recorded crossing in the exact opposite direction.

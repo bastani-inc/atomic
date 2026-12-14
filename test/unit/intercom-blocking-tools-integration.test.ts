@@ -4,10 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, vi } from "vitest";
-import {
-	PROGRESS_UPDATE_ANSWER_WAIT_MS,
-	registerContactSupervisorTool,
-} from "../../packages/intercom/contact-supervisor-tool.js";
+import { PROGRESS_UPDATE_ANSWER_WAIT_MS } from "../../packages/intercom/contact-supervisor-tool.js";
 import {
 	ForegroundDetachHandoff,
 	handleForegroundInboundDelivery,
@@ -178,39 +175,24 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 		},
 		hasReplyWaiter: () => slot.has(),
 	};
-	if (kind === "intercom") {
-		registerIntercomTool(
-			pi as never,
-			{
-				...common,
-				confirmSend: false,
-				replyTracker: new ReplyTracker(),
-				childOrchestratorMetadata: {
-					orchestratorTarget: "parent",
-					runId: "run",
-					agent: "worker",
-					index: 2,
-					sessionName: "subagent-worker-run-3",
-				},
-			} as never,
-		);
-	} else {
-		registerContactSupervisorTool(
-			pi as never,
-			{
-				...common,
-				reportProgressUpdateOutcome: (from: SessionInfo, message: Message) => reported.push({ from, message }),
-				childOrchestratorMetadata: {
-					orchestratorTarget: "parent",
-					runId: "run",
-					agent: "worker",
-					index: 2,
-					sessionName: "subagent-worker-run-3",
-					supervisor: { capability: "capability", supervisorSessionId: "stale-parent-id" },
-				},
-			} as never,
-		);
-	}
+	registerIntercomTool(
+		pi as never,
+		{
+			...common,
+			confirmSend: false,
+			replyTracker: new ReplyTracker(),
+			reportProgressUpdateOutcome: (from: SessionInfo, message: Message) => reported.push({ from, message }),
+			childOrchestratorMetadata: {
+				orchestratorTarget: "parent",
+				runId: "run",
+				agent: "worker",
+				index: 2,
+				sessionName: "subagent-worker-run-3",
+				supervisor:
+					kind === "supervisor" ? { capability: "capability", supervisorSessionId: "stale-parent-id" } : undefined,
+			},
+		} as never,
+	);
 	return {
 		events: pi.events,
 		get connectCalls() {
@@ -256,8 +238,25 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 
 const context = { sessionManager: { getSessionId: () => "child-session" }, hasUI: false };
 
-describe("registered blocking intercom tools", () => {
-	test("contact_supervisor need_decision yields to a claimed parent ask before broker connection", async () => {
+describe("registered blocking intercom actions", () => {
+	test("a child cannot override its assigned supervisor route", async () => {
+		const current = fixture("supervisor");
+		for (const route of [{ to: "peer" }, { group: "other" }, { replyTo: "another-ask" }, { broadcast: true }]) {
+			const result = await current.tool.execute(
+				"call",
+				{ action: "supervisor", reason: "progress_update", message: "Halfway", ...route },
+				undefined,
+				undefined,
+				context,
+			);
+			assert.equal(result.isError, true);
+			assert.match(result.content[0]?.text ?? "", /supervisor is assigned/);
+		}
+		assert.deepEqual(current.sent, []);
+		assert.equal(current.connectCalls, 0);
+	});
+
+	test("intercom supervisor need_decision yields to a claimed parent ask before broker connection", async () => {
 		const current = fixture("supervisor");
 		let captured: ParentAskHandoffRequest | undefined;
 		current.events.on(PARENT_ASK_HANDOFF_REQUEST_EVENT, (payload) => {
@@ -267,7 +266,7 @@ describe("registered blocking intercom tools", () => {
 
 		const result = await current.tool.execute(
 			"call",
-			{ reason: "need_decision", message: "Choose verbatim" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose verbatim" },
 			undefined,
 			undefined,
 			context,
@@ -283,7 +282,7 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(captured?.index, 2);
 		assert.equal(captured?.agent, "worker");
 	});
-	test("contact_supervisor need_decision preserves an omitted message as an empty parent question", async () => {
+	test("intercom supervisor need_decision preserves an omitted message as an empty parent question", async () => {
 		const current = fixture("supervisor");
 		let captured: ParentAskHandoffRequest | undefined;
 		current.events.on(PARENT_ASK_HANDOFF_REQUEST_EVENT, (payload) => {
@@ -291,7 +290,13 @@ describe("registered blocking intercom tools", () => {
 			captured.claimed = true;
 		});
 
-		const result = await current.tool.execute("call", { reason: "need_decision" }, undefined, undefined, context);
+		const result = await current.tool.execute(
+			"call",
+			{ action: "supervisor", reason: "need_decision" },
+			undefined,
+			undefined,
+			context,
+		);
 
 		assert.equal(result.isError, false);
 		assert.equal(current.connectCalls, 0);
@@ -299,7 +304,7 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(current.waiterCalls.length, 0);
 		assert.equal(captured?.question, "");
 	});
-	test("contact_supervisor interview_request preserves validated question order in the terminal fresh-start handoff", async () => {
+	test("intercom supervisor interview_request preserves validated question order in the terminal fresh-start handoff", async () => {
 		const current = fixture("supervisor");
 		let captured: ParentAskHandoffRequest | undefined;
 		current.events.on(PARENT_ASK_HANDOFF_REQUEST_EVENT, (payload) => {
@@ -310,6 +315,7 @@ describe("registered blocking intercom tools", () => {
 		const result = await current.tool.execute(
 			"call",
 			{
+				action: "supervisor",
 				reason: "interview_request",
 				message: "Answer both",
 				interview: {
@@ -606,11 +612,11 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(result.content[0]?.text, "Failed: Recipient is not resumable");
 	});
 
-	test("contact_supervisor need_decision uses the same threaded waiter path", async () => {
+	test("intercom supervisor need_decision uses the same threaded waiter path", async () => {
 		const current = fixture("supervisor");
 		const execution = current.tool.execute(
 			"call",
-			{ reason: "need_decision", message: "Choose" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose" },
 			undefined,
 			undefined,
 			context,
@@ -690,11 +696,11 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(result.details.retryLater, undefined);
 	});
 
-	test("contact_supervisor blocking waits receive the same peer disconnect release", async () => {
+	test("intercom supervisor blocking waits receive the same peer disconnect release", async () => {
 		const current = fixture("supervisor");
 		const execution = current.tool.execute(
 			"call",
-			{ reason: "need_decision", message: "Choose" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose" },
 			undefined,
 			undefined,
 			context,
@@ -731,7 +737,7 @@ describe("registered blocking intercom tools", () => {
 		});
 		const updated = await progress.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Halfway" },
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
 			undefined,
 			undefined,
 			context,
@@ -764,7 +770,7 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(result.content[0]?.text, "Message sent to parent");
 	});
 
-	test("contact_supervisor progress_update returns before a busy supervisor saves it, and reports later how it ended (#7111)", async () => {
+	test("intercom supervisor progress_update returns before a busy supervisor saves it, and reports later how it ended (#7111)", async () => {
 		// The supervisor's session is busy: the broker answers only once it saved the update, or gave up waiting.
 		const uncertain = deferred();
 		const busy = fixture("supervisor", {
@@ -779,7 +785,7 @@ describe("registered blocking intercom tools", () => {
 		const started = performance.now();
 		const returned = await busy.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Halfway" },
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
 			undefined,
 			undefined,
 			context,
@@ -809,7 +815,13 @@ describe("registered blocking intercom tools", () => {
 		// A late delivery is recorded as sent, and the subagent hears nothing more.
 		const saved = deferred();
 		const slow = fixture("supervisor", { supervisorSendGate: saved.promise });
-		await slow.tool.execute("call", { reason: "progress_update", message: "Halfway" }, undefined, undefined, context);
+		await slow.tool.execute(
+			"call",
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
+			undefined,
+			undefined,
+			context,
+		);
 		saved.release();
 		await vi.waitFor(() =>
 			assert.deepEqual(
@@ -820,13 +832,13 @@ describe("registered blocking intercom tools", () => {
 		assert.deepEqual(slow.reported, []);
 	});
 
-	test("contact_supervisor progress_update to a supervisor without a live session is queued, not failed (#4639)", async () => {
+	test("intercom supervisor progress_update to a supervisor without a live session is queued, not failed (#4639)", async () => {
 		const queued = fixture("supervisor", {
 			supervisorSendResult: { delivered: false, queued: true, target: "offline session", position: 1 },
 		});
 		const updated = await queued.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Halfway" },
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
 			undefined,
 			undefined,
 			context,
@@ -842,7 +854,7 @@ describe("registered blocking intercom tools", () => {
 		const delivered = fixture("supervisor");
 		const sent = (await delivered.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Halfway" },
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
 			undefined,
 			undefined,
 			context,
@@ -855,7 +867,7 @@ describe("registered blocking intercom tools", () => {
 		});
 		const failed = await refused.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Halfway" },
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
 			undefined,
 			undefined,
 			context,
@@ -886,7 +898,7 @@ describe("registered blocking intercom tools", () => {
 		const progress = fixture("supervisor", { supervisorSendResult: uncertain });
 		const updated = (await progress.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Halfway" },
+			{ action: "supervisor", reason: "progress_update", message: "Halfway" },
 			undefined,
 			undefined,
 			context,
@@ -902,13 +914,13 @@ describe("registered blocking intercom tools", () => {
 		}
 	});
 
-	test("contact_supervisor need_decision queued for a supervisor without a live session waits for its reply (#4639)", async () => {
+	test("intercom supervisor need_decision queued for a supervisor without a live session waits for its reply (#4639)", async () => {
 		const current = fixture("supervisor", {
 			supervisorSendResult: { delivered: false, queued: true, target: "offline session", position: 1 },
 		});
 		const execution = current.tool.execute(
 			"call",
-			{ reason: "need_decision", message: "Choose" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose" },
 			undefined,
 			undefined,
 			context,
@@ -925,7 +937,7 @@ describe("registered blocking intercom tools", () => {
 		});
 		const failed = await refused.tool.execute(
 			"call",
-			{ reason: "need_decision", message: "Choose" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose" },
 			undefined,
 			undefined,
 			context,
@@ -934,11 +946,12 @@ describe("registered blocking intercom tools", () => {
 		assert.equal(failed.content[0]?.text, 'Message to "parent" was not delivered: Session not found');
 	});
 
-	test("contact_supervisor whose ask failed returns the failure, never a supervisor reply, for decisions and interviews (#5188)", async () => {
+	test("intercom supervisor whose ask failed returns the failure, never a supervisor reply, for decisions and interviews (#5188)", async () => {
 		const ended = 'Session "boss" ended before replying';
 		for (const params of [
-			{ reason: "need_decision", message: "Choose" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose" },
 			{
+				action: "supervisor",
 				reason: "interview_request",
 				message: "Answer",
 				interview: { questions: [{ id: "choice", type: "text", question: "Proceed?" }] },
@@ -970,7 +983,7 @@ describe("registered blocking intercom tools", () => {
 		});
 		const execution = progress.tool.execute(
 			"call",
-			{ reason: "progress_update", message: "Accepted finding" },
+			{ action: "supervisor", reason: "progress_update", message: "Accepted finding" },
 			cancel.signal,
 			undefined,
 			context,
@@ -1164,7 +1177,7 @@ test("a parent ask request can be claimed only once", () => {
 });
 
 for (const kind of ["intercom", "supervisor"] as const) {
-	test(`joined production inbound handoff resumes ${kind === "intercom" ? "generic ask" : "contact_supervisor need_decision"}`, async () => {
+	test(`joined production inbound handoff resumes ${kind === "intercom" ? "generic ask" : "intercom supervisor need_decision"}`, async () => {
 		const dir = mkdtempSync(join(tmpdir(), `atomic-intercom-joined-${kind}-`));
 		const gate = deferred();
 		try {
@@ -1265,41 +1278,29 @@ for (const kind of ["intercom", "supervisor"] as const) {
 				},
 				async appendEntry() {},
 			};
-			if (kind === "intercom")
-				registerIntercomTool(
-					toolPi as never,
-					{ ...common, confirmSend: false, replyTracker: new ReplyTracker() } as never,
-				);
-			else
-				registerContactSupervisorTool(
-					toolPi as never,
-					{
-						...common,
-						childOrchestratorMetadata: {
-							orchestratorTarget: "parent",
-							runId: "joined",
-							agent: "worker",
-							index: 0,
-						},
-					} as never,
-				);
+			registerIntercomTool(
+				toolPi as never,
+				{
+					...common,
+					confirmSend: false,
+					replyTracker: new ReplyTracker(),
+					childOrchestratorMetadata:
+						kind === "supervisor"
+							? {
+									orchestratorTarget: "parent",
+									runId: "joined",
+									agent: "worker",
+									index: 0,
+								}
+							: null,
+				} as never,
+			);
 			assert.ok(registered);
-			const toolExecution =
+			const params =
 				kind === "intercom"
-					? registered.execute(
-							"call",
-							{ action: "ask", to: "parent", message: "Choose" },
-							undefined,
-							undefined,
-							context,
-						)
-					: registered.execute(
-							"call",
-							{ reason: "need_decision", message: "Choose" },
-							undefined,
-							undefined,
-							context,
-						);
+					? { action: "ask", to: "parent", message: "Choose" }
+					: { action: "supervisor", reason: "need_decision", message: "Choose" };
+			const toolExecution = registered.execute("call", params, undefined, undefined, context);
 
 			const detached = await foreground;
 			assert.equal(detached.status, "continued");
@@ -1330,7 +1331,7 @@ for (const kind of ["intercom", "supervisor"] as const) {
 			gate.release();
 			const recoveredResult = await recoveredExit.promise;
 			assert.equal(recovered.length, 1);
-			assert.equal(recoveredResult.status, "ok");
+			assert.equal(recoveredResult.status, "ok", recoveredResult.error);
 			assert.match(recoveredResult.finalOutput ?? "", /eventual recovered child result/);
 			assert.ok(order.indexOf("continued") > order.indexOf("reply"));
 		} finally {

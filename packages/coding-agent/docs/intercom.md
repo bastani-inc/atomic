@@ -14,7 +14,8 @@ The following table matches each coordination task to the right tool or shortcut
 | Send a fire-and-forget update or handoff | `intercom({ action: "send", to, message })` |
 | Ask a question without blocking the caller | `intercom({ action: "ask", to, message })` |
 | Answer an incoming ask | `intercom({ action: "reply", message })` |
-| Escalate a subagent decision or interview | `contact_supervisor({ reason, message, interview? })` |
+| Ask the launching parent for a decision | `intercom({ action: "supervisor", reason: "need_decision", message })` |
+| Send a structured interview to the parent | `intercom({ action: "supervisor", reason: "interview_request", interview })` |
 | Coordinate sessions across machines or teams | [Run Intercom across machines](/intercom/operations#running-intercom-across-machines) |
 
 ## How sessions join
@@ -249,7 +250,7 @@ The following table matches common coordination patterns to the right Intercom a
 | **Ownership claim** | Sibling uses `send` | Parallel writers divide file ownership or serialize a shared build, test suite, or migration. |
 | **Broadcast** | Sibling uses `send` with a pattern | One agent shares a confirmed finding with every live sibling at once. |
 
-Peer-to-peer coordination is the default for subagent swarms. Subagents launched together share an Intercom group, so they list each other and coordinate directly without routing peer messages through the supervisor. Reserve `contact_supervisor` for supervisor decisions (see [Peer coordination](/subagents#peer-coordination) and [Scale a swarm](/subagents#scaling-a-swarm)).
+Peer-to-peer coordination is the default for subagent swarms. Subagents launched together share an Intercom group, so they list each other and coordinate directly without routing peer messages through the supervisor. Reserve the `supervisor` action for the launching parent (see [Peer coordination](/subagents#peer-coordination) and [Scale a swarm](/subagents#scaling-a-swarm)).
 
 <Tip>
 Run `/skill:intercom` for ready-to-use planner-worker, group, broadcast, attachment, and escalation patterns.
@@ -269,19 +270,20 @@ Coordinate with other local Atomic sessions on related codebases. Use `/skill:in
 </intercom>
 ```
 
-## Escalate subagent decisions with `contact_supervisor`
+## Escalate subagent decisions with Intercom
 
-By default (`intercomBridge.mode: "always"` in [Subagent `config.json` reference](/subagents/reference#subagent-config-json-reference)), every subagent launched by a session with Intercom active receives the subagent-only `contact_supervisor` tool alongside `intercom`. Atomic connects the supervisor target automatically; normal sessions never see `contact_supervisor`.
+By default, a forked or fresh subagent can contact its launching parent immediately if the parent enables Intercom. Neither session needs to join a group or send a message first. See [`intercomBridge.mode`](/subagents/reference#subagent-config-json-reference) for the bridge settings.
 
-Setting `intercomBridge.mode` to `"off"` (or `"fork-only"` for fresh subagents) limits `contact_supervisor` to agents that explicitly list it in their frontmatter tools.
+Call `intercom` with `action: "supervisor"` directly, never from a [codemode](/codemode) script. Omit `to`, `group`, `replyTo`, and `broadcast`. Atomic uses the typed subagent policy to identify the authorized parent and run. The tool declaration alone does not grant this access to other sessions.
 
 ### Parameters and reasons
 
-The following table lists the parameters accepted by `contact_supervisor`:
+The `supervisor` action accepts these parameters:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `reason` | string | `"need_decision"` (blocking), `"interview_request"` (blocking structured questions), or `"progress_update"` (expects no reply). |
+| `action` | string | Required. Use `"supervisor"`. |
+| `reason` | string | Required. `"need_decision"` (blocking), `"interview_request"` (blocking structured questions), or `"progress_update"` (expects no reply). |
 | `message` | string | Required for `progress_update`. Optional for `need_decision` (omitting it sends an empty question, so always pass a clear question) and optional note for `interview_request`. |
 | `interview` | object | Required for `interview_request`: `{ title?, description?, questions: [...] }`. |
 
@@ -293,13 +295,14 @@ The following table summarizes how each `reason` behaves:
 | `interview_request` | Waits inside the requesting subagent (up to 10 minutes) for structured answers from the supervisor, then continues in that same subagent. | The subagent needs multiple machine-readable answers in one exchange. |
 | `progress_update` | Sends an update to the supervisor without waiting for a reply or disrupting siblings. Waits at most about one second for save confirmation; if unconfirmed in that second, the subagent continues and receives a saved chat notice (quoting the update) if delivery later fails or ends with an unknown outcome (do not resend). Under multi-node routing, queues automatically (`queued: true`) when the supervisor has no live session. | Meaningful progress or unexpected discoveries change the plan. |
 
-Do not use `contact_supervisor` for routine completion handoffs; return the final subagent result normally. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused a subagent's supervisor authorization when it registered, `contact_supervisor` retries that authorization once on the next call.
+For routine completion, return the final subagent result instead of sending a supervisor request. A parent's `subagent({ action: "wait", id })` call yields so the supervisor can reply without cancelling active or queued siblings. If the broker refused supervisor authorization at registration, Intercom retries authorization once on the next supervisor request.
 
 The following examples show a blocking decision request and a progress update, which waits for no reply:
 
 ```typescript
 // Blocked subagent asks for guidance
-contact_supervisor({
+intercom({
+  action: "supervisor",
   reason: "need_decision",
   message:
     "The auth service returns 403 instead of 401 for expired tokens. " +
@@ -307,7 +310,8 @@ contact_supervisor({
 });
 
 // Progress update: no reply expected
-contact_supervisor({
+intercom({
+  action: "supervisor",
   reason: "progress_update",
   message:
     "Discovered the bug is in the retry wrapper, not the API client. " +
@@ -332,7 +336,8 @@ The supervisor receives the question with child and run identity, a reply hint, 
 The following example sends a two-question structured interview to the supervisor:
 
 ```typescript
-contact_supervisor({
+intercom({
+  action: "supervisor",
   reason: "interview_request",
   message: "Answer these before I continue the migration.",
   interview: {
@@ -383,9 +388,9 @@ The following table lists common messaging issues and how to resolve them:
 | --- | --- | --- |
 | A running Atomic session does not appear in `intercom list` | Print (`-p`), JSON, RPC, SDK, or untrusted-folder sessions connect on first use rather than at startup, or the session is in a different group. | Run `intercom({ action: "status" })` in that session and confirm both sessions share a group. |
 | Pattern `send` is refused with a match list | Name globs matching more than one session require `broadcast: true`. | Pick one exact target name, or resend with `broadcast: true`. |
-| A send, ask, reply, or `contact_supervisor` call says `outcome unknown, it may still arrive` (`outcome: "unknown"`) | The message might have reached its recipient: the recipient did not confirm saving within the receipt window, began exiting on the same broker before confirming, might have received an earlier retry, or the broker forwarded/stored it and then could not record the outcome (for example, shared storage stopped answering). | Do not send it again yet: a new send is a new message, so the recipient could receive it twice. Check with the recipient first. |
+| A `send`, `ask`, `reply`, or `supervisor` call says `outcome unknown, it may still arrive` (`outcome: "unknown"`) | The message might have reached its recipient: the recipient did not confirm saving within the receipt window, began exiting on the same broker before confirming, might have received an earlier retry, or the broker forwarded/stored it and then could not record the outcome (for example, shared storage stopped answering). | Do not send it again yet: a new send is a new message, so the recipient could receive it twice. Check with the recipient first. |
 | An `ask` to a subagent fails with `Subagent "SUBAGENT_NAME" finished … and can't reply in this mode` | The ask reached the subagent as its run ended (or while finished and still connected) in a session that cannot hold an ask for resume, such as an `atomic -p` run. | Read its result in the launching session's completion notice. To ask more, call `subagent({ action: "resume", id, message })` from the launching session with its Intercom name as `id`. |
-| `Already waiting for a supervisor reply` | A subagent can hold only one blocking `contact_supervisor` wait at a time. | Wait for the open supervisor reply, or use `progress_update` / ordinary peer `intercom` calls instead. |
+| `Already waiting for a supervisor reply` | A subagent can hold only one blocking `supervisor` wait at a time. | Wait for the open supervisor reply, or use `progress_update` / ordinary peer `intercom` calls instead. |
 | Message rejected as over 1 MiB or 8 MiB | Text exceeds 1 MiB or text plus attachments exceeds 8 MiB. | Write large payloads to a file and send its path instead. |
 
 ## Next steps
