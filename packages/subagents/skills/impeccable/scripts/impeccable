@@ -117,13 +117,17 @@ export IMPECCABLE_SKILL_DIR IMPECCABLE_SELF
 # sign-in offers stay off too, even when another install of the engine cached
 # the account service's offer in the shared ~/.impeccable. The engine also skips
 # its catalog roll request (IMPECCABLE_OFFLINE) and its account preference sync
-# (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
+# (IMPECCABLE_NO_SWITCH_SYNC). Do not refresh shared macOS engines or probe
+# other engines on PATH. A value the caller sets wins.
 : "${IMPECCABLE_NO_TELEMETRY:=1}"
 : "${IMPECCABLE_NO_UPDATE_CHECK:=1}"
 : "${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
 : "${IMPECCABLE_OFFLINE:=1}"
 : "${IMPECCABLE_NO_SWITCH_SYNC:=1}"
+: "${IMPECCABLE_NO_ENGINE_CONSOLIDATION:=1}"
+: "${IMPECCABLE_NO_PATH_PROBE:=1}"
 export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER IMPECCABLE_OFFLINE IMPECCABLE_NO_SWITCH_SYNC
+export IMPECCABLE_NO_ENGINE_CONSOLIDATION IMPECCABLE_NO_PATH_PROBE
 
 openai_plugin_root=""
 openai_plugin_local=0
@@ -139,6 +143,15 @@ if [ -n "${IMPECCABLE_BIN:-}" ]; then
     echo "impeccable: IMPECCABLE_BIN is set to ${IMPECCABLE_BIN} but it is not executable; refusing to fall back" >&2
     exit 127
   fi
+  launcher_base=${0##*/}
+  launcher_base=${launcher_base##*\\}
+  launcher_self="$dir/$launcher_base"
+  if [ "${IMPECCABLE_BIN_LAUNCHER_GUARD:-}" = "$launcher_self" ]; then
+    echo "impeccable: IMPECCABLE_BIN is set to ${IMPECCABLE_BIN}, which recursed back into this skill launcher; unset IMPECCABLE_BIN or point it to a native engine binary (refusing to fall back)" >&2
+    exit 127
+  fi
+  IMPECCABLE_BIN_LAUNCHER_GUARD="$launcher_self"
+  export IMPECCABLE_BIN_LAUNCHER_GUARD
   if [ -z "$openai_plugin_root" ]; then
     exec "${IMPECCABLE_BIN}" "$@"
   fi
