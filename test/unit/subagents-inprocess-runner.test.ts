@@ -17,10 +17,13 @@ import {
 	isSessionStartTimeoutError,
 	rehydrateSessionStartError,
 } from "@bastani/atomic";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { SubagentControl as NativeSubagentControl } from "@bastani/atomic-natives";
 import { test, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../../packages/coding-agent/src/config.js";
+import { inheritChildSessionOptionsWithDefaults } from "../../packages/coding-agent/src/core/child-session-options.js";
 import { buildSessionContext, SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { createHarness } from "../../packages/coding-agent/test/suite/harness.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agent-types.ts";
 import { runSingleInProcess } from "../../packages/subagents/src/runs/foreground/inprocess-run-sync.ts";
 import {
@@ -312,6 +315,57 @@ test(
 	},
 	LIVE_CHILD_RESOURCE_RELOAD_TIMEOUT_MS,
 );
+
+test.each([
+	{ role: "+subagent", allowed: true },
+	{ role: "-write", allowed: true },
+	{ role: "-subagent", allowed: false },
+	{ role: "sub*", excludedTools: ["subagent"], allowed: false },
+])("fresh delegation follows the resolved $role selection (#8196)", async ({ role, excludedTools, allowed }) => {
+	const h = await createHarness({
+		childSessions: { builtins: { subagents: true, intercom: false, mcp: false, "web-access": false } },
+	});
+	try {
+		const enabled = ["read", "write", "subagent"];
+		const parent = h.session.extensionRunner.createContext().getChildSessionOptions!({
+			tools: enabled,
+			excludedTools,
+		});
+		let request = "";
+		let response = "";
+		h.setResponses([
+			({ messages }) => {
+				request = JSON.stringify(messages.find((message) => message.role === "system"));
+				if (!allowed) return fauxAssistantMessage("Done");
+				return fauxAssistantMessage(fauxToolCall("subagent", { action: "resume", id: "missing" }), {
+					stopReason: "toolUse",
+				});
+			},
+			({ messages }) => {
+				response = JSON.stringify(messages.at(-1));
+				return fauxAssistantMessage("Done");
+			},
+		]);
+		let tools: readonly string[] = [];
+		const result = await runSingleInProcess(h.tempDir, { ...sampleAgent(), tools: [role] }, "Inspect", {
+			runId: "fresh-modifier",
+			sessionDir: join(h.tempDir, "children"),
+			testSession: false,
+			getChildSessionOptions: (child) =>
+				inheritChildSessionOptionsWithDefaults(parent, child, enabled, ["read", "write"]),
+			onChildLaunch: (launch) => {
+				tools = launch.tools ?? [];
+			},
+		});
+		assert.equal(result.status, "ok", JSON.stringify(result));
+		assert.equal(tools.includes("subagent"), allowed, JSON.stringify(tools));
+		assert.match(request, allowed ? /You may launch and control subagents/ : /This session cannot launch/);
+		if (allowed) assert.match(response, /Unknown subagent/);
+	} finally {
+		clearSubagentControls();
+		await h.cleanup();
+	}
+});
 
 test("wildcard delegation respects exclusions and depth at admission (#8196)", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-wildcard-"));

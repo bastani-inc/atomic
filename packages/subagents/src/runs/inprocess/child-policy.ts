@@ -19,15 +19,19 @@ export function resolveChildModePolicy(
 	},
 	depth: number,
 	maxDepth: number,
+	selection?: Pick<atomicHost.CreateAgentSessionOptions, "tools" | "excludedTools" | "builtins" | "noTools">,
 ): ChildModePolicy {
-	const tools = spec.tools ?? spec.agent.tools;
+	const tools = selection?.tools ?? spec.tools ?? spec.agent.tools;
+	const excluded = selection?.excludedTools ?? spec.excludedTools;
 	return {
 		managementActions: "restricted",
 		maxDepth,
 		fanoutAuthorized:
 			depth < maxDepth &&
+			selection?.builtins?.subagents !== false &&
+			selection?.noTools !== "all" &&
 			(tools === undefined || selectsSubagent(tools)) &&
-			!(spec.excludedTools && selectsSubagent(spec.excludedTools)),
+			!(excluded && selectsSubagent(excluded)),
 		inheritProjectContext: spec.agent.inheritProjectContext,
 		inheritSkills: spec.agent.inheritSkills,
 	};
