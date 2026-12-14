@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { removeTempRootReleasingBroker } from "../../../test/helpers/detached-broker.js";
 import type { SubagentResponse } from "../src/core/subagent-client.js";
 import { RpcClient } from "../src/modes/rpc/rpc-client.js";
 import { createRpcInputScheduler } from "../src/modes/rpc/rpc-input-scheduler.js";
 import type { RpcCommand } from "../src/modes/rpc/rpc-types.js";
-import { bunExecutable, cliPath, removeTempDirs } from "./cli-test-helpers.js";
+import { bunExecutable, cliPath } from "./cli-test-helpers.js";
 
 const RPC_PROCESS_TIMEOUT_MS = 120_000;
 
@@ -60,7 +61,7 @@ test(
 			assert.equal((await client.subagents.quit(child.childId)).childId, child.childId);
 		} finally {
 			await client.stop();
-			removeTempDirs([root]);
+			await removeTempRootReleasingBroker(root);
 		}
 	},
 	RPC_PROCESS_TIMEOUT_MS,

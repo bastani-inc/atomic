@@ -345,8 +345,9 @@ class AgentSessionBase {
 	protected _inheritedHistory: import("./tools/history-protocol.ts").ProjectHistory | undefined;
 	protected _resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	protected _childTaskWaits = new ChildTaskWaits();
+	// An inline reader can share the subagents initializer's closure and keep `this` alive through a detached wait.
 	protected _foregroundCalls = new ForegroundCalls(
-		weakly(this, (session) => waitingMessageYieldReason(session as unknown as AgentSessionInternalSurface)),
+		weakly(this as unknown as AgentSessionInternalSurface, waitingMessageYieldReason),
 	);
 	protected _taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
 	protected _settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;
