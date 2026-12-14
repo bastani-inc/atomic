@@ -21,6 +21,11 @@ test.each([true, false])("a resumed fork respects Intercom enabled=%s for superv
 			parameters: Type.Object({ action: Type.String({ enum: ["list", "send"] }) }),
 		},
 		{ name: legacy, description: legacy, parameters: Type.Object({}) },
+		{
+			name: "intercom",
+			description: "Later schema",
+			parameters: Type.Object({ action: Type.String({ enum: ["list"] }) }),
+		},
 	];
 	await manager.appendMessage({ role: "system", content: "parent", toolsAdded, timestamp: 1 });
 	await manager.appendMessage(

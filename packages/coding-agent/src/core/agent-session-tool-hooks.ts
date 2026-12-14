@@ -68,11 +68,11 @@ function hasSupervisorAction(tool: Tool): boolean {
 function upgradeForkIntercom(session: AgentSession, messages: AgentMessage[]): AgentMessage[] {
 	const active = session.agent.state.tools.find((tool) => tool.name === "intercom");
 	if (!active || isToolDeclarationHidden(session, active.name) || !hasSupervisorAction(active)) return messages;
+	const stale = (tool: Tool) => tool.name === active.name && !hasSupervisorAction(tool);
 	return messages.map((message) => {
-		if (message.role !== "system" || !message.toolsAdded) return message;
-		const index = message.toolsAdded.findIndex((tool) => tool.name === active.name && !hasSupervisorAction(tool));
-		if (index < 0) return message;
-		return { ...message, toolsAdded: message.toolsAdded.with(index, toToolDeclaration(active)) };
+		if (message.role !== "system" || !message.toolsAdded?.some(stale)) return message;
+		const toolsAdded = message.toolsAdded.map((tool) => (stale(tool) ? toToolDeclaration(active) : tool));
+		return { ...message, toolsAdded };
 	});
 }
 
