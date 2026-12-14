@@ -1551,6 +1551,22 @@ test.each([
 	}
 });
 
+test("children inherit tools the host enables after suppressing builtin defaults (#8193)", async () => {
+	const fixture = await hostSession({}, { noTools: "builtin" });
+	let child: AgentSession | undefined;
+	try {
+		fixture.session.setActiveToolsByName(["read"]);
+		const options = fixture.contexts[0]!.getChildSessionOptions!({
+			sessionManager: SessionManager.inMemory(fixture.session.sessionManager.getCwd()),
+		});
+		child = (await createAgentSession(options)).session;
+		assert.deepEqual(child.getActiveToolNames(), ["read"]);
+	} finally {
+		await child?.dispose();
+		await fixture.close();
+	}
+});
+
 test("a child session receives the exact MCP tool its parent admits by an MCP-scoped pattern", async () => {
 	const fixture = await hostSession();
 	const base = fixture.contexts[0]!.getChildSessionOptions!({});

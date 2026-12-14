@@ -56,5 +56,5 @@ test("a child that starts after its launching session closed with no successor i
 	assert.ok(childOptions);
 	await launching.dispose();
 
-	assert.equal(childOptions({}).model?.provider, "primary");
+	assert.equal((await childOptions({})).model?.provider, "primary");
 });

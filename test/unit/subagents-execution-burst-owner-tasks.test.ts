@@ -60,6 +60,7 @@ function harness(
 	concurrency = 4,
 	hooks?: {
 		maxTasks?: number;
+		selection?: Pick<AgentConfig, "tools" | "mcpDirectTools">;
 		beforeDiscover?: (callIndex: number) => Promise<void> | void;
 		onEventEmit?: (eventName: string, payload: unknown) => void;
 	},
@@ -109,7 +110,7 @@ function harness(
 		getSubagentSessionRoot: () => join(cwd, "sessions"),
 		discoverAgents: async () => {
 			await hooks?.beforeDiscover?.(discoveryCall++);
-			return { agents: [{ ...agent(), defaultContext }] };
+			return { agents: [{ ...agent(), ...hooks?.selection, defaultContext }] };
 		},
 		runtime: { runSync },
 	});
@@ -229,6 +230,33 @@ test("a coalesced PARALLEL call receives only its own slots next to a SINGLE cal
 	const own = await settledOutput(call, single(second).observation.taskId);
 	assert.match(own, /output:S1/);
 	assert.doesNotMatch(own, /output:P[12]/);
+});
+
+test("only fresh launches use the agent's tool selection (#8193)", async () => {
+	const selections = new Map<string, AgentConfig>();
+	const { call } = harness(
+		async (_cwd, agents, name, task) => {
+			selections.set(task, agents.find((agent) => agent.name === name)!);
+			return childResult(task);
+		},
+		"fork",
+		4,
+		{ selection: { tools: ["read"], mcpDirectTools: ["docs/search"] } },
+	);
+	for (const context of [undefined, "fresh", "fork"] as const) {
+		const task = context ?? "default";
+		const result = await call(task, { agent: "echo", task, context });
+		await settledOutput(call, single(result).observation.taskId);
+		const agent = selections.get(task);
+		assert.ok(agent);
+		if (context === "fresh") {
+			assert.ok(agent.tools?.includes("read"));
+			assert.deepEqual(agent.mcpDirectTools, ["docs/search"]);
+		} else {
+			assert.equal(agent.tools, undefined);
+			assert.equal(agent.mcpDirectTools, undefined);
+		}
+	}
 });
 
 test("coalesced caller receipts preserve inferred default-fork context (#3427)", async () => {

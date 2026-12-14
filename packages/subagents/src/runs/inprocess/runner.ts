@@ -88,6 +88,7 @@ import {
 	type ArtifactPaths,
 	DEFAULT_MAX_OUTPUT,
 	type MaxOutputConfig,
+	type RunSyncOptions,
 	type TaskExecutionHooks,
 	type TestSessionQueue,
 	truncateOutput,
@@ -131,7 +132,7 @@ export interface ParentContext {
 	readonly depth: number;
 	readonly sessionId?: string;
 	readonly intercomGroup?: string;
-	readonly getChildSessionOptions?: (options: CreateAgentSessionOptions) => CreateAgentSessionOptions;
+	readonly getChildSessionOptions?: RunSyncOptions["getChildSessionOptions"];
 	readonly resourceLoaderInheritanceSnapshot?: import("@bastani/atomic").DefaultResourceLoaderInheritanceSnapshot;
 }
 
@@ -2837,6 +2838,7 @@ export class SubagentControlRuntime {
 			// The fallback gate and model scope the child session gets, its own with its parent's, to check the model it starts on.
 			let startGate: CreateAgentSessionOptions["isFallbackModelAllowed"];
 			let startScopedModels: CreateAgentSessionOptions["scopedModels"];
+			const startSignal = AbortSignal.any([signals.abort, signals.interrupt, startBudget.signal]);
 			const prepareChildSession = async () => {
 				const specAllowedModels = admitted.spec.allowedModels;
 				const specScopeGate =
@@ -2863,7 +2865,9 @@ export class SubagentControlRuntime {
 					tools: admitted.policy.tools ? [...admitted.policy.tools] : undefined,
 					excludedTools: admitted.policy.excludedTools ? [...admitted.policy.excludedTools] : undefined,
 				};
-				const inherited = admitted.spec.parent?.getChildSessionOptions?.(childOptions) ?? childOptions;
+				const resolveOptions = admitted.spec.parent?.getChildSessionOptions;
+				const inherited =
+					(await resolveOptions?.(childOptions, admitted.policy.mcpDirectTools, startSignal)) ?? childOptions;
 				parentCommandTaskOwner = inherited.parentCommandTaskOwner;
 				// The child has no UI of its own; its extensions' status writes belong to its task's pages,
 				// never to the parent's footer.
@@ -3025,7 +3029,7 @@ export class SubagentControlRuntime {
 					extensionBindings,
 					customTools: admitted.policy.customTools ?? inherited.customTools,
 					resourceLoader,
-					resourceAdmissionSignal: AbortSignal.any([signals.abort, signals.interrupt, startBudget.signal]),
+					resourceAdmissionSignal: startSignal,
 					onResourceAdmissionWait: (waiting) => startBudget.admissionWait(waiting),
 					subagentPolicy: {
 						...admitted.policy,

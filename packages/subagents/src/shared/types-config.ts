@@ -2,7 +2,7 @@
  * Configuration, execution option, display, and event bus types.
  */
 
-import type { AgentSessionEvent, SessionManager, SessionStore } from "@bastani/atomic";
+import type { AgentSessionEvent, ExtensionContext, SessionManager, SessionStore } from "@bastani/atomic";
 import type { AgentToolResult } from "@bastani/atomic-agent-core";
 import type { CwdVerdict } from "./launch-cwd.js";
 import type { CandidateModelResolver } from "./model-resolution.js";
@@ -106,7 +106,7 @@ export interface ParentAskHandoffRequest {
 
 export interface RunSyncOptions {
 	runningCapacity?: number;
-	getChildSessionOptions?: import("@bastani/atomic").ExtensionContext["getChildSessionOptions"];
+	getChildSessionOptions?: ReturnType<NonNullable<ExtensionContext["getChildSessionOptionsResolver"]>>;
 	resourceLoaderInheritanceSnapshot?: import("@bastani/atomic").DefaultResourceLoaderInheritanceSnapshot;
 	cwd?: string;
 	cwdVerdict?: CwdVerdict;

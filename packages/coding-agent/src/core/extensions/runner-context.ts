@@ -3,6 +3,7 @@ import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../../config.js";
 import { DecisionModelUnavailableError } from "../decision/errors.js";
+import { initialMcpRegistrations } from "../mcp-child-policy.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
 import type { SessionManager } from "../session-manager.ts";
@@ -274,7 +275,12 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 			source.assertActive();
 			source.assertAction?.();
 			const resolve = source.getChildSessionOptions;
-			return (options) => resolve?.(options) ?? options;
+			const lifetime = source.getSessionSignal();
+			return async (options, mcpDirectTools, signal) => {
+				const wait = initialMcpRegistrations.get(lifetime);
+				if (wait && !lifetime.aborted) await wait({ tools: options.tools, mcpDirectTools }, signal);
+				return resolve?.(options) ?? options;
+			};
 		},
 		getExtensionPaths: () => {
 			source.assertActive();

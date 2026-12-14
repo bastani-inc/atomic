@@ -16,13 +16,14 @@ export function splitToolList(rawTools: string[] | undefined): { tools?: string[
 	const tools: string[] = [];
 	for (const tool of rawTools ?? []) {
 		if (tool.startsWith("mcp:")) {
-			mcpDirectTools.push(tool.slice(4));
+			const selection = tool.slice(4).trim();
+			if (selection) mcpDirectTools.push(selection);
 		} else {
 			tools.push(tool);
 		}
 	}
 	return {
-		...(tools.length > 0 ? { tools } : {}),
+		...(rawTools?.length ? { tools } : {}),
 		...(mcpDirectTools.length > 0 ? { mcpDirectTools } : {}),
 	};
 }

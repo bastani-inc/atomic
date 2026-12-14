@@ -113,7 +113,7 @@ Atomic parses frontmatter with a strict YAML parser:
 
 ## Tool and MCP allowlists {#tool-and-mcp-allowlists}
 
-Use the `tools` field to limit which built-in and Model Context Protocol (MCP) tools a subagent can invoke:
+Use `context: "fresh"` to apply the agent’s `tools` list. A fork always gets the parent’s tools. For example, a reviewer with `tools: read, search` can still edit files in a fork if its parent can edit.
 
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
 - **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.

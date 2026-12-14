@@ -39,6 +39,8 @@ Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, 
 
 Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses your configured default model at its default thinking level, else the launching session's model). Concrete model overrides run as named and fall back only to the agent's own `fallbackModels`. Inspect effective config with `subagent({ action: "get", agent: "debugger" })` or customize persistently under `subagents.agentOverrides` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
 
+A fork inherits the parent’s enabled tools, including codemode and MCP. Use `fresh` to apply the agent’s own tool list.
+
 By default (`intercomBridge.mode: "always"`), Atomic enables `intercom` for each subagent. Parent tool restrictions and disabled Intercom still apply.
 
 ## Prompt specialist subagents

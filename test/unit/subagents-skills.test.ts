@@ -227,6 +227,7 @@ describe("subagent skill resolution", () => {
 		}
 		assert.doesNotMatch(debuggerRow, /`browser`/);
 		assert.match(guidance, /`tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills/);
+		assert.match(guidance, /including codemode and MCP/);
 		assert.match(
 			guidance,
 			/Call `intercom\(\{ action: "supervisor", reason: "need_decision", message \}\)` directly/,

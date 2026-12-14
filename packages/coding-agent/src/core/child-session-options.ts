@@ -9,6 +9,12 @@ import { inheritWorkspace } from "./workspace/session.ts";
 /** Internal owner-bound adapter seam. Does not admit work or transfer parent authority. */
 export type ChildSessionOptionsResolver = (options: CreateAgentSessionOptions) => CreateAgentSessionOptions;
 
+export type ChildLaunchOptionsResolver = (
+	options: CreateAgentSessionOptions,
+	mcpDirectTools?: readonly string[],
+	signal?: AbortSignal,
+) => CreateAgentSessionOptions | Promise<CreateAgentSessionOptions>;
+
 /** Optional undefined values retain inheritance; null and other explicit values do not. */
 function definedOptions<T extends object>(options: T | undefined): Partial<T> {
 	return Object.fromEntries(Object.entries(options ?? {}).filter(([, value]) => value !== undefined)) as Partial<T>;
