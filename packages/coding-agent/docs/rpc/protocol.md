@@ -8,12 +8,12 @@ This reference is for developers who drive Atomic from another program over RPC 
 
 ## Commands
 
-Ordinary commands run one after the other, in FIFO order. Interrupts, `extension_ui_response`, and concurrent commands go around the queue immediately. The concurrent commands are `bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, and `find_queued_messages`. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
+Ordinary commands run one after the other, in FIFO order. Interrupts, `extension_ui_response`, and concurrent commands go around the queue immediately. The concurrent commands are `bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `subagent`, `stop_all_background`, and `find_queued_messages`. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
 
 | Category | Commands |
 | --- | --- |
 | **Prompting & queue** | [`prompt`](#prompt), [`steer`](#steer), [`follow_up`](#follow_up), [`abort`](#abort), [`clear_queue`](#clear_queue), [`pause_queued_messages`](#pause_queued_messages), [`resume_queued_messages`](#resume_queued_messages), [`set_steering_mode`](#set_steering_mode), [`set_follow_up_mode`](#set_follow_up_mode) |
-| **State & tasks** | [`get_state`](#get_state), [`get_usage`](#get_usage), [`list_usage_accounts`](#list_usage_accounts), [`get_messages`](#get_messages), [`get_tools`](#get_tools), [`stop_all_background`](#stop_all_background) |
+| **State & tasks** | [`get_state`](#get_state), [`get_usage`](#get_usage), [`list_usage_accounts`](#list_usage_accounts), [`get_messages`](#get_messages), [`get_tools`](#get_tools), [`subagent`](#subagent), [`stop_all_background`](#stop_all_background) |
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
@@ -703,6 +703,61 @@ Response:
 ```
 
 Messages are `AgentMessage` objects (see [Types](#types)).
+
+#### subagent
+
+Manage background subagents of the active session. The session must have the `subagent` tool enabled. The optional outer `id` matches the response to the command. Inside `request`, `id` identifies a child or run.
+
+To launch one reviewer, send this command:
+
+```json
+{"type":"subagent","id":"review","request":{"action":"launch","agent":"codebase-analyzer","context":"fresh","task":"Find the CLI entry point."}}
+```
+
+This example response confirms admission, not completion:
+
+```json
+{
+  "type": "response",
+  "command": "subagent",
+  "id": "review",
+  "success": true,
+  "data": {
+    "action": "launch",
+    "tasks": [{
+      "agent": "codebase-analyzer",
+      "state": "admitted",
+      "childId": "a1b2c3d4:0",
+      "taskId": "task-1-0-2",
+      "intercomTarget": "subagent-codebase-analyzer-a1b2c3d4-1"
+    }]
+  }
+}
+```
+
+Check `data.tasks[0].state`. For `"refused"`, read `reason` instead of waiting. For `"admitted"` or `"queued"`, save `childId` for control. To wait for this run, pass its `taskId` as `request.id`:
+
+```json
+{"type":"subagent","id":"review-wait","request":{"action":"wait","id":"task-1-0-2","budgetMs":5000}}
+```
+
+If the budget expires, the response contains this `data` object:
+
+```json
+{"action":"wait","taskId":"task-1-0-2","outcome":"running"}
+```
+
+`request` is a `SubagentRequest`. On success, `data` is a `SubagentResponse` with the same `action` and these fields:
+
+| `request.action` | Other `request` fields | Response fields in `data` |
+| --- | --- | --- |
+| `launch` | `agent`, optional `task`, `context`, `model`, `heartbeatMs`, `group` | `tasks` array with one entry |
+| `list` | None | `agents` array of agent summaries |
+| `status` | Optional `id` | `children` array with state, IDs, and `resumable` |
+| `pause`, `quit`, `resume` | `id`, optional `message` for `resume` | `children` array with the affected child |
+| `wait` | `id`, optional `budgetMs` | `taskId`, `outcome`, optional `result`, `currentTaskId`, and `currentState` |
+
+A `"running"` or `"stopped-waiting"` outcome does not cancel the task. For `"settled"`, check `result.status` before you use `result.output` or `result.reason`. If `currentTaskId` exists, it identifies a newer run. See [Subagent client](/sdk/reference#subagent-client) for the TypeScript methods.
 
 #### stop_all_background
 

@@ -106,6 +106,20 @@ describe("RpcClient request timeout policy", () => {
 		}
 	});
 
+	test("a subagent wait follows its own budget while status retains the metadata deadline", async () => {
+		const client = new RpcClient({ cliPath: writeChildScript(HELD_OPEN_CHILD), requestTimeoutMs: 50 });
+		await client.start();
+		const wait = client.subagents.wait("task-1", 120_000).catch((error: Error) => error);
+		try {
+			await assert.rejects(client.subagents.status(), /Timeout waiting for response to subagent/);
+		} finally {
+			await client.stop();
+		}
+		const result = await wait;
+		assert.ok(result instanceof Error);
+		assert.match(result.message, /Agent process stopped/);
+	});
+
 	test("rejects a pending long-lived request immediately when the child exits", async () => {
 		const client = new RpcClient({
 			cliPath: writeChildScript(EXIT_ON_REQUEST_CHILD),

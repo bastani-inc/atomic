@@ -29,6 +29,7 @@ import {
 } from "../../core/queued-message-receipts.ts";
 import { type SessionLoadPhase, startSessionLoad, withSessionLoadPhase } from "../../core/session-load-events.js";
 import { SessionManager } from "../../core/session-manager.ts";
+import { executeSubagentRequest } from "../../core/session-subagents.ts";
 import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
 import {
@@ -609,6 +610,8 @@ export function createRpcCommandHandler({
 				session.extensionRunner.getUIContext().setStatus(STOP_ALL_STATUS_KEY, command.text);
 				return createRpcSuccessResponse(id, command.type);
 			}
+			case "subagent":
+				return createRpcSuccessResponse(id, command.type, await executeSubagentRequest(session, command.request));
 			case "stop_all_background": {
 				return createRpcSuccessResponse(id, command.type, await stopAllBackgroundWork(session));
 			}

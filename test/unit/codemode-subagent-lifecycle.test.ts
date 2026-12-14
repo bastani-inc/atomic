@@ -13,7 +13,9 @@ import type { TaskId, WaitId } from "../../packages/coding-agent/src/core/tasks/
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
 import { completionNoticeFromDetails } from "../../packages/coding-agent/src/modes/interactive/components/task-completion-message.js";
 import { theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
+import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 import { createHarness, getMessageText, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
+import type { PeerResumeRequest } from "../../packages/intercom/session-recovery.js";
 import registerSubagentExtension, { readSubagentChildRecords } from "../../packages/subagents/src/extension/index.js";
 import { renderSubagentToolResult } from "../../packages/subagents/src/extension/tool-rendering.js";
 import {
@@ -73,6 +75,139 @@ async function runReleasingOnWait(h: Harness, code: string) {
 		stop();
 	}
 }
+
+test("the SDK rejects invalid controls and respects the session's permission hooks and tool selection", async () => {
+	const calls: string[] = [];
+	const h = await createHarness({
+		extensionFactories: [
+			registerSubagentExtension,
+			(atomic) => {
+				atomic.on("tool_call", (event) => {
+					if (event.toolName !== "subagent") return;
+					calls.push(event.toolName);
+					return { block: true, reason: "host refused delegation" };
+				});
+			},
+		],
+		initialActiveToolNames: ["subagent"],
+	});
+	try {
+		const children = h.session.subagents;
+		await assert.rejects(children.resume(" "), /Invalid subagent request/);
+		await assert.rejects(children.launch({ agent: "worker", context: "fresh" }), /host refused delegation/);
+		h.session.setActiveToolsByName([]);
+		await assert.rejects(children.list(), /not enabled/);
+		assert.deepEqual(calls, ["subagent"]);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("SDK and raw RPC reject peer resumes before dispatching the subagent tool (#8198)", async () => {
+	const calls: string[] = [];
+	const h = await createHarness({
+		extensionFactories: [
+			registerSubagentExtension,
+			(atomic) => {
+				atomic.on("tool_call", (event) => {
+					calls.push(event.toolName);
+				});
+				atomic.events.on("subagent:peer-resume", (payload) => {
+					const request = payload as PeerResumeRequest;
+					calls.push(request.to);
+					request.completion = Promise.resolve({ kind: "delivered" });
+				});
+			},
+		],
+		initialActiveToolNames: ["subagent"],
+	});
+	try {
+		const handle = createRpcCommandHandler({
+			runtimeHost: {} as never,
+			getSession: () => h.session,
+			rebindSession: async () => {},
+			output: () => {},
+		});
+		await assert.rejects(h.session.subagents.resume("peer", "continue"), /Invalid subagent request/);
+		await assert.rejects(
+			handle({ type: "subagent", request: { action: "resume", id: "peer" } }),
+			/Invalid subagent request/,
+		);
+		assert.deepEqual(calls, []);
+		await assert.rejects(h.session.subagents.resume("another-run:2"), /Unknown subagent/);
+		assert.deepEqual(calls, ["subagent"]);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("raw RPC returns a refused launch receipt while the SDK rejects with its reason (#8198)", async () => {
+	const h = await createHarness({
+		extensionFactories: [registerSubagentExtension],
+		initialActiveToolNames: ["subagent"],
+	});
+	try {
+		await h.session.getAgentTaskHost().close("session-close");
+		const handle = createRpcCommandHandler({
+			runtimeHost: {} as never,
+			getSession: () => h.session,
+			rebindSession: async () => {},
+			output: () => {},
+		});
+		const options = { agent: "worker", task: "probe", context: "fresh" } as const;
+		const response = await handle({ type: "subagent", request: { action: "launch", ...options } });
+		assert.ok(response?.success && response.command === "subagent");
+		assert.deepEqual(response.data, {
+			action: "launch",
+			tasks: [{ agent: "worker", state: "refused", reason: "OwnerClosing" }],
+		});
+		await assert.rejects(h.session.subagents.launch(options), { message: "OwnerClosing" });
+	} finally {
+		await h.cleanup();
+	}
+});
+
+test("the SDK follows a child across attempts even with a pending parent message (#8198)", async () => {
+	const h = await createHarness({
+		extensionFactories: [
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["subagent"],
+	});
+	const children = h.session.subagents;
+	release = Promise.withResolvers<void>();
+	try {
+		h.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage("Noted")));
+		assert.ok((await children.list()).some((agent) => agent.name === "worker" && agent.executable));
+		const child = await children.launch({ agent: "worker", context: "fresh", task: "probe" });
+		assert.equal((await children.status(child.childId))[0]?.taskId, child.taskId);
+		assert.equal((await children.wait(child.taskId, 5)).outcome, "running");
+		assert.equal(
+			h.session.messages.some((message) => message.role === "assistant"),
+			false,
+		);
+		await children.pause(child.childId);
+		h.session.agent.steer({
+			role: "user",
+			content: [{ type: "text", text: "Read this first" }],
+			timestamp: Date.now(),
+		});
+		const resumed = await children.resume(child.childId, "continue");
+		assert.equal(resumed.childId, child.childId);
+		assert.ok(resumed.taskId && resumed.taskId !== child.taskId);
+		assert.equal((await children.wait(resumed.taskId, 5)).outcome, "running");
+		h.session.agent.clearSteeringQueue();
+		const previous = await children.wait(child.taskId);
+		assert.equal(previous.currentTaskId, resumed.taskId);
+		await children.quit(child.childId);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
 
 test("a reopened parent rediscovers and resumes a script-launched child from its saved session", async () => {
 	const root = await mkdtemp(join(tmpdir(), "script-resume-"));

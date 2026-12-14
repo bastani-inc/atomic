@@ -23,6 +23,7 @@ const CONCURRENT_COMMANDS: ReadonlySet<string> = new Set([
 	"start_pending_recovery",
 	"start_pending_recovery_restore",
 	"stop_all_background",
+	"subagent",
 	// The terminal UI's last save waits on these; no queued prompt may hold them.
 	"leave_worktree_folder",
 	"return_to_worktree_folder",

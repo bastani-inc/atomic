@@ -16,6 +16,7 @@ import type { AtomicProviderCompat } from "../../core/model-capabilities.ts";
 import type { SaveCredentialOptions } from "../../core/model-runtime.js";
 import type { SessionEntry, SessionSummaryEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { OversizedSessionEntry } from "../../core/storage/session/types.js";
+import { createSubagentClient, type SubagentClient, type SubagentResponse } from "../../core/subagent-client.js";
 import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { ToolStatusReport } from "../../core/tool-status.js";
 import type {
@@ -57,6 +58,10 @@ export interface ModelInfo {
 export abstract class RpcClientApi {
 	protected abstract request(command: RpcCommandBody): Promise<RpcResponse>;
 	protected abstract data<T>(response: RpcResponse): T;
+
+	readonly subagents: SubagentClient = createSubagentClient(async (request) =>
+		this.data<SubagentResponse>(await this.request({ type: "subagent", request })),
+	);
 
 	/**
 	 * Send a prompt and return its disposition once accepted.

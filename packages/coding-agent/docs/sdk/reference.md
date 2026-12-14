@@ -1179,6 +1179,31 @@ interface LoadExtensionsResult {
 - `source`: `InputSource` metadata for `input` hooks.
 - `preflightResult`: callback `(success, disposition?)` invoked after preflight accepts (`"handled"`, `"queued"`, or `"started"`) or rejects the prompt.
 
+### Subagent client {#subagent-client}
+
+`session.subagents` and `rpcClient.subagents` implement the same `SubagentClient` methods. Each method returns a promise. If the session disables the [`subagent` tool](#tools), calls reject. See [Launch a subagent](/sdk#launch-a-subagent) for an example.
+
+| Method | Result |
+| --- | --- |
+| `list()` | Returns an array of agent summaries, including `name`, `description`, `executable`, and optional `defaultContext`. |
+| `launch({ agent, task?, context?, model?, heartbeatMs?, group? })` | Returns one child with `agent`, `childId`, `taskId`, and `state` (`"admitted"` or `"queued"`). A refusal rejects the promise. |
+| `status(id?)` | Returns an array of children with `childId`, `agent`, `state`, `resumable`, and optional `taskId`. Omit `id` for all children of this session. |
+| `wait(id, budgetMs?)` | Returns the run's `taskId`, `action: "wait"`, `outcome`, and optional `result`. The default budget is 30,000 ms. Use `0` for an immediate check. |
+| `pause(id)` | Stops the active turn, keeps queued messages, and returns the child. |
+| `quit(id)` | Stops the child gracefully and returns the child. You can resume it later. |
+| `resume(id, message?)` | Continues a resumable child with an optional instruction. Returns the child with the same `childId` and a new `taskId`. |
+
+Child records include `childId`, `agent`, and `state`. They can also include `taskId`, `intercomTarget`, and `intercomGroup`. To share an Intercom group across launches, use the same name, such as `group: "docs-review"`. Each `group: true` launch creates a separate group.
+
+Use `childId` for control. After a restart, read the current `taskId` from `status(childId)`. For `wait`, a `childId` selects the latest run and a `taskId` selects one specific run.
+
+Check `outcome` before you use the result:
+
+- `"running"` or `"stopped-waiting"`: The wait ended without a result. Neither outcome stops the child.
+- `"settled"`: Check `result.status` before you use `result.output`. For a failed or stopped run, inspect `result.reason`. If `currentTaskId` exists, `result` still describes the earlier run.
+
+For the `SubagentRequest` and `SubagentResponse` types on the wire, see [RPC subagent command](/rpc/protocol#subagent).
+
 ### Session disposal and lifecycle
 
 Always `await session.dispose()`. Disposal stops new admission immediately. It waits for active work, extension shutdown handlers, pending settings writes, pending notice-line saves, and lease release. It also waits a maximum of 5 seconds for in-flight extension transpile-cache writes that that session started.

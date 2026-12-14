@@ -91,6 +91,26 @@ A single `prompt` can trigger automatic retries, model fallbacks, compaction rec
 - **Do not stop on `agent_end`:** `agent_end` fires after one low-level agent loop finishes, even when a retry (`retryPending: true`), post-compaction continuation, or queued follow-up runs next.
 - **Wait for `agent_settled`:** `{ "type": "agent_settled", "aborted": false }` fires after the entire turn chain finishes with no automatic work remaining. Wait for `agent_settled` before closing stdin or treating a prompt as complete.
 
+### Wait for a subagent
+
+Use `rpcClient.subagents.wait()` for a child run, not the parent session's `agent_settled` event. After you [start the TypeScript client](/rpc/examples), you can launch a reviewer and check its progress:
+
+```typescript
+const { childId, taskId } = await rpcClient.subagents.launch({
+  agent: "codebase-analyzer",
+  context: "fresh",
+  task: "Find the CLI entry point.",
+});
+const run = await rpcClient.subagents.wait(taskId, 5_000);
+if (run.outcome === "settled" && !run.currentTaskId) {
+  console.log(run.result);
+} else {
+  console.log(await rpcClient.subagents.status(childId));
+}
+```
+
+Keep the subprocess open while the reviewer works. Only `list()` and `status()` use the client's `requestTimeoutMs` for subagent requests. For the JSON commands and responses, see [`subagent`](/rpc/protocol#subagent).
+
 ## Command execution and concurrency {#command-execution-and-concurrency}
 
 Atomic dispatches stdin frames across two lanes so cancellations and extension UI replies are not blocked behind slow commands. The following table compares the two lanes:
@@ -98,11 +118,11 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 | Lane | Commands | Behavior |
 | --- | --- | --- |
 | **Sequential first-in, first-out (FIFO) lane** | Ordinary commands (`get_state`, `set_model`, `switch_session`, `compact`, `set_snapshots`, `save_snapshot`, `prompt`, and similar commands) | Runs strictly one at a time in arrival order. `prompt` responds after preflight completes and detaches immediately so later commands run while the turn streams. In standalone RPC mode, `compact` holds this lane until compaction completes. |
-| **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, `find_queued_messages`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
+| **Concurrent / control lane** | Interrupts (`abort`, `cancel_login_provider`, `abort_compaction`, `abort_branch_summary`, `abort_retry`, `abort_bash`, `pause_queued_messages`, `resume_queued_messages`, `clear_queue`), `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `subagent`, `stop_all_background`, `find_queued_messages`) | Bypasses the sequential queue and runs immediately even while an ordinary command (such as `compact` or a slow `switch_session`) is in flight. |
 
 The first sequential frame starts synchronously, before Atomic reads the next line. As a result, an interrupt that you send immediately after a command cannot get ahead of the initialization of the command.
 
-A concurrent command does not wait for earlier ordinary commands. `find_queued_messages` reads the session store as it is when the lookup runs. As a result, it can run before an earlier `switch_session` loads a different session. Wait for the response of that command before you search the new session.
+A concurrent command does not wait for earlier ordinary commands. `find_queued_messages` reads the session store as it is when the lookup runs. As a result, it can run before an earlier `switch_session` loads a different session. Wait for the `switch_session` response before you search the new session or send a `subagent` command.
 
 A `prompt` response confirms only the preflight of the prompt. It does not confirm that its message was saved. As a result, when you wait for it, a lookup does not always find that message saved.
 

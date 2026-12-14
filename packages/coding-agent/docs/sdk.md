@@ -439,6 +439,38 @@ Intercom policies follow these rules:
 - **Validation:** Atomic trims surrounding whitespace from group names. Names cannot be empty, cannot exceed 1,024 characters, and cannot use the reserved names `"auto"` or `"true"` (case-insensitively). Atomic removes duplicates and self-references in `reachable` automatically.
 - **Live updates:** `setReachable()` updates live policy on the broker and leaves newly unreachable groups. Calling it on a session created without `intercom`, or passing an invalid group name or more than 1,000 reachable groups, throws `IntercomPolicyError` (which extends `TypeError`).
 
+### Launch a subagent {#launch-a-subagent}
+
+Use `session.subagents` to delegate work without asking the parent model to launch a child. The session that starts or resumes a run owns it and receives its heartbeats and completion notice. Keep that session open while the child works.
+
+For an independent review, start without the parent conversation. This example waits up to 10 seconds for the review:
+
+```typescript
+const { childId, taskId } = await session.subagents.launch({
+  agent: "codebase-analyzer",
+  context: "fresh",
+  task: "Check the README install command against package.json.",
+});
+
+const { outcome, result, currentTaskId } =
+  await session.subagents.wait(taskId, 10_000);
+if (outcome === "settled" && !currentTaskId) {
+  if (result?.status === "completed") console.log(result.output);
+  else console.error(result?.status, result?.reason);
+} else {
+  const [child] = await session.subagents.status(childId);
+  console.log(child?.state, child?.taskId);
+}
+```
+
+Save `childId` for control and recovery. A `taskId` identifies only one run. If the wait ends before the review finishes, wait again instead of launching another reviewer. See [Track subagents across runs](/orchestration#track-subagents-across-runs).
+
+If you omit `context`, Atomic uses the agent's default. The bundled `worker` defaults to `"fork"`. A fork includes the conversation through the last completed turn and all enabled parent tools. For a review with fewer tools, use `context: "fresh"` with a restricted agent.
+
+Teammates in the same Intercom group can [send findings directly](/subagents#peer-coordination), even if different sessions launched them. Use the recipient's `intercomTarget`, not its `taskId`. Group membership does not transfer ownership.
+
+For all methods and wait outcomes, see [Subagent client](/sdk/reference#subagent-client).
+
 ### Configure subagent children {#subagent-children}
 
 Subagent child sessions inherit the parent's `ModelRuntime`, settings, `agentDir`, `scopedModels`, `fallbackModels`, `customTools`, `resourceAdmission`, `humanInput`, and diagnostics. Working directory resolves in order: child `workspace`, child `cwd`, child `sessionManager.getCwd()`, then parent `cwd` or worktree.
