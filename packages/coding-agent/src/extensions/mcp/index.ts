@@ -1024,10 +1024,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const exposure = (["direct", "codemode", "deferred"] as const).find((candidate) => exposures.has(candidate));
 			const next = exposure ?? "hidden";
 			if (next === resourceToolsExposure || (resourceToolsExposure === undefined && next === "hidden")) return;
+			const inherited =
+				resourceToolsExposure === undefined ? latestContext?.subagentPolicy?.activeMcpResourceTools : undefined;
 			const wasDirect = resourceToolsExposure === "direct";
 			resourceToolsExposure = next;
 			const resourceDefinitions = createMcpResourceToolDefinitions({ exposure: next, servers: resourceServers });
 			for (const definition of resourceDefinitions) atomic.registerTool(definition);
+			if (inherited?.length && next !== "direct") atomic.setActiveTools([...atomic.getActiveTools(), ...inherited]);
 			// Hidden tools leave the declared tools when they are registered; only other exposures need this.
 			if (wasDirect && next !== "hidden") {
 				const names = new Set(resourceDefinitions.map((definition) => definition.name));

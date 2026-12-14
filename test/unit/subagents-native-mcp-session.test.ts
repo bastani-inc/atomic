@@ -39,6 +39,7 @@ async function nativeChild(
 		exposure?: McpExposure;
 		toolExposure?: Record<string, McpExposure>;
 		toolNames?: string[];
+		resources?: boolean;
 		listing?: Promise<void>;
 		bundledShim?: boolean;
 		trusted?: boolean;
@@ -68,7 +69,7 @@ async function nativeChild(
 			message.method === "initialize"
 				? {
 						protocolVersion: LATEST_PROTOCOL_VERSION,
-						capabilities: { tools: {} },
+						capabilities: { tools: {}, ...(options.resources ? { resources: {} } : {}) },
 						serverInfo: { name: "fixture", version: "1" },
 					}
 				: message.method === "tools/list"
@@ -272,6 +273,32 @@ test("a fork inherits positive selections and live activation, while fresh can r
 	}
 });
 
+test.each([
+	{ tools: undefined, mcpDirectTools: ["github/search_code"], expected: ["mcp__github__search_code"] },
+	{ tools: undefined, mcpDirectTools: [], expected: [] },
+	{ tools: ["mcp__github__delete_repo"], mcpDirectTools: [], expected: ["mcp__github__delete_repo"] },
+])(
+	"child selectors $mcpDirectTools supplement only explicitly named MCP tools $tools (#8193)",
+	async ({ tools, mcpDirectTools, expected }) => {
+		const { session: parent } = await nativeChild({});
+		try {
+			const inherit = parent.extensionRunner.createContext().getChildSessionOptions;
+			assert.ok(inherit);
+			const { session: child } = await nativeChild({ inherit, tools, mcpDirectTools });
+			try {
+				const isNative = (name: string) => name.startsWith("mcp__");
+				assert.deepEqual(child.getCallableToolNames().filter(isNative), expected);
+				assert.deepEqual(child.getActiveToolNames().filter(isNative), expected);
+				if (!tools) assert.ok(child.getActiveToolNames().includes("read"));
+			} finally {
+				child.dispose();
+			}
+		} finally {
+			parent.dispose();
+		}
+	},
+);
+
 test.each([{ tools: undefined }, { tools: ["mcp__github__read_file"] }])(
 	"a child with tools $tools cannot inherit a different raw MCP tool under the same provider name (#8193)",
 	async ({ tools }) => {
@@ -325,6 +352,39 @@ test.each([
 		}
 	},
 );
+
+test("a fresh child restores an active deferred MCP resource tool when it registers late (#8193)", async () => {
+	const config = { exposure: "deferred" as const, resources: true, toolNames: [] };
+	const { session: parent } = await nativeChild(config);
+	try {
+		const name = "read_mcp_resource";
+		const context = parent.extensionRunner.createContext();
+		const resolve = context.getChildSessionOptionsResolver?.();
+		assert.ok(resolve);
+		await resolve({ tools: [name] });
+		parent.setActiveToolsByName([name]);
+		assert.deepEqual(parent.getActiveToolNames(), [name]);
+		const inherit = context.getChildSessionOptions;
+		assert.ok(inherit);
+		const listing = Promise.withResolvers<void>();
+		const { session: child } = await nativeChild({ ...config, inherit, listing: listing.promise });
+		try {
+			assert.ok(!child.getCallableToolNames().includes(name));
+			const wait = child.extensionRunner.createContext().getChildSessionOptionsResolver?.();
+			assert.ok(wait);
+			listing.resolve();
+			await wait({ tools: [name] });
+			assert.ok(child.getCallableToolNames().includes("list_mcp_resources"));
+			assert.equal(child.getToolDefinition(name)?.exposure, "deferred");
+			assert.deepEqual(child.getActiveToolNames(), [name]);
+		} finally {
+			listing.resolve();
+			child.dispose();
+		}
+	} finally {
+		parent.dispose();
+	}
+});
 
 test("a fork inherits only the direct override on a hidden MCP server (#8193)", async () => {
 	const config = { exposure: "hidden", toolExposure: { search_code: "direct" } } as const;

@@ -112,6 +112,7 @@ export interface SubagentChildPolicy {
 	readonly tools?: readonly string[];
 	/** Server or server/tool selections. Undefined preserves MCP defaults; [] disables selector-based access. */
 	readonly mcpDirectTools?: readonly string[];
+	readonly activeMcpResourceTools?: readonly string[];
 	readonly mcpToolGrants?: readonly (import("../mcp-child-policy.ts").NativeMcpToolIdentity & {
 		readonly deferred: boolean;
 		readonly active: boolean;

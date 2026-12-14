@@ -16,6 +16,7 @@ import {
 import { getAtomicEnvValue } from "@bastani/atomic-ai/utils/provider-env";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { getAgentDir } from "../config.js";
+import { RESOURCE_TOOL_NAMES } from "../extensions/mcp/tool-records.js";
 import { nativeModuleProblem, nativeModuleUnavailable } from "../utils/native-module.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { isPowerShellAvailableAsync } from "../utils/shell.ts";
@@ -637,16 +638,29 @@ async function constructAgentSession(
 		options.noTools === "builtin" && options.parentToolPolicy?.inherit
 			? new Set<string>([...allToolNames, ...builtinDefaultToolNames])
 			: undefined;
+	const replaceInheritedMcp =
+		options.parentToolPolicy?.inherit && options.subagentPolicy?.mcpDirectTools !== undefined;
 	const allowedToolNames =
 		options.noTools === "all"
 			? []
 			: toolModifiers
 				? undefined
-				: options.tools?.filter((name) => !suppressedBuiltins?.has(name));
+				: options.tools?.filter(
+						(name) => !suppressedBuiltins?.has(name) && !(replaceInheritedMcp && isMcpToolName(name)),
+					);
 	const selectedToolNames = toolModifiers ? applyToolModifiers(defaultToolNames, toolModifiers) : allowedToolNames;
 	const inheritedActive = options.parentToolPolicy?.inherit
 		? new Set([...(options.parentToolNames ?? []), ...(options.parentHiddenTools ?? [])])
 		: undefined;
+	// A read-only workspace excludes the file-writing tools, which wins over any tool selection, also after a reload.
+	const excludedTools =
+		workspace?.sandbox === "read-only"
+			? [...(options.excludedTools ?? []), ...WORKSPACE_WRITE_TOOL_NAMES]
+			: options.excludedTools;
+	const isExcludedTool = excludedTools ? createToolNameMatcher(excludedTools) : undefined;
+	const initialActiveToolNames = (options.noTools === "all" ? [] : (selectedToolNames ?? defaultToolNames)).filter(
+		(name) => !isExcludedTool?.(name) && (!inheritedActive || inheritedActive.has(name)),
+	);
 	const intercomPolicy = sessionIntercomPolicyFor(options);
 	let subagentPolicy = options.subagentPolicy;
 	if (subagentPolicy && (subagentPolicy.depth ?? 0) >= 1) {
@@ -674,18 +688,12 @@ async function constructAgentSession(
 			mcpDirectTools:
 				mcpToolGrants?.map(({ server, tool }) => `${server}/${tool}`) ?? selectors ?? (allowedToolNames && []),
 			mcpToolGrants,
+			activeMcpResourceTools: inheritedActive
+				? initialActiveToolNames.filter((name) => RESOURCE_TOOL_NAMES.has(name))
+				: undefined,
 			...(parent?.codemodeRoutingOnly ? { codemodeRoutingOnly: true } : {}),
 		};
 	}
-	// A read-only workspace excludes the file-writing tools, which wins over any tool selection, also after a reload.
-	const excludedTools =
-		workspace?.sandbox === "read-only"
-			? [...(options.excludedTools ?? []), ...WORKSPACE_WRITE_TOOL_NAMES]
-			: options.excludedTools;
-	const isExcludedTool = excludedTools ? createToolNameMatcher(excludedTools) : undefined;
-	const initialActiveToolNames = (options.noTools === "all" ? [] : (selectedToolNames ?? defaultToolNames)).filter(
-		(name) => !isExcludedTool?.(name) && (!inheritedActive || inheritedActive.has(name)),
-	);
 	const childBuiltins = { ...options.builtins };
 
 	let agent: Agent;
