@@ -1,6 +1,7 @@
 import type { SkillCatalog } from "@bastani/atomic";
 import type { SubagentToolResult } from "../shared/types.js";
 import type { ManagementContext, ManagementScope } from "./agent-management.js";
+import { splitToolList } from "./agent-overrides.js";
 import type { AgentConfig, AgentDiscoveryOptions, AgentScope } from "./agents.js";
 import { discoverAgentsAll, parsePackageName } from "./agents.js";
 import { discoverAvailableSkills, resolveSkillsFromCatalog } from "./skills.js";
@@ -148,18 +149,7 @@ export async function skillsWarning(
 }
 
 export function parseTools(raw: string): { tools?: string[]; mcpDirectTools?: string[] } {
-	const tools: string[] = [];
-	const mcpDirectTools: string[] = [];
-	for (const item of parseCsv(raw)) {
-		if (item.startsWith("mcp:")) {
-			const direct = item.slice(4).trim();
-			if (direct) mcpDirectTools.push(direct);
-		} else tools.push(item);
-	}
-	return {
-		tools: tools.length ? tools : undefined,
-		mcpDirectTools: mcpDirectTools.length ? mcpDirectTools : undefined,
-	};
+	return splitToolList(parseCsv(raw));
 }
 
 export function applyAgentConfig(target: AgentConfig, cfg: Record<string, unknown>): string | undefined {

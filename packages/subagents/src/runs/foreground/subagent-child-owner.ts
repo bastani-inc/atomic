@@ -140,6 +140,9 @@ export function subagentChildOwnerOperations(
 			},
 			events,
 			getSessionName: () => live().pi.getSessionName(),
+			get getSettings() {
+				return live().pi.getSettings;
+			},
 			get getResourceLoaderInheritanceSnapshot() {
 				return live().pi.getResourceLoaderInheritanceSnapshot;
 			},

@@ -48,6 +48,7 @@ pub struct NativeChildSpec {
 #[napi(object)]
 pub struct NativeParentContext {
 	pub path: String,
+	pub max_depth: Option<u8>,
 	pub depth: u8,
 }
 
@@ -140,8 +141,12 @@ impl NapiSubagentControl {
 		parent: NativeParentContext,
 	) -> NativeAdmissionResult {
 		let result = (|| {
-			let parent =
-				ParentContext::new(parent.path, parent.depth).map_err(AdmissionRefusal::InvalidCwd)?;
+			let parent = ParentContext::with_limit(
+				parent.path,
+				parent.depth,
+				parent.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
+			)
+			.map_err(AdmissionRefusal::InvalidCwd)?;
 			let mut spec_value = ChildSpec::new(spec.task_name);
 			if let Some(agent_name) = spec.agent_name {
 				spec_value = spec_value.with_agent_name(agent_name);
@@ -263,10 +268,7 @@ impl NapiSubagentControl {
 	}
 }
 
-/// Hard ceiling on admitted child depth. Delegation is exactly one level:
-/// a top-level session admits a depth-1 child, and that child admits nothing.
-/// Not configurable.
-pub const MAX_DEPTH: u8 = 1;
+pub const DEFAULT_MAX_DEPTH: u8 = 3;
 /// Idle child runtimes one root control plane keeps loaded when no running
 /// capacity is configured. Active child turns are never limited by it.
 pub const DEFAULT_RESIDENT_RUNTIMES: usize = 1000;
@@ -359,8 +361,8 @@ pub struct Depth(u8);
 
 impl Depth {
 	pub fn new(value: u8) -> Result<Self, AdmissionRefusal> {
-		if value > MAX_DEPTH {
-			return Err(AdmissionRefusal::DepthExceeded(MAX_DEPTH));
+		if value > DEFAULT_MAX_DEPTH {
+			return Err(AdmissionRefusal::DepthExceeded(DEFAULT_MAX_DEPTH));
 		}
 		Ok(Self(value))
 	}
@@ -370,7 +372,14 @@ impl Depth {
 	}
 
 	pub fn child(self) -> Result<Self, AdmissionRefusal> {
-		Self::new(self.0.saturating_add(1))
+		self.child_with_limit(DEFAULT_MAX_DEPTH)
+	}
+
+	fn child_with_limit(self, limit: u8) -> Result<Self, AdmissionRefusal> {
+		if self.0 >= limit {
+			return Err(AdmissionRefusal::DepthExceeded(limit));
+		}
+		Ok(Self(self.0 + 1))
 	}
 }
 
@@ -436,14 +445,17 @@ impl AgentStatus {
 #[derive(Clone, Debug)]
 pub struct ParentContext {
 	path: ChildPath,
+	max_depth: u8,
 	depth: Depth,
 }
 
 impl ParentContext {
 	pub fn new(path: impl AsRef<str>, depth: u8) -> Result<Self, String> {
-		let path = ChildPath::new(path)?;
-		let depth = Depth::new(depth).map_err(|error| error.to_string())?;
-		Ok(Self { path, depth })
+		Self::with_limit(path, depth, DEFAULT_MAX_DEPTH)
+	}
+
+	fn with_limit(path: impl AsRef<str>, depth: u8, max_depth: u8) -> Result<Self, String> {
+		Ok(Self { path: ChildPath::new(path)?, depth: Depth(depth), max_depth })
 	}
 
 	pub fn path(&self) -> &ChildPath {

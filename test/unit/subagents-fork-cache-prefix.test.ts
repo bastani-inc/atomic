@@ -354,6 +354,8 @@ describe("a forked subagent continues its parent's cached request", () => {
 			const appended = added(parentLast.payload, forkFirst.payload);
 			assert.match(appended, /You are now a subagent started from the conversation above/);
 			assert.match(appended, /You are a child subagent, not the parent orchestrator/);
+			assert.match(appended, /Inherited task IDs do not give you control/);
+			assert.match(appended, /Work inline.*cannot launch or control subagents/);
 			assert.match(appended, /Run the checks/);
 			assert.match(appended, /child task/);
 			assert.doesNotMatch(appended, /Removed system prompt section/);
@@ -814,7 +816,8 @@ describe("a forked subagent continues its parent's cached request", () => {
 		assert.ok(extendsRequest(forkFirst, forkSecond), "a reopened fork reuses its whole request");
 		assert.match(added(forkFirst, forkSecond), /2026-11-21/);
 		assert.doesNotMatch(JSON.stringify(afterPolicy.system), /PROJECT_CONTEXT_SENTINEL|PARENT_SKILL_SENTINEL/);
-		assert.match(JSON.stringify(afterPolicy.system), /explicit fanout responsibility/);
+		assert.match(JSON.stringify(afterPolicy.system), /`subagent` tool is enabled.*below `subagents\.maxDepth`/);
+		assert.match(JSON.stringify(afterPolicy.system), /resume only subagents you launch/);
 	});
 });
 

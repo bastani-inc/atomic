@@ -39,7 +39,12 @@ import { childSessionStore } from "../../shared/child-session-store.js";
 import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
-import { getCurrentSubagentDepth, type IntercomEventBus, type RunSyncOptions } from "../../shared/types.js";
+import {
+	DEFAULT_SUBAGENT_MAX_DEPTH,
+	getCurrentSubagentDepth,
+	type IntercomEventBus,
+	type RunSyncOptions,
+} from "../../shared/types.js";
 import { noticeForUser } from "../../shared/user-notice.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
@@ -1471,6 +1476,8 @@ async function relaunchChild(
 		...(redispatch ? { redispatchDetachedCalls: true } : {}),
 		intercomEvents: deps.pi.events,
 		parentDepth: getCurrentSubagentDepth(ctx),
+		maxDepth:
+			ctx.subagentPolicy?.maxDepth ?? deps.pi.getSettings?.().subagents?.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH,
 		...(record.intercomTarget ? { intercomSessionName: record.intercomTarget } : {}),
 		...(supervisorAuthorization ? { supervisorAuthorization } : {}),
 		...(bridge?.active && bridge.orchestratorTarget && !redispatch

@@ -136,23 +136,21 @@ test("a run's parent depth reaches admission and the door refuses the level past
 			cwd: root,
 			runId: "depth-parent-below-limit",
 			sessionDir: join(root, "sessions", "below-limit"),
-			parentDepth: 0,
+			parentDepth: 3,
+			maxDepth: 4,
 			testSession: { output: "deep result" },
 		});
 
 		assert.equal(deepestAllowed.status, "ok");
 		const deepestControl = findSubagentControl("depth-parent-below-limit");
-		assert.equal(
-			deepestControl?.native.listChildren()[0]?.depth,
-			1,
-			"a top-level parent admits its child at the single permitted level",
-		);
+		assert.equal(deepestControl?.native.listChildren()[0]?.depth, 4, "a configured limit can exceed the default");
 
 		const beyondLimit = await runSingleInProcess(root, sampleAgent(), "inspect fixture", {
 			cwd: root,
 			runId: "depth-parent-at-limit",
 			sessionDir: join(root, "sessions", "at-limit"),
 			parentDepth: 1,
+			maxDepth: 1,
 			testSession: { output: "deep result" },
 		});
 
@@ -328,7 +326,12 @@ test("admission resolves restricted child management and explicit fanout policy"
 		assert.equal(result.admitted.policy.managementActions, "restricted");
 		assert.equal(result.admitted.policy.depth, 1);
 		assert.equal(result.admitted.policy.fanoutAuthorized, true);
-		const noFanout = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 0 });
+		const inherited = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 1 });
+		assert.equal(inherited.admitted?.policy.fanoutAuthorized, true);
+		const noFanout = await control.admitChildSession(
+			{ ...sampleSpec(root), tools: ["read"] },
+			{ path: "parent", depth: 0 },
+		);
 		assert.ok(noFanout.admitted);
 		assert.equal(noFanout.admitted.policy.managementActions, "restricted");
 		assert.equal(noFanout.admitted.policy.fanoutAuthorized, false);
@@ -337,7 +340,7 @@ test("admission resolves restricted child management and explicit fanout policy"
 	}
 });
 
-test("admission refuses a child whose parent already sits at the single permitted level", async () => {
+test("admission refuses a fourth layer by default", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-depth-"));
 	try {
 		const control = new SubagentControlRuntime({ path: "parent", depth: 0 }, root);
@@ -346,10 +349,10 @@ test("admission refuses a child whose parent already sits at the single permitte
 		assert.ok(admitted.admitted);
 		assert.equal(admitted.admitted.policy.depth, 1);
 
-		const result = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 1 });
+		const result = await control.admitChildSession(sampleSpec(root), { path: "parent", depth: 3 });
 		assert.equal(result.admitted, undefined);
 		assert.equal(result.refusal?.kind, "depthExceeded");
-		assert.equal(result.refusal?.maxDepth, 1);
+		assert.equal(result.refusal?.maxDepth, 3);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

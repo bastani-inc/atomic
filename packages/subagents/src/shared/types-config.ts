@@ -202,6 +202,7 @@ export interface RunSyncOptions {
 	outputMode?: OutputMode;
 	/** Current session depth passed to the in-process admission door. */
 	parentDepth?: number;
+	maxDepth?: number;
 	/** Override the agent's default model (format: "provider/id" or just "id") */
 	modelOverride?: string;
 	/**

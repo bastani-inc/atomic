@@ -293,6 +293,7 @@ export async function runParallelPath(
 			forked: params.context === "fork",
 			sessionStartTimeoutMs: deps.config.sessionStartTimeoutMs,
 			parentDepth: data.parentDepth,
+			maxDepth: data.maxDepth,
 			liveResults,
 			liveProgress,
 			onUpdate,

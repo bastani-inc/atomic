@@ -1,4 +1,5 @@
-export const SUBAGENT_TOOL_DESCRIPTION = `Delegate bounded specialist work to subagents or manage agent definitions while the parent remains in control.
+export const SUBAGENT_TOOL_DESCRIPTION = `Delegate bounded specialist work to subagents. Only the root session can create, update, or delete agent definitions.
+A child can delegate only with this tool enabled and below subagents.maxDepth (default 3 levels below the root; 1 disables nesting). Each session controls and resumes only its direct children and receives their status and completion notices in its own chat.
 EXECUTION (use exactly ONE mode):
 • Execution calls always start non-interactively, and every child runs in the background: the call returns once each child is admitted, with its childId, taskId, intercomTarget and intercomGroup (an intercomTarget without one means the launching session's home group), and the child reports by a completion notice when it ends.
 • Before executing, use { action: "list" } to inspect configured agents. Only execute agents listed as executable/non-disabled.

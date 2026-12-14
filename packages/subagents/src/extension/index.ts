@@ -74,7 +74,7 @@ import {
 	subagentChildRestoreNotices,
 } from "../runs/foreground/subagent-child-restore.js";
 import { createSubagentExecutor, type SubagentParamsLike } from "../runs/foreground/subagent-executor.js";
-import { resumeAwaitingSubagentChildren } from "../runs/foreground/subagent-run-control.js";
+import { canOwnSubagentChildren, resumeAwaitingSubagentChildren } from "../runs/foreground/subagent-run-control.js";
 import { bindSubagentTaskResumer } from "../runs/foreground/subagent-task-resumer.ts";
 import { formatDuration, shortenPath } from "../shared/formatters.js";
 import { resolveCurrentSessionId } from "../shared/session-identity.js";
@@ -513,8 +513,7 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			cleanupSessionArtifacts(ctx);
 			clearPendingForegroundControlNotices(state);
 			restoreSlashFinalSnapshots(ctx.sessionManager.getEntries(), atomic);
-			// A subagent's own session launches no children (#4395): it adds nothing to the child index.
-			if (!isSubagentChildSession(ctx)) releaseCards = bindSubagentChildCards(ctx);
+			if (canOwnSubagentChildren(ctx)) releaseCards = bindSubagentChildCards(ctx);
 		};
 		let unbindChildOwner: (() => void) | undefined;
 		let stopReleasedChildWakes: (() => void) | undefined;
@@ -534,7 +533,7 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			// recovery has restored them (#3760). Recovery takes these holds over; this never blocks session start. Only
 			// a session that was just opened has interrupted children: after a reload its running children are alive.
 			const opened = event.reason === "startup" || event.reason === "resume";
-			if (!isSubagentChildSession(ctx) && ctx.isPresentationOnly !== true) {
+			if (canOwnSubagentChildren(ctx) && ctx.isPresentationOnly !== true) {
 				let startWakes: ((crashLoopTripped?: boolean) => void) | undefined;
 				let ownerWriter: ReturnType<typeof subagentChildOwnerWriter> | undefined;
 				let crashLoopTripped = isSessionCrashLoopTripped(ctx.sessionManager);
@@ -606,9 +605,8 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			}
 		});
 		atomic.on("session_recovery_restore", async (_event, ctx) => {
-			// Subagent children never own children, and each session restores its children at most once.
 			const signal = ctx.getCurrentSessionSignal?.() ?? ctx.sessionSignal;
-			if (!lifecycle.isCurrent() || isSubagentChildSession(ctx) || restoredSessionChildren || signal?.aborted)
+			if (!lifecycle.isCurrent() || !canOwnSubagentChildren(ctx) || restoredSessionChildren || signal?.aborted)
 				return undefined;
 			restoredSessionChildren = true;
 			const writer = subagentChildOwnerWriter(atomic, ctx.sessionManager);

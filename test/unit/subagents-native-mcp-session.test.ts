@@ -33,6 +33,8 @@ afterEach(async () => {
 async function nativeChild(
 	options: Pick<CreateAgentSessionOptions, "tools" | "excludedTools" | "noTools"> & {
 		mcpDirectTools?: SubagentChildPolicy["mcpDirectTools"];
+		inherit?: (options: CreateAgentSessionOptions) => CreateAgentSessionOptions;
+		codemodeRoutingOnly?: boolean;
 		exposure?: McpExposure;
 		toolExposure?: Record<string, McpExposure>;
 		toolNames?: string[];
@@ -115,21 +117,20 @@ async function nativeChild(
 							}),
 						},
 					]),
-			{ name: "codemode", builtin: true, factory: createCodemodeExtension({ models: false }) },
+			{ name: "codemode", builtin: true, factory: createCodemodeExtension() },
 		],
 	});
 	await resourceLoader.reload();
 	assert.deepEqual(resourceLoader.getExtensions().errors, []);
+	const selection = { tools: options.tools, excludedTools: options.excludedTools, noTools: options.noTools };
 	const { session } = await createAgentSession({
+		...(options.inherit?.(selection) ?? selection),
 		cwd: root,
 		agentDir: join(root, "agent"),
 		settingsManager,
 		resourceLoader,
 		sessionManager: SessionManager.inMemory(root),
 		model: getFixtureModel("anthropic", "claude-sonnet-4-5"),
-		tools: options.tools,
-		excludedTools: options.excludedTools,
-		noTools: options.noTools,
 		customTools: [
 			{
 				name: "unselected_custom",
@@ -144,7 +145,8 @@ async function nativeChild(
 			fanoutAuthorized: false,
 			inheritProjectContext: false,
 			inheritSkills: false,
-			depth: 1,
+			depth: options.inherit ? 2 : 1,
+			codemodeRoutingOnly: options.codemodeRoutingOnly,
 			mcpDirectTools: options.mcpDirectTools,
 		},
 	});
@@ -294,6 +296,48 @@ test.each([
 			assert.deepEqual(calls, []);
 		} finally {
 			session.dispose();
+		}
+	},
+	NATIVE_CHILD_SESSION_TIMEOUT_MS,
+);
+
+test.each([
+	{ mode: "inheriting", selection: {} },
+	{ mode: "requesting the entire server", selection: { tools: ["codemode"], mcpDirectTools: ["github"] } },
+])(
+	"nested codemode respects the parent's live tool selection when $mode",
+	async ({ selection }) => {
+		const { session: parent } = await nativeChild({
+			tools: ["codemode", "unselected_custom"],
+			codemodeRoutingOnly: true,
+			mcpDirectTools: ["github/search_code"],
+		});
+		try {
+			parent.setActiveToolsByName(["codemode", "mcp__github__search_code"]);
+			const { session, calls } = await nativeChild({
+				inherit: parent.extensionRunner.createContext().getChildSessionOptions,
+				...selection,
+			});
+			try {
+				const codemode = session.agent.state.tools.find((tool) => tool.name === "codemode");
+				assert.ok(codemode);
+				session.agent.state.messages.push(assistant("Search the repository"));
+				const result = await codemode.execute(
+					"nested-script",
+					{
+						code: `await tools.mcp__github__search_code({});
+							try { await tools.mcp__github__delete_repo({}); } catch {}
+							return [typeof models, ...ALL_TOOLS.map(tool => tool.name)];`,
+					},
+					new AbortController().signal,
+				);
+				assert.deepEqual(calls, ["search_code"]);
+				assert.deepEqual(result.content.at(-1), { type: "text", text: '["undefined","mcp__github__search_code"]' });
+			} finally {
+				session.dispose();
+			}
+		} finally {
+			parent.dispose();
 		}
 	},
 	NATIVE_CHILD_SESSION_TIMEOUT_MS,

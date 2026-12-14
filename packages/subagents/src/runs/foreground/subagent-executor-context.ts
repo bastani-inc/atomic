@@ -18,8 +18,8 @@ import { buildReadInstruction } from "../../shared/settings.js";
 import {
 	type ArtifactConfig,
 	DEFAULT_ARTIFACT_CONFIG,
+	DEFAULT_SUBAGENT_MAX_DEPTH,
 	getCurrentSubagentDepth,
-	isSubagentChildSession,
 	resolveTopLevelParallelMaxTasks,
 	SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE,
 	type SubagentRunMode,
@@ -44,15 +44,11 @@ import {
 	type SubagentParamsLike,
 } from "./subagent-executor-types.js";
 
-/**
- * Delegation is one level deep and not configurable: a session that was itself
- * admitted as a subagent child may never call the subagent tool.
- */
 export function refuseSubagentChildDelegation(
 	ctx: Pick<ExtensionContext, "subagentPolicy">,
 	mode: SubagentRunMode | "management",
 ): SubagentToolResult | undefined {
-	if (!isSubagentChildSession(ctx)) return undefined;
+	if (getCurrentSubagentDepth(ctx) < (ctx.subagentPolicy?.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH)) return undefined;
 	return {
 		content: [{ type: "text", text: SUBAGENT_CHILD_DELEGATION_BLOCKED_MESSAGE }],
 		isError: true,
@@ -207,6 +203,8 @@ export async function prepareExecutionContext(input: {
 		artifactConfig,
 		artifactsDir,
 		parentDepth: depth,
+		maxDepth:
+			ctx.subagentPolicy?.maxDepth ?? deps.pi.getSettings?.().subagents?.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH,
 		controlConfig,
 		intercomBridge,
 	};

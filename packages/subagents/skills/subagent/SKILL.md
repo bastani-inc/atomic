@@ -5,7 +5,7 @@ description: "Delegate bounded specialist work to builtin or custom subagents th
 
 # Subagent
 
-This skill is for the main parent orchestrator only. Do not inject or follow it inside spawned child subagents: the parent owns delegation, orchestration, review fanout, and writer launches, while child subagents execute concrete role-specific tasks without delegating further.
+Delegate only with the `subagent` tool enabled and below `subagents.maxDepth` in `settings.json`. The main session is at depth `0`. The default limit is `3` levels below it. A limit of `1` permits direct children but disables nesting. If you cannot delegate, work inline.
 
 Use bounded specialist delegation when isolation, parallelism, or specialist expertise adds value. Keep interactive, exploratory, conceptual, and conversation-led work inline. For multi-round independent work, coordinate children from codemode and continue from their completion notices.
 
@@ -103,16 +103,16 @@ With the default Intercom bridge, each subagent can call `intercom` and `contact
 
 - **Default to peer-to-peer (swarm) coordination:** children in the same parallel batch or named `group` share an Intercom group. Siblings discover each other with `intercom({ action: "list" })` and `send`/`ask` directly to exchange file paths, reproductions, ownership claims, and evidence-backed challenges rather than routing through the supervisor.
 - **Escalate decisions upward:** reserve `contact_supervisor` (`need_decision`, `interview_request`, `progress_update`) for supervisor decisions; answer inbound asks with `intercom({ action: "reply", message })`.
-- **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. The parent isn't added to that group: answer the children's questions with `intercom` `reply`, and `join` their `intercomGroup` before sending them anything else (a parent with a host-set Intercom reach policy already reaches its children's groups and can't join groups outside that reach). Message a child at its `intercomTarget`, never a `taskId`. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
+- **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. The parent isn't added to that group: answer the children's questions with `intercom` `reply`, and `join` their `intercomGroup` before sending them anything else (a parent with a host-set Intercom reach policy already reaches its children's groups and can't join groups outside that reach). Message a child at its `intercomTarget`, never a `taskId`. To scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
 - **Noninteractive children:** `intercom` `ask` cannot revive a terminated child; use `subagent({ action: "resume", id, message })` or a fresh launch.
 
 ## Manage custom agents
 
-Create, inspect, update, or delete user/project agents with `subagent({ action: "list" | "get" | "create" | "update" | "delete", ... })`. Optional `package` metadata registers the runtime name as `{package}.{name}`. Prefer `subagents.agentOverrides` for small tweaks to builtins.
+Only the main session can create, update, or delete agent definitions. To inspect a definition, use `list` or `get`. In the main session, manage user and project agents with `subagent({ action: "list" | "get" | "create" | "update" | "delete", ... })`. Optional `package` metadata registers the runtime name as `{package}.{name}`. Prefer `subagents.agentOverrides` for small tweaks to builtins.
 
 ## Key constraints
 
-- **One-level delegation:** children can call only `list`, `get`, `models`, `status`, and `wait`; launches and run controls (`pause`, `resume`, `quit`) are refused inside any child.
+- **Task ownership:** Each session receives status and completion notices in its own chat. Use `status`, `wait`, `pause`, `quit`, and `resume` only for subagents you launch. A fork does not transfer control of tasks from the inherited conversation.
 - **Forked history:** forking requires at least one settled parent turn and carries the parent's sent project context and skills while still enforcing the child's own tool policy.
 
 ## Bundled reference

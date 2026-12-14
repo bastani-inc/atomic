@@ -402,6 +402,7 @@ async function launchSingleInProcess(
 	const parent: ParentContext = {
 		path: options.runId,
 		depth: options.parentDepth ?? 0,
+		maxDepth: options.maxDepth,
 		getChildSessionOptions: options.getChildSessionOptions,
 		resourceLoaderInheritanceSnapshot: options.resourceLoaderInheritanceSnapshot,
 		...(options.intercomGroup ? { intercomGroup: options.intercomGroup } : {}),
@@ -462,7 +463,7 @@ async function launchSingleInProcess(
 		...(options.resumeSession ? { resumeSession: true } : {}),
 		...(options.resumeFollowUps?.length ? { resumeFollowUps: options.resumeFollowUps } : {}),
 		...(options.resumeTaskLiteral ? { resumeTaskLiteral: true } : {}),
-		...(options.releaseWhenWaiting ? { releaseWhenWaiting: options.releaseWhenWaiting } : {}),
+		...(parent.depth === 0 && options.releaseWhenWaiting ? { releaseWhenWaiting: options.releaseWhenWaiting } : {}),
 		...(options.onBeforeRelease ? { onBeforeRelease: options.onBeforeRelease } : {}),
 		...(options.resumeToolResults?.length ? { resumeToolResults: options.resumeToolResults } : {}),
 		...(options.resumeLateToolResults?.length ? { resumeLateToolResults: options.resumeLateToolResults } : {}),

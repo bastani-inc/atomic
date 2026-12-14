@@ -78,7 +78,7 @@ The following table maps each legacy workflow construct to its equivalent in the
 | `ctx.parallel`, loops, and retries | `tasks` batches, explicit round caps, and checks between completion notices (plus [Intercom](/intercom) `group` for peers). |
 | `ctx.tool` and deterministic helpers | Reviewed files in `scripts/` with validated arguments, timeouts, and exit checks. |
 | Inputs, `ctx.ui`, and approvals | Skill arguments and defaults plus `ask_user_question` steps (an unanswered approval never counts as consent). |
-| Nested `ctx.workflow` | Separately converted skill called by name (the main session still owns all subagent launches). |
+| Nested `ctx.workflow` | Separate skill that you call by name. Each session controls only the [subagents it launches](/subagents#delegation-boundaries). |
 | Structured outputs, `ctx.exit`, and blocked states | Per-subagent output files validated in codemode, stopping on failure or missing prerequisites. |
 
 Running the converted skill starts fresh work; earlier workflow run IDs cannot resume retired checkpoints. Before repeating external side effects, check what already ran (see [What survives interruption](/orchestration#what-survives-interruption)).

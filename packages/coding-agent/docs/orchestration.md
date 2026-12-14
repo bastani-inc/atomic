@@ -119,7 +119,7 @@ Follow these rules when writing codemode orchestration snippets:
   });
   ```
 
-- **Keep delegation one level deep.** Only the main session launches subagents. If a subagent finds follow-up work, it reports back so the main session can launch the next batch.
+- **Control only the subagents you launch.** A subagent can delegate if it has the `subagent` tool and its depth is below `subagents.maxDepth`. By default, Atomic permits three levels below the main session. A value of `1` disables nesting. Each launching session receives status and completion notices in its own chat. Use that session to pause, quit, or resume its direct children. See [Delegation boundaries](/subagents#delegation-boundaries).
 - **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. The main session is not added to these groups (see [Message subagents in another group](#message-subagents-in-another-group)). Keep independent reviewers ungrouped until each reaches an independent verdict.
 - **Track long runs with progress files.** Pass `progress: true` to give a long-running writer an isolated `progress.md` outside your checkout. Progress notes help with handoffs, not as proof that checks passed.
 - **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. To stop a subagent, call `quit` with its `childId` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits):

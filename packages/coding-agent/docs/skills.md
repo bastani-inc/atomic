@@ -292,7 +292,7 @@ The following table lists every bundled skill:
 | `research-codebase` | Auto or `/skill:research-codebase` | Document a codebase as-is into a research directory for historical context. |
 | `show-me` | Auto or `/skill:show-me` | Explain a topic visually with diagrams, code sketches, and focused HTML artifacts. |
 | `skill-creator` | Auto or `/skill:skill-creator` | Create, edit, benchmark, and optimize custom skills and their trigger descriptions. |
-| `subagent` | Auto or `/skill:subagent` (parent only) | Delegate focused work to built-in or custom subagents in single, parallel, or forked runs. |
+| `subagent` | Auto or `/skill:subagent` | Delegate focused work to built-in or custom subagents within [the depth limit](/subagents#delegation-boundaries). |
 | `tdd` | Auto or `/skill:tdd` | Follow red-green-refactor test-driven development and audit existing test suites. |
 | `teach` | Auto or `/skill:teach` | Combine `how` and `why` analysis to explain a change or subsystem plainly. |
 | `technical-documentation` | Auto or `/skill:technical-documentation` | Write, review, or audit developer docs (READMEs, guides, tutorials, API references, CLI help, and release notes) with Google's developer documentation style guide. |
@@ -336,7 +336,7 @@ Source-qualified aliases exist only while a name collision exists. If only one s
 Keep these selection rules in mind:
 
 - **Qualified selection is exact:** An unknown or ambiguous qualified selector (such as `/skill:review@missing`) reports an error and never falls back to the bare winner. Atomic leaves the original `/skill:...` text unexpanded and sends it verbatim to the model.
-- **Subagent overrides:** Subagent definitions and per-call `skills` overrides accept the same selectors. They resolve them against the loaded skills of the child. The child result reports missing or ambiguous selectors. The parent-only `subagent` skill cannot be injected into a child, even with `subagent@builtin`.
+- **Subagent overrides:** Subagent definitions and per-call `skills` overrides accept the same selectors. They resolve them against the loaded skills of the child. The child result reports missing or ambiguous selectors. Atomic excludes `subagent` from skill injection, even with `subagent@builtin`. A child needs the `subagent` tool, not the skill, to [delegate work](/subagents#delegation-boundaries).
 - **Technical format:** For tie-breaking qualifier rules, the `<skill>` XML wrapper format, and programmatic inspection from extensions and Remote Procedure Call (RPC) clients, see [Collision qualifiers and expansion](/skills/reference#collision-qualifiers-and-expansion).
 
 To turn `/skill:` autocomplete suggestions on or off, use `/settings` or set `enableSkillCommands` in [`settings.json`](/settings) (default `true`):

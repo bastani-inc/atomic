@@ -1596,6 +1596,10 @@ export function controlSubagentChildren(
 	);
 }
 
+export function canOwnSubagentChildren(ctx: ExtensionContext): boolean {
+	return !isSubagentChildSession(ctx) || ctx.subagentPolicy?.fanoutAuthorized === true;
+}
+
 /**
  * Recovery, when a session is opened at startup or by resume, of the paused and quit children it launched, as
  * `resumeInFlight` selects: `ask` confirms once and lists them, `auto` resumes them, and each resumes through the
@@ -1609,7 +1613,7 @@ export async function resumeAwaitingSubagentChildren(
 	isCurrent: () => boolean,
 ): Promise<void> {
 	if (mode === "never" || ctx.isPresentationOnly === true) return;
-	if (isSubagentChildSession(ctx)) return;
+	if (!canOwnSubagentChildren(ctx)) return;
 	if (mode === "ask" && (ctx.hasUI === false || typeof ctx.ui?.confirm !== "function")) return;
 	const notify = (message: string, type: "info" | "warning"): void => {
 		try {

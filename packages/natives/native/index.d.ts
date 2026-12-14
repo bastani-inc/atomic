@@ -1304,6 +1304,7 @@ export interface NativeExecutionGuardResult {
 
 export interface NativeParentContext {
   path: string
+  maxDepth?: number
   depth: number
 }
 

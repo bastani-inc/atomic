@@ -58,6 +58,8 @@ describe("in-process child prompt construction", () => {
 		try {
 			assert.match(session.systemPrompt, new RegExp(CHILD_SUBAGENT_BOUNDARY_INSTRUCTIONS));
 			assert.doesNotMatch(session.systemPrompt, new RegExp(CHILD_FANOUT_BOUNDARY_INSTRUCTIONS));
+			assert.match(session.systemPrompt, /Work inline.*cannot launch or control subagents/);
+			assert.match(session.systemPrompt, /Do not create, update, or delete agent definitions/);
 			assert.doesNotMatch(session.systemPrompt, /PROJECT_CONTEXT_SENTINEL/);
 			assert.doesNotMatch(session.systemPrompt, /inherited-skill/);
 			assert.doesNotMatch(session.systemPrompt, /<skill name=["']subagent["']/);
@@ -110,7 +112,11 @@ describe("in-process child prompt construction", () => {
 		const session = await createChildSession({ fanoutAuthorized: true }, SessionManager.inMemory(root));
 		try {
 			assert.match(session.systemPrompt, new RegExp(CHILD_FANOUT_BOUNDARY_INSTRUCTIONS));
-			assert.doesNotMatch(session.systemPrompt, /You are a child subagent, not the parent orchestrator/);
+			assert.doesNotMatch(session.systemPrompt, /cannot launch or control subagents|explicit fanout responsibility/);
+			assert.match(session.systemPrompt, /`subagent` tool is enabled.*below `subagents\.maxDepth`/);
+			assert.match(session.systemPrompt, /resume only subagents you launch/);
+			assert.match(session.systemPrompt, /status and completion notices in your own chat/);
+			assert.match(session.systemPrompt, /Do not create, update, or delete agent definitions/);
 			assert.match(session.systemPrompt, /PROJECT_CONTEXT_SENTINEL/);
 			assert.match(session.systemPrompt, /inherited-skill/);
 			assert.doesNotMatch(session.systemPrompt, /<skill name=["']subagent["']/);

@@ -67,6 +67,7 @@ import {
 	mandatoryLoaderCoversBuiltins,
 	withMandatoryResourceLoader,
 } from "./mandatory-resource-loader.ts";
+import { getNativeMcpToolIdentity, matchesMcpDirectToolSelection } from "./mcp-child-policy.ts";
 import {
 	convertToLlm,
 	convertToLlmWithForkBoundaries,
@@ -642,17 +643,31 @@ async function constructAgentSession(
 					? undefined
 					: [...options.tools];
 	const intercomPolicy = sessionIntercomPolicyFor(options);
-	const subagentPolicy =
-		options.subagentPolicy && (options.subagentPolicy.depth ?? 0) >= 1
-			? {
-					...options.subagentPolicy,
-					tools: allowedToolNames,
-					mcpDirectTools:
-						options.noTools === "all"
-							? []
-							: (options.subagentPolicy.mcpDirectTools ?? (allowedToolNames === undefined ? undefined : [])),
-				}
-			: options.subagentPolicy;
+	let subagentPolicy = options.subagentPolicy;
+	if (subagentPolicy && (subagentPolicy.depth ?? 0) >= 1) {
+		const selectors = subagentPolicy.mcpDirectTools;
+		const parent = options.parentToolPolicy;
+		let mcpDirectTools = selectors ?? (allowedToolNames === undefined ? undefined : []);
+		if (options.noTools === "all") mcpDirectTools = [];
+		else if (parent?.mcpTools) {
+			mcpDirectTools = parent.mcpTools
+				.filter(({ server, tool }) =>
+					selectors ? matchesMcpDirectToolSelection(selectors, server, tool) : parent.inherit,
+				)
+				.map(({ server, tool }) => `${server}/${tool}`);
+		}
+		subagentPolicy = {
+			...subagentPolicy,
+			fanoutAuthorized:
+				subagentPolicy.fanoutAuthorized &&
+				options.builtins?.subagents !== false &&
+				(!selectedToolNames || createToolNameMatcher(selectedToolNames)("subagent")) &&
+				!createToolNameMatcher(options.excludedTools ?? [])("subagent"),
+			tools: allowedToolNames,
+			mcpDirectTools,
+			...(parent?.codemodeRoutingOnly ? { codemodeRoutingOnly: true } : {}),
+		};
+	}
 	// A read-only workspace excludes the file-writing tools, which wins over any tool selection, also after a reload.
 	const excludedTools =
 		workspace?.sandbox === "read-only"
@@ -663,12 +678,6 @@ async function constructAgentSession(
 		(name) => !isExcludedTool?.(name),
 	);
 	const childBuiltins = { ...options.builtins };
-	const childExcludedTools = [
-		...(excludedTools ?? []),
-		...(allowedToolNames === undefined
-			? [...allToolNames].filter((name) => !initialActiveToolNames.includes(name))
-			: []),
-	];
 
 	let agent: Agent;
 
@@ -1161,6 +1170,11 @@ async function constructAgentSession(
 			snapshotsOptions: options.snapshots,
 			snapshotOpening,
 			childSessionOptions: (child) => {
+				const active = session.getActiveToolNames();
+				const callable = session.getCallableToolNames();
+				const enabled = new Set([...active, ...callable]);
+				const registered = session.getAllTools().map((tool) => tool.name);
+				const available = new Set([...allToolNames, ...registered]);
 				const parentScopedModels = session.scopedModels;
 				const scopeGate =
 					parentScopedModels.length > 0
@@ -1186,7 +1200,7 @@ async function constructAgentSession(
 							builtins: childBuiltins,
 							tools: allowedToolNames,
 							noTools: options.noTools,
-							excludedTools: childExcludedTools,
+							excludedTools: [...(excludedTools ?? []), ...[...available].filter((name) => !enabled.has(name))],
 							customTools: options.customTools,
 							extensionBindings: session.extensionRunner.getChildHostBindings(),
 							parentCommandTaskOwner: childCommandTaskOwner,
@@ -1200,15 +1214,26 @@ async function constructAgentSession(
 								resourceLoader.getInheritanceSnapshot?.().reportUnreadableContextFiles,
 						},
 						child,
-						session.getAllTools().map((tool) => tool.name),
+						registered,
 						builtinDefaultToolNames,
 					),
-					parentHiddenTools: session
-						.getActiveToolNames()
-						.filter((name) => isToolDeclarationHidden(session as unknown as AgentSessionInternalSurface, name)),
-					parentToolNames: session
-						.getActiveToolNames()
-						.filter((name) => !isToolDeclarationHidden(session as unknown as AgentSessionInternalSurface, name)),
+					parentToolPolicy: {
+						codemodeRoutingOnly: subagentPolicy?.codemodeRoutingOnly,
+						inherit: child.tools === undefined,
+						mcpTools:
+							allowedToolNames === undefined && subagentPolicy?.mcpDirectTools === undefined
+								? undefined
+								: callable.flatMap((name) => {
+										const definition = session.getToolDefinition(name);
+										return definition ? (getNativeMcpToolIdentity(definition) ?? []) : [];
+									}),
+					},
+					parentHiddenTools: active.filter((name) =>
+						isToolDeclarationHidden(session as unknown as AgentSessionInternalSurface, name),
+					),
+					parentToolNames: active.filter(
+						(name) => !isToolDeclarationHidden(session as unknown as AgentSessionInternalSurface, name),
+					),
 				};
 			},
 			scopedModels: options.scopedModels,

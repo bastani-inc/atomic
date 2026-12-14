@@ -99,24 +99,24 @@ Choose the right context mode and Git worktree isolation before launching writer
 ### Fresh versus forked context {#fresh-vs-forked-context}
 
 - **`context: "fresh"`** starts an isolated child session with only the agent's prompt and task. Use `fresh` for independent research and adversarial reviews.
-- **`context: "fork"`** branches from your main session's latest settled turn. If Atomic cannot fork the main session, it fails immediately. An example is an empty session with no settled turn. It does not silently change to `fresh`. A forked subagent gets the model, thinking level, active tool changes, and saved tool outputs of the main session. It does not get control of other subagents, and does not replay Intercom cards.
+- **`context: "fork"`** branches from the launching session's latest settled turn. If the session has no settled turn, Atomic refuses the launch instead of changing to `fresh`. The fork inherits the launching session's model, thinking level, active tool changes, and saved tool outputs. It does not replay Intercom cards or gain control of tasks in the inherited conversation.
 
 <Warning>
 If you omit `context` on a parallel `tasks` batch and **any** agent declares `defaultContext: fork` (such as `worker`), the **entire batch** runs in forked context. Pass `context: "fresh"` explicitly when you want fresh-context siblings alongside `worker`, or launch `worker` in a separate call.
 </Warning>
 
-Use `fork` when a subagent needs decisions already made in your main chat. A forked subagent sends the exact prefix that the main session sent last: the system prompt, project context, skills, tools, and messages. After it, the subagent sends its own role, a brief handoff note, and its task.
+Use `fork` when a subagent needs decisions from the launching session. A forked subagent sends the exact prefix that the launching session sent last: the system prompt, project context, skills, tools, and messages. After it, the subagent sends its own role, a brief handoff note, and its task.
 
-- On the same model and thinking level, its first request uses the prompt cache of the main session again. It pays only for the new suffix.
+- On the same model and thinking level, its first request reuses the launching session's prompt cache. It pays only for the new suffix.
 - On a different model or provider, it does not share that cache.
 - On a different thinking level, it can share only part of the cache.
 
-In a fork, `inheritProjectContext` and `inheritSkills` do not hide what the main session already sent. Those flags apply only to `fresh` subagents. The tool allowlist of the subagent still applies:
+In a fork, `inheritProjectContext` and `inheritSkills` do not hide what the launching session already sent. Those flags apply only to `fresh` subagents. The tool allowlist of the subagent still applies:
 
 - A call to a tool that is not allowed returns an error that names the allowed tools.
 - Call model-only tools such as `contact_supervisor` directly. Use `codemode` for other child tools that the provider cannot add to the initial tool list.
 
-Fresh subagents inherit the main session's model registry, authentication, and workspace discovery settings. A subagent's tool list can only narrow permissions, never widen them beyond the main session.
+Fresh subagents inherit the launching session's model registry, authentication, and workspace discovery settings. A subagent's tool list can only narrow the permissions of the launching session.
 
 ### Temporary worktrees {#temporary-worktrees}
 
@@ -329,13 +329,13 @@ A background subagent is **released** when it waits more than one minute on one 
 The operation continues to run. The subagent releases its session resources, and wakes automatically when the result arrives. Released subagents behave as follows:
 
 - **What you see.**
-  - Main chat shows a dim notice (`◌ SUBAGENT_NAME is waiting on TOOL_NAME (CALL_ID)`) without starting a model turn. `/tasks`, the agent panel, and the launch card list it under **Waiting** with `◌`, and `subagent({ action: "status" })` reports `released · waiting on TOOL_NAME (CALL_ID)`.
+  - The launching session shows a dim notice (`◌ SUBAGENT_NAME is waiting on TOOL_NAME (CALL_ID)`) without starting a model turn. `/tasks`, the agent panel, and the launch card list it under **Waiting** with `◌`, and `subagent({ action: "status" })` reports `released · waiting on TOOL_NAME (CALL_ID)`.
   - The subagent can wait on a question (`contact_supervisor` or `intercom` `ask`). Then the notice that the model sees also names the pending ask ID for `intercom` `reply` (`replyTo`). The call ID is not an ask ID. To see that ID, expand the card of the question in chat.
 - **Questions are already sent.**
   - A subagent releases on a question only after the question is delivered to its recipient (or queued for an away supervisor in `contact_supervisor`). An `intercom` `ask` to an away recipient returns immediately with the question queued and does not release the subagent.
   - Do not send the question again because the subagent was released. It wakes automatically in these cases: the answer or a failure arrives, the deadline passes, a different message arrives, or you resume it.
 - **When it runs again.**
-  - A woken subagent runs as a new task under the same child ID and Intercom name. Main chat shows one notice, and does not start a model turn: `◯ NAME resumed · REASON`. `NAME` is its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`. To see the new task, the task it replaces, the child ID, and the Intercom target, press `Ctrl+O`. The model gets the same facts.
+  - A woken subagent runs as a new task under the same child ID and Intercom name. The launching session shows one notice without starting a model turn: `◯ NAME resumed · REASON`. `NAME` is its Intercom name without the `subagent-` prefix, such as `builder-6cdcd805-1`. To see the new task, the task it replaces, the child ID, and the Intercom target, press `Ctrl+O`. The model gets the same facts.
   - `REASON` is `result arrived`, `message arrived`, `resume requested` (from its own chat), or `session restored` (on session reopen). Subagents waking within 250 ms share one notice, and calling `resume` directly returns the replacement task in its tool result without adding a notice.
   - Notices that arrive one after the other fold into one summary line that names who sent the message, such as `▸ builder-6cdcd805-1 resumed — message from build-bot`. See [Interact with the transcript](/usage#interact-with-the-transcript).
 - **Inspecting, waking, or holding.** Opening a released subagent shows its saved transcript without waking it. Press `Alt+W` (or click `· alt+w opens it`) to inspect its newest waited shell in `/tasks`. Sending a message in its view or calling `resume` wakes it immediately. Pressing `x` twice or calling `pause` or `quit` disables auto-wake and holds arriving results until you `resume`.
@@ -436,7 +436,7 @@ Tune parallel limits and group boundaries when running large subagent batches:
 
 ### Launch subagents from codemode scripts {#from-codemode-scripts}
 
-When both `codemode` and `subagent` are active, `tools.subagent()` launches the same background subagents and resolves at admission, not completion. Admitted subagents belong to the main session and keep running even if the script returns, throws, or times out. Separate `tools.subagent()` calls are not merged automatically; pass `tasks: [...]` for a parallel batch.
+When both `codemode` and `subagent` are active, `tools.subagent()` launches the same background subagents and resolves at admission, not completion. Admitted subagents belong to the launching session and keep running even if the script returns, throws, or times out. Separate `tools.subagent()` calls are not merged automatically; pass `tasks: [...]` for a parallel batch.
 
 The following script launches two workers in a shared Intercom group and saves their launch receipts:
 
@@ -461,7 +461,7 @@ Keep these script-mode rules in mind:
   - `wait` returns `outcome: "settled"`, `"running"`, or `"stopped-waiting"` (when the script's signal aborts; script timeouts cancel `wait`, not the subagent). On settled results, non-released `pause` and `quit` stops resolve to `result.status: "paused"` (`result.reason: "pause"` or `"quit"`), while a released child resolves to `result.status: "cancelled"`.
   - A released attempt keeps no output of its own, because its session continues in the waking attempt. Its `result.reason` names `/tasks TASK_ID`, where you can read its transcript.
   - `wait` reports only the named task. When the child has moved to a newer task, the settled result keeps the `result` of the earlier attempt. It adds `currentTaskId` and `currentState` (such as `"running"`). A direct `wait` also adds them on its last line.
-- **Inspect and control.** Call `list`, `get`, `models`, and `status`. After you open a session again, compare `children` in `status`, and read the current `taskId` of each subagent there. Call `pause`, `quit`, or `resume` with `id`. For `pause` and `quit`, you can also use `all: true`. Creating, updating, or deleting agent definitions requires a direct tool call.
+- **Inspect and control.** Call `list`, `get`, `models`, and `status`. After you open a session again, compare `children` in `status`, and read the current `taskId` of each subagent there. Call `pause`, `quit`, or `resume` with `id`. For `pause` and `quit`, you can also use `all: true`. Only the main session can create, update, or delete agent definitions through a direct tool call.
 - **Temporary worktrees.** `status` can report `finishing` while `wait` still returns `running`. Check `worktreeNote` or `worktreeNotes` in script results before deleting any temporary worktree directory.
 
 ## Configure defaults and start timeouts
@@ -491,7 +491,17 @@ For SDK configuration (`createAgentSession`, `builtins: { subagents: false }`, `
 
 ## Delegation boundaries
 
-Delegation is fixed at one level. Only the main session can launch, `pause`, `resume`, or `quit` subagents. Restricted subagents cannot `create`, `update`, or `delete` agent definitions. Subagents can still run background shells (nested beneath them in the agent panel) and inspect status with `list`, `get`, `status`, and `wait`. Subagent prompts omit parent orchestration artifacts and prior control traffic.
+`subagents.maxDepth` limits the number of levels below the main session. The main session is the root at depth `0`. Its direct children have depth `1`. The default limit of `3` permits three levels of subagents. At the limit, a subagent must do its work directly.
+
+To disable nesting but keep direct children, use this setting in `~/.atomic/agent/settings.json` or `.atomic/settings.json`:
+
+```json
+{ "subagents": { "maxDepth": 1 } }
+```
+
+Both `fresh` and `fork` subagents need the `subagent` tool and a depth below the limit to delegate. Each session can use `status`, `wait`, `pause`, `quit`, and `resume` only for subagents it launches. The launching session receives status and completion notices in its own chat. Subagents cannot create, update, or delete agent definitions.
+
+For example, if a `worker` launches a `codebase-analyzer`, open the worker's chat in `/tasks` to inspect the analysis. The worker can resume the analyzer. The main session can resume the worker, not the analyzer.
 
 <Note>
 **Removed acceptance-gate fields.** Remove `acceptance` or `completionGuard: false` from older calls or agent files. Tool-based updates remove `completionGuard` automatically. Put the required tests, commands, or evidence checks directly in the task prompt.
