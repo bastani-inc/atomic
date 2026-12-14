@@ -564,7 +564,6 @@ export {
 	createGatewayBindingFetch,
 	type GatewayBindingFetchOptions,
 } from "./core/cloudflare-gateway-binding.ts";
-
 export {
 	type BranchPreparation,
 	type BranchSummaryResult,
@@ -1087,6 +1086,17 @@ export {
 	type StructuredOutputRequest,
 	type StructuredOutputResult,
 } from "./core/structured-output/index.js";
+export type {
+	SubagentClient,
+	SubagentLaunch,
+	SubagentLaunchOptions,
+	SubagentRequest,
+	SubagentResponse,
+	SubagentRun,
+	SubagentStatus,
+	SubagentSummary,
+	SubagentWaitResult,
+} from "./core/subagent-client.js";
 export type {
 	AccountUsage as SubscriptionUsageAccount,
 	SubscriptionUsageAvailability,

@@ -75,9 +75,11 @@ import type { ResourceLoader } from "./resource-loader.ts";
 import { currentWorktreeRestoreNotices, currentWorktreeRootMappings } from "./resume/path-mapping.ts";
 import { abortSessionWork, registerSessionWorkOwner, sessionLifetime } from "./session-lifecycle-work.ts";
 import type { SessionManager } from "./session-manager.ts";
+import { executeSubagentRequest } from "./session-subagents.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers } from "./settings-merge.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "./structured-output/resolver.js";
+import { createSubagentClient, type SubagentClient } from "./subagent-client.js";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
 import { ChildTaskWaits } from "./tasks/child-command-owner.js";
 import { ForegroundCalls } from "./tasks/foreground-calls.js";
@@ -294,6 +296,9 @@ class AgentSessionBase {
 	 * changes the reachable groups with `setReachable`, effective from the session's next Intercom call.
 	 */
 	readonly intercom: import("./intercom-policy.ts").SessionIntercom;
+	readonly subagents: SubagentClient = createSubagentClient((request) =>
+		executeSubagentRequest(this as unknown as AgentSession, request),
+	);
 	protected _allowedToolNames?: Set<string>;
 	protected _excludedToolNames?: Set<string>;
 	protected _allowedTools?: (name: string) => boolean;
@@ -340,8 +345,9 @@ class AgentSessionBase {
 	protected _inheritedHistory: import("./tools/history-protocol.ts").ProjectHistory | undefined;
 	protected _resourceAdmission: import("./sdk-types.ts").ResourceAdmission | undefined;
 	protected _childTaskWaits = new ChildTaskWaits();
+	// An inline reader can share the subagents initializer's closure and keep `this` alive through a detached wait.
 	protected _foregroundCalls = new ForegroundCalls(
-		weakly(this, (session) => waitingMessageYieldReason(session as unknown as AgentSessionInternalSurface)),
+		weakly(this as unknown as AgentSessionInternalSurface, waitingMessageYieldReason),
 	);
 	protected _taskCompletionOutbox: import("./tasks/completion.js").TaskCompletionOutbox | undefined;
 	protected _settledShells: import("./tasks/settled-shells.js").SettledShells | undefined;

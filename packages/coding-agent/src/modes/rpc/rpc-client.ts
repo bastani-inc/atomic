@@ -1127,7 +1127,11 @@ export class RpcClient extends RpcClientApi {
 			rejectResponse(markRpcTransportFailure(error));
 			return response;
 		}
-		if (this.pendingRequests.has(id) && !LONG_LIVED_COMMANDS.has(command.type)) {
+		const longLived =
+			command.type === "subagent"
+				? command.request?.action !== "list" && command.request?.action !== "status"
+				: LONG_LIVED_COMMANDS.has(command.type);
+		if (this.pendingRequests.has(id) && !longLived) {
 			timeout = setLongTimeout(() => {
 				this.pendingRequests.delete(id);
 				if (hookRef) hookRef.current = undefined;

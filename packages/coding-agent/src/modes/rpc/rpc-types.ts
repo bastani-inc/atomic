@@ -52,6 +52,7 @@ import type {
 	SessionInvalidParentError,
 } from "../../core/storage/session/parent-links.js";
 import type { OversizedSessionEntry, SessionHistoryPage } from "../../core/storage/session/types.js";
+import type { SubagentRequest, SubagentResponse } from "../../core/subagent-client.js";
 import type { AccountUsage, UsageRow } from "../../core/subscription-usage.js";
 import type { StopAllBackgroundOutcome } from "../../core/tasks/stop-all.ts";
 import type { ToolStatusReport } from "../../core/tool-status.js";
@@ -182,6 +183,7 @@ export type RpcCommand =
 	/** `waitedShellOf`: open at the output of the newest shell that subagent waits on, as its waited-shell key does. */
 	| { id?: string; type: "open_task_inspector"; taskId?: string; waitedShellOf?: string }
 	| { id?: string; type: "stop_all_background" }
+	| { id?: string; type: "subagent"; request: SubagentRequest }
 	| { id?: string; type: "set_stop_all_notice"; text?: string }
 	| { id?: string; type: "open_agent_panel" }
 	// A subagent shown on the interactive host's main screen
@@ -570,6 +572,7 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "list_sessions"; success: true; data: { sessions: RpcSessionInfo[] } }
 	| { id?: string; type: "response"; command: "open_task_inspector"; success: true }
 	| { id?: string; type: "response"; command: "open_agent_panel"; success: true }
+	| { id?: string; type: "response"; command: "subagent"; success: true; data: SubagentResponse }
 	| AgentViewRpcResponse
 	| { id?: string; type: "response"; command: "set_stop_all_notice"; success: true }
 	| {
