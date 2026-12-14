@@ -16,7 +16,7 @@ import {
 import { getAtomicEnvValue } from "@bastani/atomic-ai/utils/provider-env";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { getAgentDir } from "../config.js";
-import { RESOURCE_TOOL_NAMES } from "../extensions/mcp/tool-records.js";
+import { RESOURCE_TOOL_NAMES } from "../extensions/mcp/tool-records.ts";
 import { nativeModuleProblem, nativeModuleUnavailable } from "../utils/native-module.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { isPowerShellAvailableAsync } from "../utils/shell.ts";
