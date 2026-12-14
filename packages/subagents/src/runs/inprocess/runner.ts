@@ -3015,10 +3015,15 @@ export class SubagentControlRuntime {
 				const parentSessionId = forkedParentSessionId(sessionManager);
 				const forked =
 					parentSessionId === undefined ? undefined : forkedChildTools(inherited.tools, inherited.parentToolNames);
+				// The parent resolves role modifiers against its live tools after admission.
+				const childPolicy = resolveChildModePolicy(
+					admitted.spec,
+					admitted.policy.depth,
+					admitted.policy.maxDepth ?? DEFAULT_SUBAGENT_MAX_DEPTH,
+					inherited,
+				);
 				const promptBehavior = createInProcessChildPromptBehavior(
-					inherited.builtins?.subagents === false
-						? { ...admitted.policy, fanoutAuthorized: false }
-						: admitted.policy,
+					childPolicy,
 					skillInjection,
 					parentSessionId === undefined
 						? undefined
@@ -3036,6 +3041,7 @@ export class SubagentControlRuntime {
 					onResourceAdmissionWait: (waiting) => startBudget.admissionWait(waiting),
 					subagentPolicy: {
 						...admitted.policy,
+						...childPolicy,
 						...(forked?.codemodeRoutingOnly ? { codemodeRoutingOnly: true } : {}),
 						executionEnded: executionEnded.signal,
 						onTurnDrained: () => {
