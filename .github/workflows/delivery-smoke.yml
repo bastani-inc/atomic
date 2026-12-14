@@ -164,14 +164,14 @@ jobs:
           key: atomic-natives-${{ matrix.binary_platform }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: (env.RELEASE == '' || runner.os == 'Windows') && steps.natives.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}

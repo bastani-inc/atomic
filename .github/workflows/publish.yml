@@ -218,7 +218,7 @@ jobs:
       # rustup needs the bare target; only the glibc Linux legs separately receive
       # the glibc-suffixed target consumed by cargo-zigbuild.
       - id: rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
@@ -230,7 +230,7 @@ jobs:
       # fresh step clock helps. Failing here wastes a whole release build.
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
@@ -547,14 +547,14 @@ jobs:
           echo "release=$release" >> "$GITHUB_OUTPUT"
           echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - id: rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         timeout-minutes: 4
         with:
           toolchain: ${{ steps.rust-release.outputs.release }}
