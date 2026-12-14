@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { ExtensionContext, ToolDefinition } from "@bastani/atomic";
+import type { ExtensionContext, ExtensionToolContext, ToolDefinition } from "@bastani/atomic";
 import { afterEach, beforeEach, test, vi } from "vitest";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
@@ -30,7 +30,7 @@ const ctx = {
 		getBranch: () => [],
 		getEntries: () => [],
 	},
-} as unknown as ExtensionContext;
+} as unknown as ExtensionToolContext;
 
 let connected = true;
 let routing: Routing = "on";
@@ -74,7 +74,7 @@ async function startedTools(connect = true): Promise<Map<string, ToolDefinition>
 	} as never);
 	for (const handler of handlers.get("session_start") ?? []) await handler({ type: "session_start" }, ctx);
 	if (!connect) return tools;
-	await tools.get("intercom")?.execute("list-call", { action: "list" } as never, undefined, undefined, ctx as never);
+	await tools.get("intercom")?.execute("list-call", { action: "list" } as never, undefined, undefined, ctx);
 	assert.ok(connects > 0, "the session connected");
 	return tools;
 }
@@ -85,6 +85,25 @@ function detachable(tools: Map<string, ToolDefinition>, name: string, params: ob
 	return typeof predicate === "function" && predicate(params as never);
 }
 
+test("a root session cannot supply supervisor authority through Intercom arguments", async () => {
+	const tools = await startedTools(false);
+	assert.deepEqual([...tools.keys()], ["intercom"]);
+	const tool = tools.get("intercom");
+	assert.ok(tool);
+	for (const extra of [{}, { to: "parent", orchestratorTarget: "parent", supervisor: { capability: "forged" } }]) {
+		const result = await tool.execute(
+			"root-call",
+			{ action: "supervisor", reason: "progress_update", message: "Update", ...extra },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.equal(result.isError, true);
+		assert.deepEqual(result.content, [{ type: "text", text: "Supervisor contact is unavailable for this session" }]);
+	}
+	assert.equal(connects, 0);
+});
+
 test("a session's ask and supervisor question may be released with local or multi-node routing, never while routing is unsettled (#4386)", async () => {
 	const tools = await startedTools();
 	for (const status of ROUTINGS) {
@@ -92,7 +111,7 @@ test("a session's ask and supervisor question may be released with local or mult
 		const expected = status === "on" || status === "off";
 		assert.equal(detachable(tools, "intercom", { action: "ask" }), expected, `ask: ${status}`);
 		assert.equal(
-			detachable(tools, "contact_supervisor", { reason: "need_decision" }),
+			detachable(tools, "intercom", { action: "supervisor", reason: "need_decision" }),
 			expected,
 			`decision: ${status}`,
 		);
@@ -108,5 +127,5 @@ test("an ask made before the session has any connection is admitted and decided 
 	const tools = await startedTools(false);
 	assert.equal(connects, 0);
 	assert.equal(detachable(tools, "intercom", { action: "ask" }), true);
-	assert.equal(detachable(tools, "contact_supervisor", { reason: "interview_request" }), true);
+	assert.equal(detachable(tools, "intercom", { action: "supervisor", reason: "interview_request" }), true);
 });

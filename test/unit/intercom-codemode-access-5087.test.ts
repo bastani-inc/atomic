@@ -14,7 +14,7 @@ test("scripts may call intercom list, status, pending and exact-target send (#50
 });
 
 test("scripts may not call the model-only intercom actions (#5087)", () => {
-	for (const action of ["ask", "reply", "join", "leave", "cancel", "groups", "bogus"]) {
+	for (const action of ["ask", "reply", "join", "leave", "cancel", "groups", "supervisor", "bogus"]) {
 		assert.equal(
 			refuseIntercomScriptCall({ action }),
 			`intercom "${action}" is model-only: call the intercom tool directly, not from a script. Scripts may call intercom only with "list", "status", "pending", "send"; call the intercom tool directly for anything else.`,

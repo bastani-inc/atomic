@@ -185,6 +185,57 @@ test("startup names tools the history records as active when nothing registered 
 	assert.deepEqual(quiet, []);
 });
 
+test.each([true, false])("legacy supervisor history respects Intercom enabled=%s on resume", async (enabled) => {
+	const manager = SessionManager.inMemory(process.cwd());
+	const legacy = "contact_supervisor";
+	await manager.appendMessage({
+		role: "system",
+		content: "previous session",
+		toolsAdded: [legacy, "intercom"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+		timestamp: 1,
+	});
+	await manager.appendMessage(
+		fauxAssistantMessage(fauxToolCall(legacy, {}, { id: "old-call" }), { stopReason: "toolUse" }),
+	);
+	await manager.appendMessage({
+		role: "toolResult",
+		toolCallId: "old-call",
+		toolName: legacy,
+		content: [{ type: "text", text: "answered" }],
+		isError: false,
+		timestamp: 2,
+	});
+	const reopened = await SessionManager.open(manager.getSessionStore(), manager.getSessionId(), manager.getCwd());
+	const after = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await withMandatoryResourceLoader(createTestResourceLoader(), reopened.getCwd()),
+		excludedToolNames: enabled ? [] : ["intercom"],
+	});
+	harnesses.push(after);
+	after.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(after.session.getToolStatus().missing, []);
+	assert.equal(after.session.getActiveToolNames().includes("intercom"), enabled);
+	assert.ok(!after.session.getCallableToolNames().includes(legacy));
+	await runTurn(after);
+	const messages = reopened.buildSessionContext().messages;
+	assert.ok(messages.some((message) => message.role === "toolResult" && message.toolName === legacy));
+	for (const message of messages) {
+		if (message.role !== "system") continue;
+		assert.ok(!message.toolsAdded?.some((tool) => tool.name === legacy));
+		assert.ok(!message.toolsRemoved?.some((tool) => tool.name === legacy));
+	}
+	assert.ok(
+		reopened
+			.getBranch()
+			.some(
+				(entry) =>
+					entry.type === "message" &&
+					entry.message.role === "system" &&
+					entry.message.toolsAdded?.some((tool) => tool.name === legacy),
+			),
+	);
+});
+
 test("resuming a session that used the retired workflow tool names only tools that are really missing", async () => {
 	const before = await resume(undefined, { tools: ["subagent", "workflow"] });
 	await runTurn(before);

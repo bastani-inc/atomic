@@ -118,7 +118,8 @@ Use the `tools` field to limit which built-in and Model Context Protocol (MCP) t
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
 - **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.
 - **Parent restrictions still apply.** An agent's `tools` list can narrow what the subagent can use, never re-enable tools or packages excluded by the launching session.
-- **Automatic Intercom tools.** By default (`intercomBridge.mode: "always"` in `config.json`), Atomic automatically adds `intercom` and `contact_supervisor` to some subagents. These are the subagents whose launching session has Intercom active. This applies also when the `tools` list of the agent does not include them.
+- **Tool declarations.** A fork preserves the parent's tool declarations, even when `tools` restricts which tools the child can call. A fresh subagent has its own declarations.
+- **Automatic Intercom access.** By default, the bridge enables `intercom` even when the agent omits it from `tools`. Parent exclusions still apply. Only the launching parent can authorize the [supervisor action](/intercom#escalate-subagent-decisions-with-intercom).
 
 ## Manage agents with the `subagent` tool
 

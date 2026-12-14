@@ -4,7 +4,7 @@ import { stripTerminalSequences } from "@bastani/atomic-tui";
 import { beforeAll, test } from "vitest";
 import { boundedReleaseReasons } from "../../packages/intercom/broker/restoring-recipients.js";
 import { previewText } from "../../packages/intercom/intercom-utils.js";
-import { renderContactSupervisorCall } from "../../packages/intercom/result-renderers.js";
+import { renderIntercomCall } from "../../packages/intercom/result-renderers.js";
 import { planIntercomRecoveryReplay } from "../../packages/intercom/session-recovery.js";
 import type { SessionInfo } from "../../packages/intercom/types.js";
 
@@ -41,10 +41,13 @@ function recoveredHistory(text: string): string {
 	return notice.slice(notice.indexOf("- Sent 2026-10-19T07:00:00.000Z: ") + 33);
 }
 
-/** The contact_supervisor call line a subagent shows for `message`. */
-function contactSupervisorCallLine(message: string): string {
+function supervisorCallLine(message: string): string {
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as unknown as Theme;
-	const component = renderContactSupervisorCall({ reason: "progress_update", message }, theme, {} as never);
+	const component = renderIntercomCall(
+		{ action: "supervisor", reason: "progress_update", message },
+		theme,
+		{} as never,
+	);
 	return (component?.render(1_000) ?? []).map((line) => stripTerminalSequences(line).trim()).join("\n");
 }
 
@@ -78,11 +81,8 @@ test("the broker bounds a restoring child's release reasons without splitting an
 	});
 });
 
-test("a subagent's contact_supervisor call line omits the message preview on the header (#5097, #5350)", () => {
-	assert.equal(contactSupervisorCallLine("m".repeat(96)), "∀ Supervisor(progress update)");
-	assert.equal(
-		contactSupervisorCallLine(`${"m".repeat(92)}${EMOJI}${"m".repeat(3)}`),
-		"∀ Supervisor(progress update)",
-	);
-	assert.equal(contactSupervisorCallLine("   "), "∀ Supervisor(progress update)");
+test("a subagent's supervisor call line omits the message preview on the header (#5097, #5350)", () => {
+	assert.equal(supervisorCallLine("m".repeat(96)), "∀ Supervisor(progress update)");
+	assert.equal(supervisorCallLine(`${"m".repeat(92)}${EMOJI}${"m".repeat(3)}`), "∀ Supervisor(progress update)");
+	assert.equal(supervisorCallLine("   "), "∀ Supervisor(progress update)");
 });

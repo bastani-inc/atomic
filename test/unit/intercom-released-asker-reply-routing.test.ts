@@ -13,7 +13,6 @@ import {
 import { SupervisorChannelCache } from "../../packages/intercom/broker/supervisor-channel.js";
 import {
 	appendEntryUnlessReleased,
-	contactSupervisorCallMayDetach,
 	heavyToolCallMayDetach,
 	intercomCallMayDetach,
 } from "../../packages/intercom/detachable-calls.js";
@@ -142,12 +141,12 @@ describe("which Intercom calls may outlive a released subagent's session (#4326)
 			assert.equal(intercomCallMayDetach(action === undefined ? {} : { action }), false, String(action));
 		}
 		for (const reason of ["need_decision", "interview_request"]) {
-			assert.equal(contactSupervisorCallMayDetach({ reason }), true, reason);
+			assert.equal(intercomCallMayDetach({ action: "supervisor", reason }), true, reason);
 		}
-		assert.equal(contactSupervisorCallMayDetach({ reason: "progress_update" }), false);
+		assert.equal(intercomCallMayDetach({ action: "supervisor", reason: "progress_update" }), false);
 		assert.equal(heavyToolCallMayDetach("intercom", { action: "ask" }), true);
-		assert.equal(heavyToolCallMayDetach("contact_supervisor", { reason: "need_decision" }), true);
-		assert.equal(heavyToolCallMayDetach("contact_supervisor", { action: "ask" }), false);
+		assert.equal(heavyToolCallMayDetach("intercom", { action: "supervisor", reason: "need_decision" }), true);
+		assert.equal(heavyToolCallMayDetach("intercom", { action: "supervisor", reason: "progress_update" }), false);
 		assert.equal(heavyToolCallMayDetach("other", { action: "ask", reason: "need_decision" }), false);
 	});
 
@@ -206,7 +205,7 @@ describe("a detached Intercom call outliving its session's lease (#4326)", () =>
 	test("an ask or a blocking supervisor request returns its result although its session ended while it waited (#4326)", async () => {
 		for (const [name, params] of [
 			["intercom", { action: "ask" }],
-			["contact_supervisor", { reason: "need_decision" }],
+			["intercom", { action: "supervisor", reason: "need_decision" }],
 		] as const) {
 			const { loadHeavy, result, lease } = heavyWithLeaseEndingDuringCall(name);
 			const returned = await executeHeavyTool(loadHeavy, name, [

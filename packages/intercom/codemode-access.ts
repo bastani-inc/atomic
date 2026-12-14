@@ -80,7 +80,7 @@ export function refuseIntercomScriptCall(params: { action: string; to?: string; 
 }
 
 export const intercomScriptAccess: ToolScriptAccess<{ action: string; to?: string; replyTo?: string }> = {
-	description: `Coordinate with other local agent sessions that share an intercom group. Scripts may use these actions; the others (ask, reply, cancel, join, leave, groups) are model-only.
+	description: `Coordinate with other local agent sessions that share an intercom group. Scripts may use these actions; the others (ask, reply, cancel, join, leave, groups, supervisor) are model-only.
 - { action: "list", group? }: sessions visible through your groups, or one group's sessions with group, as { sessionId, name?, cwd, state, activity?, groups, replyCapability?, self }.
 - { action: "status", group? }: your session id, groups, the visible sessions, and how many of your asks await a reply.
 - { action: "pending" }: unanswered asks sent to you (inbound) and your asks awaiting a reply (outbound).

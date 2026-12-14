@@ -42,7 +42,14 @@ ${ASK_USAGE}
 
 The "join" action is additive. "default" is the shared default group; "true" and
 "auto" are reserved for subagent auto-groups. Ordinary delivery requires at least
-one shared membership; contact_supervisor remains the only cross-group path.`;
+one shared membership.
+
+Subagents only: intercom({ action: "supervisor", reason: "need_decision", message: "..." }) contacts
+the supervisor that delegated the task, even across groups. Omit \`to\`. Call it directly, never from a codemode script.
+Use "need_decision" for a decision or approval and "interview_request" for structured questions.
+Both wait for the supervisor's reply. Continue with the reply unless the result ends this child for a fresh-subagent handoff.
+One blocking supervisor request may coexist with ordinary asks. Use "progress_update" for a non-blocking update
+only when progress or a discovery changes the plan, not for routine completion handoffs.`;
 
 export const INTERCOM_TOOL_PROMPT_SNIPPET = `Use to coordinate with other local agent sessions that share an intercom group. ${ASK_PROMPT_SNIPPET} Send/ask/reply retry reconnects internally; do not automatically repeat an unknown delivery outcome.`;
 
@@ -50,7 +57,7 @@ export function createIntercomToolParameters() {
 	return Type.Object({
 		action: Type.String({
 			enum: [...INTERCOM_ACTIONS],
-			description: "Action: 'list', 'groups', 'join', 'leave', 'send', 'ask', 'reply', 'pending', 'cancel', or 'status'",
+			description: "Action: 'list', 'groups', 'join', 'leave', 'send', 'ask', 'reply', 'pending', 'cancel', 'status', or 'supervisor'",
 		}),
 		to: Type.Optional(
 			Type.String({
@@ -60,7 +67,8 @@ export function createIntercomToolParameters() {
 		),
 		message: Type.Optional(
 			Type.String({
-				description: "Message to send (for 'send', 'ask', or 'reply' action)",
+				description:
+					"Message for 'send', 'ask', or 'reply'. For 'supervisor', supply the question for need_decision or the update for progress_update. Optional note for interview_request.",
 			}),
 		),
 		broadcast: Type.Optional(
@@ -99,33 +107,11 @@ export function createIntercomToolParameters() {
 					"Group name for 'join' or optional targeted 'leave'; read-only group filter for 'list'/'status'. 'send'/'ask' use shared memberships.",
 			}),
 		),
-	});
-}
-
-export const CONTACT_SUPERVISOR_TOOL_DESCRIPTION =
-	"Subagent-only tool for contacting the supervisor agent that delegated this task. need_decision and interview_request ask the supervisor over Intercom and wait for its reply, which this same child continues with; if the result instead ends the child with a fresh-subagent handoff, follow it. One blocking supervisor request is allowed per child and may coexist with ordinary intercom asks. progress_update is fire-and-forget. Do not use for routine completion handoffs. It is a direct tool: call it directly as a tool, never from a codemode script.";
-
-export const CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET =
-	"Subagent-only: ask the supervisor for decisions or structured interviews and continue with its answers, or send meaningful plan-changing progress updates.";
-
-export const CONTACT_SUPERVISOR_TOOL_PROMPT_GUIDELINES = [
-	"Use contact_supervisor with reason='need_decision' when a subagent is blocked, uncertain, needs approval, or faces a product/API/scope decision. The supervisor's reply comes back to this child; follow the actual tool result.",
-	"Use contact_supervisor with reason='interview_request' when the child needs multiple structured answers. The answers come back to this child; follow the actual tool result.",
-	"Use contact_supervisor with reason='progress_update' only for meaningful progress or unexpected discoveries that change the plan.",
-	"Do not use contact_supervisor for routine completion handoffs; return the final subagent result normally.",
-];
-
-export function createContactSupervisorToolParameters() {
-	return Type.Object({
-		reason: Type.String({
-			enum: ["need_decision", "progress_update", "interview_request"],
-			description:
-				"Contact reason: 'need_decision' and 'interview_request' wait for the supervisor's reply; 'progress_update' sends a non-blocking update",
-		}),
-		message: Type.Optional(
+		reason: Type.Optional(
 			Type.String({
+				enum: ["need_decision", "progress_update", "interview_request"],
 				description:
-					"Required for progress_update. For need_decision, the question for the supervisor; always supply one. For interview_request, an optional note.",
+					"Required for 'supervisor': 'need_decision' and 'interview_request' wait for a reply; 'progress_update' sends a non-blocking update.",
 			}),
 		),
 		interview: Type.Optional(

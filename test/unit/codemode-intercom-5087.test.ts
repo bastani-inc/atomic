@@ -223,11 +223,11 @@ test("codemode refuses intercom sends to globs and subagents (#5087)", async () 
 	assert.deepEqual(sent, []);
 });
 
-test("codemode refuses intercom ask, reply and join with a pointer to the direct tool (#5087)", async () => {
+test("codemode refuses intercom ask, reply, join and supervisor with a pointer to the direct tool (#5087)", async () => {
 	const { harness, sent } = await intercomHarness();
 	const result = await runScript(
 		harness,
-		'return await Promise.all([{ action: "ask", to: "worker-web", message: "?" }, { action: "reply", message: "yes" }, { action: "join", group: "team" }, { action: "send", to: "worker-web", message: "yes", replyTo: "abcd1234" }].map((args) => tools.intercom(args).then(() => "ran", (error) => error.message)));',
+		'return await Promise.all([{ action: "ask", to: "worker-web", message: "?" }, { action: "reply", message: "yes" }, { action: "join", group: "team" }, { action: "send", to: "worker-web", message: "yes", replyTo: "abcd1234" }, { action: "supervisor", reason: "need_decision", message: "Choose" }].map((args) => tools.intercom(args).then(() => "ran", (error) => error.message)));',
 	);
 	assert.equal(result.isError, false, result.text);
 	const errors = lastJson(result.text) as string[];
@@ -235,6 +235,7 @@ test("codemode refuses intercom ask, reply and join with a pointer to the direct
 	assert.match(errors[1] ?? "", /intercom "reply" is model-only: call the intercom tool directly/);
 	assert.match(errors[2] ?? "", /intercom "join" is model-only: call the intercom tool directly/);
 	assert.match(errors[3] ?? "", /replyTo answers an ask, which is model-only/);
+	assert.match(errors[4] ?? "", /intercom "supervisor" is model-only: call the intercom tool directly/);
 	assert.deepEqual(sent, []);
 });
 
@@ -266,7 +267,7 @@ test("codemode describes the intercom script subset instead of a model-only hint
 	);
 	assert.equal(result.isError, false, result.text);
 	const output = lastJson(result.text) as { described: string; first: string; listed: boolean };
-	assert.match(output.described, /the others \(ask, reply, cancel, join, leave, groups\) are model-only/);
+	assert.match(output.described, /the others \(ask, reply, cancel, join, leave, groups, supervisor\) are model-only/);
 	assert.doesNotMatch(output.first, /is model-only: call it directly/);
 	assert.equal(output.listed, true);
 	const declared = harness.session.agent.state.tools.find((tool) => tool.name === "intercom");

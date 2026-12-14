@@ -34,12 +34,7 @@ import {
 	TaskCompletionMessage,
 } from "../../packages/coding-agent/src/modes/interactive/components/task-completion-message.js";
 import { initTheme, theme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.js";
-import {
-	renderContactSupervisorCall,
-	renderContactSupervisorResult,
-	renderIntercomCall,
-	renderIntercomResult,
-} from "../../packages/intercom/result-renderers.js";
+import { renderIntercomCall, renderIntercomResult } from "../../packages/intercom/result-renderers.js";
 import { taskRecord } from "../helpers/task-record.js";
 import { stripVTControlCharacters } from "../helpers/visible-text.ts";
 
@@ -1156,8 +1151,8 @@ test("agent completion notice with settled getEntries()=>[] loads Prompt, Tool c
 				{
 					type: "toolCall",
 					id: "sup-1",
-					name: "contact_supervisor",
-					arguments: { reason: "progress_update", message: "UPDATE: halfway" },
+					name: "intercom",
+					arguments: { action: "supervisor", reason: "progress_update", message: "UPDATE: halfway" },
 				},
 				{
 					type: "toolCall",
@@ -1190,7 +1185,7 @@ test("agent completion notice with settled getEntries()=>[] loads Prompt, Tool c
 		await extSession.appendMessage({
 			role: "toolResult",
 			toolCallId: "sup-1",
-			toolName: "contact_supervisor",
+			toolName: "intercom",
 			content: [{ type: "text", text: "Progress update delivered to supervisor." }],
 			details: { reason: "progress_update", delivered: true },
 			isError: false,
@@ -1215,8 +1210,6 @@ test("agent completion notice with settled getEntries()=>[] loads Prompt, Tool c
 			loadTranscript: async () => ({ entries: extEntries }),
 			getToolDefinition: (name: string) => {
 				if (name === "intercom") return { renderCall: renderIntercomCall, renderResult: renderIntercomResult };
-				if (name === "contact_supervisor")
-					return { renderCall: renderContactSupervisorCall, renderResult: renderContactSupervisorResult };
 				if (name === "secret_vault")
 					return {
 						renderCall: () => new Text("SecretVault(redacted)", 0, 0),

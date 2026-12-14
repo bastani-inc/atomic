@@ -173,7 +173,7 @@ The following table lists which messages pass between the main session and a sub
 
 | Message | Without joining the group |
 | --- | --- |
-| The subagent's `contact_supervisor` questions and updates | Arrive in the main session. |
+| Direct `intercom` calls with `action: "supervisor"` from an authorized subagent | Reach the launching parent. Codemode scripts cannot use this action. |
 | Your answer to its question with `intercom({ action: "reply", ... })` | Delivered. |
 | Completion notices | Arrive in the main session. |
 | `subagent({ action: "resume", id, message })` for a paused or finished subagent | Delivered as its next prompt. |

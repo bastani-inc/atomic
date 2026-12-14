@@ -44,6 +44,7 @@ test.each([
 	{ builtins: { intercom: false } },
 	{ tools: [] },
 	{ tools: ["read"] },
+	{ tools: ["contact_supervisor"] },
 	{ noTools: "all" as const },
 	{ excludedTools: ["intercom"] },
 ])("suppressed child Intercom %j never contacts the authorization provider", async (options) => {

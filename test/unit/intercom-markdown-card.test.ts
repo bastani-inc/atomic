@@ -213,7 +213,7 @@ test("inbound card derives framing from structured details without parsing body 
 	assert.doesNotMatch(replyCard, /ask-uuid-1234|Reply to/);
 });
 
-test("sender-owned display projection hides contact_supervisor machine headers, UPDATE prefix, question ids and JSON reply instructions while keeping model content byte-identical (#5350)", () => {
+test("sender-owned display projection hides supervisor machine headers, UPDATE prefix, question ids and JSON reply instructions while keeping model content byte-identical (#5350)", () => {
 	initTheme("dark", false);
 	const metadata: ChildOrchestratorMetadata = {
 		orchestratorTarget: "parent-session",
@@ -551,7 +551,7 @@ test("embedded message cards compare sender paths with the receiving chat's cwd 
 	}
 });
 
-test("render-only Supervisor registration fills metadata-only tool definitions (#5350)", () => {
+test("render-only Supervisor registration fills metadata-only legacy tool definitions (#5350)", () => {
 	initTheme("dark", false);
 	let resolver: import("../../packages/coding-agent/src/core/extensions/types.ts").ToolRendererResolver | undefined;
 	intercom({

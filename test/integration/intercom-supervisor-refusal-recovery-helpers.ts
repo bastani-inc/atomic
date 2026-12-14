@@ -143,11 +143,11 @@ export async function createSupervisorRefusalHarness(tempPrefix: string) {
 			return reported;
 		};
 		const contactSupervisor = async (message: string) => {
-			const tool = tools.get("contact_supervisor");
-			assert.ok(tool, "contact_supervisor registered");
+			const tool = tools.get("intercom");
+			assert.ok(tool, "intercom registered");
 			const result = await tool.execute(
 				`call-${randomUUID()}`,
-				{ reason: "progress_update", message } as never,
+				{ action: "supervisor", reason: "progress_update", message } as never,
 				new AbortController().signal,
 				undefined,
 				ctx as never,

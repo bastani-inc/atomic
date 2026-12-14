@@ -34,12 +34,12 @@ Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, 
 | `codebase-research-analyzer` | Extract active constraints from prior docs | Read-only | Filters for what still applies today. |
 | `codebase-online-researcher` | Authoritative web research | Read-only | Returns cited findings. |
 | `code-simplifier` | Clean up recent edits | **Writer** | Preserves all observable behavior. |
-| `debugger` | Reproduce, diagnose, and fix failures | **Writer** | Has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills plus `qlty`, `how`, `why`, `show-me`, `no-comments`, `intercom`, `contact_supervisor`, and `todo`; inspect-only requires explicit instruction. |
-| `worker` | Implement normal tasks/handoffs | **Writer** | Defaults to forked context; has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills plus `qlty`, `no-comments`, `intercom`, `contact_supervisor`, and `todo`. |
+| `debugger` | Reproduce, diagnose, and fix failures | **Writer** | Has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills plus `qlty`, `how`, `why`, `show-me`, `no-comments`, `intercom`, and `todo`; inspect-only requires explicit instruction. |
+| `worker` | Implement normal tasks/handoffs | **Writer** | Defaults to forked context; has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills plus `qlty`, `no-comments`, `intercom`, and `todo`. |
 
 Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses your configured default model at its default thinking level, else the launching session's model). Concrete model overrides run as named and fall back only to the agent's own `fallbackModels`. Inspect effective config with `subagent({ action: "get", agent: "debugger" })` or customize persistently under `subagents.agentOverrides` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
 
-Every builtin agent declares `intercom` for live coordination with the supervisor and same-group peers; `debugger` and `worker` also declare `contact_supervisor`. While Atomic's Intercom bridge is active (the default, `intercomBridge.mode: "always"`), Atomic adds both `intercom` and `contact_supervisor` to every subagent, so any child can escalate. Parent tool restrictions and disabled Intercom still apply.
+By default (`intercomBridge.mode: "always"`), Atomic enables `intercom` for each subagent. Parent tool restrictions and disabled Intercom still apply.
 
 ## Prompt specialist subagents
 
@@ -99,10 +99,10 @@ subagent({ action: "resume", id: childId, message: "Focus on the failing test fi
 
 ## Intercom and peer coordination
 
-All builtin specialists declare `intercom`; `debugger` and `worker` also declare `contact_supervisor`. While the Intercom bridge is active (the default), every subagent gets both tools, within parent tool restrictions.
+By default, a fork can contact its launching parent immediately, even across groups. The runtime authorizes this route through the typed subagent policy. Call `intercom({ action: "supervisor", reason: "need_decision", message })` directly, not through codemode. Do not pass `to`.
 
 - **Default to peer-to-peer (swarm) coordination:** children in the same parallel batch or named `group` share an Intercom group. Siblings discover each other with `intercom({ action: "list" })` and `send`/`ask` directly to exchange file paths, reproductions, ownership claims, and evidence-backed challenges rather than routing through the supervisor.
-- **Escalate decisions upward:** reserve `contact_supervisor` (`need_decision`, `interview_request`, `progress_update`) for supervisor decisions; answer inbound asks with `intercom({ action: "reply", message })`.
+- **Escalate decisions upward:** use `need_decision` for a question, `interview_request` with `interview` for structured questions, or `progress_update` for a non-blocking update. Answer inbound asks with `intercom({ action: "reply", message })`.
 - **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. The parent isn't added to that group: answer the children's questions with `intercom` `reply`, and `join` their `intercomGroup` before sending them anything else (a parent with a host-set Intercom reach policy already reaches its children's groups and can't join groups outside that reach). Message a child at its `intercomTarget`, never a `taskId`. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
 - **Noninteractive children:** `intercom` `ask` cannot revive a terminated child; use `subagent({ action: "resume", id, message })` or a fresh launch.
 
@@ -113,7 +113,7 @@ Create, inspect, update, or delete user/project agents with `subagent({ action: 
 ## Key constraints
 
 - **One-level delegation:** children can call only `list`, `get`, `models`, `status`, and `wait`; launches and run controls (`pause`, `resume`, `quit`) are refused inside any child.
-- **Forked history:** forking requires at least one settled parent turn and carries the parent's sent project context and skills while still enforcing the child's own tool policy.
+- **Forked history:** a fork requires a settled parent turn. It preserves the parent's project context, skills, and identical tool declarations. The child's tool policy can still narrow permissions. A fresh child has its own tool declarations.
 
 ## Bundled reference
 

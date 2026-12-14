@@ -195,7 +195,7 @@ for (const { stallAt, resume } of [
 				settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, defaultThinkingLevel: "medium" }),
 				sessionManager: await SessionManager.create(cwd, join(cwd, "parent-sessions")),
 				builtins: { subagents: false, intercom: true, mcp: false, "web-access": false },
-				tools: ["read", "intercom", "contact_supervisor"],
+				tools: ["read", "intercom"],
 			});
 			fixture.onCleanup(() => optionsSource.dispose());
 
@@ -309,7 +309,7 @@ for (const { stallAt, resume } of [
 				inheritSkills: false,
 				source: "user",
 				filePath: join(cwd, "worker.md"),
-				tools: ["read", "intercom", "contact_supervisor"],
+				tools: ["read", "intercom"],
 			};
 			const result = await runSingleInProcess(cwd, agent, "reply done", {
 				cwd,

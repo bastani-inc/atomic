@@ -8,7 +8,6 @@ import type { VerbatimCompactionDetails } from "../../packages/coding-agent/src/
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import { registerContactSupervisorTool } from "../../packages/intercom/contact-supervisor-tool.js";
 import { unconsumedIntercomInbox } from "../../packages/intercom/durable-inbox.js";
 import { registerIntercomTool } from "../../packages/intercom/intercom-tool.js";
 import { OutboundAsks, SETTLED_ASKS_PER_RECORD } from "../../packages/intercom/outbound-asks.js";
@@ -140,12 +139,6 @@ function tools(manager: SessionManager) {
 				append: (customType, data) => manager.appendCustomEntry(customType, data).then(() => {}),
 				sessionId: () => manager.getSessionId(),
 			}),
-		} as never,
-	);
-	registerContactSupervisorTool(
-		pi as never,
-		{
-			...common,
 			childOrchestratorMetadata: {
 				orchestratorTarget: peer.name,
 				runId: "run",
@@ -216,7 +209,11 @@ describe.each(stores)("an answered ask in %s", (_name, open) => {
 		const { manager, reopen } = await open();
 		const intercom = tools(manager);
 
-		const asking = intercom.run("contact_supervisor", { reason: "need_decision", message: "which file?" });
+		const asking = intercom.run("intercom", {
+			action: "supervisor",
+			reason: "need_decision",
+			message: "which file?",
+		});
 		await intercom.answer("config.ts");
 		assert.match((await asking).content[0]!.text, /config\.ts/);
 		await compacted(manager);

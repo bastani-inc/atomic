@@ -13,7 +13,7 @@ import {
 import { renderIntercomCustomMessage } from "./ui/inline-message.js";
 import { ENDED_CHILD_WAKE_MESSAGE_TYPE, renderIntercomWakeMessage } from "./ui/wake-notice.js";
 import { executeHeavyTool, runHeavyCommand, type HeavyHandle } from "./lazy-tool-execution.js";
-import { contactSupervisorCallMayDetach, intercomCallMayDetach } from "./detachable-calls.js";
+import { intercomCallMayDetach } from "./detachable-calls.js";
 import { assertCurrentLifecycleLease, createLifecycleLease, retainSettledLifecycleCleanup, retireLifecycleLease, SerializedLifecycleForwarder, type LifecycleLease } from "./lifecycle-lease.js";
 import { rejectLazyResultRelay } from "./lazy-subagent-ack.js";
 import { isIntercomBrokerTimeout, isRecoverableIntercomDisconnect } from "./recoverable-disconnect.js";
@@ -58,10 +58,6 @@ import type { SessionInfo } from "./types.js";
 import { answerReleasedReplyFormatRequests } from "./released-reply-format.js";
 import { intercomScriptAccess } from "./codemode-access.js";
 import {
-	CONTACT_SUPERVISOR_TOOL_DESCRIPTION,
-	CONTACT_SUPERVISOR_TOOL_PROMPT_GUIDELINES,
-	CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET,
-	createContactSupervisorToolParameters,
 	createIntercomToolParameters,
 	INTERCOM_TOOL_DESCRIPTION,
 	INTERCOM_TOOL_PROMPT_SNIPPET,
@@ -295,9 +291,9 @@ class BrokerOutage {
 export default function intercom(atomic: ExtensionAPI, options: LightweightIntercomOptions = {}) {
   let heavyAttempt: HeavyAttempt | null = null;
   let loadedHeavy: IntercomHeavyHandle | null = null;
-  const heavyReplyWaitMayDetach = (name: string, params: { action?: string; reason?: string }): boolean => {
+  const heavyReplyWaitMayDetach = (params: { action?: string; reason?: string }): boolean => {
     if (loadedHeavy === null) return true;
-    const predicate = loadedHeavy.heavy.tools.get(name)?.detachable;
+    const predicate = loadedHeavy.heavy.tools.get("intercom")?.detachable;
     return typeof predicate === "function" ? predicate(params) : predicate === true;
   };
   let sessionSnapshot: SessionSnapshot | null = null;
@@ -505,31 +501,6 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
 		}
 		if (current()) startup?.enterStep("creating-session");
 	}
-  let typedContactSupervisorRegistered = false;
-  const activateTypedContactSupervisor = (): void => {
-    const activeTools = atomic.getActiveTools();
-    if (!activeTools.includes("contact_supervisor")) atomic.setActiveTools([...activeTools, "contact_supervisor"]);
-  };
-  const registerTypedContactSupervisor = (): void => {
-    if (!typedContactSupervisorRegistered) {
-      typedContactSupervisorRegistered = true;
-      atomic.registerTool({
-        name: "contact_supervisor",
-        exposure: "model-only",
-        detachable: (params) => contactSupervisorCallMayDetach(params) && heavyReplyWaitMayDetach("contact_supervisor", params),
-        detachmentRequiresReady: true,
-        label: "Contact Supervisor",
-        description: CONTACT_SUPERVISOR_TOOL_DESCRIPTION,
-        promptSnippet: CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET,
-        promptGuidelines: CONTACT_SUPERVISOR_TOOL_PROMPT_GUIDELINES,
-        parameters: createContactSupervisorToolParameters(),
-        execute: (...args) => executeHeavyTool(loadHeavy, "contact_supervisor", args),
-        renderCall: renderContactSupervisorCall,
-        renderResult: (...args) => renderHeavyToolResult(loadedHeavy?.heavy ?? null, "contact_supervisor", args),
-      });
-    }
-    activateTypedContactSupervisor();
-  };
 	type StartupJoin = {
 		lease: IntercomLease;
 		generation: number;
@@ -603,7 +574,6 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
     const typedIdentity = ctx.subagentPolicy?.intercom;
     if (typedIdentity) {
       if (typedIdentity.sessionName && typeof atomic.setSessionName === "function") await atomic.setSessionName(typedIdentity.sessionName);
-      registerTypedContactSupervisor();
     }
     if (activeLease.retired) activeLease = createLifecycleLease<ShutdownSnapshot>(nextLeaseId++, activeLease.cleanupBarrier);
     const lease = activeLease;
@@ -976,7 +946,7 @@ export default function intercom(atomic: ExtensionAPI, options: LightweightInter
 		name: "intercom",
 		exposure: "model-only",
 		scriptAccess: intercomScriptAccess,
-		detachable: (params) => intercomCallMayDetach(params) && heavyReplyWaitMayDetach("intercom", params),
+		detachable: (params) => intercomCallMayDetach(params) && heavyReplyWaitMayDetach(params),
 		detachmentRequiresReady: true,
 		label: "Intercom",
 		description: INTERCOM_TOOL_DESCRIPTION,

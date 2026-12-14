@@ -1,23 +1,16 @@
-import type { ExtensionAPI } from "@bastani/atomic";
+import type { ExtensionAPI, ToolDefinition } from "@bastani/atomic";
 import { randomUUID } from "crypto";
-import {
-  CONTACT_SUPERVISOR_TOOL_DESCRIPTION,
-  CONTACT_SUPERVISOR_TOOL_PROMPT_GUIDELINES,
-  CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET,
-  createContactSupervisorToolParameters,
-} from "./tool-metadata.js";
+import type { createIntercomToolParameters } from "./tool-metadata.js";
 import type { IntercomClient, SendResult } from "./broker/client.js";
 import type { Message, SessionInfo } from "./types.js";
 import { ReleasedReplyHandoff, type ReplyWait, type ReplyWaitAdmission } from "./reply-waiter.ts";
 import { prepareReleasedReplyWait, releasedReplyHandoffResult } from "./released-reply-wait.js";
-import { appendEntryUnlessReleased, contactSupervisorCallMayDetach } from "./detachable-calls.js";
+import { appendEntryUnlessReleased } from "./detachable-calls.js";
 import { recordAnsweredQuestion } from "./outbound-asks.js";
 import { requestParentAskHandoff } from "./parent-ask-handoff.js";
-import { renderContactSupervisorCall, renderContactSupervisorResult } from "./result-renderers.js";
 import { outcomeUnknownResult, undeliveredText } from "./send-outcome-text.js";
 import {
   type ChildOrchestratorMetadata,
-  type ContactSupervisorReason,
   formatChildOrchestratorMessagePayload,
   formatSupervisorInterviewPayload,
   formatAttachments,
@@ -27,8 +20,8 @@ import {
   validateSupervisorInterviewRequest,
 } from "./intercom-utils.js";
 
-interface ContactSupervisorDeps {
-  childOrchestratorMetadata: ChildOrchestratorMetadata | null | (() => ChildOrchestratorMetadata | null);
+export interface ContactSupervisorDeps {
+  childOrchestratorMetadata: () => ChildOrchestratorMetadata | null;
   /** #6980: `signal` is the call's cancellation, which ends its wait for the connection at once. */
   ensureConnected(reason: "tool", signal?: AbortSignal): Promise<IntercomClient>;
   syncPresenceIdentity(sessionId: string): void;
@@ -37,8 +30,6 @@ interface ContactSupervisorDeps {
 	beginReplyWait(from: string, replyTo: string, signal?: AbortSignal): ReplyWaitAdmission;
 	/** True only when this registration has confirmed that the broker routes locally. */
 	mayDetachReplyWait?: () => boolean;
-	/** True unless the broker is known to route across machines; a call may start before its connection exists. */
-	mayAdmitReplyWait?: () => boolean;
 	/**
 	 * Register again with the supervisor capability the broker refused at this child's start: its supervisor may be
 	 * back. One attempt; a refusal now leaves the child as it was.
@@ -84,28 +75,32 @@ export function progressUpdateOutcomeMessage(
   };
 }
 
-export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: ContactSupervisorDeps): void {
+export function createSupervisorAction(
+  atomic: ExtensionAPI,
+  deps: ContactSupervisorDeps,
+): ToolDefinition<ReturnType<typeof createIntercomToolParameters>>["execute"] {
 	const { childOrchestratorMetadata, ensureConnected, syncPresenceIdentity, resolveSessionTarget, beginReplyWait } = deps;
-  const getMetadata = typeof childOrchestratorMetadata === "function"
-    ? childOrchestratorMetadata
-    : () => childOrchestratorMetadata;
 	// Supervisor decisions/interviews are exclusive (one blocking wait per child),
 	// while ordinary peer asks may coexist under the shared registry cap.
 	let supervisorWaitActive = false;
 	let supervisorHandoffClaimed = false;
-  if (childOrchestratorMetadata !== null) {
-    atomic.registerTool({
-      name: "contact_supervisor",
-      exposure: "model-only",
-      detachable: (params) => (deps.mayAdmitReplyWait ?? deps.mayDetachReplyWait)?.() === true && contactSupervisorCallMayDetach(params),
-      detachmentRequiresReady: true,
-      label: "Contact Supervisor",
-      description: CONTACT_SUPERVISOR_TOOL_DESCRIPTION,
-      promptSnippet: CONTACT_SUPERVISOR_TOOL_PROMPT_SNIPPET,
-      promptGuidelines: CONTACT_SUPERVISOR_TOOL_PROMPT_GUIDELINES,
-      parameters: createContactSupervisorToolParameters(),
-      async execute(toolCallId, params, signal, _onUpdate, ctx) {
-        const reason = params.reason as ContactSupervisorReason;
+  return async (toolCallId, params, signal, _onUpdate, ctx) => {
+        const metadata = childOrchestratorMetadata();
+        if (!metadata) {
+          return {
+            content: [{ type: "text", text: "Supervisor contact is unavailable for this session" }],
+            isError: true,
+            details: { error: true },
+          };
+        }
+        if (params.to !== undefined || params.group !== undefined || params.replyTo !== undefined || params.broadcast !== undefined) {
+          return {
+            content: [{ type: "text", text: "The supervisor is assigned to this subagent. Omit 'to', 'group', 'replyTo', and 'broadcast'." }],
+            isError: true,
+            details: { error: true },
+          };
+        }
+        const { reason } = params;
         if (reason !== "need_decision" && reason !== "progress_update" && reason !== "interview_request") {
           return {
             content: [{ type: "text", text: "Invalid reason. Use 'need_decision', 'interview_request', or 'progress_update'." }],
@@ -131,22 +126,6 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
           };
         }
         const supervisorInterview = interviewValidation?.ok === true ? interviewValidation.interview : undefined;
-		const metadata = getMetadata();
-		if (reason === "need_decision" && typeof params.message !== "string" && !metadata) {
-			return {
-				content: [{ type: "text", text: `Missing 'message' parameter for reason '${reason}'.` }],
-				isError: true,
-				details: { error: true },
-			};
-		}
-
-		if (!metadata) {
-			return {
-				content: [{ type: "text", text: "Supervisor contact is unavailable for this session" }],
-				isError: true,
-				details: { error: true },
-			};
-		}
 		if (signal?.aborted) {
 			return {
 				content: [{ type: "text", text: "Cancelled" }],
@@ -432,9 +411,5 @@ export function registerContactSupervisorTool(atomic: ExtensionAPI, deps: Contac
 		} finally {
 			if (blockingSupervisorWait && !supervisorHandoffClaimed) supervisorWaitActive = false;
 		}
-      },
-      renderCall: renderContactSupervisorCall,
-      renderResult: renderContactSupervisorResult,
-    });
-  }
+  };
 }

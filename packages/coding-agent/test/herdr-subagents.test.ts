@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test, vi } from "vitest";
 import type { IntercomClient } from "../../intercom/broker/client.js";
-import { registerContactSupervisorTool } from "../../intercom/contact-supervisor-tool.js";
 import { createIncomingMessageSender, type IncomingMessageSender } from "../../intercom/incoming-message-delivery.js";
 import { registerIntercomTool } from "../../intercom/intercom-tool.js";
 import { admittedIntercomMessageId } from "../../intercom/lifecycle.js";
@@ -111,7 +110,7 @@ test("Herdr observes overlapping owner tasks and reattaches without losing runni
 });
 
 test.each(["need_decision", "interview_request"] as const)(
-	"supervisor-only contact_supervisor %s round trip emits no user approval prompt and retains Herdr working",
+	"Intercom supervisor %s round trip emits no user approval prompt and retains Herdr working",
 	async (reason) => {
 		const fake = await fakeHerdr();
 		const waiters = new ReplyWaiterRegistry();
@@ -207,7 +206,12 @@ test.each(["need_decision", "interview_request"] as const)(
 			extensionFactories: [
 				observePrompts,
 				(atomic) =>
-					registerContactSupervisorTool(atomic, {
+					registerIntercomTool(atomic, {
+						confirmSend: true,
+						homeGroup: () => "default",
+						setJoinedGroups() {},
+						clearJoinedGroups() {},
+						replyTracker: new ReplyTracker(),
 						childOrchestratorMetadata: {
 							orchestratorTarget: parent.id,
 							runId: "supervisor-only",
@@ -228,7 +232,9 @@ test.each(["need_decision", "interview_request"] as const)(
 			await worker.session.bindExtensions({ mode: "tui", uiContext: { ...noOpUIContext } });
 			await fake.waitFor(1);
 			const host = supervisor.session.getAgentTaskHost();
-			const contact = worker.session.getToolDefinition("contact_supervisor")!;
+			const contact = worker.session.extensionRunner
+				.getAllRegisteredTools()
+				.find((tool) => tool.definition.name === "intercom")!.definition;
 			const started = await host.startAgentTask(
 				{ kind: "agent", agent: "worker", task: "Ask the supervisor" },
 				"worker",
@@ -237,6 +243,7 @@ test.each(["need_decision", "interview_request"] as const)(
 						contact.execute(
 							"request",
 							{
+								action: "supervisor",
 								reason,
 								message: "Which implementation should I use?",
 								...(reason === "interview_request"

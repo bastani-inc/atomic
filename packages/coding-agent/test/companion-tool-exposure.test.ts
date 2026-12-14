@@ -2,46 +2,37 @@ import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { test } from "vitest";
-import { registerContactSupervisorTool } from "../../intercom/contact-supervisor-tool.js";
+import intercom from "../../intercom/index.js";
 import subagents from "../../subagents/src/extension/index.js";
-
+import { markTrustedMandatoryRuntimeExtension } from "../src/core/mandatory-runtime-tools.js";
 import { createHarness } from "./suite/harness.js";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
-test("script tool catalogs include subagent but exclude supervisor and human prompts", async () => {
+test("script tool catalogs include subagent and Intercom but exclude direct requests", async () => {
 	let catalog: string[] = [];
-	const harness = await createHarness({
-		extensionFactories: [
-			subagents,
-			(atomic) => {
-				registerContactSupervisorTool(atomic, {
-					childOrchestratorMetadata: () => null,
-					ensureConnected: async () => {
-						throw new Error("Supervisor transport must not be reached");
-					},
-					syncPresenceIdentity: () => {},
-					resolveSessionTarget: async () => null,
-					beginReplyWait: () => {
-						throw new Error("Supervisor wait must not be reached");
-					},
-				});
-				atomic.registerTool({
-					name: "catalog_probe",
-					label: "Catalog probe",
-					description: "Inspect callable tools",
-					concurrency: "exclusive",
-					parameters: Type.Object({}),
-					execute: async (_id, _args, _signal, _update, ctx) => {
-						catalog = ctx.tools.map((tool) => tool.name);
-						return { content: [{ type: "text", text: "catalog captured" }], details: {} };
-					},
-				});
-			},
-		],
-	});
+	const extensionsResult = await createTestExtensionsResult([
+		intercom,
+		subagents,
+		(atomic) => {
+			atomic.registerTool({
+				name: "catalog_probe",
+				label: "Catalog probe",
+				description: "Inspect callable tools",
+				concurrency: "exclusive",
+				parameters: Type.Object({}),
+				execute: async (_id, _args, _signal, _update, ctx) => {
+					catalog = ctx.tools.map((tool) => tool.name);
+					return { content: [{ type: "text", text: "catalog captured" }], details: {} };
+				},
+			});
+		},
+	]);
+	markTrustedMandatoryRuntimeExtension(extensionsResult.extensions[0]!);
+	const harness = await createHarness({ resourceLoader: createTestResourceLoader({ extensionsResult }) });
 	try {
-		const directOnly = ["contact_supervisor", "ask_user_question"];
-		for (const name of ["subagent", ...directOnly])
+		for (const name of ["subagent", "intercom", "ask_user_question"])
 			assert(harness.session.getActiveToolNames().includes(name), `${name} remains model-active`);
+		assert(!harness.session.getActiveToolNames().includes("contact_supervisor"));
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall("catalog_probe", {})], { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
@@ -50,7 +41,9 @@ test("script tool catalogs include subagent but exclude supervisor and human pro
 		assert(catalog.includes("read"));
 		assert(catalog.includes("bash"));
 		assert(catalog.includes("subagent"));
-		for (const name of directOnly) assert(!catalog.includes(name), `${name} must not be script-callable`);
+		assert(catalog.includes("intercom"));
+		assert(!catalog.includes("ask_user_question"));
+		assert(!catalog.includes("contact_supervisor"));
 	} finally {
 		await harness.cleanup();
 	}

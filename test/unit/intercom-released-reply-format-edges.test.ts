@@ -72,8 +72,8 @@ test("a request is answered only when it is a complete request nobody answered y
 
 test("a supervisor reply to a plain decision request is a plain reply, even if the call carried an interview (#4326)", () => {
 	const result = formatReleasedReply({
-		toolName: "contact_supervisor",
-		args: { reason: "need_decision", interview: { questions: "not an interview" } as never },
+		toolName: "intercom",
+		args: { action: "supervisor", reason: "need_decision", interview: { questions: "not an interview" } as never },
 		outcome: reply("go ahead"),
 	});
 	assert.deepEqual(result, {
@@ -88,23 +88,27 @@ test("a supervisor reply to a plain decision request is a plain reply, even if t
 
 test("a supervisor interview that was invalid when it was asked cannot be answered (#4326)", () => {
 	const result = formatReleasedReply({
-		toolName: "contact_supervisor",
-		args: { reason: "interview_request", interview: { questions: "not an interview" } as never },
+		toolName: "intercom",
+		args: {
+			action: "supervisor",
+			reason: "interview_request",
+			interview: { questions: "not an interview" } as never,
+		},
 		outcome: reply("anything"),
 	});
 	assert.deepEqual(result, { ok: false, reason: "the pending interview is invalid" });
 });
 
 test("an interview reply that does not parse is passed on with the parse error, and one that does gives structured answers (#4326)", () => {
-	const args = { reason: "interview_request", interview };
-	const plain = formatReleasedReply({ toolName: "contact_supervisor", args, outcome: reply("just text") });
+	const args = { action: "supervisor", reason: "interview_request", interview };
+	const plain = formatReleasedReply({ toolName: "intercom", args, outcome: reply("just text") });
 	assert.equal(
 		plain.ok && Object.keys(plain.formatted.details).length,
 		0,
 		"prose is a plain reply, not a failed parse",
 	);
 
-	const unparsable = formatReleasedReply({ toolName: "contact_supervisor", args, outcome: reply("{not valid json") });
+	const unparsable = formatReleasedReply({ toolName: "intercom", args, outcome: reply("{not valid json") });
 	assert.equal(unparsable.ok, true);
 	if (!unparsable.ok) return;
 	assert.equal(typeof unparsable.formatted.details.structuredReplyParseError, "string");
@@ -113,7 +117,7 @@ test("an interview reply that does not parse is passed on with the parse error, 
 	assert.equal(unparsable.formatted.isError, false);
 
 	const parsed = formatReleasedReply({
-		toolName: "contact_supervisor",
+		toolName: "intercom",
 		args,
 		outcome: reply('{"responses":[{"id":"choice","value":"yes"}]}'),
 	});
@@ -121,6 +125,12 @@ test("an interview reply that does not parse is passed on with the parse error, 
 	if (!parsed.ok) return;
 	assert.deepEqual(parsed.formatted.details, { structuredReply: { responses: [{ id: "choice", value: "yes" }] } });
 	assert.equal(Object.hasOwn(parsed.formatted.details, "structuredReplyParseError"), false);
+	const legacy = formatReleasedReply({
+		toolName: "contact_supervisor",
+		args: { reason: "interview_request", interview },
+		outcome: reply('{"responses":[{"id":"choice","value":"yes"}]}'),
+	});
+	assert.deepEqual(legacy, parsed, "a saved standalone interview still replays the same reply");
 });
 
 test("an ask's reply is a successful result carrying the replier's name and text, and a reply error is a failed one (#4326)", () => {
@@ -161,19 +171,19 @@ const failedResult = {
 	},
 };
 
-test("a released contact_supervisor decision request whose ask failed is a failure, not a supervisor reply (#5188)", () => {
+test("a released supervisor decision request whose ask failed is a failure, not a supervisor reply (#5188)", () => {
 	const result = formatReleasedReply({
-		toolName: "contact_supervisor",
-		args: { reason: "need_decision" },
+		toolName: "intercom",
+		args: { action: "supervisor", reason: "need_decision" },
 		outcome: failedAsk,
 	});
 	assert.deepEqual(result, failedResult);
 });
 
-test("a released contact_supervisor interview whose ask failed is a failure and is never parsed as an answer (#5188)", () => {
+test("a released supervisor interview whose ask failed is a failure and is never parsed as an answer (#5188)", () => {
 	const result = formatReleasedReply({
-		toolName: "contact_supervisor",
-		args: { reason: "interview_request", interview },
+		toolName: "intercom",
+		args: { action: "supervisor", reason: "interview_request", interview },
 		outcome: failedAsk,
 	});
 	assert.deepEqual(result, failedResult);

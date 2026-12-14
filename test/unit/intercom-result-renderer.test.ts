@@ -7,8 +7,6 @@ import { initTheme, theme } from "../../packages/coding-agent/src/modes/interact
 import intercom from "../../packages/intercom/index.js";
 import {
 	INTERCOM_SEND_OUTCOME_MESSAGE_TYPE,
-	renderContactSupervisorCall,
-	renderContactSupervisorResult,
 	renderIntercomCall,
 	renderIntercomResult,
 	renderIntercomSendOutcomeMessage,
@@ -63,23 +61,6 @@ function renderPlainIntercom(
 		ctx,
 	)
 		.render(width)
-		.join("\n");
-	return stripTerminalSequences(rendered);
-}
-
-function renderPlainSupervisor(
-	details: Record<string, unknown>,
-	text: string,
-	overrides: Partial<Parameters<typeof renderContactSupervisorResult>[3]> = {},
-): string {
-	const ctx = contextOf(overrides);
-	const rendered = renderContactSupervisorResult(
-		{ content: [{ type: "text", text }], details },
-		{ expanded: Boolean(ctx.expanded), isPartial: Boolean(ctx.isPartial) },
-		theme,
-		ctx,
-	)
-		.render(120)
 		.join("\n");
 	return stripTerminalSequences(rendered);
 }
@@ -315,8 +296,8 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 
 	test("renders Supervisor need decision, progress update, reply markdown and structured reply parse warning (#5350)", () => {
 		const waiting = stripTerminalSequences(
-			renderContactSupervisorCall(
-				{ reason: "need_decision", message: "Which schema?" },
+			renderIntercomCall(
+				{ action: "supervisor", reason: "need_decision", message: "Which schema?" },
 				theme,
 				contextOf({ isPartial: true, durationMs: 12_000 }) as never,
 			)
@@ -325,17 +306,17 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 		);
 		assert.match(waiting, /^ ∀ Supervisor\(need decision\) · 12s\n {3}⎿ {2}Waiting for supervisor · 12s$/m);
 
-		const progressDelivered = renderPlainSupervisor(
+		const progressDelivered = renderPlainIntercom(
 			{ delivered: true, messageId: "sup-1" },
 			"Progress update sent to supervisor parent",
-			{ args: { reason: "progress_update", message: "Halfway done" } },
+			{ args: { action: "supervisor", reason: "progress_update", message: "Halfway done" } },
 		);
 		assert.match(progressDelivered, /^ ● Supervisor\(progress update\)\n {3}⎿ {2}Delivered \(ctrl\+o to expand\)$/m);
 
-		const replyWithParseIssue = renderPlainSupervisor(
+		const replyWithParseIssue = renderPlainIntercom(
 			{ delivered: true, structuredReplyParseError: "missing responses array" },
 			"**Reply from supervisor:**\nUse **Option A** with `strict: true`.",
-			{ args: { reason: "interview_request", message: "Questions" } },
+			{ args: { action: "supervisor", reason: "interview_request", message: "Questions" } },
 		);
 		assert.match(replyWithParseIssue, /^ ● Supervisor\(interview\)/m);
 		assert.match(replyWithParseIssue, /⎿ {2}Reply from supervisor\n {6}Use Option A with strict: true\./);
@@ -343,7 +324,7 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 		assert.match(replyWithParseIssue, /⎿ {2}! Structured reply could not be parsed · missing responses array/);
 	});
 
-	test("lightweight host registration exposes both intercom and contact_supervisor tool renderers for subagent transcripts (#5350)", () => {
+	test("the lightweight host can replay legacy supervisor transcripts without registering the old tool (#5350)", () => {
 		const tools = new Map<string, ToolDefinition>();
 		let resolver: ToolRendererResolver | undefined;
 		intercom({
@@ -360,7 +341,8 @@ describe("intercom and supervisor tool block rendering (#5350)", () => {
 			events: { on: () => () => {}, emit() {} },
 		} as never);
 		assert.ok(resolver, "intercom must register a tool renderer resolver for host-viewed subagent transcripts");
-		const supRenderers = resolver("contact_supervisor", () => tools.get("contact_supervisor"));
+		assert.equal(tools.has("contact_supervisor"), false);
+		const supRenderers = resolver("contact_supervisor", () => undefined);
 		assert.ok(supRenderers?.renderCall && supRenderers.renderResult);
 		const callLines = stripTerminalSequences(
 			supRenderers

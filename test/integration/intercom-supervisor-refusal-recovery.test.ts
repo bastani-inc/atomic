@@ -2,7 +2,7 @@
  * A subagent's supervisor capability that the broker refuses: real broker child process, the real Intercom extension
  * in a subagent child, a real supervisor client. A refusal that only lasts until the supervisor is back (it left before
  * the child registered, or a broker restart let the child reconnect first) ends with the child reaching its supervisor
- * through contact_supervisor.
+ * through intercom supervisor.
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -24,8 +24,29 @@ beforeAll(async () => {
 });
 afterAll(() => fixture.cleanup());
 
+test("the child's first Intercom action can reach its parent across groups without a join or prior message", async () => {
+	const childName = `subagent-worker-${randomUUID().slice(0, 6)}-1`;
+	const parent = await supervisor("direct-parent");
+	const parentId = parent.client.sessionId!;
+	const authorization = await parent.client.authorizeSupervisorChild(childName);
+	const child = startChild({
+		...childPolicy(childName, parentId, authorization.capability, parentId),
+		intercomGroup: "isolated-child",
+	});
+	assert.deepEqual(await child.emit({ type: "session_start", reason: "startup" }), []);
+	const result = await child.contactSupervisor("First update");
+	await vi.waitFor(
+		() =>
+			assert.ok(
+				parent.received.some((text) => text.includes("First update")),
+				result,
+			),
+		RECEIPT_WAIT,
+	);
+});
+
 test(
-	"A: supervisor left before the child registered; child starts, then contact_supervisor after the supervisor is back",
+	"A: supervisor left before registration; the child starts and reaches the supervisor when it returns",
 	async () => {
 		const childName = `subagent-worker-a${randomUUID().slice(0, 6)}-1`;
 		const sup = await supervisor("refusal-supervisor-a");
@@ -44,7 +65,7 @@ test(
 			() =>
 				assert.ok(
 					back.received.some((received) => received.includes("A-progress")),
-					`contact_supervisor: ${text}`,
+					`intercom supervisor: ${text}`,
 				),
 			RECEIPT_WAIT,
 		);
@@ -94,7 +115,7 @@ test(
 				() =>
 					assert.ok(
 						back.received.some((received) => received.includes("B-after-restart")),
-						`contact_supervisor: ${after}`,
+						`intercom supervisor: ${after}`,
 					),
 				RECEIPT_WAIT,
 			);

@@ -10,7 +10,7 @@ When you run multiple Atomic sessions at the same time—for example, one resear
 
 - **User-driven orchestration:** Press `Alt+M` or run `/intercom` to pick a session and send context or instructions.
 - **Agent collaboration:** Agents list live peers, send notifications, ask questions, and exchange file or code attachments.
-- **Subagent escalation:** Delegated subagents launched with supervisor coordination receive a `contact_supervisor` tool scoped to their parent session. Regular sessions have only the `intercom` tool.
+- **Subagent escalation:** Authorized subagents use the `supervisor` action of `intercom` to contact their launching parent.
 
 ## Setup
 
@@ -215,29 +215,30 @@ The following table matches common coordination patterns to the right Intercom a
 
 `reply` answers an inbound ask. In the turn triggered by an incoming message, `intercom({ action: "reply", message: "..." })` targets that sender and thread automatically. Outside that turn, omitting selectors falls back to the single unresolved inbound ask. When several asks are pending, call `intercom({ action: "pending" })` and pass `to` or the exact `replyTo` message ID (or unique 8-hex UUID prefix). Explicit selectors never silently fall back to another thread.
 
-## Subagent escalation with `contact_supervisor`
+## Subagent escalation with Intercom
 
-When you launch a [subagent](https://docs.bastani.ai/subagents) with supervisor coordination, it receives the `contact_supervisor` tool alongside `intercom`. Regular sessions don't include `contact_supervisor`.
+By default, a [subagent](https://docs.bastani.ai/subagents) can contact its launching parent immediately, even across groups. Atomic uses the typed subagent policy to authorize this route. Access to `intercom` alone does not grant authorization.
 
-In interactive and standard sessions, blocking `contact_supervisor` requests wait inside the requesting child and continue that same child after the supervisor replies. Active and queued siblings keep running with their original identities and worktrees. In custom SDK sessions without background task support, a blocking request ends the child with a `[TASK_CONTEXT]` handoff.
+Call `intercom` with `action: "supervisor"` directly, never from a codemode script. Omit `to`. Atomic supplies the parent and run details.
+
+In interactive and standard sessions, a blocking request pauses only the requesting child until the supervisor replies. Active and queued siblings keep running with their original identities and worktrees. In custom SDK sessions without background task support, a blocking request ends the child with a `[TASK_CONTEXT]` handoff.
 
 The following table describes each `reason` value:
 
 | Reason | Behavior | Use when |
 | --- | --- | --- |
-| `need_decision` | Requires `message`. Waits for a correlated reply in the same child (or returns a `[TASK_CONTEXT]` handoff in custom SDK sessions without background task support). | The child is blocked or faces an unapproved product, API, or scope decision. |
+| `need_decision` | Sends the question in `message`. Waits for a correlated reply in the same child (or returns a `[TASK_CONTEXT]` handoff in custom SDK sessions without background task support). | The child is blocked or faces an unapproved product, API, or scope decision. |
 | `interview_request` | Waits for structured JSON answers in the same child (or returns a `[TASK_CONTEXT]` handoff in custom SDK sessions without background task support). | The child needs multiple machine-readable answers in one exchange. |
-| `progress_update` | Sends a non-blocking update and returns at delivery. | A discovery changes the plan or merits an explicit update. |
+| `progress_update` | Sends an update without waiting for a reply. | A discovery changes the plan or merits an explicit update. |
 
-Don't use `contact_supervisor` for routine completion handoffs; return the child's normal final result instead.
+For routine completion, return the child's normal final result instead of sending a supervisor request.
 
-Cross-group supervisor delivery is restricted strictly to the parent-child pair. Ordinary `send` calls stay group-isolated, and replies cross back only when `replyTo` matches a recorded supervisor message in the reverse direction.
-
-The following examples show each `contact_supervisor` reason:
+The following examples show each `supervisor` reason:
 
 ```typescript
 // Blocked subagent asks for a decision
-contact_supervisor({
+intercom({
+	action: "supervisor",
 	reason: "need_decision",
 	message:
 		"The auth service returns 403 instead of 401 for expired tokens. " +
@@ -245,7 +246,8 @@ contact_supervisor({
 })
 
 // Structured supervisor interview
-contact_supervisor({
+intercom({
+	action: "supervisor",
 	reason: "interview_request",
 	message: "Answer these questions before I continue the migration.",
 	interview: {
@@ -267,7 +269,8 @@ contact_supervisor({
 })
 
 // Non-blocking progress update
-contact_supervisor({
+intercom({
+	action: "supervisor",
 	reason: "progress_update",
 	message: "The bug is in the retry wrapper rather than the API client.",
 })
@@ -312,9 +315,9 @@ The following table lists the parameters for the `intercom` tool:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `action` | string | `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, or `"status"`. |
+| `action` | string | `"list"`, `"groups"`, `"join"`, `"leave"`, `"send"`, `"ask"`, `"reply"`, `"pending"`, `"cancel"`, `"status"`, or `"supervisor"`. |
 | `to` | string | Live session name, exact full session ID, or unique 8-hex UUID prefix. `send` also accepts a session-name glob (`review-*`, `*`) or `subagents:*` / `subagents:<runId>/*`. `ask` requires one exact target. |
-| `message` | string | Message body for `send`, `ask`, or `reply`. |
+| `message` | string | Message body for `send`, `ask`, `reply`, or `supervisor`. |
 | `broadcast` | boolean | Required with `send` when a session-name glob matches more than one session. `subagents:` targets broadcast without it. |
 | `attachments` | array | Optional `file`, `snippet`, or `context` attachments (`{ type, name, content, language? }`). |
 | `delivery` | string | Optional urgency for `send` or `ask`: `"steer"` (default), `"followUp"`, or `"interrupt"`. |
@@ -323,13 +326,13 @@ The following table lists the parameters for the `intercom` tool:
 | `replyTo` | string | Exact pending-ask message ID or unique 8-hex UUID prefix. With `cancel`, closes an inbound ask sent to you without replying. |
 | `group` | string | Group name for `join` or targeted `leave`, or read-only group filter for `list` and `status`. |
 
-### `contact_supervisor`
+### Supervisor requests
 
-Registered only in subagent sessions launched with supervisor coordination. The following table lists its parameters:
+For `action: "supervisor"`, omit `to`, `group`, `replyTo`, and `broadcast`. Use these parameters:
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| `reason` | string | `"need_decision"`, `"interview_request"`, or `"progress_update"`. |
+| `reason` | string | Required. `"need_decision"`, `"interview_request"`, or `"progress_update"`. |
 | `message` | string | Required for `progress_update`. For `need_decision`, the question for the supervisor; leaving it out sends an empty question, so always supply one. For `interview_request`, an optional note. |
 | `interview` | object | Required for `interview_request`: `{ title?, description?, questions: [...] }`. |
 
@@ -343,6 +346,7 @@ The `intercom` tool supports the following actions:
 - **`leave`:** Removes the specified `group`, or resets memberships to your resolved home group when `group` is omitted. Leaving your last remaining group also returns you to your resolved home group (such as `project:<owner>/<repo>` under multi-node routing, or `default` otherwise).
 - **`send`:** Delivers a message to one target or every live match of a pattern within your groups. A session-name glob matching multiple sessions requires `broadcast: true`; without it, nothing is sent and the error lists all matches.
 - **`ask`:** Sends a question to one exact target, waits according to `wait`, and keeps the ask open until answered or cancelled. Up to `maxPendingAsks` (default `6`) calls can wait concurrently; further asks still deliver and receive replies as messages.
+- **`supervisor`:** Sends a decision request, interview, or progress update directly to the authorized parent. Codemode scripts cannot use this action.
 - **`reply`:** Answers the active incoming message or single pending inbound ask, or an explicit `to` / `replyTo` thread.
 - **`pending`:** Lists unresolved inbound asks and your own outbound asks still waiting for replies.
 - **`cancel`:** Cancels one of your outbound asks by `askId` (any later reply appears once, marked late), or closes an inbound ask sent to you by `replyTo` without notifying its sender.
@@ -352,7 +356,7 @@ Target lookup accepts an exact full Intercom session ID, an exact case-insensiti
 
 A session outside your groups whose message reached you (such as through a supervisor exchange) can be answered directly without joining a group, up to three messages within 30 minutes of its latest message. Pattern sends never use this return path.
 
-Only one blocking `contact_supervisor` request can wait at a time per child. One supervisor wait can coexist with peer asks, while a second concurrent supervisor wait fails with `Already waiting for a supervisor reply`.
+Only one blocking `supervisor` request can wait at a time per child. One supervisor wait can coexist with peer asks, while a second concurrent supervisor wait fails with `Already waiting for a supervisor reply`.
 
 ### CLI broker commands
 

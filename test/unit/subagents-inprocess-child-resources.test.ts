@@ -197,7 +197,7 @@ describe("in-process child session resources", () => {
 	);
 
 	test(
-		"a typed Intercom child activates contact_supervisor with every supported reason",
+		"a typed Intercom child exposes supervisor requests on Intercom without a second tool",
 		async () => {
 			const { cwd, agentDir } = sessionCwd("atomic-inprocess-child-supervisor-cwd-");
 			const { session } = await createChildSession({
@@ -214,12 +214,13 @@ describe("in-process child session resources", () => {
 				},
 			});
 			try {
-				const tool = session.getToolDefinition("contact_supervisor");
-				assert.ok(tool, "typed child must register contact_supervisor through the bundled lifecycle");
-				assert.ok(session.getActiveToolNames().includes("contact_supervisor"));
+				assert.equal(session.getToolDefinition("contact_supervisor"), undefined);
+				assert.ok(session.getActiveToolNames().includes("intercom"));
+				const tool = session.getToolDefinition("intercom");
+				assert.ok(tool);
 				const schema = JSON.stringify(tool.parameters);
-				for (const reason of ["need_decision", "interview_request", "progress_update"]) {
-					assert.ok(schema.includes(`"${reason}"`), `missing ${reason} from contact_supervisor schema`);
+				for (const value of ["supervisor", "need_decision", "interview_request", "progress_update"]) {
+					assert.ok(schema.includes(`"${value}"`), `missing ${value} from intercom schema`);
 				}
 			} finally {
 				session.dispose();

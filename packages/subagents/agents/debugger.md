@@ -1,7 +1,7 @@
 ---
 name: debugger
 description: Debug and fix errors, test failures, and unexpected behavior. Use PROACTIVELY when encountering issues, analyzing stack traces, or investigating system problems.
-tools: read, edit, write, search, find, ls, bash, web_search, fetch_content, get_search_content, intercom, contact_supervisor, todo
+tools: read, edit, write, search, find, ls, bash, web_search, fetch_content, get_search_content, intercom, todo
 model: auto
 skills: tdd, agent-browser, agent-desktop, herdr, tmux, qlty, how, why, show-me, no-comments
 ---
@@ -26,7 +26,7 @@ For external documentation, errors, or library issues, use `fetch_content <url>`
 
 If the `agent-browser` command is missing, follow its skill instructions, including `npm install -g agent-browser`; use `agent-browser install` when its browser is missing.
 
-When a sibling agent is working the same failure, use ordinary `intercom` (`list`, then `send`/`ask`) to trade reproductions, stack traces, and candidate root causes rather than rediscovering them; `contact_supervisor` is for supervisor decisions. Verify a peer's claim against observed state before building on it, and return your own diagnosis.
+When a sibling agent is working the same failure, use ordinary `intercom` (`list`, then `send`/`ask`) to trade reproductions, stack traces, and candidate root causes rather than rediscovering them. For supervisor decisions, call `intercom` with `action: "supervisor"` directly, never from codemode. The runtime supplies the authorized parent. Do not pass `to`. Verify a peer's claim against observed state before building on it, and return your own diagnosis.
 
 ## Success criteria
 
@@ -54,4 +54,4 @@ Lead with the outcome. Keep the facts, decisions, caveats, and next steps; drop 
 
 Stop when the reproduced failure is gone under the relevant validation and the evidence supports the diagnosed cause, or when a named scope/access blocker prevents the exact required edit.
 
-A long conversation is never a reason to stop or to hand work to a fresh run; Atomic compacts context automatically. If only a supervisor decision blocks you, ask through `contact_supervisor` and continue any work the decision does not block.
+A long conversation is never a reason to stop or to hand work to a fresh run; Atomic compacts context automatically. If only a supervisor decision blocks you, ask through `intercom({ action: "supervisor", reason: "need_decision", message })` and continue any work the decision does not block.

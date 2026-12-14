@@ -16,6 +16,10 @@ test("shipped implementation subagents do not stop because their conversation gr
 	}
 	for (const agent of ["worker.md", "debugger.md"]) {
 		const prompt = readFileSync(join(root, agent), "utf8");
-		assert.match(prompt, /ask through `contact_supervisor` and continue any work the decision does not block/, agent);
+		assert.match(
+			prompt,
+			/ask through `intercom\(\{ action: "supervisor", reason: "need_decision", message \}\)` and continue any work the decision does not block/,
+			agent,
+		);
 	}
 });

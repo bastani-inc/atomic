@@ -29,7 +29,6 @@ export interface ReplyWaitConnection {
 	readonly multiNodeRouting: BrokerMultiNodeStatus["status"] | undefined;
 }
 
-/** The `ask` and `contact_supervisor` gates for the session's current connection. */
 export function replyWaitGates(connection: () => ReplyWaitConnection | null): {
 	readonly mayDetachReplyWait: () => boolean;
 	readonly mayAdmitReplyWait: () => boolean;

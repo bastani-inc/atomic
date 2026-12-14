@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { afterEach, test } from "vitest";
-import { registerContactSupervisorTool } from "../../intercom/contact-supervisor-tool.js";
 import { registerIntercomTool } from "../../intercom/intercom-tool.js";
 import { isReleasedReplyHandoffResult, RELEASED_REPLY_WAIT_ENTRY } from "../../intercom/released-reply-wait.js";
 import { routeIncomingReply } from "../../intercom/reply-routing.js";
@@ -16,7 +15,7 @@ afterEach(() => pool.cleanup());
 
 const LIVE_OBSERVATION_MS = 150;
 
-async function askBeforeTheConnectionExists(name: "intercom" | "contact_supervisor", routing: "local" | "multi-node") {
+async function askBeforeTheConnectionExists(action: "ask" | "supervisor", routing: "local" | "multi-node") {
 	const registered = new Map<string, ToolDefinition>();
 	const entries: Array<{ type: string; data: object }> = [];
 	const waiters = new ReplyWaiterRegistry();
@@ -61,24 +60,18 @@ async function askBeforeTheConnectionExists(name: "intercom" | "contact_supervis
 			setJoinedGroups() {},
 			clearJoinedGroups() {},
 			replyTracker: new ReplyTracker(),
-		} as never,
-	);
-	registerContactSupervisorTool(
-		pi as never,
-		{
-			...common,
 			childOrchestratorMetadata: { orchestratorTarget: "peer", runId: "run", agent: "worker", index: 0 },
 		} as never,
 	);
-	const definition = registered.get(name);
+	const definition = registered.get("intercom");
 	assert.ok(definition);
-	const sessionToolName = name === "intercom" ? "peer_ask" : name;
+	const sessionToolName = "test_intercom";
 	const harness = await pool.harnessWith([{ ...definition, name: sessionToolName }]);
 	harness.session.setToolDetachment({ afterMs: 0 });
-	const args =
-		name === "intercom"
+	const args: Record<string, string> =
+		action === "ask"
 			? { action: "ask", to: "peer", message: "Question?" }
-			: { reason: "need_decision", message: "Question?" };
+			: { action: "supervisor", reason: "need_decision", message: "Question?" };
 	harness.setResponses([
 		fauxAssistantMessage([fauxToolCall(sessionToolName, args, { id: "ask-1" })], { stopReason: "toolUse" }),
 		fauxAssistantMessage("Done"),
@@ -92,9 +85,9 @@ async function askBeforeTheConnectionExists(name: "intercom" | "contact_supervis
 	return { harness, waiters, entries, questionId, outcome, run };
 }
 
-for (const name of ["intercom", "contact_supervisor"] as const) {
-	test(`${name} asked before its connection exists detaches once the connection confirms local routing (#4326)`, async () => {
-		const { harness, waiters, entries, outcome } = await askBeforeTheConnectionExists(name, "local");
+for (const action of ["ask", "supervisor"] as const) {
+	test(`intercom ${action} asked before its connection exists detaches once the connection confirms local routing (#4326)`, async () => {
+		const { harness, waiters, entries, outcome } = await askBeforeTheConnectionExists(action, "local");
 		assert.equal(outcome, "released", "the call released its session after connecting");
 		assert.equal(entries.filter((entry) => entry.type === RELEASED_REPLY_WAIT_ENTRY).length, 1);
 		assert.equal(waiters.releaseRunningWaits(new Error("shutdown")), 1);
@@ -103,9 +96,9 @@ for (const name of ["intercom", "contact_supervisor"] as const) {
 		assert.equal(isReleasedReplyHandoffResult((await call.result).result.details), true);
 	});
 
-	test(`${name} asked before its connection exists stays live when the connection routes multi-node (#4326)`, async () => {
+	test(`intercom ${action} asked before its connection exists stays live when the connection routes multi-node (#4326)`, async () => {
 		const { harness, waiters, entries, questionId, outcome, run } = await askBeforeTheConnectionExists(
-			name,
+			action,
 			"multi-node",
 		);
 		assert.equal(outcome, "live", "multi-node routing keeps the child's session");

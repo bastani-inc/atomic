@@ -1,6 +1,6 @@
 import { prepareObservationWait } from "@bastani/atomic";
 
-export const INTERCOM_ACTIONS = ["list", "groups", "join", "leave", "send", "ask", "reply", "pending", "cancel", "status"] as const;
+export const INTERCOM_ACTIONS = ["list", "groups", "join", "leave", "send", "ask", "reply", "pending", "cancel", "status", "supervisor"] as const;
 
 const MISPLACED_WAIT_FIELDS = ["budgetMs", "timeout"] as const;
 const ASK_WAIT_EXAMPLE = 'wait: { kind: "foreground", budgetMs: 60000 }';

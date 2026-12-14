@@ -222,13 +222,16 @@ describe("subagent skill resolution", () => {
 		assert.doesNotMatch(builtinGuidance, /Default model|\| Thinking \||Astra|Fable|gpt-6-astra/);
 		assert.match(builtinGuidance, /subagent\(\{ action: "get", agent: "debugger" \}\)/);
 		assert.match(builtinGuidance, /defaults to `model: "auto"`, with no pinned fallback chain/);
-		for (const capability of ["intercom", "contact_supervisor", "todo"]) {
+		for (const capability of ["intercom", "todo"]) {
 			assert.match(debuggerRow, new RegExp(`\\b${capability}\\b`));
 		}
 		assert.doesNotMatch(debuggerRow, /`browser`/);
 		assert.match(guidance, /`tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills/);
-		assert.match(guidance, /Every builtin agent declares `intercom` for live coordination/);
-		assert.match(guidance, /`debugger` and `worker` also declare `contact_supervisor`/);
+		assert.match(
+			guidance,
+			/Call `intercom\(\{ action: "supervisor", reason: "need_decision", message \}\)` directly/,
+		);
+		assert.doesNotMatch(guidance, /contact_supervisor/);
 		assert.match(guidance, /Parent tool restrictions and disabled Intercom still apply/);
 		assert.doesNotMatch(guidance, /None of the builtin specialists carry the `intercom` tool/);
 		assert.doesNotMatch(guidance, /Builtin specialists do not have `intercom`/);

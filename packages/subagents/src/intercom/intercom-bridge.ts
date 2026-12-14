@@ -33,16 +33,16 @@ const DEFAULT_INTERCOM_TARGET_PREFIX = "subagent-chat";
 export const INTERCOM_BRIDGE_MARKER = "Intercom orchestration channel:";
 const DEFAULT_INTERCOM_BRIDGE_TEMPLATE = `The inherited thread is reference-only. Do not continue that conversation or send questions, status updates, or completion handoffs to the supervisor in normal assistant text.
 
-Use contact_supervisor for the supervisor. It resolves the supervisor session "{orchestratorTarget}" and run metadata automatically. contact_supervisor is a direct tool: call it directly as a tool, never from a codemode script.
-- Need a decision, blocked, approval, or product/API/scope ambiguity: contact_supervisor({ reason: "need_decision", message: "<question>" })
+Use the Intercom supervisor action to contact your parent, even across groups. It resolves the supervisor session "{orchestratorTarget}" and run metadata automatically. Call it directly, never from a codemode script. Do not pass a target or join a group first.
+- Need a decision, blocked, approval, or product/API/scope ambiguity: intercom({ action: "supervisor", reason: "need_decision", message: "<question>" })
+- Need structured answers: intercom({ action: "supervisor", reason: "interview_request", interview: { questions: [{ id: "choice", type: "text", question: "<question>" }] } })
 - Blocking requests wait here and the supervisor's correlated reply lets this same child continue; siblings keep running. Do not request a replacement launch. If the tool result instead ends this child with a dynamic [TASK_CONTEXT] fresh-child handoff, follow it.
 - Do not ask for clarification when the only conflict is review-only/no-edit versus progress-writing or artifact-writing instructions. Review-only/no-edit wins; leave files unchanged and mention the conflict in your final result only if it matters.
-- Meaningful progress or unexpected discoveries that change the plan: contact_supervisor({ reason: "progress_update", message: "UPDATE: <summary>" })
-- Toward the supervisor, generic intercom is the fallback only when contact_supervisor is unavailable: intercom({ action: "ask", to: "{orchestratorTarget}", message: "<question>" })
+- Meaningful progress or unexpected discoveries that change the plan: intercom({ action: "supervisor", reason: "progress_update", message: "UPDATE: <summary>" })
 
 Use ordinary intercom for peers. Sibling agents launched with you share your Intercom group; intercom({ action: "list" }) shows who is live. Send or ask them directly to share findings and file locations, divide ownership of files or expensive steps, challenge a conclusion with evidence, or learn what a sibling already verified, instead of routing that through the supervisor. There are no limits on communication between agents; it is encouraged whenever you need to. An intercom ask never blocks you: a reply that misses the wait arrives later as a message starting "Reply to your ask <id> from <name>", so keep working meanwhile and do not re-ask. Decide on evidence rather than deference, and still return your own complete result. Scope, product, and architecture decisions remain supervisor decisions. Do not invent targets.
 
-Do not use contact_supervisor or intercom for routine completion handoffs. If no coordination is needed, return a focused task result.`;
+Do not use intercom for routine completion handoffs. If no coordination is needed, return a focused task result.`;
 
 export interface IntercomBridgeState {
 	active: boolean;
@@ -336,10 +336,7 @@ export async function resolveIntercomBridge(input: ResolveIntercomBridgeInput): 
 export function applyIntercomBridgeToAgent(agent: AgentConfig, bridge: IntercomBridgeState): AgentConfig {
 	if (!bridge.active || !bridge.orchestratorTarget) return agent;
 
-	const bridgeTools = ["intercom", "contact_supervisor"];
-	const tools = agent.tools
-		? [...agent.tools, ...bridgeTools.filter((tool) => !agent.tools?.includes(tool))]
-		: agent.tools;
+	const tools = agent.tools && !agent.tools.includes("intercom") ? [...agent.tools, "intercom"] : agent.tools;
 	const instruction = bridge.instruction;
 	const trimmedPrompt = agent.systemPrompt?.trim() || "";
 	const systemPrompt = trimmedPrompt.includes(INTERCOM_BRIDGE_MARKER)

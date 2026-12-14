@@ -168,13 +168,11 @@ function releasedReplyMarker(result: DetachedToolResult): ReleasedReplyMarker | 
 function pendingCallArguments(
 	messages: ReturnType<SessionManager["buildSessionProjection"]>["messages"],
 	toolCallId: string,
-): ReleasedReplyFormatRequest["args"] {
+): ReleasedReplyFormatRequest["args"] | undefined {
 	const call = messages
 		.flatMap((entry) => (entry.role === "assistant" ? entry.content : []))
-		.find((part) => part.type === "toolCall" && part.id === toolCallId);
-	if (call?.type !== "toolCall")
-		throw new ReleasedChildError("child-unrestorable", { reason: "the pending reply call is missing" });
-	return call.arguments as ReleasedReplyFormatRequest["args"];
+		.findLast((part) => part.type === "toolCall" && part.id === toolCallId);
+	return call?.type === "toolCall" ? (call.arguments as ReleasedReplyFormatRequest["args"]) : undefined;
 }
 
 /**
@@ -191,18 +189,18 @@ export function formatReleasedReplyResults(
 	return results.map((result): DetachedToolResult => {
 		const marker = releasedReplyMarker(result);
 		if (marker === undefined) return result;
-		const request: ReleasedReplyFormatRequest =
-			"releasedIntercomReply" in marker
-				? {
-						toolName: result.toolName,
-						args: pendingCallArguments(messages, result.toolCallId),
-						outcome: { kind: "reply", reply: marker.releasedIntercomReply },
-					}
-				: {
-						toolName: result.toolName,
-						args: {},
-						outcome: { kind: "timeout", ...marker.releasedIntercomTimeout },
-					};
+		const args = pendingCallArguments(messages, result.toolCallId);
+		if (!args && "releasedIntercomReply" in marker)
+			throw new ReleasedChildError("child-unrestorable", { reason: "the pending reply call is missing" });
+		const request: ReleasedReplyFormatRequest = {
+			toolName: result.toolName,
+			// Older deadlines without a recorded call distinguish questions by tool name alone.
+			args: args ?? {},
+			outcome:
+				"releasedIntercomReply" in marker
+					? { kind: "reply", reply: marker.releasedIntercomReply }
+					: { kind: "timeout", ...marker.releasedIntercomTimeout },
+		};
 		events.emit(RELEASED_REPLY_FORMAT_EVENT, request);
 		const answer = request.result;
 		if (answer === undefined)

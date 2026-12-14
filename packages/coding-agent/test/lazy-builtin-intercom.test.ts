@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import intercomEagerFactory from "../../../packages/intercom/index.js";
 import intercomHeavyFactory from "../../../packages/intercom/index-heavy.js";
+import type { ReleasedReplyFormatRequest } from "../../intercom/released-reply-format.js";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getMandatoryBuiltinExtensionPaths } from "../src/core/builtin-packages.ts";
 import { createEventBus } from "../src/core/event-bus.js";
@@ -131,14 +132,30 @@ describe("lazy builtin intercom", () => {
 
 		// Tool names & serialized JSON schemas/descriptions/snippets/guidelines/scriptAccess must be byte-identical
 		// across lazy builtin, light wrapper, and heavy implementation.
-		assert.deepEqual([...lazyExt.tools.keys()], [...eagerExt.tools.keys()]);
+		for (const ext of [lazyExt, eagerExt, heavyExt]) assert.deepEqual([...ext.tools.keys()], ["intercom"]);
 		const heavySurface = serializeToolSurface(heavyExt.tools.get("intercom")?.definition);
 		assert.equal(serializeToolSurface(lazyExt.tools.get("intercom")?.definition), heavySurface);
 		assert.equal(serializeToolSurface(eagerExt.tools.get("intercom")?.definition), heavySurface);
 		const intercomParams = lazyExt.tools.get("intercom")?.definition.parameters as {
-			properties?: Record<string, unknown>;
+			properties: {
+				action: { enum: string[] };
+				reason: { enum: string[] };
+				interview: { properties: { questions: { items: { required: string[] } } } };
+			};
 		};
-		assert.ok(intercomParams.properties && "delivery" in intercomParams.properties, "delivery parameter must exist");
+		assert.ok("delivery" in intercomParams.properties, "delivery parameter must exist");
+		assert.ok(intercomParams.properties.action.enum.includes("supervisor"));
+		assert.deepEqual(intercomParams.properties.reason.enum, [
+			"need_decision",
+			"progress_update",
+			"interview_request",
+		]);
+		assert.deepEqual(intercomParams.properties.interview.properties.questions.items.required, [
+			"id",
+			"type",
+			"question",
+		]);
+		assert.doesNotMatch(heavySurface, /contact_supervisor/);
 
 		// scriptAccess.refuse parity across all actions
 		const lazyRefuse = lazyExt.tools.get("intercom")!.definition.scriptAccess!.refuse!;
@@ -152,6 +169,7 @@ describe("lazy builtin intercom", () => {
 			{ action: "send", to: "peer-*" },
 			{ action: "send", to: "peer-1", replyTo: "msg-1" },
 			{ action: "ask", to: "peer-1" },
+			{ action: "supervisor", reason: "need_decision", message: "Choose" },
 			{ action: "reply" },
 			{ action: "join" },
 		]) {
@@ -253,7 +271,7 @@ describe("lazy builtin intercom", () => {
 				}
 			};
 		});
-		const valid = "Valid actions: list, groups, join, leave, send, ask, reply, pending, cancel, status.";
+		const valid = "Valid actions: list, groups, join, leave, send, ask, reply, pending, cancel, status, supervisor.";
 		const askWait = 'wait: { kind: "foreground", budgetMs: 60000 }';
 		const cases: ReadonlyArray<readonly [Record<string, unknown>, { ok: unknown } | { error: string }]> = [
 			[
@@ -297,7 +315,7 @@ describe("lazy builtin intercom", () => {
 		}
 	});
 
-	test("typed subagent contact_supervisor registration matches heavy schema byte-for-byte", async () => {
+	test("a typed child keeps the root intercom schema and adds no standalone supervisor tool", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-lazy-intercom-typed-"));
 		tempDirs.push(dir);
 		const [intercomEntry] = getMandatoryBuiltinExtensionPaths();
@@ -310,7 +328,7 @@ describe("lazy builtin intercom", () => {
 			createExtensionRuntime(),
 			intercomEntry,
 		);
-		const heavySupervisorSurface = serializeToolSurface(heavyExt.tools.get("contact_supervisor")?.definition);
+		const rootSurface = serializeToolSurface(heavyExt.tools.get("intercom")?.definition);
 
 		const lazyFactory = createLazyBuiltinFactory(intercomLazyBuiltinSpec, async () => () => {});
 		const lazyRuntime = createExtensionRuntime();
@@ -338,7 +356,8 @@ describe("lazy builtin intercom", () => {
 			type: "session_start",
 			reason: "startup",
 		});
-		assert.equal(serializeToolSurface(lazyExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
+		assert.deepEqual([...lazyExt.tools.keys()], ["intercom"]);
+		assert.equal(serializeToolSurface(lazyExt.tools.get("intercom")?.definition), rootSurface);
 
 		const lightRuntime = createExtensionRuntime();
 		const lightExt = await loadExtensionFromFactory(
@@ -352,7 +371,8 @@ describe("lazy builtin intercom", () => {
 			type: "session_start",
 			reason: "startup",
 		});
-		assert.equal(serializeToolSurface(lightExt.tools.get("contact_supervisor")?.definition), heavySupervisorSurface);
+		assert.deepEqual([...lightExt.tools.keys()], ["intercom"]);
+		assert.equal(serializeToolSurface(lightExt.tools.get("intercom")?.definition), rootSurface);
 	});
 
 	test("answers dormant drop/ack/mark-ended/release bus requests and format-released-reply without activating", async () => {
@@ -416,20 +436,20 @@ describe("lazy builtin intercom", () => {
 			await req.completion;
 		}
 
-		// Synchronous format-released-reply must work while dormant
-		const fmtReq: {
-			toolName: string;
-			args: { to?: string };
-			outcome: { kind: "reply"; reply: { replyTo: string; text: string } };
-			result?: { ok: boolean; formatted?: { content: Array<{ type: string; text: string }>; isError: boolean } };
-		} = {
-			toolName: "intercom",
-			args: { to: "peer-1" },
-			outcome: { kind: "reply", reply: { replyTo: "ask-1", text: "looks good" } },
-		};
-		bus.emit("intercom:format-released-reply", fmtReq);
-		assert.equal(fmtReq.result?.ok, true);
-		assert.equal(fmtReq.result?.formatted?.content[0]?.text, "**Reply from peer-1:**\nlooks good");
+		for (const [toolName, args, sender] of [
+			["intercom", { action: "ask", to: "peer-1" }, "peer-1"],
+			["intercom", { action: "supervisor", reason: "need_decision" }, "supervisor"],
+			["contact_supervisor", { reason: "need_decision" }, "supervisor"],
+		] as const) {
+			const request: ReleasedReplyFormatRequest = {
+				toolName,
+				args,
+				outcome: { kind: "reply", reply: { replyTo: "ask-1", text: "looks good" } },
+			};
+			bus.emit("intercom:format-released-reply", request);
+			assert.ok(request.result?.ok);
+			assert.equal(request.result.formatted.content[0]?.text, `**Reply from ${sender}:**\nlooks good`);
+		}
 	});
 
 	test("untrusted folder startup join survives agent_end and joins after a single 3s delay without a second 3s wait", async () => {

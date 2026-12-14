@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import type { ToolDefinition } from "@bastani/atomic";
 import { test } from "vitest";
 import { IntercomClient } from "../../packages/intercom/broker/client.js";
-import { registerContactSupervisorTool } from "../../packages/intercom/contact-supervisor-tool.js";
 import { registerIntercomTool } from "../../packages/intercom/intercom-tool.js";
 import {
 	replyWaitGates,
@@ -38,7 +37,6 @@ function predicatesFor(client: IntercomClient): Map<string, ToolDefinition> {
 			throw new Error("not used");
 		},
 	});
-	registerContactSupervisorTool(pi, deps);
 	return tools;
 }
 
@@ -52,22 +50,16 @@ test("an ask or supervisor request is released with local or multi-node routing,
 			...(status === undefined ? {} : { multiNodeRouting: status }),
 		});
 		const tools = predicatesFor(client);
-		const ask = tools.get("intercom")?.detachable;
-		const supervisor = tools.get("contact_supervisor")?.detachable;
-		assert.equal(typeof ask, "function");
-		assert.equal(typeof supervisor, "function");
+		const detachable = tools.get("intercom")?.detachable;
+		assert.ok(typeof detachable === "function");
+		assert.equal(detachable({ action: "ask" }), releasesWithRouting(status), `intercom: ${status}`);
 		assert.equal(
-			typeof ask === "function" && ask({ action: "ask" }),
-			releasesWithRouting(status),
-			`intercom: ${status}`,
-		);
-		assert.equal(
-			typeof supervisor === "function" && supervisor({ reason: "need_decision" }),
+			detachable({ action: "supervisor", reason: "need_decision" }),
 			releasesWithRouting(status),
 			`supervisor: ${status}`,
 		);
 		assert.equal(
-			typeof supervisor === "function" && supervisor({ reason: "interview_request" }),
+			detachable({ action: "supervisor", reason: "interview_request" }),
 			releasesWithRouting(status),
 			`interview: ${status}`,
 		);
