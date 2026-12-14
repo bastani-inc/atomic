@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Launch and control subagents directly from the SDK or RPC with `session.subagents`, `rpcClient.subagents`, or the `subagent` RPC command.
+
+### Fixed
+
+- Forks keep the parent's tool order and prompt cache key, even across multiple forks. This lets the provider reuse a cached conversation when available.
+- A nested subagent cannot use codemode or MCP selectors to enable tools its parent did not allow.
+
 ## [0.12.9] - 2026-12-13
 
 Atomic 0.12.9 refreshes more settings without a restart and adds a Claude token command.
