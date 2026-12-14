@@ -386,6 +386,9 @@ describe.skipIf(process.platform !== "win32")("Windows direct broker detachment 
 			const root = makeTempDirectory("ic-noconsole-");
 			const agentDir = join(root, "agent");
 			mkdirSync(agentDir, { recursive: true });
+			const observer = new IntercomClient("console-observer", {
+				brokerSocketPath: getBrokerSocketPath("win32", agentDir),
+			});
 			try {
 				const runner = writeParentRunner(root, agentDir);
 				const result = spawnSync(process.execPath, [JITI_CLI, runner], {
@@ -397,7 +400,14 @@ describe.skipIf(process.platform !== "win32")("Windows direct broker detachment 
 				assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 				const brokerPid = Number.parseInt(readFileSync(getBrokerPidPath(agentDir), "utf8").trim(), 10);
 				assert.ok(Number.isInteger(brokerPid) && brokerPid > 0);
-				// Verify no conhost.exe child exists under the broker process and no broker-launch.vbs was written.
+				await observer.connect({
+					name: "console-observer",
+					cwd: root,
+					model: "test-model",
+					pid: process.pid,
+					startedAt: Date.now(),
+					lastActivity: Date.now(),
+				});
 				const ps = spawnSync(
 					"powershell.exe",
 					[
@@ -413,7 +423,11 @@ describe.skipIf(process.platform !== "win32")("Windows direct broker detachment 
 				assert.equal(existsSync(join(agentDir, "intercom", "broker-launch.vbs")), false);
 				assert.equal(await queryBrokerPid(agentDir), brokerPid);
 			} finally {
-				await removeTempRootReleasingBroker(root, agentDir);
+				try {
+					await observer.disconnect();
+				} finally {
+					await removeTempRootReleasingBroker(root, agentDir);
+				}
 			}
 		},
 		WINDOWS_DETACH_TEST_TIMEOUT_MS,

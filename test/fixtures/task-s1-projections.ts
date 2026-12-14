@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import * as native from "@bastani/atomic-natives";
 import type * as C from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { TaskSupervisor } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
@@ -85,6 +86,20 @@ async function attentionProjection() {
 	console.log("ATTENTION PROJECTIONS CONSISTENT 3 scenarios");
 }
 
+const ITERATOR_WAIT_MS = 500;
+
+async function withinIteratorWait<T>(read: Promise<T>, expectation: string): Promise<T> {
+	const giveUp = new AbortController();
+	try {
+		return await Promise.race([
+			read,
+			delay(ITERATOR_WAIT_MS, undefined, { signal: giveUp.signal }).then(() => assert.fail(expectation)),
+		]);
+	} finally {
+		giveUp.abort();
+	}
+}
+
 // RFC #2884: a reset ends an iterator epoch, not the subscription or owner.
 async function overflowProjection() {
 	for (const scenario of ["local-overflow", "native-reset", "oversized-final"]) {
@@ -112,8 +127,10 @@ async function overflowProjection() {
 					await drainedThrough(value(h.actor.reportTaskActivity(h.runner, { reportId, change: { kind: "metrics", toolCount: 1 } })));
 			const final = value(h.actor.reportTaskOutcome(h.runner, { reportId: "final", result }));
 			if (scenario === "local-overflow") await drainedThrough(final);
-			const observed = await Promise.race([pending ?? iterator.next(), sleep(500).then(() => "asleep" as const)]);
-			assert.notEqual(observed, "asleep", `${scenario}: pending next must observe the final reconciliation without later activity`);
+			const observed = await withinIteratorWait(
+				pending ?? iterator.next(),
+				`${scenario}: pending next must observe the final reconciliation without later activity`,
+			);
 			assert.deepEqual(observed, { done: true, value: undefined });
 			assert.deepEqual(subscription.snapshot.tasks[0].execution, { kind: "settled", result });
 			assert.equal(subscription.snapshot.tasks[0].cleanup.kind, "active");
@@ -122,30 +139,33 @@ async function overflowProjection() {
 			assert.deepEqual(subscription.cursor, fresh.cursor);
 			assert.deepEqual(subscription.snapshot, fresh.snapshot);
 			fresh.dispose();
-			assert.deepEqual(await iterator.next(), { done: true, value: undefined }, "ended epoch stays ended");
+			const ended = await withinIteratorWait(iterator.next(), `${scenario}: ended epoch must finish immediately`);
+			assert.deepEqual(ended, { done: true, value: undefined }, "ended epoch stays ended");
 			// Only after proving final-state delivery, resume from the same iterable. Every
 			// retained delta must be authentic, ordered and strictly after the reset cursor.
 			const resumed = subscription.events[Symbol.asyncIterator]();
 			const next = resumed.next();
-			await iterator.return?.(); // an ended epoch cannot dispose its live successor
+			if (iterator.return) await withinIteratorWait(iterator.return(), `${scenario}: ended epoch must not dispose its successor`);
 			const nativeWatch = value(h.actor.watchOwnerTasks(h.nativeOwner, () => {}));
 			const atReset = subscription.cursor;
 			value(h.actor.acknowledgeTaskCleanup(h.runner, { kind: "reaped" }));
 			const authentic = value(h.actor.drainOwnerTasks(nativeWatch.lease)).events;
-			const delivered = await Promise.race([next, sleep(500).then(() => "asleep" as const)]);
-			assert.notEqual(delivered, "asleep");
+			const delivered = await withinIteratorWait(next, `${scenario}: resumed iterator must observe cleanup`);
 			assert.deepEqual(delivered, { done: false, value: authentic[0] });
 			assert.ok(BigInt(authentic[0].cursor.sequence) > BigInt(atReset.sequence));
 			h.actor.disposeSubscription(nativeWatch.lease);
 			value(await h.actor.closeTaskOwner(h.nativeOwner, "session-close"));
-			let previous = BigInt(authentic[0].cursor.sequence);
-			let retained = 0;
-			for await (const event of subscription.events) {
-				assert.equal(event.schemaVersion, 1);
-				assert.ok(BigInt(event.cursor.sequence) > previous);
-				previous = BigInt(event.cursor.sequence);
-				assert.ok(++retained <= 256);
+			async function drainRetained() {
+				let previous = BigInt(authentic[0].cursor.sequence);
+				let retained = 0;
+				for await (const event of subscription.events) {
+					assert.equal(event.schemaVersion, 1);
+					assert.ok(BigInt(event.cursor.sequence) > previous);
+					previous = BigInt(event.cursor.sequence);
+					assert.ok(++retained <= 256);
+				}
 			}
+			await withinIteratorWait(drainRetained(), `${scenario}: iterator must finish after owner close`);
 			assert.equal(subscription.snapshot.state, "closed");
 		} finally {
 			subscription.dispose();
