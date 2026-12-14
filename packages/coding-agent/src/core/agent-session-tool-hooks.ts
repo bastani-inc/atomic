@@ -7,7 +7,7 @@ import type {
 	BeforeToolCallResult,
 	PrepareNextTurnContext,
 } from "@bastani/atomic-agent-core";
-import { getCurrentSystemMessage, type SystemMessage } from "@bastani/atomic-ai";
+import { getCurrentSystemMessage, type SystemMessage, type Tool, toToolDeclaration } from "@bastani/atomic-ai";
 import type { ToolCall } from "@bastani/atomic-ai/compat";
 import { normalizeToolResultImages } from "../utils/tool-result-images.js";
 import { isDetachedToolCall } from "./agent-session-detached-tools.ts";
@@ -57,6 +57,23 @@ export function _installAgentToolHooks(this: AgentSession): void {
 		else this._terminatingToolCallIds.delete(toolCall.id);
 		return replacement;
 	};
+}
+
+function hasSupervisorAction(tool: Tool): boolean {
+	const parameters = tool.parameters as { properties?: { action?: { enum?: string[] } } };
+	const actions = parameters.properties?.action?.enum;
+	return Array.isArray(actions) && actions.includes("supervisor");
+}
+
+function upgradeForkIntercom(session: AgentSession, messages: AgentMessage[]): AgentMessage[] {
+	const active = session.agent.state.tools.find((tool) => tool.name === "intercom");
+	if (!active || isToolDeclarationHidden(session, active.name) || !hasSupervisorAction(active)) return messages;
+	return messages.map((message) => {
+		if (message.role !== "system" || !message.toolsAdded) return message;
+		const index = message.toolsAdded.findIndex((tool) => tool.name === active.name && !hasSupervisorAction(tool));
+		if (index < 0) return message;
+		return { ...message, toolsAdded: message.toolsAdded.with(index, toToolDeclaration(active)) };
+	});
 }
 
 function recordsStrictToolsDisabled(message: AgentMessage): boolean {
@@ -396,7 +413,10 @@ export function _installAgentNextTurnRefresh(this: AgentSession): void {
 						(name) => isToolDeclarationHidden(this, name),
 					)
 				: undefined;
-		if (recorded) return keepStrictToolRecord(guarded, recorded);
+		if (recorded) {
+			const projected = sections?.fork ? upgradeForkIntercom(this, recorded) : recorded;
+			return keepStrictToolRecord(guarded, projected);
+		}
 		const current = getCurrentSystemMessage(guarded);
 		const head: SystemMessage = {
 			role: "system",
