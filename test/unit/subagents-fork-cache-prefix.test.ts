@@ -489,7 +489,7 @@ describe("a forked subagent continues its parent's cached request", () => {
 		["a fresh subagent", narrow],
 		["a fresh fanout subagent", { ...narrow, fanoutAuthorized: true }],
 	] as const) {
-		test(`a fork of ${source} replays only the messages its parent sent (#8195)`, async () => {
+		test(`a fork of ${source} replays only the messages its parent sent, even after a policy change (#8195)`, async () => {
 			const dir = makeTempDirectory("atomic-fresh-fork-");
 			cleanups.push(() => removeTempDirectory(dir));
 			const reply: Reply = (model, count) =>
@@ -503,6 +503,10 @@ describe("a forked subagent continues its parent's cached request", () => {
 				: await openParent(manager, runtime, parentModel, { promptKey });
 			await parent.prompt("first task");
 			await parent.sendCustomMessage({ customType: "subagent-notify", content: "WORKER NOTICE", display: true });
+			await parent.sendCustomMessage(
+				{ customType: "subagent-notify", content: "KEYED COMPLETION", display: true },
+				{ stageAdmissionKey: "subagent:worker-completed" },
+			);
 			await parent.prompt("second task");
 			const last = requests.at(-1)!.payload;
 
@@ -511,13 +515,24 @@ describe("a forked subagent continues its parent's cached request", () => {
 			const child = await openFork(fork, runtime, parentModel);
 			await child.prompt("leaf task");
 			const first = requests.at(-1)!.payload;
-			for (const payload of [last, first]) {
-				const messages = JSON.stringify(payload.messages);
-				assert.equal(messages.includes("WORKER NOTICE"), !policy);
-				assert.equal(messages.includes("call_sub"), !policy || policy.fanoutAuthorized);
-			}
 			assert.ok(extendsRequest(last, first));
 			assert.match(added(last, first), /leaf task/);
+
+			await child.sendCustomMessage({ customType: "subagent-notify", content: "LEAF NOTICE", display: true });
+			await child.dispose();
+			const resumed = await SessionManager.open(fork.getSessionStore(), fork.getSessionId());
+			const reopened = await openFork(resumed, runtime, parentModel, {
+				policy: { ...narrow, fanoutAuthorized: true },
+			});
+			await reopened.prompt("follow-up");
+			const next = requests.at(-1)!.payload;
+			assert.match(JSON.stringify(next.messages), /LEAF NOTICE/);
+			for (const payload of [last, first, next]) {
+				const messages = JSON.stringify(payload.messages);
+				assert.equal(messages.includes("WORKER NOTICE"), !policy);
+				assert.equal(messages.includes("KEYED COMPLETION"), !policy);
+				assert.equal(messages.includes("call_sub"), !policy || policy.fanoutAuthorized);
+			}
 		});
 	}
 

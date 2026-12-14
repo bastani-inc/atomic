@@ -313,11 +313,8 @@ export function projectTransformedPrompt(
 	const index = headIndex(messages, owner);
 	const head = index < 0 ? undefined : transformedPromptOf(messages[index])?.head;
 	if (head === undefined) return undefined;
-	const inheritedHidden = new Set(head.fork?.hidden ?? []);
 	const shown = (hidden: (name: string) => boolean) => (tool: { readonly name: string }) => !hidden(tool.name);
-	const projected = head.fork
-		? projectForkParent(messages.slice(0, index), inheritedHidden, projectParentContext)
-		: [];
+	const projected: AgentMessage[] = [];
 	if (!head.fork) {
 		const tools = getCurrentTools(messages.slice(0, index + 1)).filter(shown(isHidden));
 		projected.push({
@@ -327,7 +324,18 @@ export function projectTransformedPrompt(
 			timestamp: messages.find((message) => message.role === "system")?.timestamp ?? Date.now(),
 		});
 	}
-	for (let position = head.fork ? index : 0; position < messages.length; position++) {
+	// A policy change replaces the fork's system prompt, not its parent's view of the inherited turns.
+	const boundary = head.fork
+		? index
+		: head.forked && projectParentContext
+			? messages.findLastIndex((message) => transformedPromptOf(message)?.head?.fork !== undefined)
+			: -1;
+	if (boundary >= 0) {
+		const hidden = new Set(transformedPromptOf(messages[boundary])?.head?.fork?.hidden ?? []);
+		const parent = projectForkParent(messages.slice(0, boundary), hidden, projectParentContext);
+		for (const message of parent) if (head.fork || message.role !== "system") projected.push(message);
+	}
+	for (let position = Math.max(0, boundary); position < messages.length; position++) {
 		const message = messages[position];
 		if (message.role !== "system") {
 			projected.push(message);
