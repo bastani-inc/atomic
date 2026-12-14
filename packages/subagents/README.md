@@ -167,17 +167,21 @@ A standard implementation loop runs in five steps:
 4. Run fresh-context reviewers on the diff.
 5. Apply needed fixes with `worker`.
 
-Packaged `worker` defaults to forked context when a launch omits `context`. Every other built-in runs with fresh context. Pass `context: "fresh"` when you want a fresh `worker` run.
+`worker` defaults to `context: "fork"`. Other built-in agents default to `context: "fresh"`. A fork inherits the conversation and all enabled parent tools, even for a review. For a review with fewer tools, start fresh with a restricted agent.
 
-A fresh or forked subagent can delegate only if it has the `subagent` tool and its depth is below `subagents.maxDepth`. The default permits three levels below the main session. To disable nesting but keep direct children, set `subagents.maxDepth` to `1` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
+A subagent needs the `subagent` tool and room below `subagents.maxDepth` to delegate. Only the main chat can create, update, or delete agent definitions.
 
-Each session receives status and completion notices in its own chat. Use the exact `childId` to resume another open chat's stopped subagent in the same workspace. The new run reports to the chat that resumed it. Both depth limits apply. Subagents cannot create, update, or delete agent definitions. See [Delegation boundaries](https://docs.bastani.ai/subagents#delegation-boundaries).
+Each chat keeps its starting limit, even after you reopen it. The default allows three levels below the main chat. Older chats without a saved limit use `1`. To allow only direct children in new chats, set `subagents.maxDepth` to `1` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
+
+Atomic sends automatic task notices to the chat that starts or resumes a run. Agents in a shared Intercom group can ask each other questions and share findings directly.
+
+To resume another chat's stopped subagent, use its exact `childId`. Both chats must remain open in the same Atomic process, working directory, and session store. Both depth limits apply. See [Delegation boundaries](https://docs.bastani.ai/subagents#delegation-boundaries).
 
 ## Intercom coordination
 
 Atomic bundles `@bastani/intercom` alongside `@bastani/subagents`, so no separate install is needed for parent-child or sibling coordination. For full group and messaging rules, see [Intercom](https://docs.bastani.ai/intercom).
 
-By default, a forked or fresh subagent can contact its launching parent immediately when Intercom is active. The typed subagent policy authorizes this route. Neither session needs to join a group or send a message first.
+By default, a subagent can contact its immediate parent from its first turn if Intercom is active. Neither chat needs to join a group or send a message first.
 
 Call `intercom({ action: "supervisor", reason: "need_decision", message })` directly, never from a codemode script. Omit `to`. Choose the reason for the request:
 
@@ -235,9 +239,9 @@ Set `disabled: true` on one agent to hide it from discovery and `subagent({ acti
 
 ### Prompt assembly
 
-Custom agents start with a focused system prompt and only the context you opt into. By default they don't inherit Atomic's full base prompt, project instruction files, or discovered skills catalog. Any agent with the `read` tool keeps Atomic's session memory guidance so it can recall prior project sessions through `history://`.
+Fresh custom agents start with a focused system prompt and only the context you select. Any agent with `read` can recall previous project sessions through `history://`.
 
-The following frontmatter fields control what a fresh child inherits:
+These frontmatter fields control the default context and what a fresh subagent inherits:
 
 | Field | Effect |
 | --- | --- |
@@ -246,7 +250,7 @@ The following frontmatter fields control what a fresh child inherits:
 | `inheritSkills: true` | Include Atomic's discovered skills catalog. |
 | `defaultContext: fork` | Default to forked session context when a launch omits `context` (explicit `context: "fresh"` still wins). |
 
-A fresh child has its own tool declarations and uses `inheritProjectContext` and `inheritSkills`. A fork preserves the parent's project context, skills, and identical tool declarations so it can reuse the parent's prompt cache. The child's tool policy can still narrow its permissions in either context. Packaged `worker` sets `defaultContext: fork`, `inheritProjectContext: true`, and `defaultProgress: true`; other built-ins leave project instruction files out of fresh runs.
+Only a fresh start applies `inheritProjectContext`, `inheritSkills`, and `tools`. A fork keeps the parent's project context, skills, and tool order so the provider can reuse the prompt cache.
 
 ### Agent frontmatter
 
@@ -282,7 +286,7 @@ The following table describes each frontmatter field:
 | Field | Description |
 | --- | --- |
 | `package` | Optional namespace prefix. A file with `name: api-auditor` and `package: code-analysis` registers as `code-analysis.api-auditor`. |
-| `tools` | Tool allowlist as a comma-separated string or YAML list. `mcp:<server>` and `mcp:<server>/<tool>` entries expose direct tools from Atomic's bundled MCP integration. |
+| `tools` | Tool list for fresh starts. Use a comma-separated string or YAML list. A fork uses all enabled parent tools. |
 | `extensions` | Omitted loads normal extensions; empty disables optional extensions; comma-separated paths or a YAML list allowlist specific optional extensions. |
 | `model` | Default model (`provider/id[:effort]` or `auto`). When omitted with no `fallbackModels` and no per-call override, the child inherits the parent session's model and thinking level. |
 | `fallbackModels` | Ordered backup models for retryable provider errors (quota, auth, timeouts, 5xx, content-filter refusals, or incompatible payloads). A concrete pinned model falls back only through these entries. For unpinned and `auto` children, the user-selected model is appended as the final fallback. Ordinary task failures never trigger fallback. |
@@ -299,13 +303,13 @@ The following table describes each frontmatter field:
 
 ### Tool and extension selection
 
-When `tools` is omitted, the child receives Atomic's normal built-in tools. When `tools` is present, regular names form a built-in allowlist, `mcp:` entries select direct MCP tools, and `.ts`/`.js` paths load tool extensions without restricting built-in tools by themselves.
+For a fresh start, use `tools` to restrict access. Neither a tool list nor codemode can restore tools the parent excluded. By default, the Intercom bridge also enables `intercom` if the parent permits it.
 
-For example:
+Examples for fresh starts:
 
-- Omitting `tools` and `extensions` loads normal built-in tools and normal extensions.
-- Setting `tools: mcp:chrome-devtools` keeps normal built-in tools and adds direct tools from the `chrome-devtools` MCP server.
-- Setting `tools: read, bash, mcp:chrome-devtools` restricts built-in tools to `read` and `bash` and adds direct tools from the `chrome-devtools` MCP server.
+- Omit `tools` to inherit the parent's available tools.
+- `tools: mcp:chrome-devtools` selects tools from that server without adding the usual built-in tools.
+- `tools: read, bash, mcp:chrome-devtools` also selects `read` and `bash`.
 
 Direct `mcp:` selections work with servers configured in Atomic's bundled `@bastani/mcp` extension (`~/.atomic/agent/mcp.json` or trusted `.atomic/mcp.json`; see [MCP servers](https://docs.bastani.ai/mcp-servers)), promoting matching non-hidden server tools to direct exposure in that child session.
 
@@ -461,7 +465,7 @@ The following table lists the parameters for the `subagent` tool:
 | `task` | string | None | Task prompt for single mode. |
 | `action` | string | None | `models`, `list`, `get`, `create`, `update`, `delete`, `status`, `wait`, `pause`, `resume`, or `quit`. Removed actions `kill` and `interrupt` fail with an error naming `quit`. |
 | `config` | object or JSON string | None | Agent definition for `create` or `update`. |
-| `id` | string | None | Target ID for `wait` (task ID; `wait` reports only that task), `status` (run ID or child ID), or `pause`, `resume`, and `quit` (child ID `<runId>:<index>`, any task ID the child has run as, Intercom name, or single-child run ID; the action applies to the child's current task). `runId` remains a legacy alias. |
+| `id` | string | None | In the owning chat, use the child ID, task ID, Intercom name, or single-child run ID. `wait` with a task ID reports only that run. To resume in another chat, use the exact `childId`. `runId` remains a legacy alias. |
 | `budgetMs` | number | Session wait budget | Observation budget in milliseconds for `action: "wait"`; not a child execution deadline. |
 | `heartbeatMs` | number | `900000` (15 min) | Heartbeat cadence in milliseconds while a child runs (`0` disables, minimum `60000`). |
 | `message` | string | None | Optional prompt steer for `action: "resume"`. |
@@ -484,7 +488,9 @@ The following table lists the parameters for the `subagent` tool:
 | `includeProgress` | boolean | `false` | Include runtime progress telemetry in waited tool results. Independent of file-based `progress`. |
 | `control` | object | Config defaults | Attention-tracking thresholds and notification channels for the run. |
 
-`context: "fork"` fails fast if the parent session isn't persisted, its leaf is missing, or the branch can't be created. It never downgrades silently to `fresh`. If any agent in a launch declares `defaultContext: fork` and the call omits `context`, the whole launch uses forked context.
+A fork requires a completed parent turn. If Atomic cannot fork, it reports an error instead of starting fresh.
+
+If you omit `context` and any agent defaults to `fork`, the entire batch inherits the parent conversation and tools. Specify `context: "fresh"` to apply the agents' tool lists.
 
 With `outputMode: "file-only"`, successful runs return a compact reference such as `Output saved to: /abs/report.md (48.2 KB, 2847 lines). Read this file if needed.` Failed runs and write errors still return inline output for debugging.
 
@@ -692,7 +698,7 @@ For a named model, write the effort on the model string instead of in the `think
 
 Use these checks to diagnose common launch, model, and worktree issues:
 
-- **`context: "fork"` fails immediately:** Forked subagents require a persisted parent session. Remove `--no-session` or pass `context: "fresh"`.
+- **`context: "fork"` fails immediately:** Check that the parent has a completed turn. For an independent task, use `context: "fresh"`.
 - **`worktree: true` is ignored or rejected:** Temporary worktrees apply to parallel `tasks` (or coalesced bursts) in a clean Git repository. For a single isolated agent, pass `worktree: { branch: "<branch>" }`.
 - **Launch fails with `Unknown model "<model>"`:** Inspect available models with `subagent({ action: "models" })` and pass an exact returned `fullId` (plus a valid `:effort` suffix if needed).
 - **Child fails to start with `SessionStartTimeoutError`:** Check the reported `phase` (`admission`, `setup`, `dispatch`, or `event-loop`) and raise `sessionStartTimeoutMs` in `~/.atomic/agent/extensions/subagent/config.json` if startup work legitimately takes longer than 5 minutes.

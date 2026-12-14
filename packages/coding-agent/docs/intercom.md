@@ -274,7 +274,7 @@ Coordinate with other local Atomic sessions on related codebases. Use `/skill:in
 
 By default, a forked or fresh subagent can contact its launching parent immediately if the parent enables Intercom. Neither session needs to join a group or send a message first. See [`intercomBridge.mode`](/subagents/reference#subagent-config-json-reference) for the bridge settings.
 
-Call `intercom` with `action: "supervisor"` directly, never from a [codemode](/codemode) script. Omit `to`, `group`, `replyTo`, and `broadcast`. Atomic uses the typed subagent policy to identify the authorized parent and run. The tool declaration alone does not grant this access to other sessions.
+Call `intercom` with `action: "supervisor"` directly, never from a [codemode](/codemode) script. Omit `to`, `group`, `replyTo`, and `broadcast`. Atomic sends the request to the immediate parent, not to other chats.
 
 ### Parameters and reasons
 

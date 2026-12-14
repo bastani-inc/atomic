@@ -79,7 +79,7 @@ The following table lists every supported YAML frontmatter field:
 | `package` | No | Namespace string (`a-z`, `0-9`, `-`, `.`) | None | Optional namespace for user or project agents. Runtime name becomes `PACKAGE.AGENT_NAME` to override an installed package agent. Invalid values silently skip the file with no diagnostic. Ignored inside installed packages where the manifest sets the namespace. |
 | `model` | No | `"auto"`, `PROVIDER/MODEL`, `PROVIDER/MODEL:EFFORT`, or bare `MODEL` | Inherit | Selects the primary model. `"auto"` uses your default model (`/model`) or the launching session's model. Omitting both `model` and `fallbackModels` inherits the launching session's model and thinking level. Effort suffixes are case-insensitive. |
 | `fallbackModels` | No | Comma-separated string or YAML list | None | Ordered fallback models tried on retryable provider errors, with optional `:EFFORT` suffixes (for example `[openai/gpt-5:medium, anthropic/claude-haiku-4-5:off]`). |
-| `tools` | No | Comma-separated string or YAML list | Inherit | Restricts the subagent to named tools. Supports built-in tools plus `mcp:SERVER` and `mcp:SERVER/TOOL`. Omitting `tools` inherits tools from the launching session. |
+| `tools` | No | Comma-separated string or YAML list | Inherit | Limits a fresh subagent to the listed tools. A fork inherits every enabled parent tool. |
 | `defaultContext` | No | `"fresh"` or `"fork"` | `"fresh"` | Controls whether the subagent starts clean or forks the main conversation when `context` is omitted at launch. |
 | `systemPromptMode` | No | `"replace"` or `"append"` | `"replace"` | Controls whether the Markdown body replaces or appends to the base system prompt. |
 | `inheritProjectContext` | No | Boolean | `false` | Includes `AGENTS.md` project context files in a `fresh` subagent. Has no effect on `fork`. |
@@ -100,7 +100,7 @@ The following table lists the `thinking` field and a compatibility field:
 | `interactive` | Compatibility no-op | Accepted in frontmatter and preserved across tool-based updates, but not enforced. |
 
 <Warning>
-If you omit `context` on a parallel `tasks` launch and **any** requested agent declares `defaultContext: fork`, the **entire batch** runs in forked context. Keep `defaultContext: fresh` on review and research agents unless you want forked history.
+If you omit `context` and any agent defaults to `fork`, the entire batch inherits the parent conversation and tools. To enforce a reviewer's tool list, use `context: "fresh"` for the batch or launch it separately.
 </Warning>
 
 ### YAML syntax rules
@@ -113,13 +113,14 @@ Atomic parses frontmatter with a strict YAML parser:
 
 ## Tool and MCP allowlists {#tool-and-mcp-allowlists}
 
-Use `context: "fresh"` to apply the agent’s `tools` list. A fork always gets the parent’s tools. For example, a reviewer with `tools: read, search` can still edit files in a fork if its parent can edit.
+Only a [fresh start](/subagents#fresh-vs-forked-context) applies `tools`. For example, `tools: read, search` omits `edit` and `write`. A fork of the same agent can edit files if the parent can.
+
+Use these rules for fresh subagents:
 
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
 - **Nested delegation.** If you specify `tools`, include `subagent` to let the agent delegate within [the depth limit](/subagents#delegation-boundaries). This does not grant permission to create, update, or delete agent definitions.
 - **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.
-- **Parent restrictions still apply.** An agent's `tools` list can narrow what the subagent can use, never re-enable tools or packages excluded by the launching session.
-- **Tool declarations.** A fork preserves the parent's tool declarations, even when `tools` restricts which tools the child can call. A fresh subagent has its own declarations.
+- **Parent restrictions.** Omit `tools` to inherit the parent's available tools. Neither a tool list nor codemode can restore a tool the parent excluded.
 - **Automatic Intercom access.** By default, the bridge enables `intercom` even when the agent omits it from `tools`. Parent exclusions still apply. Only the launching parent can authorize the [supervisor action](/intercom#escalate-subagent-decisions-with-intercom).
 
 ## Manage agents with the `subagent` tool

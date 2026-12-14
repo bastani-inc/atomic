@@ -119,8 +119,9 @@ Follow these rules when writing codemode orchestration snippets:
   });
   ```
 
-- **Follow the run in the chat that started it.** A subagent can delegate if it has the `subagent` tool and its depth is below `subagents.maxDepth`. By default, Atomic permits three levels below the main session. A value of `1` disables nesting. Each launching session receives status and completion notices in its own chat. Use the exact `childId` to resume another open chat's stopped subagent in the same workspace. The new run reports to the chat that resumed it. Both depth limits apply. See [Delegation boundaries](/subagents#delegation-boundaries).
-- **Coordinate peers through Intercom groups.** Pass `group: true` to give a batch its own shared [Intercom](/intercom) group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. The main session is not added to these groups (see [Message subagents in another group](#message-subagents-in-another-group)). Keep independent reviewers ungrouped until each reaches an independent verdict.
+- **Track automatic updates.** Each session receives status and completion notices in its own chat for runs it starts or resumes. To [resume a stopped subagent from another chat](/subagents#resume-a-subagent-in-another-chat), use its exact `childId`.
+- **Limit nested work.** A subagent needs the `subagent` tool and room below `subagents.maxDepth`. Each chat keeps its [starting limit](/subagents#delegation-boundaries). The default allows three levels. Set `1` to disable nesting.
+- **Coordinate directly through [Intercom](/intercom).** Encourage teammates to ask each other questions and share findings without going through a supervisor. Pass `group: true` to give a batch its own group, or reuse a named `group` across launches. Address each peer by its exact `intercomTarget`, not its `taskId`. The main session is not added to these groups (see [Message subagents in another group](#message-subagents-in-another-group)). Keep independent reviewers ungrouped until each reaches an independent verdict.
 - **Track long runs with progress files.** Pass `progress: true` to give a long-running writer an isolated `progress.md` outside your checkout. Progress notes help with handoffs, not as proof that checks passed.
 - **Stop subagents explicitly.** Ending a wait or hitting a script timeout leaves launched subagents running. To stop a subagent, call `quit` with its `childId` (both `pause` and `quit` report `result.status: "paused"` on settled non-released waits):
 
@@ -148,7 +149,7 @@ Follow these rules to keep track of a subagent:
 - **Refresh `taskId` before you wait again.** Do this after a `wait` returns a settled result, and after a wake, a `resume`, or a restart. Call `status` with the `childId`, and replace the stored `taskId` with the one that it returns.
 - **Check `status` before you resume or relaunch.** A settled result for an earlier `taskId` does not mean the subagent stopped: a wake may already run it under a newer task. Resume a subagent only when `status` shows `resumable: true` and its work still needs doing. A `released` subagent wakes by itself, so leave it. Never launch a second subagent for the same work.
 - **Expect `wait` to report one run.** A `wait` on an earlier `taskId` reports that run's own result. It never follows the subagent to a newer task. When the subagent already runs again, a settled script `wait` adds `currentTaskId` and `currentState`.
-  - A wake or a reopened session can start that newer run. Then the main session also gets a notice that names the new `taskId` and the one that it replaces. See [Released subagents](/subagents#released-subagents).
+  - A wake or a reopened session can start a newer run. The owning chat receives a notice with both task IDs. See [Released subagents](/subagents#released-subagents).
   - A `resume` that you call adds no notice. Its result names both task IDs.
 
 The following script reads where each stored subagent stands now and saves its current `taskId`:
@@ -167,15 +168,15 @@ Each entry in `children` has the same `childId`, `taskId`, `intercomTarget`, and
 
 ## Message subagents in another group
 
-By default, subagents join the main session's current Intercom group, so you and they can message each other directly. When you pass `group: true`, Atomic creates a new group for the subagents of that launch call. When you pass a `group` name, the subagents join that group. Atomic does not add the main session to either group.
+By default, subagents join the parent's current Intercom group. Use `group: true` to create a group for the batch, or specify a group name. Neither option adds the parent to that group.
 
-The following table lists which messages pass between the main session and a subagent in a group the main session has not joined:
+The following table shows which messages can pass between a parent and a subagent in a different group:
 
 | Message | Without joining the group |
 | --- | --- |
 | Direct `intercom` calls with `action: "supervisor"` from an authorized subagent | Reach the launching parent. Codemode scripts cannot use this action. |
 | Your answer to its question with `intercom({ action: "reply", ... })` | Delivered. |
-| Completion notices | Arrive in the main session. |
+| Completion notices | Arrive in the chat that started or resumed the run. |
 | `subagent({ action: "resume", id, message })` for a paused or finished subagent | Delivered as its next prompt. |
 | Your `intercom` `send` or `ask` to the subagent | Up to 3 messages within 30 minutes of the subagent's latest message to you. Refused otherwise. |
 | The subagent's `intercom` `send` or `ask` to you | Up to 3 messages within 30 minutes of your latest message to it. Refused otherwise. |

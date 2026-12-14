@@ -318,7 +318,7 @@ Specify which tools to expose by name:
 - `noTools: "builtin"` suppresses the built-in selection, including `codemode`, when `tools` is omitted. Other extension and custom tools keep their default activation unless excluded. An explicit `tools` list wins over this mode.
 - Configured `defaultTools` narrows only the initial built-in coding selection when `tools` and `noTools` are omitted (it never disables extension or custom tools). Plain names replace defaults; modifier-only lists such as `["-bash", "+ls"]` modify defaults, and project modifier-only lists layer over global settings. See [defaultTools](/settings#tools).
 
-Subagent children inherit these restrictions. Child allowlists intersect with parent selections, including during model fallback, and a child cannot restore a parent-disabled package or excluded tool. See [child configuration](/sdk#subagent-children) for model, auth, host callback, and working-directory inheritance.
+A fork inherits every enabled parent tool. A fresh subagent can narrow that selection. Neither mode can restore a disabled package or excluded tool, even during model fallback. See [child configuration](/sdk#subagent-children) for model, auth, host callback, and working-directory inheritance.
 
 ```typescript
 import { createAgentSession } from "@bastani/atomic";
