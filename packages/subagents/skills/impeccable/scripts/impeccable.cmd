@@ -38,13 +38,15 @@ rem the engine's daily update check and its anonymous concept-roll ping stay off
 rem Its sign-in offers stay off too, even when another install of the engine
 rem cached the account service's offer in the shared .impeccable folder.
 rem The engine also skips its catalog roll request (IMPECCABLE_OFFLINE) and its
-rem account preference sync (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets
-rem wins.
+rem account preference sync (IMPECCABLE_NO_SWITCH_SYNC). Do not refresh shared
+rem engines or probe other engines on PATH. A value the caller sets wins.
 if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
 if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
 if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
 if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
+if not defined IMPECCABLE_NO_ENGINE_CONSOLIDATION set "IMPECCABLE_NO_ENGINE_CONSOLIDATION=1"
+if not defined IMPECCABLE_NO_PATH_PROBE set "IMPECCABLE_NO_PATH_PROBE=1"
 rem Clear the IMPECCABLE_BIN check result below, so a value inherited from the
 rem caller's environment cannot run an unchecked or empty IMPECCABLE_BIN.
 set "env_bin_ok="
@@ -54,10 +56,15 @@ if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "arch=arm64"
 if not defined IMPECCABLE_BIN goto no_env_bin
 if not exist "%IMPECCABLE_BIN%" goto bad_env_bin
 if exist "%IMPECCABLE_BIN%\" goto bad_env_bin
+if /I "%IMPECCABLE_BIN_LAUNCHER_GUARD%"=="%~f0" goto recursive_env_bin
+set "IMPECCABLE_BIN_LAUNCHER_GUARD=%~f0"
 set "env_bin_ok=1"
 goto no_env_bin
 :bad_env_bin
 echo impeccable: IMPECCABLE_BIN is set to "%IMPECCABLE_BIN%" but it is not a runnable file; refusing to fall back 1>&2
+exit /b 127
+:recursive_env_bin
+echo impeccable: IMPECCABLE_BIN is set to "%IMPECCABLE_BIN%", which recursed back into this skill launcher; unset IMPECCABLE_BIN or point it to a native engine binary (refusing to fall back) 1>&2
 exit /b 127
 :no_env_bin
 set "openai_plugin_root="

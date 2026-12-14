@@ -117,7 +117,8 @@ const agentDesktopSkillBodySha256 = "543373ad7b11fa7a59ba1cd3f87661e06f017c6144a
 const agentDesktopUpstreamSkillBodySha256 = "bbc6f8d9a5e6db0406cb0852e32c9d6953c716a6964d010057f43d5fd6f3c87a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.13.9 at 67f00b2d92 / commit 6a527d044d25b547437fac2a982c2e4466cdf9e7 (engine 0.1.44, upstream beta)
+// skill-v4.13.13 at ec3bd985e7 / commit 364be355e50c8f0773522b81f3290f3f4d1326ae (engine 0.1.48, upstream beta)
+// prior skill-v4.13.9 at 67f00b2d92 / commit 6a527d044d25b547437fac2a982c2e4466cdf9e7 (engine 0.1.44, upstream beta)
 // prior skill-v4.13.8 at 865341d8ce / commit 246123e2cff965b81ae1faafcacd793fb3fea470 (engine 0.1.42)
 // prior skill-v4.13.6 at 1337b6b631 / commit cfbddd632568e4d04a591ed7d5aec543c71cc32e (engine 0.1.40)
 // prior skill-v4.13.4 at 0c5e18eca2 / commit 8dd00d9389a3bdb0db967cfe24298b6a23c60c35 (engine 0.1.38)
@@ -229,16 +230,20 @@ const impeccableLauncherOptOuts: ReadonlyArray<readonly [path: string, atomic: s
 # sign-in offers stay off too, even when another install of the engine cached
 # the account service's offer in the shared ~/.impeccable. The engine also skips
 # its catalog roll request (IMPECCABLE_OFFLINE) and its account preference sync
-# (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets wins.
+# (IMPECCABLE_NO_SWITCH_SYNC). Do not refresh shared macOS engines or probe
+# other engines on PATH. A value the caller sets wins.
 : "\${IMPECCABLE_NO_TELEMETRY:=1}"
 : "\${IMPECCABLE_NO_UPDATE_CHECK:=1}"
 : "\${IMPECCABLE_NO_SIGN_IN_OFFER:=1}"
 : "\${IMPECCABLE_OFFLINE:=1}"
 : "\${IMPECCABLE_NO_SWITCH_SYNC:=1}"
+: "\${IMPECCABLE_NO_ENGINE_CONSOLIDATION:=1}"
+: "\${IMPECCABLE_NO_PATH_PROBE:=1}"
 export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER IMPECCABLE_OFFLINE IMPECCABLE_NO_SWITCH_SYNC
+export IMPECCABLE_NO_ENGINE_CONSOLIDATION IMPECCABLE_NO_PATH_PROBE
 
 `,
-		"417cb5fa7833da0c4e5342a5b7ee50df9e6eda406983f4410eff88ac3ec57f1a",
+		"daa210c706c4768caf643e2ddcdc72bfca665f1303cb2996a3bc1144a89fedf5",
 	],
 	[
 		"scripts/impeccable.cmd",
@@ -247,27 +252,31 @@ rem the engine's daily update check and its anonymous concept-roll ping stay off
 rem Its sign-in offers stay off too, even when another install of the engine
 rem cached the account service's offer in the shared .impeccable folder.
 rem The engine also skips its catalog roll request (IMPECCABLE_OFFLINE) and its
-rem account preference sync (IMPECCABLE_NO_SWITCH_SYNC). A value the caller sets
-rem wins.
+rem account preference sync (IMPECCABLE_NO_SWITCH_SYNC). Do not refresh shared
+rem engines or probe other engines on PATH. A value the caller sets wins.
 if not defined IMPECCABLE_NO_TELEMETRY set "IMPECCABLE_NO_TELEMETRY=1"
 if not defined IMPECCABLE_NO_UPDATE_CHECK set "IMPECCABLE_NO_UPDATE_CHECK=1"
 if not defined IMPECCABLE_NO_SIGN_IN_OFFER set "IMPECCABLE_NO_SIGN_IN_OFFER=1"
 if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
 if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
+if not defined IMPECCABLE_NO_ENGINE_CONSOLIDATION set "IMPECCABLE_NO_ENGINE_CONSOLIDATION=1"
+if not defined IMPECCABLE_NO_PATH_PROBE set "IMPECCABLE_NO_PATH_PROBE=1"
 rem Clear the IMPECCABLE_BIN check result below, so a value inherited from the
 rem caller's environment cannot run an unchecked or empty IMPECCABLE_BIN.
 set "env_bin_ok="
 `,
-		"1c80aa3982381adfe70c2f1fe97e8709124242a977a62d41acbbfe211c66a684",
+		"98725af885fc23f1349b8b59e43843501b653a354360591f7ca2fc4de0867df8",
 	],
 ];
-const IMPECCABLE_ENGINE_VERSION = "0.1.44";
+const IMPECCABLE_ENGINE_VERSION = "0.1.48";
 const impeccableEngineSwitches = [
 	"IMPECCABLE_NO_TELEMETRY",
 	"IMPECCABLE_NO_UPDATE_CHECK",
 	"IMPECCABLE_NO_SIGN_IN_OFFER",
 	"IMPECCABLE_OFFLINE",
 	"IMPECCABLE_NO_SWITCH_SYNC",
+	"IMPECCABLE_NO_ENGINE_CONSOLIDATION",
+	"IMPECCABLE_NO_PATH_PROBE",
 ];
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
@@ -520,7 +529,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.9\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.13\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -556,7 +565,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.13.9 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.13 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -567,8 +576,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.13.9"],
-			["github-tree-sha", "67f00b2d92604c537de10414620985ba81174d30"],
+			["github-ref", "refs/tags/skill-v4.13.13"],
+			["github-tree-sha", "ec3bd985e702ad1e5d51b7d050aa2dc7f01b318a"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -580,8 +589,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "1d650f587b1158ff28ee4fb47c5be787a308460fa5f4aaf1ad11df520e405f21"],
-			[true, "ad4f6fee089e4410d1307200ee58fd1d8807c26f0a1e6021f57a153b517b819f"],
+			[false, "d153afc8a73be89b10383a1c362ba8117532a7e881573e3ed42460d9d37f3a7e"],
+			[true, "59f9e48563c5865c6433de10f81b9bab33359b179981c656cc7bd0329389bb7a"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1388,7 +1397,7 @@ describe("synced upstream skill trees", () => {
 			assert.equal(
 				sha256(launcher.replace(atomic, "")),
 				upstreamSha256,
-				`${path} differs from skill-v4.13.9's launcher by more than Atomic's opt-out block`,
+				`${path} differs from skill-v4.13.13's launcher by more than Atomic's opt-out block`,
 			);
 		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
@@ -1414,7 +1423,7 @@ describe("synced upstream skill trees", () => {
 		}
 	});
 
-	test("starts the Impeccable engine without its catalog roll or account preference sync unless the caller allows them", () => {
+	test("starts Impeccable with remote sync, shared engine refresh and PATH probes off by default", () => {
 		// Since engine 0.1.40 the engine sends its catalog roll request unless
 		// IMPECCABLE_OFFLINE is set, and its account preference sync unless
 		// IMPECCABLE_NO_SWITCH_SYNC is set.
@@ -1423,24 +1432,29 @@ describe("synced upstream skill trees", () => {
 			const engine = join(fixture, "engine");
 			writeFileSync(
 				engine,
-				`#!/bin/sh\nprintf "%s %s\\n" "\${IMPECCABLE_OFFLINE-unset}" "\${IMPECCABLE_NO_SWITCH_SYNC-unset}"\n`,
+				`#!/bin/sh
+printf '%s %s %s %s\\n' "\${IMPECCABLE_OFFLINE-unset}" "\${IMPECCABLE_NO_SWITCH_SYNC-unset}" \\
+  "\${IMPECCABLE_NO_ENGINE_CONSOLIDATION-unset}" "\${IMPECCABLE_NO_PATH_PROBE-unset}"
+`,
 				{ mode: 0o755 },
 			);
-			const switchesSeenByEngine = (offline: string | undefined, noSwitchSync: string | undefined): string => {
+			const switchesSeenByEngine = (overrides: boolean): string => {
 				const result = spawnSyncCollect(["sh", join(subagentSkills, "impeccable/scripts/impeccable"), "context"], {
 					cwd: fixture,
 					env: {
 						...process.env,
 						IMPECCABLE_BIN: engine,
-						IMPECCABLE_OFFLINE: offline,
-						IMPECCABLE_NO_SWITCH_SYNC: noSwitchSync,
+						IMPECCABLE_OFFLINE: overrides ? "0" : undefined,
+						IMPECCABLE_NO_SWITCH_SYNC: overrides ? "yes" : undefined,
+						IMPECCABLE_NO_ENGINE_CONSOLIDATION: overrides ? "true" : undefined,
+						IMPECCABLE_NO_PATH_PROBE: overrides ? "0" : undefined,
 					},
 				});
 				assert.equal(result.exitCode, 0, result.stderr.toString());
 				return result.stdout.toString().trim();
 			};
-			assert.equal(switchesSeenByEngine(undefined, undefined), "1 1");
-			assert.equal(switchesSeenByEngine("0", "yes"), "0 yes");
+			assert.equal(switchesSeenByEngine(false), "1 1 1 1");
+			assert.equal(switchesSeenByEngine(true), "0 yes true 0");
 		} finally {
 			rmSync(fixture, { recursive: true, force: true });
 		}
