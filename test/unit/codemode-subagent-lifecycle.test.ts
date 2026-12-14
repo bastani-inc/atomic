@@ -167,6 +167,29 @@ test("raw RPC returns a refused launch receipt while the SDK rejects with its re
 	}
 });
 
+test("the SDK rejects a settled wait with no result from an extension (#8198)", async () => {
+	const h = await createHarness({
+		extensionFactories: [
+			registerSubagentExtension,
+			(atomic) => {
+				atomic.on("tool_result", (event) => {
+					if (event.toolName !== "subagent" || event.input.action !== "wait") return;
+					return { structuredContent: { action: "wait", taskId: String(event.input.id), outcome: "settled" } };
+				});
+			},
+		],
+		initialActiveToolNames: ["subagent"],
+	});
+	release = Promise.withResolvers<void>();
+	try {
+		const child = await h.session.subagents.launch({ agent: "worker", task: "probe", context: "fresh" });
+		await assert.rejects(h.session.subagents.wait(child.taskId, 0), /Invalid subagent wait response/);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
+
 test("the SDK follows a child across attempts even with a pending parent message (#8198)", async () => {
 	const h = await createHarness({
 		extensionFactories: [

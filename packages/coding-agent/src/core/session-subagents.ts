@@ -97,6 +97,10 @@ export async function executeSubagentRequest(
 			result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n") ||
 				`Subagent ${action} failed`,
 		);
-	if (!response) throw new Error(`Invalid subagent ${action} response`);
+	if (
+		!response ||
+		(response.action === "wait" && (response.outcome === "settled") !== (response.result !== undefined))
+	)
+		throw new Error(`Invalid subagent ${action} response`);
 	return response;
 }
