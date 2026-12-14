@@ -12,7 +12,7 @@ import {
 import { ownIntercomSessionId } from "../../intercom/own-intercom-session.js";
 import { getArtifactsDir } from "../../shared/artifacts.js";
 import { childSessionStore } from "../../shared/child-session-store.js";
-import { createForkContextResolver } from "../../shared/fork-context.js";
+import { agentForContext, createForkContextResolver } from "../../shared/fork-context.js";
 import { resolveCurrentSessionId } from "../../shared/session-identity.js";
 import { buildReadInstruction } from "../../shared/settings.js";
 import {
@@ -130,12 +130,10 @@ export async function prepareExecutionContext(input: {
 		orchestratorTarget: sessionName,
 		cwd: effectiveCwd,
 	});
-	const agents = intercomBridge.active
-		? discoveredAgents.map((agent) => applyIntercomBridgeToAgent(agent, intercomBridge))
-		: discoveredAgents;
-	const parallelAgentConfigs = intercomBridge.active
-		? resolvedTaskAgents?.map((agent) => applyIntercomBridgeToAgent(agent, intercomBridge))
-		: resolvedTaskAgents;
+	const prepareAgent = (agent: AgentConfig) =>
+		applyIntercomBridgeToAgent(agentForContext(agent, effectiveParams.context), intercomBridge);
+	const agents = discoveredAgents.map(prepareAgent);
+	const parallelAgentConfigs = resolvedTaskAgents?.map(prepareAgent);
 	const runId = randomUUID().slice(0, 8);
 	const hasTasks = (effectiveParams.tasks?.length ?? 0) > 0;
 	const hasSingle = !hasTasks && Boolean(effectiveParams.agent);

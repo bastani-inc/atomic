@@ -112,6 +112,11 @@ export interface SubagentChildPolicy {
 	readonly tools?: readonly string[];
 	/** Server or server/tool selections. Undefined preserves MCP defaults; [] disables selector-based access. */
 	readonly mcpDirectTools?: readonly string[];
+	readonly activeMcpResourceTools?: readonly string[];
+	readonly mcpToolGrants?: readonly (import("../mcp-child-policy.ts").NativeMcpToolIdentity & {
+		readonly deferred: boolean;
+		readonly active: boolean;
+	})[];
 	/** Admission-issued identity/capability; never inherited through process environment. */
 	readonly intercom?: SubagentIntercomIdentity;
 	/** Resolved intercom group for this admitted child, when one was assigned. */
@@ -135,7 +140,7 @@ export interface ExtensionContext {
 	 * A queued or restored child calls it when it starts, possibly after this context is stale. It answers from the
 	 * owning session’s last state. Obtain it while the context is live; the call itself asserts that.
 	 */
-	getChildSessionOptionsResolver?(): import("../child-session-options.ts").ChildSessionOptionsResolver;
+	getChildSessionOptionsResolver?(): import("../child-session-options.ts").ChildLaunchOptionsResolver;
 	/** Typed capability policy for an in-process subagent child, when this session is one. */
 	readonly subagentPolicy?: SubagentChildPolicy;
 	/**

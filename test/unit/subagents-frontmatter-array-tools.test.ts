@@ -94,6 +94,13 @@ describe("array-form tools frontmatter parity", () => {
 		}
 	});
 
+	test("an MCP-only agent does not inherit ordinary tools", async () => {
+		const dir = writeAgents({ "mcp.md": agentFile("tools: [mcp:docs/search]\n") });
+		const [agent] = await loadAgentsFromDir(dir, "user");
+		assert.deepEqual(agent?.tools, []);
+		assert.deepEqual(agent?.mcpDirectTools, ["docs/search"]);
+	});
+
 	test("an empty flow sequence means no tool narrowing, like an omitted or empty list", async () => {
 		const dir = writeAgents({
 			"empty-flow.md": agentFile("tools: []\n"),

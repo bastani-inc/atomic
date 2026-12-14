@@ -109,12 +109,7 @@ Use `fork` when a subagent needs decisions already made in your main chat. A for
 - On a different model or provider, it does not share that cache.
 - On a different thinking level, it can share only part of the cache.
 
-In a fork, `inheritProjectContext` and `inheritSkills` do not hide what the main session already sent. Those flags apply only to `fresh` subagents. The tool allowlist of the subagent still applies:
-
-- A call to a tool that is not allowed returns an error that names the allowed tools.
-- Child-only tools that are not exposed directly run through `codemode`, which is limited to the allowed tools of the subagent.
-
-Fresh subagents inherit the main session's model registry, authentication, and workspace discovery settings. A subagent's tool list can only narrow permissions, never widen them beyond the main session.
+A fork gets the same tools as the chat that started it. If you want a reviewer to have fewer tools, start it with `context: "fresh"` and set `tools` in its agent file. Neither mode can restore a tool the parent disabled.
 
 ### Temporary worktrees {#temporary-worktrees}
 

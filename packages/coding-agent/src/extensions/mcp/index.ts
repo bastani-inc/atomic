@@ -46,7 +46,11 @@ import type {
 	ToolDefinition,
 	ToolInfo,
 } from "../../core/extensions/types.ts";
-import { markNativeMcpToolDefinition, matchesMcpDirectToolSelection } from "../../core/mcp-child-policy.ts";
+import {
+	initialMcpRegistrations,
+	markNativeMcpToolDefinition,
+	selectedMcpToolGrant,
+} from "../../core/mcp-child-policy.ts";
 import {
 	type McpToolCallErrorCode,
 	type McpToolCallHandler,
@@ -662,17 +666,14 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		/** Exposure of one of a server's tools, from its config and the subagent policy. */
 		const exposureFor = (entry: McpServerEntry, tool: string, name: string): McpExposure => {
-			const server = entry.name;
 			const configuredExposure = getMcpToolExposure(entry.config, tool);
-			const selected =
-				(subagentMcpDirectTools !== undefined &&
-					matchesMcpDirectToolSelection(subagentMcpDirectTools, server, tool)) ||
-				(latestContext?.subagentPolicy?.tools?.includes(name) ?? false);
-			return selected && configuredExposure !== "hidden" && exposureOf(entry) !== "hidden"
-				? "direct"
-				: subagentMcpDirectTools === undefined && !latestContext?.subagentPolicy?.tools
-					? configuredExposure
-					: "hidden";
+			const policy = latestContext?.subagentPolicy;
+			if (configuredExposure === "hidden" || !policy || (!policy.mcpDirectTools && !policy.tools)) {
+				return configuredExposure;
+			}
+			const grant = selectedMcpToolGrant(policy, entry.name, tool, name);
+			if (!grant) return "hidden";
+			return grant.deferred ? "deferred" : "direct";
 		};
 
 		/**
@@ -776,9 +777,18 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			// in does not depend on how the server happens to list them.
 			const listing = [...connection.tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 			const reactivated: string[] = [];
+			const policy = latestContext?.subagentPolicy;
 			for (const tool of listing) {
 				const name = assignName(tool.name, `${server}\0${tool.name}`);
 				const definition = defineTool(entry, tool, name, connection.instructions);
+				if (
+					definition.exposure === "deferred" &&
+					!definitions.has(name) &&
+					policy &&
+					selectedMcpToolGrant(policy, server, tool.name, name)?.active
+				) {
+					reactivated.push(name);
+				}
 				definitions.set(definition.name, definition);
 				listedTools.set(name, { server, tool });
 				recordedOnly.delete(name);
@@ -1014,10 +1024,13 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			const exposure = (["direct", "codemode", "deferred"] as const).find((candidate) => exposures.has(candidate));
 			const next = exposure ?? "hidden";
 			if (next === resourceToolsExposure || (resourceToolsExposure === undefined && next === "hidden")) return;
+			const inherited =
+				resourceToolsExposure === undefined ? latestContext?.subagentPolicy?.activeMcpResourceTools : undefined;
 			const wasDirect = resourceToolsExposure === "direct";
 			resourceToolsExposure = next;
 			const resourceDefinitions = createMcpResourceToolDefinitions({ exposure: next, servers: resourceServers });
 			for (const definition of resourceDefinitions) atomic.registerTool(definition);
+			if (inherited?.length && next !== "direct") atomic.setActiveTools([...atomic.getActiveTools(), ...inherited]);
 			// Hidden tools leave the declared tools when they are registered; only other exposures need this.
 			if (wasDirect && next !== "hidden") {
 				const names = new Set(resourceDefinitions.map((definition) => definition.name));
@@ -1808,6 +1821,18 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			// The MCP client loads only now, so sessions without servers never pay for it. Waiting one
 			// event loop turn lets the first render happen before loading and connecting.
 			const runtime = new Promise((resolve) => setImmediate(resolve)).then(() => loadMcpRuntime());
+			initialMcpRegistrations.set(ctx.sessionSignal, ({ tools, mcpDirectTools }, childSignal) => {
+				const waiting = enabled.filter(({ entry }) => {
+					if (![...configuredExposures(entry)].some((exposure) => exposure !== "hidden")) return false;
+					const prefix = `${mcpNamespace(entry.name)}__`;
+					return (
+						!tools ||
+						tools.some((name) => name.startsWith(prefix) || RESOURCE_TOOL_NAMES.has(name)) ||
+						hasSelectedMcpServer(mcpDirectTools ?? [], entry.name)
+					);
+				});
+				return waitForServers(waiting, childSignal ? AbortSignal.any([signal, childSignal]) : signal);
+			});
 			pending = Promise.all(enabled.map((server) => startConnection(server, runtime)))
 				.then(() => {
 					if (!signal.aborted) reportProblems(ctx);
@@ -1817,7 +1842,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					try {
 						notifyMcp(ctx.ui, `MCP failed to load: ${errorMessage(error)}`, "error");
 					} catch {}
-				});
+				})
+				.finally(() => initialMcpRegistrations.delete(ctx.sessionSignal));
 		});
 
 		// The first prompt waits for servers whose tools are declared to the model, so they are declared

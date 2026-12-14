@@ -7,6 +7,11 @@ export interface NativeMcpToolIdentity {
 	readonly tool: string;
 }
 
+export const initialMcpRegistrations = new WeakMap<
+	AbortSignal,
+	(policy: Pick<SubagentChildPolicy, "tools" | "mcpDirectTools">, signal?: AbortSignal) => Promise<void>
+>();
+
 const nativeToolIdentities = new WeakMap<ToolDefinition, NativeMcpToolIdentity>();
 
 export function markNativeMcpToolDefinition(definition: ToolDefinition, identity: NativeMcpToolIdentity): void {
@@ -26,17 +31,28 @@ export function matchesMcpDirectToolSelection(selections: readonly string[], ser
 	});
 }
 
+export function selectedMcpToolGrant(policy: SubagentChildPolicy, server: string, tool: string, name: string) {
+	if (policy.mcpToolGrants) {
+		return policy.mcpToolGrants.find((entry) => entry.server === server && entry.tool === tool);
+	}
+	if (policy.tools?.includes(name) || matchesMcpDirectToolSelection(policy.mcpDirectTools ?? [], server, tool)) {
+		return { server, tool, deferred: false, active: true };
+	}
+	return undefined;
+}
+
 export function isSelectedNativeMcpTool(
 	registration: RegisteredTool,
 	policy: SubagentChildPolicy | undefined,
 ): boolean {
-	if ((policy?.depth ?? 0) < 1 || !policy?.mcpDirectTools?.length) return false;
+	if (!policy || (policy.depth ?? 0) < 1) return false;
 	if (registration.definition.exposure === "hidden") return false;
 	const { sourceInfo } = registration;
 	if (sourceInfo.configurationOrigin !== "bundled") return false;
 	if (sourceInfo.path !== "builtin:mcp" && getBuiltinExtensionEntryLabel(sourceInfo.path) !== "mcp") return false;
 	const identity = getNativeMcpToolIdentity(registration.definition);
 	return (
-		identity !== undefined && matchesMcpDirectToolSelection(policy.mcpDirectTools, identity.server, identity.tool)
+		identity !== undefined &&
+		selectedMcpToolGrant(policy, identity.server, identity.tool, registration.definition.name) !== undefined
 	);
 }

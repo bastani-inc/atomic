@@ -1269,6 +1269,7 @@ rl.on("line", (line) => {
 			hasUI: true,
 			mode: "tui",
 			isProjectTrusted: () => true,
+			sessionSignal: new AbortController().signal,
 			sessionManager: { getBranch: () => [] },
 			ui: {
 				notify: () => {},

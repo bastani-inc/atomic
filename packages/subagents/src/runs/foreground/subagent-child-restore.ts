@@ -36,6 +36,7 @@ import {
 import { ownIntercomSessionId } from "../../intercom/own-intercom-session.js";
 import { childAllowsIntercom } from "../../intercom/supervisor-authorization.js";
 import { childSessionStore } from "../../shared/child-session-store.js";
+import { agentForContext } from "../../shared/fork-context.js";
 import { type CwdVerdict, checkLaunchCwd } from "../../shared/launch-cwd.js";
 import { collectKnownModelProviders, toModelInfo } from "../../shared/model-info.js";
 import { createCandidateModelResolver } from "../../shared/model-resolution.js";
@@ -1158,7 +1159,8 @@ async function relaunchChild(
 				cwd,
 			})
 		: undefined;
-	const agent = bridge?.active ? applyIntercomBridgeToAgent(discovered, bridge) : discovered;
+	const selected = agentForContext(discovered, record.forked ? "fork" : "fresh");
+	const agent = bridge?.active ? applyIntercomBridgeToAgent(selected, bridge) : selected;
 	// The owner as it was when it admitted the child, not as it is now (#3784); an older record has only the latter.
 	const inherited = record.inherited ?? {
 		...(ctx.model ? { model: currentModelFullId(ctx.model), modelProvider: ctx.model.provider } : {}),

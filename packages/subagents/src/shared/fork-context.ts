@@ -1,4 +1,5 @@
 import { SessionManager } from "@bastani/atomic";
+import type { AgentConfig } from "../agents/agent-types.js";
 
 type SubagentExecutionContext = "fresh" | "fork";
 type ForkableSessionManager = Pick<
@@ -32,6 +33,10 @@ export class SubagentForkContextError extends Error {
 		super(`Cannot fork subagent session ${JSON.stringify(parentSessionId)}: ${reason}`, options);
 		this.name = "SubagentForkContextError";
 	}
+}
+
+export function agentForContext(agent: AgentConfig, context: SubagentExecutionContext | undefined): AgentConfig {
+	return context === "fork" ? { ...agent, tools: undefined, mcpDirectTools: undefined } : agent;
 }
 
 export function resolveSubagentContext(value: string | undefined): SubagentExecutionContext {
