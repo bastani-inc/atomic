@@ -96,20 +96,18 @@ Choose the right context mode and Git worktree isolation before launching writer
 
 ### Fresh versus forked context {#fresh-vs-forked-context}
 
-- **`context: "fresh"`** starts an isolated child session with only the agent's prompt and task. Use `fresh` for independent research and adversarial reviews.
-- **`context: "fork"`** branches from your main session's latest settled turn. If Atomic cannot fork the main session, it fails immediately. An example is an empty session with no settled turn. It does not silently change to `fresh`. A forked subagent gets the model, thinking level, active tool changes, and saved tool outputs of the main session. It does not get control of other subagents, and does not replay Intercom cards.
+| Choose | What the subagent sees | Which tools it can use |
+| --- | --- | --- |
+| `fork` | Your conversation through the last completed turn, including tool results | All the tools enabled in your chat |
+| `fresh` | Its own instructions and the task you give it | The tools in its [agent definition](/subagents/authoring#tool-and-mcp-allowlists), or your tools if it has no list |
 
-<Warning>
-If you omit `context` on a parallel `tasks` batch and **any** agent declares `defaultContext: fork` (such as `worker`), the **entire batch** runs in forked context. Pass `context: "fresh"` explicitly when you want fresh-context siblings alongside `worker`, or launch `worker` in a separate call.
-</Warning>
+**Use a fork to continue a plan.** The subagent can start where you left off. On the same model, the provider may reuse the cached conversation. If you have no completed turn, Atomic tells you it cannot fork.
 
-Use `fork` when a subagent needs decisions already made in your main chat. A forked subagent sends the exact prefix that the main session sent last: the system prompt, project context, skills, tools, and messages. After it, the subagent sends its own role, a brief handoff note, and its task.
+**Start fresh for an independent review.** Give the reviewer the files to check. To prevent edits, choose `fresh` and limit the reviewer to tools such as `read` and `search`. A fork can edit if you can, even if the reviewer has a shorter tool list.
 
-- On the same model and thinking level, its first request uses the prompt cache of the main session again. It pays only for the new suffix.
-- On a different model or provider, it does not share that cache.
-- On a different thinking level, it can share only part of the cache.
+Neither mode can restore a tool you disabled. The `inheritProjectContext` and `inheritSkills` settings apply only to fresh starts.
 
-A fork gets the same tools as the chat that started it. If you want a reviewer to have fewer tools, start it with `context: "fresh"` and set `tools` in its agent file. Neither mode can restore a tool the parent disabled.
+If you omit `context`, Atomic uses the agent's default. In a parallel batch, one agent that defaults to `fork` makes the whole batch fork. Set `context: "fresh"` for the batch or launch the groups separately.
 
 ### Temporary worktrees {#temporary-worktrees}
 

@@ -231,10 +231,10 @@ export function rewriteSubagentPrompt(prompt: string, options: PromptRewriteOpti
 }
 
 function isParentOnlySubagentMessage(message: unknown): boolean {
-	const m = message as { role?: string; customType?: string };
-	return (
-		m?.role === "custom" && typeof m.customType === "string" && PARENT_ONLY_CUSTOM_MESSAGE_TYPES.has(m.customType)
-	);
+	const m = message as { role?: string; customType?: string; details?: { inheritedCustomType?: string } };
+	if (m?.role !== "custom") return false;
+	const type = m.customType === "atomic.inherited-context" ? m.details?.inheritedCustomType : m.customType;
+	return typeof type === "string" && PARENT_ONLY_CUSTOM_MESSAGE_TYPES.has(type);
 }
 
 function isSubagentToolResultMessage(message: unknown): boolean {
@@ -292,6 +292,7 @@ export interface InProcessChildPromptBehavior {
 		readonly fork?: {
 			readonly sessionId: string;
 			readonly hiddenTools?: readonly string[];
+			readonly projectParentContext: (messages: AgentMessage[], key: string) => AgentMessage[];
 			readonly note: (tools: {
 				readonly tools: readonly string[];
 				readonly throughCodemode: readonly string[];
@@ -380,9 +381,9 @@ export function forkedParentSessionId(session: {
 	if (header?.parentSessionId === undefined) return undefined;
 	const { messages } = session.buildSessionContext();
 	if (startedAsFork(messages)) return header.parentSessionId;
-	if (hasRecordedTransformedPrompt(messages)) return undefined;
 	const branch = session.getBranch();
 	const forkStart = subagentForkStartIndex(branch, header.id);
+	if (hasRecordedTransformedPrompt(messages) && forkStart === -1) return undefined;
 	const ownTurns =
 		forkStart === -1
 			? messages.some((message) => message.role === "assistant" && message.timestamp > Date.parse(header.createdAt))
@@ -429,6 +430,10 @@ export function createInProcessChildPromptBehavior(
 				fork: {
 					sessionId: fork.parentSessionId,
 					...(fork.parentHiddenTools?.length ? { hiddenTools: fork.parentHiddenTools } : {}),
+					projectParentContext(messages, key) {
+						const policy = /^\[(?:true|false),(?:true|false),(true|false)\]$/.exec(key);
+						return policy ? stripParentOnlySubagentMessages(messages, policy[1] === "true") : messages;
+					},
 					note: forkedChildNote,
 				},
 			},
