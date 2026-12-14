@@ -11,7 +11,7 @@ const HEARTBEAT_MS = 60_000;
 const call = (args: Record<string, string | number>) =>
 	fauxAssistantMessage(fauxToolCall("subagent", { ...args, wait: { kind: "background" } }), { stopReason: "toolUse" });
 
-test("a sibling resumes a settled child by exact ID and owns the next task and completion", async () => {
+test("a fresh sibling with sub* resumes a child by exact ID and owns the next task and completion (#8196)", async () => {
 	const h = await createHarness({
 		extensionFactories: [subagents],
 		initialActiveToolNames: ["subagent"],
@@ -32,7 +32,7 @@ test("a sibling resumes a settled child by exact ID and owns the next task and c
 	let heartbeat = "";
 	try {
 		for (const [name, tools] of [
-			["coordinator", "subagent"],
+			["coordinator", "sub*"],
 			["leaf", "read"],
 		]) {
 			await writeFileEnsuringDir(

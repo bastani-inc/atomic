@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { test, vi } from "vitest";
+import { loadExtensionModule } from "../../packages/coding-agent/src/core/extensions/loader-virtual-modules.js";
 import { taskTranscriptSource } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
 import { createHarness, getMessageText } from "../../packages/coding-agent/test/suite/harness.js";
 import subagents from "../../packages/subagents/src/extension/index.js";
@@ -43,6 +45,8 @@ test("an idle subagent receives its own child's completion, checks status and re
 				`---\nname: ${name}\ndescription: ${name}\ntools: ${tools}\n---\n\nDo the task.\n`,
 			);
 		}
+		// Warm the coordinator's transpile cache before the idle wait races its first tool call.
+		await loadExtensionModule(fileURLToPath(import.meta.resolve("@bastani/subagents")), undefined, h.tempDir);
 		await h.session.bindExtensions({ mode: "print" });
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"], shouldAdvanceTime: true });
 		const respond: FauxResponseFactory = async ({ messages }) => {

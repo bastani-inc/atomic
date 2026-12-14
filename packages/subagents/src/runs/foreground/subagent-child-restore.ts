@@ -1518,10 +1518,9 @@ async function relaunchChild(
 	};
 	const recordChild = createSubagentChildRecordSink(deps.pi, ctx);
 	const runtime = resolveSubagentExecutorRuntimeDeps(deps.runtime);
-	// It waits for a slot in its run, as its original launch did: its own scheduler, a sibling's (#4856), or, with no
-	// child of the run holding one here, a new one under the run's recorded limit. Restored and woken children share the
-	// same process-wide start batches as fresh tasks.
-	const existingRunSchedule = subagentRunSchedule(record.runId);
+	// Share slots with siblings of this owner only (#4856). After a transfer, the new owner may itself
+	// hold the last slot in the original batch while waiting for this attempt (#8196).
+	const existingRunSchedule = subagentRunSchedule(record.runId, recordChild.ownerSessionId);
 	const perRunSchedule =
 		existingRunSchedule ??
 		(record.runConcurrency === undefined ? undefined : createExecutionScheduler(record.runConcurrency));

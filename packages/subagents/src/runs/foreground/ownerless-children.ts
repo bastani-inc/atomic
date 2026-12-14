@@ -389,7 +389,7 @@ export function runOwnerlessChild(input: {
 			taskId: launchId,
 			intercomTarget: input.options.intercomSessionName,
 		});
-	if (schedule) rememberSubagentChildSchedule(runId, index, schedule);
+	if (schedule) rememberSubagentChildSchedule(runId, index, schedule, input.recordChild.ownerSessionId);
 	const result = runUnboundParallelTask(
 		input.options,
 		input.agent,

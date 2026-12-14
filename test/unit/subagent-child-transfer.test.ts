@@ -11,9 +11,54 @@ import {
 	readSubagentChildRecords,
 } from "../../packages/subagents/src/runs/foreground/subagent-child-records.js";
 import { controlSubagentChildren } from "../../packages/subagents/src/runs/foreground/subagent-run-control.js";
-import { harness, runCleanups, settled } from "./subagents-run-control-helpers.js";
+import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
+import { harness, ORIGINAL_TASK, runCleanups, settled } from "./subagents-run-control-helpers.js";
 
 afterEach(runCleanups);
+
+test("a sibling holding the only batch slot can resume a completed child by exact ID (#8196)", async () => {
+	const owner = harness();
+	const caller = harness();
+	const sessionManager = await SessionManager.create(owner.sessionManager.getSessionStore(), owner.cwd);
+	const ctx = { ...caller.ctx, cwd: owner.cwd, sessionManager };
+	const pi = {
+		...caller.deps.pi,
+		appendEntry: async <T>(type: string, data?: T) => {
+			await sessionManager.appendCustomEntry(type, data);
+		},
+	};
+	const runId = randomUUID();
+	const id = `${runId}:0`;
+	const schedule = createExecutionScheduler(1);
+	const finish = Promise.withResolvers<void>();
+	owner.finishOn.set(ORIGINAL_TASK, finish);
+	const first = await owner.admit(runId, schedule);
+	finish.resolve();
+	await settled(owner, first);
+	await owner.waitForLatest(id, (child) => child.terminalStatus === "ok");
+	owner.finishOn.clear();
+	await owner.admit(runId, schedule, { index: 1, sessionManager, intercomSessionName: "sibling" });
+	const sibling = await owner.waitForLatest(`${runId}:1`, (child) => child.launchLeafId !== undefined);
+	assert.equal(sibling.childSessionId, sessionManager.getSessionId());
+	const unbindOwner = bindSubagentChildOwner(owner.deps.pi, owner.ctx);
+	const unbindCaller = bindSubagentChildOwner(pi, ctx);
+	try {
+		const result = await controlSubagentChildren({ ...caller.deps, pi }, ctx, {
+			action: "resume",
+			id,
+			message: "Continue",
+		});
+		assert.ok(!result.isError, JSON.stringify(result.content));
+		await vi.waitFor(() => {
+			assert.equal(caller.runs[0]?.task, "Continue");
+			assert.equal(readSubagentChildRecords(sessionManager.getEntries()).get(id)?.terminalStatus, "ok");
+		});
+		assert.equal(owner.latest(sibling.childId)?.state, "running");
+	} finally {
+		unbindCaller();
+		unbindOwner();
+	}
+});
 
 const roles = [{ tools: ["read", "bash"] }, { tools: ["re*"] }, { tools: ["-write", "+bash"] }];
 

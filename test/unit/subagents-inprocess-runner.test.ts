@@ -313,6 +313,28 @@ test(
 	LIVE_CHILD_RESOURCE_RELOAD_TIMEOUT_MS,
 );
 
+test("wildcard delegation respects exclusions and depth at admission (#8196)", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-wildcard-"));
+	try {
+		const control = new SubagentControlRuntime({ path: "parent", depth: 0 }, root);
+		control.registerAgents([sampleAgent()]);
+		const admit = async (tools: string[], excludedTools: string[], maxDepth = 3) => {
+			const { admitted } = await control.admitChildSession(
+				{ ...sampleSpec(root), tools, excludedTools },
+				{ path: "parent", depth: 0, maxDepth },
+			);
+			assert.ok(admitted);
+			return admitted.policy.fanoutAuthorized;
+		};
+		assert.equal(await admit(["sub*"], []), true);
+		assert.equal(await admit(["sub*"], ["*agent"]), false);
+		assert.equal(await admit(["sub*"], [], 1), false);
+		assert.equal(await admit(["re*"], []), false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("admission resolves restricted child management and explicit fanout policy", async () => {
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-policy-"));
 	try {

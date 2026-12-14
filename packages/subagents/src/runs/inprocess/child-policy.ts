@@ -1,6 +1,11 @@
-import type { SubagentChildPolicy } from "@bastani/atomic";
+import * as atomicHost from "@bastani/atomic";
 
-export type ChildModePolicy = SubagentChildPolicy;
+export type ChildModePolicy = atomicHost.SubagentChildPolicy;
+
+function selectsSubagent(tools: readonly string[]): boolean {
+	// An older host can reload this extension before it has the SDK's pattern matcher.
+	return atomicHost.createToolNameMatcher?.(tools)("subagent") ?? tools.includes("subagent");
+}
 
 export function resolveChildModePolicy(
 	spec: {
@@ -21,8 +26,8 @@ export function resolveChildModePolicy(
 		maxDepth,
 		fanoutAuthorized:
 			depth < maxDepth &&
-			(tools === undefined || tools.includes("subagent")) &&
-			!spec.excludedTools?.includes("subagent"),
+			(tools === undefined || selectsSubagent(tools)) &&
+			!(spec.excludedTools && selectsSubagent(spec.excludedTools)),
 		inheritProjectContext: spec.agent.inheritProjectContext,
 		inheritSkills: spec.agent.inheritSkills,
 	};
