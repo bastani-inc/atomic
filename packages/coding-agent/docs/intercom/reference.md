@@ -134,7 +134,7 @@ Home group resolution follows this precedence (highest first):
 6. Project group `project:<path>` while multi-node routing is on
 7. `"default"`
 
-The launching parent grants supervisor authorization through the typed subagent policy. The `supervisor` action can cross groups only for that parent-child pair. Neither group membership nor access to `intercom` grants supervisor authorization.
+Only a subagent can use `supervisor`, and only to contact its immediate parent. The request can cross group boundaries. Joining a group does not grant supervisor access.
 
 ### Answer a sender outside your groups {#answering-a-sender-outside-your-groups}
 
@@ -330,7 +330,9 @@ A single-target `send` or `ask` from the `intercom` tool to a subagent by name o
 | Stopped/paused or quit (or interrupted with its parent) | Returns at once with `queued: true` and `target: "paused subagent"`. | Held by the broker without auto-resuming. Delivered after the continuation prompt when the launching session resumes it. |
 | Permanently cancelled or gone | Refused immediately (`recipient_cancelled`). | Nothing is queued. |
 
-The launching session keeps ownership of the resumed subagent. Its completion notice, `/tasks` entry, budget, and `pause`/`quit` controls stay in that session. Its transcript records who woke it. An `ask` stays open and delivers its answer later as `Reply to your ask <id> from <name>`.
+An Intercom message does not transfer the task. The owning chat keeps the completion notice, `/tasks` entry, budget, and `pause` and `quit` controls. Its transcript records who sent the message. An `ask` stays open and delivers its answer later as `Reply to your ask <id> from <name>`.
+
+To receive the next run's updates in your own chat, [resume with the exact child ID](/subagents#resume-a-subagent-in-another-chat).
 
 If a queued message can no longer be delivered, the sender receives one delivery failure (a failed ask or `Intercom delivery failed`). These are common causes:
 

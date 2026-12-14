@@ -60,7 +60,7 @@ Encode thinking effort directly on concrete model strings: `model: claude-sonnet
 | --- | --- |
 | `"Unknown agent"` | Run `subagent({ action: "list" })` and check scope/package prefix (`package.name`). |
 | A subagent cannot delegate | Check whether the `subagent` tool is enabled and the child is below `subagents.maxDepth`. Otherwise, do the work inline. |
-| A subagent cannot resume another task | Use `status` in the chat that launched the task. Only that session can resume it. |
+| A subagent cannot resume another chat's task | Use the stopped subagent's exact `childId`, not its `taskId`. Both chats must be open in the same Atomic process, working directory, and session store. Check both depth limits. |
 | `Cannot fork subagent session "<id>": no_leaf` | The parent has no settled turn to fork from yet. Fork after the parent's first completed turn, or use `context: "fresh"`. |
 | `"Already waiting for a supervisor reply"` | Only one blocking `intercom` `supervisor` request runs at a time per child; ordinary peer asks coexist up to `maxPendingAsks` (default 6). |
 | Parallel output-path conflict | Give each parallel task a distinct `output` path or set `output: false`. |

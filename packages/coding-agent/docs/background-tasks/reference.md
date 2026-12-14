@@ -135,8 +135,8 @@ Task heartbeats follow these eligibility, sampling, batching, and routing rules:
   - While an unread heartbeat waits in a chat, the due tasks of that chat check again every **30 seconds**. Missed intervals never stack or replay.
   - Heartbeats queue, and do not interrupt streaming text. They wake an idle main chat, also after an `Esc` interrupt. The exceptions are when `tasks.heartbeatWakesIdleSession` is `false`, or when you queued a draft and interrupted with `Ctrl+C`.
   - Heartbeats also yield an active `action: "wait"` call in the receiving chat while the task continues.
-- **Routing.** The heartbeats of each task go to its launching chat:
-  - Main-session shells and subagents send heartbeats to the main chat.
+- **Automatic heartbeats.** Atomic sends each task's heartbeat to one chat:
+  - For a subagent, that's the chat that started or resumed the run. If a worker starts a review, the worker receives the reviewer's heartbeats. The reviewer can share findings directly with teammates through [Intercom](/intercom).
   - Shells that a subagent started send heartbeats only to the chat of that subagent. This is true although the main session supervises their process lifecycle.
 - **Unavailable subagents.** A launching subagent can be unavailable when the heartbeat of a shell comes due. Examples are paused (`Esc` or `subagent` `pause`/`quit`), released while it waits, completed, or closed.
   - Then Atomic drops that temporary heartbeat, and the shell moves to its next boundary. Atomic never queues it for resume, never wakes a released subagent for it, and never sends it to the main chat.

@@ -5,7 +5,7 @@ description: "Delegate bounded specialist work to builtin or custom subagents th
 
 # Subagent
 
-Delegate only with the `subagent` tool enabled and below `subagents.maxDepth` in `settings.json`. The main session is at depth `0`. The default limit is `3` levels below it. A limit of `1` permits direct children but disables nesting. If you cannot delegate, work inline.
+Delegate only with the `subagent` tool and below `subagents.maxDepth`. Each chat keeps its starting limit, even after you reopen it. The default allows three levels below the main chat. A limit of `1` allows direct children only. Older chats without a saved limit use `1`.
 
 Use bounded specialist delegation when isolation, parallelism, or specialist expertise adds value. Keep interactive, exploratory, conceptual, and conversation-led work inline. For multi-round independent work, coordinate children from codemode and continue from their completion notices.
 
@@ -39,9 +39,7 @@ Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, 
 
 Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses your configured default model at its default thinking level, else the launching session's model). Concrete model overrides run as named and fall back only to the agent's own `fallbackModels`. Inspect effective config with `subagent({ action: "get", agent: "debugger" })` or customize persistently under `subagents.agentOverrides` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
 
-A fork inherits the parent’s enabled tools, including codemode and MCP. Use `fresh` to apply the agent’s own tool list.
-
-By default (`intercomBridge.mode: "always"`), Atomic enables `intercom` for each subagent. Parent tool restrictions and disabled Intercom still apply.
+Every fork inherits all enabled parent tools, including codemode and MCP. A read-only role does not restrict tools in a fork. Only `context: "fresh"` applies the agent's tool list. Parent tool restrictions and disabled Intercom still apply.
 
 ## Prompt specialist subagents
 
@@ -77,7 +75,7 @@ subagent({
 })
 ```
 
-- **Context mode:** use `context: "fork"` when a writer needs the settled parent conversation (reuses prompt cache on the same model/thinking level); use `context: "fresh"` for independent reviews and discovery so children do not inherit parent conclusions.
+- **Context mode:** Use `context: "fork"` for work that needs the parent conversation. Use `context: "fresh"` for independent reviews. If any agent defaults to a fork, specify `fresh` for the entire review batch.
 - **Single-threaded writes:** keep one writer per working copy, or isolate concurrent writers with `worktree: true` or named `worktree: { branch, base?, path? }`.
 - **Progress files:** `progress: true` tracks a child's `progress.md` under isolated artifact storage without writing into `cwd` (distinct from `includeProgress: true`, which returns runtime telemetry).
 - **Non-interactive launches:** settle user questions in the parent first (using `ask_user_question` when available) and pass concrete decisions to the child.
@@ -101,7 +99,7 @@ subagent({ action: "resume", id: childId, message: "Focus on the failing test fi
 
 ## Intercom and peer coordination
 
-By default, a fork can contact its launching parent immediately, even across groups. The runtime authorizes this route through the typed subagent policy. Call `intercom({ action: "supervisor", reason: "need_decision", message })` directly, not through codemode. Do not pass `to`.
+By default, a subagent can contact its immediate parent from its first turn, even across groups. Call `intercom({ action: "supervisor", reason: "need_decision", message })` directly, not through codemode. Do not pass `to`.
 
 - **Default to peer-to-peer (swarm) coordination:** children in the same parallel batch or named `group` share an Intercom group. Siblings discover each other with `intercom({ action: "list" })` and `send`/`ask` directly to exchange file paths, reproductions, ownership claims, and evidence-backed challenges rather than routing through the supervisor.
 - **Escalate decisions upward:** use `need_decision` for a question, `interview_request` with `interview` for structured questions, or `progress_update` for a non-blocking update. Answer inbound asks with `intercom({ action: "reply", message })`.
@@ -114,8 +112,9 @@ Only the main session can create, update, or delete agent definitions. To inspec
 
 ## Key constraints
 
-- **Task ownership:** Each session receives status and completion notices in its own chat. Use the exact `childId` to resume another open chat's stopped subagent in the same workspace. The new run reports to the chat that resumed it. Both depth limits apply. A fork does not transfer control of tasks from the inherited conversation.
-- **Forked history:** a fork requires a settled parent turn. It preserves the parent's project context, skills, and identical tool declarations. The child's tool policy can still narrow permissions. A fresh child has its own tool declarations.
+- **Automatic task updates:** Each session receives status and completion notices in its own chat for runs it starts or resumes. Use Intercom to coordinate directly with teammates in your group. A fork does not control the parent's running tasks.
+- **Resume in another chat:** Use the exact `childId` of a stopped subagent with a saved session. Both chats must remain open in the same Atomic process, working directory, and session store. Both depth limits apply.
+- **Forked history:** A fork needs a completed parent turn. It keeps the parent's project context, skills, and tool order so the provider can reuse the prompt cache.
 
 ## Bundled reference
 

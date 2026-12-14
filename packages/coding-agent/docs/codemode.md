@@ -162,7 +162,7 @@ Keep the following persistence rules and size limits in mind:
 Chat models appear in the catalog (with active service-tier pricing) but cannot be called from scripts. Neither classifiers nor image models appear in `/model`.
 
 <Note>
-A forked subagent can have no `codemode` in its own tool list. Atomic can still give it a routing-only `codemode` channel. Then the child can call its own tools, and the tool declarations of its parent do not change. Those routing-only subagents do not expose `models`.
+A [forked subagent](/subagents#fresh-vs-forked-context) inherits all enabled parent tools, including codemode and MCP. Use `context: "fresh"` to apply the agent's own tool list. A script cannot call a tool that the subagent lacks.
 </Note>
 
 The following TypeScript declarations describe the `models` global:

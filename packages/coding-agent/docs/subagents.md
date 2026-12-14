@@ -44,7 +44,7 @@ Research the upstream library behavior online, then compare it with our local im
 
 Atomic ships nine bundled specialists. All of them use `model: "auto"` with no pinned fallback chain. You can pin a role persistently in `settings.json` under `subagents.agentOverrides.AGENT_NAME.model` (replacing `AGENT_NAME` with the agent's name) or per call with `model`. A concrete `model` runs only that model and the agent's own `fallbackModels` (see [Fallback models](/subagents/reference#fallback-models)).
 
-The following table lists each bundled agent, its default context, whether it edits files, and its preloaded skills:
+The table describes each role under its default settings. The role describes the work, not a permission limit.
 
 | Agent | Purpose | Default context | Edits files? | Preloaded skills |
 | --- | --- | --- | --- | --- |
@@ -57,6 +57,8 @@ The following table lists each bundled agent, its default context, whether it ed
 | `debugger` | Reproduce a failure, prove root cause, apply the minimal fix, and validate it. | `fresh` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, `how`, `why`, `show-me`, `no-comments` |
 | `code-simplifier` | Simplify recent changes while preserving behavior. | `fresh` | Yes | `tdd`, `qlty`, `no-comments`, `how`, `why` |
 | `worker` | Implement an approved task, validate the change, and escalate scope decisions. | `fork` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, `no-comments` |
+
+Every [fork](#fresh-vs-forked-context) inherits all tools the parent can use. For a review with fewer tools, start fresh with a restricted agent.
 
 `worker` also enables `defaultProgress: true` (isolated run-scoped `progress.md`), `inheritProjectContext: true`, and `inheritSkills: false`.
 
@@ -96,18 +98,20 @@ Choose the right context mode and Git worktree isolation before launching writer
 
 ### Fresh versus forked context {#fresh-vs-forked-context}
 
-| Choose | What the subagent sees | Which tools it can use |
+Choose the context for the task:
+
+| Task | Context | What the subagent receives |
 | --- | --- | --- |
-| `fork` | Your conversation through the last completed turn, including tool results | All the tools enabled in your chat |
-| `fresh` | Its own instructions and the task you give it | The tools in its [agent definition](/subagents/authoring#tool-and-mcp-allowlists), or your tools if it has no list |
+| Implement a design you agreed on in chat | `context: "fork"` | The conversation through the last completed turn, including tool results, and every tool the parent can use. |
+| Get an independent review | `context: "fresh"` | The task and agent instructions without your conversation. Only a fresh start applies the [agent's tool list](/subagents/authoring#tool-and-mcp-allowlists). |
 
-**Use a fork to continue a plan.** The subagent can start where you left off. On the same model, the provider may reuse the cached conversation. If you have no completed turn, Atomic tells you it cannot fork.
+**A fork can edit if you can edit.** Even a reviewer inherits `edit` in a fork if the parent has it. A fork does not take control of the parent's running tasks.
 
-**Start fresh for an independent review.** Give the reviewer the files to check. To prevent edits, choose `fresh` and limit the reviewer to tools such as `read` and `search`. A fork can edit if you can, even if the reviewer has a shorter tool list.
+For a fresh start, omit `tools` to inherit the parent's available tools. A tool list can narrow access but cannot restore a tool the parent excluded. Only fresh starts use `inheritProjectContext` and `inheritSkills`.
 
-Neither mode can restore a tool you disabled. The `inheritProjectContext` and `inheritSkills` settings apply only to fresh starts.
+**Parallel tasks share one context mode.** If you omit `context` and any agent defaults to `fork`, the entire batch forks. For independent reviews, set `context: "fresh"` on the batch or launch reviewers separately.
 
-If you omit `context`, Atomic uses the agent's default. In a parallel batch, one agent that defaults to `fork` makes the whole batch fork. Set `context: "fresh"` for the batch or launch the groups separately.
+A fork keeps the parent's tool order and adds the task after the conversation. With the same model and thinking level, the provider can reuse the prompt cache. If Atomic cannot fork, it reports an error instead of starting fresh.
 
 ### Temporary worktrees {#temporary-worktrees}
 
@@ -259,9 +263,9 @@ For the full panel layout, keybindings, and slash-command routing, see [Manage b
 
 ### Run control {#run-control}
 
-Use `pause`, `quit`, and `resume` to control subagent runs. The `id` parameter accepts a child ID (`RUN_ID:INDEX`), task ID, Intercom name, or single-child run ID.
+In the owning chat, `pause`, `quit`, and `resume` accept a child ID, task ID, Intercom name, or single-child run ID. To [resume in another chat](#resume-a-subagent-in-another-chat), use the exact `childId`.
 
-A subagent gets a new task ID each time it is resumed or woken. Any task ID it has run as still targets it for `pause`, `quit`, and `resume`, and the action applies to its current task. By contrast, `wait` reports only the specific task ID you name, even after the subagent moved on to a newer task.
+Each resume or wake creates a new `taskId`. In the owning chat, an earlier task ID can still control the current run. By contrast, `wait` reports only the run with that task ID.
 
 Because task numbers restart when Atomic restarts, an older task ID can match more than one subagent. Atomic prefers a subagent running as that task ID now, then one whose latest task had it, then one that ran as it earlier. If two or more subagents tie at the same step, the call fails, lists their child IDs, and changes nothing. Pass the child ID as `id` when you are not sure.
 
@@ -302,7 +306,12 @@ An expand hint can appear after you resume a subagent. To see what occurred, the
 
 #### Messages that resume a finished subagent
 
-Any session allowed to message a subagent under Intercom group and reach rules can wake it. A single-target `intercom` `send` or `ask` to a completed or failed subagent returns immediately with `queued: true`. The launching session then resumes the subagent to process the message. Calling `subagent({ action: "resume", id: "INTERCOM_NAME", message })` for a subagent launched by another session sends `message` through that same wake queue.
+If Intercom permits contact, `send` or `ask` to one completed or failed subagent returns `queued: true`. The owning chat resumes the subagent to process the message.
+
+The ID determines who receives updates:
+
+- **Intercom name:** `subagent({ action: "resume", id: "INTERCOM_NAME", message })` routes the message through the owning chat. That chat keeps the task.
+- **Exact `childId`:** [Resume in another chat](#resume-a-subagent-in-another-chat) to receive the new run's updates there instead.
 
 Intercom cannot always confirm that the message got to the subagent. Then the result says that the message can still arrive and resume it. Before you resume again, ask the subagent, so that you do not send the message two times.
 
@@ -370,7 +379,7 @@ Subagents coordinate directly with each other over Intercom and escalate scope d
 
 ### Supervisor coordination
 
-By default, a forked or fresh subagent can contact its launching parent as soon as it starts. Neither session needs to select a group or send a message first. Atomic uses the typed subagent policy to authorize this route, even across groups. Disabling the [Intercom bridge](/subagents/reference#subagent-config-json-reference) or excluding `intercom` prevents automatic access.
+By default, a subagent can contact its immediate parent from its first turn, even across Intercom groups. Neither chat needs to send a message first. This route requires `intercom` and the [Intercom bridge](/subagents/reference#subagent-config-json-reference).
 
 A subagent without `read` or `search` also receives a read-only `session_history` tool after compaction to recover its own history (see [Agents without read or search](/compaction/memory-compaction#agents-without-read-or-search)). Supervisor coordination follows these rules:
 
@@ -484,21 +493,39 @@ For SDK configuration (`createAgentSession`, `builtins: { subagents: false }`, `
 
 ## Delegation boundaries
 
-By default, you can delegate three levels deep. For example, your chat can ask a worker to implement a change. The worker can ask a reviewer to check it. The reviewer can ask a researcher to look up a detail. The researcher must finish that work without delegating again.
+By default, you can delegate three levels below your chat. For example, you can ask a worker to implement a change. The worker can ask a second worker to review it. The second worker can ask a researcher for more information, but the researcher cannot delegate again.
 
-Set `subagents.maxDepth` before you start a new chat. Changing the setting does not affect existing chats, even if you reopen them. Chats from before this setting was available keep their original limit of one level.
+A subagent needs the `subagent` tool and room below the depth limit to delegate. Only the main chat can create, update, or delete agent definitions.
 
-To let your main chat delegate but prevent its subagents from delegating, add this to `~/.atomic/agent/settings.json` or `.atomic/settings.json`:
+Set `subagents.maxDepth` before you start a new chat. Each chat keeps its original limit, even after you reopen it. Older chats without a saved limit keep one level.
+
+To allow direct subagents only, add this setting to `~/.atomic/agent/settings.json` or `.atomic/settings.json`:
 
 ```json
 { "subagents": { "maxDepth": 1 } }
 ```
 
-A subagent needs the `subagent` tool and room below the limit to delegate. Only the main chat can create, update, or delete agent definitions.
+### Where do updates go?
 
-**Where do updates go?** The session that starts a run receives status and completion notices in its own chat. If a worker asks a reviewer for help, open the worker in `/tasks` to see the reviewer's updates. Your main chat gets the worker's result.
+**Automatic updates.** Each session receives status and completion notices in its own chat for runs it starts or resumes. If a worker starts a review, Atomic sends the reviewer's heartbeats and completion notice to the worker.
 
-**Can I continue the review in my chat?** Yes. Once the reviewer has stopped, use its exact `childId` with `resume`. Both chats must be open in the same Atomic instance, working directory, and session store. The reviewer needs a saved session and no work still running. The new run reports only to your chat. Moving the review cannot restore a tool or bypass either chat's depth limit.
+**Team messages.** Encourage agents in a shared [Intercom](/intercom) group to talk directly, even if different chats started them. For example, the reviewer can send a failing test straight to the teammate fixing the bug. The worker doesn't need to relay it.
+
+### Resume a subagent in another chat
+
+To continue a stopped review in your chat, use the reviewer's exact `childId`:
+
+```js
+subagent({ action: "resume", id: "CHILD_ID", message: "Check the new diff." })
+```
+
+Replace `CHILD_ID` with the `childId` from the launch, not the `taskId`. The following conditions apply:
+
+- Keep both chats open in the same Atomic process, working directory, and session store.
+- The subagent must have a saved session and no work in progress.
+- Both depth limits apply. The move cannot give the subagent more tools.
+
+Atomic sends the new run's heartbeats and completion notice to your chat instead of the original chat.
 
 <Note>
 **Removed acceptance-gate fields.** Remove `acceptance` or `completionGuard: false` from older calls or agent files. Tool-based updates remove `completionGuard` automatically. Put the required tests, commands, or evidence checks directly in the task prompt.

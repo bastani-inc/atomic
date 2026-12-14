@@ -665,6 +665,6 @@ Use these checks when an MCP server does not connect, or when tools do not show:
     Register dynamic MCP servers at runtime with `atomic.registerMcpServer()`.
   </Card>
   <Card title="Subagent allowlists" href="/subagents/authoring#tool-and-mcp-allowlists">
-    Give `mcp:SERVER` and `mcp:SERVER/TOOL` access in custom subagents.
+    Select tools for fresh subagents with `mcp:SERVER` or `mcp:SERVER/TOOL`.
   </Card>
 </Columns>
