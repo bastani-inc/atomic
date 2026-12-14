@@ -1096,7 +1096,7 @@ export type {
 	SubagentStatus,
 	SubagentSummary,
 	SubagentWaitResult,
-} from "./core/subagent-client.ts";
+} from "./core/subagent-client.js";
 export type {
 	AccountUsage as SubscriptionUsageAccount,
 	SubscriptionUsageAvailability,

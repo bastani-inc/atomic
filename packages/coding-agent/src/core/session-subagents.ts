@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { runToolCall } from "@bastani/atomic-agent-core";
 import { type ToolCall, Type } from "@bastani/atomic-ai";
 import { Value } from "@bastani/atomic-ai/utils/typebox/value";
-import type { AgentSession } from "./agent-session.ts";
+import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
-import { getCallableTools } from "./agent-session-nested-tools.ts";
-import type { SubagentRequest, SubagentResponse } from "./subagent-client.ts";
+import { getCallableTools } from "./agent-session-nested-tools.js";
+import type { SubagentRequest, SubagentResponse } from "./subagent-client.js";
 import { holdMovableScript, runNestedCall } from "./tasks/foreground-calls.js";
 
 const exact = { additionalProperties: false };

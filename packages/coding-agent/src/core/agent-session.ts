@@ -79,7 +79,7 @@ import { executeSubagentRequest } from "./session-subagents.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { applyToolModifiers } from "./settings-merge.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "./structured-output/resolver.js";
-import { createSubagentClient, type SubagentClient } from "./subagent-client.ts";
+import { createSubagentClient, type SubagentClient } from "./subagent-client.js";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
 import { ChildTaskWaits } from "./tasks/child-command-owner.js";
 import { ForegroundCalls } from "./tasks/foreground-calls.js";
