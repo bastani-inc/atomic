@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.12.10] - 2026-12-13
+
+### Breaking Changes
+
+- Forks use all tools enabled in the parent chat, including codemode and MCP. To restrict a subagent to its own tool list, launch it with `context: "fresh"`. A fresh subagent without a tool list inherits the parent’s tools.
+
+### Added
+
+- Subagents can delegate up to three layers below the main chat by default. Set `subagents.maxDepth` to `1` to turn nesting off. Each chat keeps its starting limit. Older chats keep one level. To move a stopped subagent’s updates to another chat, resume it there with its exact `childId`. Both chats must be open in the same Atomic process and share a working directory and session store. The subagent must have a saved session and no work in progress. Both depth limits apply.
+
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.13 (engine v0.1.48). Impeccable now requires approval before it trusts user-level Codex hooks during installation, updates, or first login. The launchers reject recursive `IMPECCABLE_BIN` settings. By default, the bundled engine does not update shared engines on macOS. Its `doctor` and `update` commands do not check `PATH` for outdated Impeccable binaries.
+
+### Removed
+
+- Impeccable removed `impeccable uploads`. To review sharing preferences, use **Settings** in your Impeccable account. The bundled launchers still disable telemetry and uploads by default.
+
 ## [0.12.10-alpha.1] - 2026-12-13
 
 ### Breaking Changes

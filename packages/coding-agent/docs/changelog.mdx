@@ -10,9 +10,9 @@ description: "What's new in Atomic"
   The publish-release skill regenerates this page as part of preparing the release PR.
 */}
 
-<Update label="December 13, 2026" description="0.12.10-alpha.1">
+<Update label="December 13, 2026" description="0.12.10">
 
-Atomic 0.12.10-alpha.1 lets subagents delegate work and lets you manage their runs from the SDK or RPC.
+Atomic 0.12.10 lets subagents delegate work and lets you manage their runs from the SDK or RPC.
 
 - **Nested delegation.** New chats allow three levels by default. Set `subagents.maxDepth` to `1` before starting a chat to disable nesting. Older chats keep their one-level limit. ([#8196](https://github.com/bastani-inc/atomic/pull/8196))
 - **Run updates.** Use a stopped subagent’s exact `childId` to resume it and receive updates in another chat. Both chats must be open in the same Atomic process and share a working directory and session store. Intercom messages still go directly between peers. ([#8196](https://github.com/bastani-inc/atomic/pull/8196), [#8197](https://github.com/bastani-inc/atomic/pull/8197))
