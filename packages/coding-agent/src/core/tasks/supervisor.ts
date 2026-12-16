@@ -4,6 +4,7 @@ import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type * as native from "@bastani/atomic-natives";
 import { createModuleRequire } from "../../utils/module-require.js";
 import type { AgentSession, AgentSessionEvent, CompactionReason } from "../agent-session.js";
+import type { SessionStats } from "../agent-session-types.js";
 import type { MessageRenderer, ToolRenderers } from "../extensions/types.ts";
 import { currentResourceAdmission } from "../resource-admission-scope.ts";
 import type { ResourceAdmission, ResourcePermit } from "../sdk-types.ts";
@@ -70,6 +71,7 @@ export type ChatBoxSession = Pick<
 	| "turnStartedAt"
 	| "isBashRunning"
 > & {
+	readonly autoCompactionEnabled?: boolean;
 	readonly getToolDefinition?: (toolName: string) => ToolRenderers | undefined;
 	readonly extensionRunner?: {
 		resolveToolRenderers?: (toolName: string, base: () => ToolRenderers | undefined) => ToolRenderers | undefined;
@@ -154,6 +156,11 @@ export type TaskTranscriptSource = Pick<SessionManager, "getSessionId" | "getEnt
 	commands?(): TaskTranscriptCommands;
 	/** The live session's usage and footer data; absent from a transcript that has settled or been released. */
 	readonly chatSession?: ChatBoxSession;
+	readonly finalUsage?: {
+		readonly stats: SessionStats;
+		readonly autoCompactEnabled: boolean;
+		readonly usingSubscription: boolean;
+	};
 	/** Whether the session is part-way through a turn, for a viewer that missed `agent_start`. */
 	isRunning?(): boolean;
 	/**

@@ -863,7 +863,10 @@ export class InteractiveModeBase {
 		// While a navigation view is on its way the footer still shows its hints, which take no clicks then.
 		this.footerContainer = new WidgetContainer((width) => (dockScene(this, width) === "inert" ? "inert" : "live"));
 		this.footerContainer.addChild(this.footer);
-		this.usageMeter = new UsageMeterComponent(this.session);
+		this.usageMeter = new UsageMeterComponent(this.session, () => {
+			const viewed = this.agentView?.viewed;
+			return viewed?.kind === "agent" ? viewed.port.status() : undefined;
+		});
 		this.usageMeter.setAutoCompactEnabled(this.session.autoCompactionEnabled);
 
 		// Load hide thinking block setting

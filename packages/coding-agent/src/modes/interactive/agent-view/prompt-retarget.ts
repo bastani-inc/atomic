@@ -108,7 +108,10 @@ function retargetOnSwitch(mode: InteractiveModeBase, switcher: AgentViewSwitcher
 				return status.readOnlyReason ?? status.placeholder;
 			});
 			editor.setTopRuleLabel(() => port.status().ruleLabel);
-			mode.footer.setViewedWork(() => ({ working: port.status().busy, stopVerb: "pause" }));
+			mode.footer.setViewedWork(() => {
+				const { busy, modelLabel } = port.status();
+				return { working: busy, stopVerb: "pause", modelLabel };
+			});
 			// ← on its empty prompt shows main; the main chat's ← stays the editor's.
 			editor.onNavBack = (input) => backFromViewedAgent(mode, input);
 			unwatch = port.subscribe(() => {

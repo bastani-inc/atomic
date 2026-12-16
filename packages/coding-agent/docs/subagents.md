@@ -256,7 +256,7 @@ Run `/tasks` (or `/tasks TASK_ID`) or press `↓` on an empty prompt to focus th
 
 - **Switch to a subagent.** Select a subagent row and press `Enter` (or click it) to view its live transcript and message it on the shared chat screen. Press `←` on an empty prompt or select `main` in the panel to return without interrupting the subagent.
 - **Pause or stop.** While viewing a working subagent, press `Esc` (or `Ctrl+C` on an empty prompt) to pause its active turn without affecting main chat. In `/tasks` or the agent panel, press `x` two times in three seconds to stop a running task so that you can resume it. Press `x` one time to dismiss a finished row.
-- **Subagent shells and questions.** Running subagent shells nest beneath their subagent in the agent panel. A subagent's `ask_user_question` or approval dialogs wait inside its own transcript (**Needs input**) without blocking main chat.
+- **Subagent shells and questions.** Running subagent shells nest beneath their subagent in the agent panel. For `ask_user_question` and approval dialogs, open the **Needs input** row. If a worker delegates to a reviewer, the worker's row also shows the reviewer's questions. Atomic shows one question at a time and sends each answer to the subagent that asked.
 - **Launch cards and history.** Each subagent renders `Agent(AGENT_NAME · SHORT_TASK_TITLE)` (`Ctrl+O` expands prompt, tool calls, and result). Atomic keeps live status for the 256 most recently finished runs plus all active runs; older subagents stay resumable with `subagent({ action: "resume", id })`.
 
 For the full panel layout, keybindings, and slash-command routing, see [Manage background tasks](/background-tasks) and [Background tasks reference](/background-tasks/reference).

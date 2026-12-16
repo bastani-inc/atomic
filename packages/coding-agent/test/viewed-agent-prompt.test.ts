@@ -258,6 +258,44 @@ async function view(taskId: TaskId | undefined): Promise<void> {
 
 describe("the main prompt while a subagent is shown", () => {
 	test(
+		"the usage meter follows the selected agent and never substitutes main's numbers (#8218)",
+		async () => {
+			screen = await mainScreen();
+			const { mode } = screen;
+			const meter = () => stripAnsi(mode.usageMeter.render(WIDTH).join("")).trim();
+			const main = meter();
+			assert.notEqual(main, "");
+			const usage = {
+				input: 50,
+				output: 10,
+				cacheRead: 150,
+				cacheWrite: 0,
+				cost: 0.42,
+				latestCacheHitRate: 75,
+				contextWindow: 200000,
+				contextPercent: 12.5,
+				autoCompactEnabled: false,
+				usingSubscription: false,
+			};
+			const port = worker({ usage, modelLabel: "faux/reviewer  high" });
+			await view(WORKER);
+			assert.equal(meter(), "↑50 • ↓10 • R150 • CH75.0% • $0.420 • 12.5%/200.0k");
+			assert.match(screen.footer(), /faux\/reviewer {2}high/);
+			port.setStatus({ usage: { ...usage, cost: 0.9, contextPercent: null, autoCompactEnabled: true } });
+			assert.match(meter(), /\$0\.900 • \?\/200\.0k \(auto\)/);
+			const other = "task-other-1" as TaskId;
+			const peer = new FakeAgentViewPort({ taskId: other });
+			openable.ports.set(other, peer);
+			await view(other);
+			assert.equal(meter(), "");
+			peer.setStatus({ usage: { ...usage, cost: 2 } });
+			assert.match(meter(), /\$2\.000/);
+			await view(undefined);
+			assert.equal(meter(), main);
+		},
+		HOST_TIMEOUT_MS,
+	);
+	test(
 		"writes to the subagent: Enter sends it what was typed, and the main chat's model gets nothing",
 		async () => {
 			screen = await mainScreen();

@@ -9,7 +9,7 @@ import type { ContextUsage } from "../../../core/extensions/types.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
 import { formatModelLabel } from "../../../core/model-label.ts";
 import type { TaskElapsedClocks } from "../../../core/tasks/live-elapsed.js";
-import type { ChatBoxSession } from "../../../core/tasks/supervisor.js";
+import type { ChatBoxSession, TaskTranscriptSource } from "../../../core/tasks/supervisor.js";
 import {
 	addHistoryUsageToTotals,
 	addUsageToTotals,
@@ -19,6 +19,7 @@ import {
 import { terminalDisplayText } from "../../../utils/terminal-text.ts";
 import { formatTokenCount } from "../../../utils/token-count.ts";
 import { getEngineSessionStats } from "../../interactive-engine/engine-session-stats.js";
+import type { AgentViewStatus, UsageMeterSnapshot } from "../agent-view/contracts.ts";
 import { theme } from "../theme/theme.js";
 import { keyText } from "./keybinding-hints.js";
 import { clickableKeyTextHint } from "./nav-keys.ts";
@@ -183,16 +184,47 @@ function getMirrorStats(session: ChatBoxSession): MirrorStats {
 	return stats;
 }
 
-function getUsageLine(session: ChatBoxSession, autoCompactEnabled: boolean, width: number): string {
+function liveUsage(session: ChatBoxSession, autoCompactEnabled: boolean): UsageMeterSnapshot {
 	const state = session.state;
 	// An isolated engine owns the live session; its stats replace the host's mirror entries.
 	const engineStats = getEngineSessionStats(session);
 	const { totals, latestCacheHitRate, contextUsage } = engineStats
 		? { ...summarizeEngineUsage(engineStats), contextUsage: engineStats.contextUsage }
 		: getMirrorStats(session);
-	const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
-	const contextPercentValue = contextUsage?.percent ?? 0;
-	const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
+	// Kimi Coding is subscription-backed despite using API-key authentication.
+	const usingSubscription = state.model
+		? state.model.provider === "kimi-coding" ||
+			session.modelRuntime.isUsingOAuth(state.model.provider, { refresh: false })
+		: false;
+	return {
+		...totals,
+		latestCacheHitRate: latestCacheHitRate ?? null,
+		contextWindow: contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0,
+		contextPercent: contextUsage === undefined ? 0 : contextUsage.percent,
+		autoCompactEnabled,
+		usingSubscription,
+	};
+}
+
+export function taskUsage(session: TaskTranscriptSource | undefined): UsageMeterSnapshot | undefined {
+	if (session?.chatSession) return liveUsage(session.chatSession, session.chatSession.autoCompactionEnabled ?? true);
+	if (!session?.finalUsage) return undefined;
+	const { stats, autoCompactEnabled, usingSubscription } = session.finalUsage;
+	const { totals, latestCacheHitRate } = summarizeEngineUsage(stats);
+	return {
+		...totals,
+		latestCacheHitRate: latestCacheHitRate ?? null,
+		contextWindow: stats.contextUsage?.contextWindow ?? 0,
+		contextPercent: stats.contextUsage?.percent ?? null,
+		autoCompactEnabled,
+		usingSubscription,
+	};
+}
+
+function getUsageLine(totals: UsageMeterSnapshot, width: number): string {
+	const { latestCacheHitRate, contextWindow, autoCompactEnabled, usingSubscription } = totals;
+	const contextPercentValue = totals.contextPercent ?? 0;
+	const contextPercent = totals.contextPercent === null ? "?" : contextPercentValue.toFixed(1);
 
 	const usageParts: UsageSegment[] = [];
 	const tokenSegment = (label: string, count: number, drop: number): UsageSegment => ({
@@ -203,18 +235,13 @@ function getUsageLine(session: ChatBoxSession, autoCompactEnabled: boolean, widt
 	if (totals.output) usageParts.push(tokenSegment("↓", totals.output, USAGE_DROP_ORDER.output));
 	if (totals.cacheRead) usageParts.push(tokenSegment("R", totals.cacheRead, USAGE_DROP_ORDER.cacheRead));
 	if (totals.cacheWrite) usageParts.push(tokenSegment("W", totals.cacheWrite, USAGE_DROP_ORDER.cacheWrite));
-	if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && latestCacheHitRate !== undefined) {
+	if ((totals.cacheRead > 0 || totals.cacheWrite > 0) && latestCacheHitRate !== null) {
 		usageParts.push({
 			text: `${theme.fg("dim", "CH")}${theme.fg("muted", `${latestCacheHitRate.toFixed(1)}%`)}`,
 			drop: USAGE_DROP_ORDER.cacheHitRate,
 		});
 	}
 
-	// Kimi Coding is subscription-backed despite using API-key authentication.
-	const usingSubscription = state.model
-		? state.model.provider === "kimi-coding" ||
-			session.modelRuntime.isUsingOAuth(state.model.provider, { refresh: false })
-		: false;
 	if (totals.cost || usingSubscription) {
 		usageParts.push({
 			text: `${theme.fg("muted", `$${totals.cost.toFixed(3)}`)}${usingSubscription ? ` ${theme.fg("dim", "(sub)")}` : ""}`,
@@ -272,8 +299,11 @@ export class UsageMeterComponent implements Component {
 
 	declare private session: ChatBoxSession;
 
-	constructor(session: ChatBoxSession) {
+	private readonly viewedAgent?: () => AgentViewStatus | undefined;
+
+	constructor(session: ChatBoxSession, viewedAgent?: () => AgentViewStatus | undefined) {
 		this.session = session;
+		this.viewedAgent = viewedAgent;
 	}
 
 	setSession(session: ChatBoxSession): void {
@@ -289,7 +319,9 @@ export class UsageMeterComponent implements Component {
 	}
 
 	render(width: number): string[] {
-		return [getUsageLine(this.session, this.autoCompactEnabled, width)];
+		const viewed = this.viewedAgent?.();
+		const usage = viewed ? viewed.usage : liveUsage(this.session, this.autoCompactEnabled);
+		return [usage ? getUsageLine(usage, width) : ""];
 	}
 }
 
@@ -307,6 +339,7 @@ export interface FooterViewedWork {
 	readonly working: boolean;
 	/** What the interrupt key does to it, as `<key> to <stopVerb>`: `pause` for a subagent. */
 	readonly stopVerb: string;
+	readonly modelLabel?: string;
 }
 
 export class FooterComponent implements Component {
@@ -400,21 +433,23 @@ export class FooterComponent implements Component {
 		const sessionName = rawSessionName ? sanitizeFooterSegment(rawSessionName) : "";
 		if (sessionName && !this.hintSegments) pwd += ` • ${sessionName}`;
 
-		const modelLabel = state.model
-			? formatModelLabel(
-					{
-						...state.model,
-						provider: sanitizeFooterSegment(state.model.provider),
-						id: sanitizeFooterSegment(state.model.id),
-					},
-					{
-						thinkingLevel: sanitizeFooterSegment(state.thinkingLevel || "off"),
-						omitProvider: this.footerData.getAvailableProviderCount() <= 1,
-					},
-				)
-			: "no-model";
-
 		const viewed = this.viewedWork?.();
+		const modelLabel = viewed
+			? terminalDisplayText(viewed.modelLabel ?? "no-model")
+			: state.model
+				? formatModelLabel(
+						{
+							...state.model,
+							provider: sanitizeFooterSegment(state.model.provider),
+							id: sanitizeFooterSegment(state.model.id),
+						},
+						{
+							thinkingLevel: sanitizeFooterSegment(state.thinkingLevel || "off"),
+							omitProvider: this.footerData.getAvailableProviderCount() <= 1,
+						},
+					)
+				: "no-model";
+
 		const working = viewed?.working ?? isChatSessionWorking(this.session);
 		const lines: string[] = [];
 		if (!working || !this.navigationActive(width)) {

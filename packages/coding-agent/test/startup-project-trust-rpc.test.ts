@@ -7,6 +7,7 @@ import { makeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AgentSessionRuntime } from "../src/core/agent-session-runtime.js";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
 import { SessionManager } from "../src/core/session-manager.js";
+import { resolveSessionStore } from "../src/core/session-storage.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import { IsolatedInteractiveRuntime } from "../src/modes/interactive-engine/isolated-runtime.js";
 import * as jsonl from "../src/modes/rpc/jsonl.js";
@@ -634,6 +635,58 @@ test(
 		} finally {
 			await runtime.dispose();
 			await harness.cleanup();
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	REAL_STARTUP_RPC_TIMEOUT_MS,
+);
+
+test.each([
+	{ session: "new", trust: true, globalDepth: undefined, projectDepth: undefined, expected: 3 },
+	{ session: "new", trust: true, globalDepth: 4, projectDepth: 6, expected: 6 },
+	{ session: "new", trust: false, globalDepth: 4, projectDepth: 6, expected: 4 },
+	{ session: "resumed", trust: true, globalDepth: 4, projectDepth: 6, expected: 2 },
+	{ session: "legacy", trust: true, globalDepth: 4, projectDepth: 6, expected: 1 },
+])(
+	"deferred project trust ($trust) keeps subagent depth $expected for a $session chat (#8217)",
+	async ({ session, trust, globalDepth, projectDepth, expected }) => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-startup-depth-"));
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(join(cwd, ".atomic"), { recursive: true });
+		mkdirSync(agentDir);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ subagents: { maxDepth: globalDepth } }));
+		writeFileSync(join(cwd, ".atomic", "settings.json"), JSON.stringify({ subagents: { maxDepth: projectDepth } }));
+		const store = await resolveSessionStore(cwd, { agentDir, settings: {} });
+		try {
+			const host = await SessionManager.create(store, realpathSync(cwd));
+			if (session === "resumed") await host.pinSubagentMaxDepth(2);
+			const id = host.getSessionId();
+			const client = new RpcClient({
+				cliPath,
+				cwd,
+				runtimeExecutable: bunExecutable(),
+				args: ["--session", id, "--offline", "--no-skills", "--no-themes", "--no-prompt-templates"],
+				env: { ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
+				interactiveEngine: { onDiagnostic: () => {}, startedSessionId: session === "new" ? id : undefined },
+			});
+			const answer = trust ? "Trust (this session only)" : "Do not trust (this session only)";
+			const asked = answerTrustQuestions(client, "Trust project folder?", answer);
+			try {
+				await client.start();
+				await client.waitForInteractiveEngineResources();
+				assert.equal(asked.length, 1);
+				const reopened = await SessionManager.open(store, id);
+				assert.equal(reopened.getSubagentMaxDepth(), expected);
+				const pins = reopened
+					.getEntries()
+					.filter((entry) => entry.type === "custom" && entry.customType === "subagent-depth");
+				assert.equal(pins.length, session === "legacy" ? 0 : 1);
+			} finally {
+				await client.stop();
+			}
+		} finally {
+			await store.close();
 			rmSync(root, { recursive: true, force: true });
 		}
 	},
