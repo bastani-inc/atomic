@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- You can answer a nested subagent's questions from the **Needs input** row of its top-level subagent in the agent panel or `/tasks`. ([#8216](https://github.com/bastani-inc/atomic/issues/8216))
+- New chats now save `subagents.maxDepth` (three levels by default) after you answer the project trust prompt. ([#8217](https://github.com/bastani-inc/atomic/issues/8217))
+- When you switch to a subagent, the composer shows its token counts, cost, and context usage instead of the main chat's. ([#8218](https://github.com/bastani-inc/atomic/issues/8218))
+
 ## [0.12.10] - 2026-12-13
 
 Atomic 0.12.10 lets subagents delegate work and lets you manage their runs from the SDK or RPC.
