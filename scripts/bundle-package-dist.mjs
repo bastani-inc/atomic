@@ -304,6 +304,9 @@ export function assignGroups(modules, entries, importsOf) {
 	return groups;
 }
 
+const BUNDLE_PLATFORM = "neutral";
+const MAIN_FIELDS = ["module", "main"];
+
 /**
  * Each compiled module's export names and imports, from a build that keeps every module as its own entry. Imports are
  * its `import` declarations and `import()` expressions; a `require()` call stays one in the bundled code, so it is not
@@ -324,7 +327,8 @@ async function analyzeModules(esbuild, owningPackageDir, packageDir, dist, sourc
 		bundle: true,
 		splitting: true,
 		format: "esm",
-		platform: "node",
+		platform: BUNDLE_PLATFORM,
+		mainFields: MAIN_FIELDS,
 		metafile: true,
 		write: false,
 		logLevel: "silent",
@@ -380,7 +384,7 @@ async function analyzeModules(esbuild, owningPackageDir, packageDir, dist, sourc
 /**
  * Bundles `packageDir`'s compiled `dist` in place.
  * @param {string} packageDir
- * @param {{ standalone?: readonly string[], isolate?: readonly string[], inline?: readonly string[], dist?: string, cacheDir?: string, strictExecutionOrder?: boolean, compatNoopExports?: Readonly<Record<string, readonly string[]>>, compatNamespaceExports?: Readonly<Record<string, readonly string[]>>, compatAliases?: Readonly<Record<string, readonly string[]>>, log?: (message: string) => void }} [options]
+ * @param {{ standalone?: readonly string[], isolate?: readonly string[], inline?: readonly string[], dist?: string, cacheDir?: string, strictExecutionOrder?: boolean, compatNoopExports?: Readonly<Record<string, readonly string[]>>, compatNamespaceExports?: Readonly<Record<string, readonly string[]>>, compatAliases?: Readonly<Record<string, readonly string[]>>, compatReexports?: Readonly<Record<string, readonly string[]>>, log?: (message: string) => void }} [options]
  *   `standalone`: modules, by path below `dist`, that keep their compiled files. `isolate`: modules, by path below
  *   `dist`, whose top-level side effects must stay isolated from modules that do not statically import them (in
  *   addition to `./dist/...` entries declared in `package.json`'s `sideEffects` array). `inline`: packages bundled in.
@@ -392,9 +396,9 @@ async function analyzeModules(esbuild, owningPackageDir, packageDir, dist, sourc
  *   that dynamically imported those shared files directly. `compatNamespaceExports`: legacy shared-chunk filenames and
  *   namespace re-export names (`export * as <name> from "./<chunk>"`) emitted on unreachable compat shims and
  *   `compatAliases` for earlier releases that read Rolldown 1.2's synthetic `<stem>_exports` namespace object from a
- *   chunk that Rolldown 1.3+ emits as a direct dynamic-entry facade. `compatAliases`: map from legacy shared-chunk
- *   filename to additional unreachable re-export filenames (for earlier content-hashed releases that dynamically
- *   imported a chunk before dynamic targets used stable `_dyn-*` facades).
+ *   chunk that Rolldown 1.3+ emits as a direct dynamic-entry facade. `compatAliases`: additional unreachable filenames
+ *   for earlier builds with a different content hash or first module. `compatReexports`: `name:specifier` pairs for
+ *   each alias that needs an export still provided by a dependency but no longer exported by its shared chunk.
  */
 export async function bundlePackageDist(packageDir, options = {}) {
 	const { rolldown } = await import("rolldown");
@@ -412,6 +416,7 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	const compatNoopExports = options.compatNoopExports ?? {};
 	const compatNamespaceExports = options.compatNamespaceExports ?? {};
 	const compatAliases = options.compatAliases ?? {};
+	const compatReexports = options.compatReexports ?? {};
 	if (options.dist !== undefined) {
 		// The bundle names modules by their paths from the directory holding `dist`, so it is the same wherever that is.
 		const rawStaged = resolve(rawPackageDir, options.dist);
@@ -603,10 +608,8 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	const bundle = await rolldown({
 		cwd: packageDir,
 		input: inputEntries,
-		// Not "node": the shared helpers would import `node:module` for a `require` no module makes.
-		// Configure mainFields explicitly so CJS inlined packages without an `exports` map still resolve.
-		platform: "neutral",
-		resolve: { mainFields: ["module", "main"] },
+		platform: BUNDLE_PLATFORM,
+		resolve: { mainFields: MAIN_FIELDS },
 		external: isExternal,
 		makeAbsoluteExternalsRelative: true,
 		preserveEntrySignatures: "allow-extension",
@@ -777,7 +780,7 @@ export async function bundlePackageDist(packageDir, options = {}) {
 						const [soleEntry] = pkgEntries;
 						const baseGroup = groups.get(soleEntry);
 						if (baseGroup !== undefined) {
-							coalescedPkgGroup.set(root.name, `${baseGroup}|${root.name}`);
+							coalescedPkgGroup.set(root.name, `${baseGroup}|static:${root.name}`);
 							coalescedEntry.set(root.name, soleEntry);
 						}
 					}
@@ -1000,8 +1003,9 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	 * @param {{ fileName: string, exports: string[] }} item
 	 * @param {readonly string[]} [noopNames]
 	 * @param {readonly string[]} [namespaceNames]
+	 * @param {readonly string[]} [reexports]
 	 */
-	const buildReexportShim = (item, noopNames = [], namespaceNames = []) => {
+	const buildReexportShim = (item, noopNames = [], namespaceNames = [], reexports = []) => {
 		const namedExports = item.exports.filter((name) => name !== "default").sort();
 		const shimLines = [];
 		if (namedExports.length > 0) {
@@ -1016,7 +1020,15 @@ export async function bundlePackageDist(packageDir, options = {}) {
 			}
 		}
 		for (const name of noopNames) {
-			shimLines.push(`export function ${name}() {}`);
+			if (!item.exports.includes(name)) shimLines.push(`export function ${name}() {}`);
+		}
+		for (const entry of reexports) {
+			const split = entry.indexOf(":");
+			if (split <= 0 || split === entry.length - 1) throw new Error(`Invalid compat re-export: ${entry}`);
+			const name = entry.slice(0, split);
+			if (!item.exports.includes(name)) {
+				shimLines.push(`export { ${name} } from ${codeStringLiteral(entry.slice(split + 1))};`);
+			}
 		}
 		if (shimLines.length === 0) {
 			shimLines.push(`import ${codeStringLiteral(`./${item.fileName}`)};`);
@@ -1122,7 +1134,12 @@ export async function bundlePackageDist(packageDir, options = {}) {
 				if (aliasName === item.fileName) continue;
 				extraShims.push({
 					shimPath: join(dist, aliasName),
-					shimContents: buildReexportShim(item, [], compatNamespaces),
+					shimContents: buildReexportShim(
+						item,
+						compatNoopExports[aliasName],
+						compatNamespaceExports[aliasName] ?? compatNamespaces,
+						compatReexports[aliasName],
+					),
 					shimName: aliasName,
 				});
 			}
@@ -1279,6 +1296,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	const compatNamespaceExports = {};
 	/** @type {Record<string, string[]>} */
 	const compatAliases = {};
+	/** @type {Record<string, string[]>} */
+	const compatReexports = {};
 	const parseKeyedListFlag = (/** @type {string} */ prefix, /** @type {Record<string, string[]>} */ target) => {
 		for (const arg of process.argv.slice(2)) {
 			if (!arg.startsWith(prefix)) continue;
@@ -1297,6 +1316,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 	parseKeyedListFlag("--compat-noop-exports=", compatNoopExports);
 	parseKeyedListFlag("--compat-namespace-exports=", compatNamespaceExports);
 	parseKeyedListFlag("--compat-aliases=", compatAliases);
+	parseKeyedListFlag("--compat-reexports=", compatReexports);
 	await bundlePackageDist(process.cwd(), {
 		standalone: list("standalone"),
 		isolate: list("isolate"),
@@ -1306,5 +1326,6 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
 		compatNoopExports,
 		compatNamespaceExports,
 		compatAliases,
+		compatReexports,
 	});
 }
