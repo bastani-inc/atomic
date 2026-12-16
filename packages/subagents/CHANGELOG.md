@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.11-alpha.1] - 2026-12-16
+
 ### Changed
 
 - Updated the bundled `impeccable` skill to v4.13.18 (beta, engine v0.1.53). The guides now use `/skill:impeccable`, quote command arguments, and limit live edits to the project. Live previews support Vue components. Telemetry, critique uploads, update checks, sign-in offers, catalog requests, and preference sync remain disabled by default.
