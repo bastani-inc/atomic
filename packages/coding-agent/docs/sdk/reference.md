@@ -1853,7 +1853,7 @@ Without a supported owner, explicit background execution is refused. Native Wind
 
 `HeldPromptKind`, `HeldPromptAnswer`, `HeldPromptResult`, and `HeldPrompts` are exported types. Discard unsent form state when a prompt is no longer current.
 
-- `watchHeldPromptAttention(sessionId, report)`: maps the current prompt to task `input-needed` activity and returns a stop function.
+- `watchHeldPromptAttention(sessionId, report, ownerSessionId?)`: reports the current prompt as task `input-needed` activity and returns a stop function. For nested tasks, pass the launching session's ID so its active watcher also reports the prompt. The answer route keeps the asking session's ID and prompt ID.
 - `isHeldPromptInput(input)` and `isPresentationHostInput(input)`: distinguish Atomic's held-prompt adapter and presentation fallback adapter from explicit SDK `humanInput` adapters.
 
 Only Atomic's interactive hosts with a task inspector hold child prompts automatically. Plain RPC and SDK `uiContext` hosts continue presenting dialogs directly; custom hosts needing session-local forms should supply `humanInput` and route by `HostInputOptions.sessionId`.

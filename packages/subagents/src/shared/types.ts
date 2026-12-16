@@ -26,6 +26,7 @@ import type { RunSyncOptions as BaseRunSyncOptions } from "./types-config.js";
 /** Optional bridge for an already-admitted task; does not admit or replace execution. */
 export interface TaskExecutionHooks {
 	readonly taskId?: TaskId;
+	readonly ownerSessionId?: string;
 	signal: AbortSignal;
 	reportActivity(report: ActivityReport): void;
 	bindTranscript?(source: TaskTranscriptSource & { readonly settledReply?: AssistantMessage }): void;

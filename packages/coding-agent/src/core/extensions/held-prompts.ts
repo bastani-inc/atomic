@@ -236,8 +236,27 @@ export function isHeldPromptInput(input: HostInput | null | undefined): boolean 
 	return input != null && (input as { [HELD_INPUT]?: boolean })[HELD_INPUT] === true;
 }
 
-export function watchHeldPromptAttention(sessionId: string, report: (activity: ActivityReport) => void): () => void {
+type PromptChanged = (source: string, prompt: HeldPrompt | undefined) => void;
+const taskWatchers = new Map<string, Set<PromptChanged>>();
+const childPrompts = new Map<string, Map<string, HeldPrompt>>();
+
+function notifyPromptOwner(owner: string | undefined, source: string, prompt: HeldPrompt | undefined): void {
+	if (owner === undefined || owner === source) return;
+	const children = childPrompts.get(owner) ?? new Map<string, HeldPrompt>();
+	children.delete(source);
+	if (prompt) children.set(source, prompt);
+	if (children.size) childPrompts.set(owner, children);
+	else childPrompts.delete(owner);
+	for (const watch of taskWatchers.get(owner) ?? []) watch(source, prompt);
+}
+
+export function watchHeldPromptAttention(
+	sessionId: string,
+	report: (activity: ActivityReport) => void,
+	ownerSessionId?: string,
+): () => void {
 	const prompts = heldPrompts();
+	const pending = new Map<string, HeldPrompt>();
 	let reported: HeldPrompt | undefined;
 	const send = (activity: ActivityReport): void => {
 		try {
@@ -246,38 +265,49 @@ export function watchHeldPromptAttention(sessionId: string, report: (activity: A
 	};
 	const clear = (): void => {
 		if (reported === undefined) return;
-		const { promptId } = reported;
+		const { sessionId: askingSessionId, promptId } = reported;
 		reported = undefined;
 		send({
-			reportId: `held-prompt:${sessionId}:${promptId}:clear`,
+			reportId: `held-prompt:${askingSessionId}:${promptId}:clear`,
 			change: { kind: "attention-clear", requestId: promptId },
 		});
 	};
-	const sync = (): void => {
-		const current = prompts.current(sessionId);
+	const sync: PromptChanged = (source, next) => {
+		if (pending.get(source) === next) return;
+		pending.delete(source);
+		if (next) pending.set(source, next);
+		const current = pending.values().next().value;
 		if (current === reported) return;
 		clear();
+		notifyPromptOwner(ownerSessionId, sessionId, current);
 		if (current === undefined) return;
 		reported = current;
 		send({
-			reportId: `held-prompt:${sessionId}:${current.promptId}:set`,
+			reportId: `held-prompt:${current.sessionId}:${current.promptId}:set`,
 			change: {
 				kind: "attention-set",
 				attention: {
 					kind: "input-needed",
 					requestId: current.promptId,
 					prompt: current.question,
-					route: { sessionId, promptId: current.promptId },
+					route: { sessionId: current.sessionId, promptId: current.promptId },
 				},
 			},
 		});
 	};
+	const watchers = taskWatchers.get(sessionId) ?? new Set<PromptChanged>();
+	watchers.add(sync);
+	taskWatchers.set(sessionId, watchers);
 	const unsubscribe = prompts.subscribe((changed) => {
-		if (changed === sessionId) sync();
+		if (changed === sessionId) sync(sessionId, prompts.current(sessionId));
 	});
-	sync();
+	sync(sessionId, prompts.current(sessionId));
+	for (const [source, prompt] of childPrompts.get(sessionId) ?? []) sync(source, prompt);
 	return () => {
 		unsubscribe();
+		if (!watchers.delete(sync)) return;
+		if (!watchers.size) taskWatchers.delete(sessionId);
+		if (reported) notifyPromptOwner(ownerSessionId, sessionId, undefined);
 		clear();
 	};
 }

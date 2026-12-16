@@ -2535,6 +2535,7 @@ export class SubagentControlRuntime {
 		onModelChange: ((model: string | undefined, thinking?: string) => void) | undefined,
 		taskHooks?: Pick<
 			TaskExecutionHooks,
+			| "ownerSessionId"
 			| "reportActivity"
 			| "bindTranscript"
 			| "bindChildSession"
@@ -2588,6 +2589,7 @@ export class SubagentControlRuntime {
 		taskHooks:
 			| Pick<
 					TaskExecutionHooks,
+					| "ownerSessionId"
 					| "reportActivity"
 					| "bindTranscript"
 					| "bindChildSession"
@@ -2608,6 +2610,7 @@ export class SubagentControlRuntime {
 		let effectiveModelId = candidateModelId;
 		let effectiveThinking = initialThinkingForAttempt(candidateModelId, configuredThinking);
 		let transcriptManager: SessionManager | undefined;
+		let finalStats: AttemptStats | undefined;
 		let dedicatedLoader: DefaultResourceLoader | undefined;
 		let preparingHandle:
 			| Promise<{ readonly resourceLoader: DefaultResourceLoader } | { readonly error: unknown }>
@@ -2971,8 +2974,10 @@ export class SubagentControlRuntime {
 			taskHooks?.bindChildSession?.(childSession);
 			admitted.spec.onChildSession?.(childSession);
 			if (taskHooks !== undefined)
-				stopHeldPromptAttention = watchHeldPromptAttention(childSession.sessionId, (report) =>
-					taskHooks.reportActivity(report),
+				stopHeldPromptAttention = watchHeldPromptAttention(
+					childSession.sessionId,
+					(report) => taskHooks.reportActivity(report),
+					taskHooks.ownerSessionId,
 				);
 			const launch = attemptLaunch(sessionManager);
 			ownTurns = () => turnsSinceLaunch(sessionManager, launch);
@@ -3634,6 +3639,7 @@ export class SubagentControlRuntime {
 			} while (interruptedTurnSettlement !== undefined && termination === undefined);
 			await terminating;
 			const stats = statsFor(session, admitted.identity.path);
+			finalStats = stats;
 			const sessionFile = session.sessionFile;
 			// Only a session given a release policy detaches calls.
 			const detached = redispatched ?? (release === undefined ? [] : session.takeDetachedToolCalls());
@@ -3761,6 +3767,7 @@ export class SubagentControlRuntime {
 			};
 		} catch (error) {
 			const stats = statsFor(session, admitted.identity.path);
+			finalStats = stats;
 			const cause = error instanceof Error ? error.message : String(error);
 			const status = attemptStatus(termination) === "interrupted" ? "interrupted" : "error";
 			this.native.publishChildStatus(admitted.identity.path, nativeStatus(status));
@@ -3841,17 +3848,29 @@ export class SubagentControlRuntime {
 				session === undefined || transcriptManager === undefined
 					? undefined
 					: settledCommands(sessionCommands(session, transcriptManager.getCwd()));
+			const provider = session?.model?.provider;
+			const finalUsage =
+				finalStats && session
+					? {
+							stats: finalStats,
+							autoCompactEnabled: session.autoCompactionEnabled ?? true,
+							usingSubscription:
+								provider === "kimi-coding" ||
+								(provider !== undefined &&
+									session.modelRuntime?.isUsingOAuth(provider, { refresh: false }) === true),
+						}
+					: undefined;
 			const settleTranscript = async (): Promise<void> => {
 				statusesOpen = false;
 				stopHeldPromptAttention?.();
 				taskHooks?.clearExtensionStatuses?.();
 				if (transcriptManager === undefined) return;
 				const commands = await keptCommands;
-				taskHooks?.bindTranscript?.(
-					releasedAttempt
-						? releasedTranscript(transcriptManager, commands, openedThroughId)
-						: settledTranscript(transcriptManager, commands, openedThroughId, unsavedAnswer),
-				);
+				if (!taskHooks?.bindTranscript) return;
+				const transcript = releasedAttempt
+					? releasedTranscript(transcriptManager, commands, openedThroughId)
+					: settledTranscript(transcriptManager, commands, openedThroughId, unsavedAnswer);
+				taskHooks.bindTranscript(Object.assign(transcript, { finalUsage }));
 			};
 			const disposal = (async (): Promise<SessionDisposal> => {
 				try {

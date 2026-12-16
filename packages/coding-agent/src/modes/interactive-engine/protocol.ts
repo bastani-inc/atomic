@@ -1485,6 +1485,14 @@ export function parseAgentViewStatus(value: JsonValue | undefined): AgentViewSta
 		(value.unsaved === undefined || isStringList(value.unsaved));
 	if (!valid) return undefined;
 	let result: Record<string, JsonValue> = value;
+	if (result.usage !== undefined && !isUsageMeterSnapshot(result.usage)) {
+		const { usage: _usage, ...rest } = result;
+		result = rest;
+	}
+	if (result.modelLabel !== undefined && typeof result.modelLabel !== "string") {
+		const { modelLabel: _modelLabel, ...rest } = result;
+		result = rest;
+	}
 	// Messages an Esc is taking back that are not as an engine writes them are left out.
 	const taking = result.takingBack;
 	if (
@@ -1509,6 +1517,19 @@ export function parseAgentViewStatus(value: JsonValue | undefined): AgentViewSta
 		result = rest;
 	}
 	return result as unknown as AgentViewStatus;
+}
+
+function isUsageMeterSnapshot(value: JsonValue): boolean {
+	return (
+		isJsonObject(value) &&
+		[value.input, value.output, value.cacheRead, value.cacheWrite, value.cost, value.contextWindow].every(
+			Number.isFinite,
+		) &&
+		(value.latestCacheHitRate === null || Number.isFinite(value.latestCacheHitRate)) &&
+		(value.contextPercent === null || Number.isFinite(value.contextPercent)) &&
+		typeof value.autoCompactEnabled === "boolean" &&
+		typeof value.usingSubscription === "boolean"
+	);
 }
 
 function isAgentViewReceipts(value: JsonValue): boolean {

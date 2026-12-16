@@ -1233,6 +1233,7 @@ export async function main(argv: string[], options?: MainOptions) {
 							}
 						}
 						await recordStartupThinkingLevel(sessionManager, savedThinkingLevel, created.session.thinkingLevel);
+						await sessionManager.pinSubagentMaxDepth(finalServices.settingsManager.getSubagentMaxDepth());
 						await created.session.completeStartupResources(finalServices.resourceLoader);
 						if (appMode !== "interactive") {
 							finalServices.diagnostics.push(...sessionFallbackModelDiagnostics(parsed, created.session));

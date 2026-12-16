@@ -3,6 +3,7 @@ import type { QueuedMessageReceipt } from "../../../core/queued-message-delivery
 import type { TaskId } from "../../../core/tasks/contracts.js";
 import type { QueuedTaskMessages } from "../../../core/tasks/supervisor.js";
 import type { TaskViewResult } from "../../../core/tasks/task-view-source.js";
+import type { UsageTotals } from "../../../core/usage-totals.ts";
 import type { SteeringQueueLists, SteeringTarget } from "../steering-queue-controller.ts";
 
 /**
@@ -26,6 +27,14 @@ export type AgentViewState =
 	| "failed"
 	| "stopped";
 
+export interface UsageMeterSnapshot extends UsageTotals {
+	readonly latestCacheHitRate: number | null;
+	readonly contextWindow: number;
+	readonly contextPercent: number | null;
+	readonly autoCompactEnabled: boolean;
+	readonly usingSubscription: boolean;
+}
+
 /** A viewed subagent as the prompt, its rule, the footer and the panel show it. Plain data: it crosses the engine. */
 export interface AgentViewStatus {
 	/** The attempt messages go to now: the latest one, which a resume moves. */
@@ -43,6 +52,8 @@ export interface AgentViewStatus {
 	/** The empty prompt's placeholder, such as "Message @worker…", or the paused, stopped, answer or wake text. */
 	readonly placeholder: string;
 	readonly state: AgentViewState;
+	readonly usage?: UsageMeterSnapshot;
+	readonly modelLabel?: string;
 	/** Streaming, retrying or running a tool: Enter queues the message. */
 	readonly busy: boolean;
 	/** Esc paused it: the next message sent continues it. */

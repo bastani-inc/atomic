@@ -19,10 +19,11 @@ import {
 	queuedMessageSaved,
 } from "../../../core/agent-session-message-queue.ts";
 import { chatReceiptWrite } from "../../../core/chat-receipts.js";
-import { type HeldPrompt, heldPrompts } from "../../../core/extensions/held-prompts.ts";
+import { type HeldPrompt, heldPrompts, routeNamesPrompt } from "../../../core/extensions/held-prompts.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import type { CustomMessage } from "../../../core/messages.ts";
+import { formatModelLabel } from "../../../core/model-label.ts";
 import type { QueuedMessageReceipt } from "../../../core/queued-message-delivery.ts";
 import { sessionWaitsToRetry } from "../../../core/session-retry-status.js";
 import { shortTaskTitle } from "../../../core/tasks/agent-panel-source.ts";
@@ -85,6 +86,7 @@ import type { SavedPageNeighbours } from "./chat-session-host-saved-calls.ts";
 import type { ChatSteeringTarget } from "./chat-session-host-steering.ts";
 import type { ChatSessionHostOpts, ChatSessionHostStyle } from "./chat-session-host-types.ts";
 import { parseWheelReport, ScrollableComponentViewport } from "./chat-transcript.js";
+import { taskUsage } from "./footer.ts";
 import { type HeldPromptForm, heldPromptForm } from "./held-prompt-form.ts";
 import { registerHintRoute } from "./hint-routes.ts";
 import { applyAttachedComposer } from "./input-label.ts";
@@ -700,7 +702,10 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		const task = this.liveTask();
 		if (task?.execution.kind === "settled") return undefined;
 		const sessionId = this.childSessionId();
-		return sessionId === undefined ? undefined : heldPrompts().current(sessionId);
+		const current = sessionId === undefined ? undefined : heldPrompts().current(sessionId);
+		if (current && task?.attention.kind === "input-needed" && !routeNamesPrompt(task.attention.route, current))
+			return undefined;
+		return current;
 	}
 
 	private heldForm(): HeldPromptForm | undefined {
@@ -1225,6 +1230,8 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		const sessionId = this.followedSessionId ?? follow?.session?.getSessionId?.();
 		const sessionFile = this.followedSessionFile ?? follow?.session?.getSessionFile?.();
 		const working = this.chat.workingLine(follow?.publishedActivity);
+		const task = this.liveTask();
+		const usage = taskUsage(follow?.session);
 		return {
 			taskId: this.liveTaskId(),
 			agentKey,
@@ -1232,6 +1239,8 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 			...(sessionFile === undefined ? {} : { sessionFile }),
 			name,
 			ruleLabel: label,
+			...(usage ? { usage } : {}),
+			...(task?.model ? { modelLabel: formatModelLabel(task.model, { thinkingLevel: task.thinking }) } : {}),
 			placeholder,
 			state,
 			busy,

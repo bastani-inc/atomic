@@ -532,6 +532,7 @@ function taskTranscriptSource(
 		...(session.getStreamingMessage ? { getStreamingMessage: session.getStreamingMessage.bind(session) } : {}),
 		...(session.getCompactionReason ? { getCompactionReason: session.getCompactionReason.bind(session) } : {}),
 		...(session.chatSession ? { chatSession: session.chatSession } : {}),
+		...(session.finalUsage ? { finalUsage: session.finalUsage } : {}),
 		...(session.commands ? { commands: session.commands.bind(session) } : {}),
 		...(session.isRunning ? { isRunning: session.isRunning.bind(session) } : {}),
 		...(session.interruptTurn ? { interruptTurn: session.interruptTurn.bind(session) } : {}),
@@ -1081,6 +1082,7 @@ export async function runAgentTask(input: {
 							signal: context.signal,
 							taskExecution: {
 								taskId: context.ref.taskId,
+								ownerSessionId,
 								signal: context.signal,
 								reportActivity: context.reportActivity,
 								bindTranscript: (session) => {

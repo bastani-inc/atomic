@@ -8,6 +8,7 @@ import {
 	heldPromptInput,
 	heldPrompts,
 	taskPromptHost,
+	watchHeldPromptAttention,
 } from "../../packages/coding-agent/src/core/extensions/held-prompts.js";
 import type { ExtensionUIContext } from "../../packages/coding-agent/src/core/extensions/index.js";
 import { noOpUIContext } from "../../packages/coding-agent/src/core/extensions/runner-ui.js";
@@ -217,6 +218,62 @@ test(
 	},
 	CHILD_TIMEOUT_MS * 2,
 );
+
+test("a nested prompt never replaces a pending answer, and closing a branch removes its prompt (#8216)", async () => {
+	const prompts = heldPrompts();
+	const controller = new AbortController();
+	let shown: string | undefined;
+	const stopBoss = watchHeldPromptAttention("boss", ({ change }) => {
+		if (change.kind === "attention-set" && change.attention.kind === "input-needed")
+			shown = change.attention.route.sessionId;
+		if (change.kind === "attention-clear") shown = undefined;
+	});
+	const stopBranch = watchHeldPromptAttention("branch", () => {}, "boss");
+	const stopLeaf = watchHeldPromptAttention("leaf", () => {}, "branch");
+	const stopPeer = watchHeldPromptAttention("peer", () => {}, "boss");
+	cleanups.push(stopBoss, stopBranch, stopLeaf, stopPeer, () => controller.abort());
+	const ask = (sessionId: string) =>
+		heldPromptInput.confirm("Proceed?", sessionId, { sessionId, requestId: sessionId, signal: controller.signal });
+	const direct = ask("boss");
+	const nested = ask("leaf");
+	const peer = ask("peer");
+	const results = Promise.allSettled([direct, nested, peer]);
+	assert.equal(shown, "boss");
+	assert.ok(prompts.answer({ sessionId: "boss", promptId: "boss" }, { value: true }).ok);
+	assert.equal(await direct, true);
+	assert.equal(shown, "leaf");
+	stopBranch();
+	assert.equal(shown, "peer");
+	assert.ok(prompts.cancel({ sessionId: "leaf", promptId: "leaf" }));
+	assert.equal(await nested, false);
+	assert.equal(shown, "peer");
+	controller.abort();
+	await results;
+	assert.equal(shown, undefined);
+});
+
+test("an owner's replacement watcher picks up its pending nested prompt (#8216)", async () => {
+	const controller = new AbortController();
+	const stop = watchHeldPromptAttention("owner", () => {});
+	const stopLeaf = watchHeldPromptAttention("nested", () => {}, "owner");
+	stop();
+	const answer = heldPromptInput.confirm("Continue?", "Continue", {
+		sessionId: "nested",
+		requestId: "second",
+		signal: controller.signal,
+	});
+	let shown: string | undefined;
+	const stopReplacement = watchHeldPromptAttention("owner", ({ change }) => {
+		if (change.kind === "attention-set" && change.attention.kind === "input-needed")
+			shown = change.attention.route.sessionId;
+		if (change.kind === "attention-clear") shown = undefined;
+	});
+	cleanups.push(stopReplacement, stopLeaf, () => controller.abort());
+	assert.equal(shown, "nested");
+	assert.ok(heldPrompts().cancel({ sessionId: "nested", promptId: "second" }));
+	assert.equal(await answer, false);
+	assert.equal(shown, undefined);
+});
 
 test("held forms preserve drafts when left, show paging keys, and count down timed dialogs (#5354)", async () => {
 	initTheme("dark");
