@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { streamSimple as anthropicMessagesStreamSimple } from "@bastani/atomic-ai/api/anthropic-messages";
 import * as piAiCloudflareGatewayBinding from "@bastani/atomic-ai/api/cloudflare-gateway-binding";
 import { describe, it } from "vitest";
+import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { AuthStorage } from "../src/core/auth-storage.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL, createGatewayBindingFetch } from "../src/index.js";
@@ -81,6 +82,7 @@ describe("Cloudflare AI Gateway Workers AI binding transport", () => {
 			modelRuntime.registerProvider("cloudflare-ai-gateway", {
 				apiKey: CLOUDFLARE_GATEWAY_BINDING_AUTH_SENTINEL,
 				api: "anthropic-messages",
+				models: [getFixtureModel("cloudflare-ai-gateway", "claude-sonnet-4-5")],
 				streamSimple: (model, context, options) =>
 					anthropicMessagesStreamSimple(
 						{
