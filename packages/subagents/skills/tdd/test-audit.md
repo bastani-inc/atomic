@@ -7,20 +7,22 @@ One value bar applies to every test: it must protect observable behavior, a cred
 
 ## Authoring gate
 
+A new function alone doesn't need a new test. Extend an existing test first. Skip runtime assertions that only repeat a type guarantee.
+
 Answer all four questions before adding or changing a test. If one has no answer, do not add or change the test yet.
 
 1. **What does it protect?** Name the observable behavior, invariant, or independent contract.
 2. **What regression makes it fail?** Describe a credible code change that would break it.
 3. **Why doesn't existing coverage catch that?** Each contract should have one primary test at the strongest boundary. A second layer needs its own risk, such as a transport or lifecycle failure the primary test cannot reach. If a helper's test still passes with its caller broken, test through the caller. Prefer adding a row to a table-driven test or reusing a shared fixture over writing a near-duplicate.
-4. **Does it need a production seam nothing else uses?** An export, flag, wrapper, or injection hook that exists only for the test is a sign the test sits at the wrong boundary. Move the test to the real boundary instead.
+4. **Does it need a production seam nothing else uses?** An export, flag, wrapper, or injection hook that exists only for the test is a sign the test sits at the wrong boundary. Move the test to the real boundary instead. If you need many internal mocks, try the next public interface or reconsider the design before adding scaffolding.
 
 Then check it against the [junk patterns](#junk-patterns). A match fails the gate unless the [retention bar](#retention-bar) names the contract the test independently guards.
 
-A test that breaks under a behavior-preserving refactor asserts implementation, not behavior. Rewrite it at the owning boundary before landing it.
+If a refactor breaks a test, check for a real behavior change first. If the contract still holds, rewrite the test at the owning boundary rather than preserving the old implementation.
 
 ### Regression tests
 
-A bug regression test must fail on the pre-fix code for the intended reason, then pass after the fix. Run it against the unfixed code and read the failure message: a test that never failed proves the mock, not the fix. One regression test at the boundary that owns the bug covers it; do not replay the same scenario at every layer it passes through.
+A bug regression test must fail on the pre-fix code for the intended reason, then pass after the fix. Run it against the unfixed code and read the failure message. If you can't run the pre-fix version, report that gap rather than claiming you reproduced the bug. One regression test at the boundary that owns the bug covers it; do not replay the same scenario at every layer it passes through.
 
 ## Junk patterns
 
@@ -61,7 +63,7 @@ Read the root and nearest `AGENTS.md` (or equivalent) first. For each candidate,
 
 ### 2. Discover read-only
 
-Keep discovery read-only and report evidence before editing anything. For a broad scope, split discovery into parallel lanes (for example core packages, extensions or plugins, apps and scripts, and one cross-cutting sweep for the junk patterns). Prefer a few high-confidence candidates over a large speculative list.
+Keep discovery read-only and report evidence before editing anything. For a review-only request, report findings without editing. For a broad audit, split discovery into parallel lanes by production owner, not filename. Include shared boundaries and check assertions, not just titles. Prefer a few high-confidence candidates over a large speculative list.
 
 ### 3. Record evidence per candidate
 
@@ -77,7 +79,7 @@ A candidate is ready for removal only when every field is filled in:
 
 ### 4. Edit one coherent batch
 
-Choose one batch that belongs to a single owner. Delete obsolete test-only exports, globals, wrappers, and dead production paths rather than keeping aliases. Move retained regressions to the boundary that owns them. Merge repeated assertions into one table-driven contract.
+Only edit with permission. Choose one batch that belongs to a single owner. Delete obsolete test-only exports, globals, wrappers, and dead production paths rather than keeping aliases. Move retained regressions to the boundary that owns them. Merge repeated assertions into one table-driven contract.
 
 Never chase a deletion count. Do not write replacement tests that restate the same implementation, and do not turn uncertain candidates into cleanup to inflate the numbers.
 
@@ -86,6 +88,7 @@ Never chase a deletion count. Do not write replacement tests that restate the sa
 - Do not edit source or tests while the test runner is running in the same checkout.
 - Run the smallest affected test files and their siblings first, then the project's required suites and checks.
 - When a removed test was a source grep or plan assertion, run the script or dry-run that owns the real contract.
+- Compare removed tests with the tests you kept. Check for lost contracts, unreachable paths, and assertions that cannot fail.
 - Run the formatter on changed files and `git diff --check`.
 - Inspect `git diff --numstat` and report production and tooling changes separately from test changes.
 

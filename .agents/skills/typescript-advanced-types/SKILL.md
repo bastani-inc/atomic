@@ -2,10 +2,10 @@
 description: Master TypeScript's advanced type system including generics, conditional types, mapped types, template literals, and utility types for building type-safe applications. Use when implementing complex type logic, creating reusable type utilities, or ensuring compile-time type safety in TypeScript projects.
 metadata:
     github-path: plugins/javascript-typescript/skills/typescript-advanced-types
-    github-pinned: be57c0b2e3c05c528ca6132b87410b385718775f
+    github-pinned: 653e4e0409d44157ebf787fafbaea8e4999c1cf2
     github-ref: refs/heads/main
     github-repo: https://github.com/wshobson/agents
-    github-tree-sha: 7e9663cb1d15ca0aff369d35a31348b7e8cf5e95
+    github-tree-sha: 6015d8412e0aca424daf844d4289032863bd9498
     internal: true
     local-patches: Correct inference and type-test examples; make endpoint and builder examples compile and enforce their stated constraints.
 name: typescript-advanced-types
@@ -91,13 +91,13 @@ type B = IsString<number>; // false
 **Extracting Return Types:**
 
 ```typescript
-type ResultOf<T> = T extends (...args: any[]) => infer R ? R : never;
+type InferReturnType<T> = T extends (...args: never[]) => infer R ? R : never;
 
 function getUser() {
   return { id: 1, name: "John" };
 }
 
-type User = ResultOf<typeof getUser>;
+type User = InferReturnType<typeof getUser>;
 // Type: { id: number; name: string; }
 ```
 
@@ -136,7 +136,7 @@ type T2 = TypeName<() => void>; // "function"
 **Basic Mapped Type:**
 
 ```typescript
-type ReadonlyFields<T> = {
+type MakeReadonly<T> = {
   readonly [P in keyof T]: T[P];
 };
 
@@ -145,18 +145,20 @@ interface User {
   name: string;
 }
 
-type ReadonlyUser = ReadonlyFields<User>;
+type ReadonlyUser = MakeReadonly<User>;
 // Type: { readonly id: number; readonly name: string; }
 ```
 
 **Optional Properties:**
 
 ```typescript
-type OptionalFields<T> = {
+type MakePartial<T> = {
   [P in keyof T]?: T[P];
 };
 
-type PartialUser = OptionalFields<{ id: number; name: string }>;
+type User = { id: number; name: string };
+
+type PartialUser = MakePartial<User>;
 // Type: { id?: number; name?: string; }
 ```
 

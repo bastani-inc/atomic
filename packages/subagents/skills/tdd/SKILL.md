@@ -111,7 +111,7 @@ After all tests pass, look for [refactor candidates](refactoring.md):
 
 ## Auditing Existing Tests
 
-When asked to review or prune tests rather than write them, follow the [audit workflow](test-audit.md#audit-workflow): read the test, its production owner, and its history first; discover read-only and record evidence per candidate; edit one coherent batch; and keep any test that meets the [retention bar](test-audit.md#retention-bar).
+When asked to review or prune tests, follow the [audit workflow](test-audit.md#audit-workflow): read the test, its production owner, and its history first. Keep discovery read-only, record evidence per candidate, and keep any test that meets the [retention bar](test-audit.md#retention-bar). For a review-only request, report findings without editing. With permission to edit, work in coherent batches by owner, not toward a deletion quota.
 
 ## Checklist Per Cycle
 

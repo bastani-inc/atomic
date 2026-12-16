@@ -47,6 +47,7 @@ if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
 if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
 if not defined IMPECCABLE_NO_ENGINE_CONSOLIDATION set "IMPECCABLE_NO_ENGINE_CONSOLIDATION=1"
 if not defined IMPECCABLE_NO_PATH_PROBE set "IMPECCABLE_NO_PATH_PROBE=1"
+if not defined IMPECCABLE_NO_CODEX_TRUST set "IMPECCABLE_NO_CODEX_TRUST=1"
 rem Clear the IMPECCABLE_BIN check result below, so a value inherited from the
 rem caller's environment cannot run an unchecked or empty IMPECCABLE_BIN.
 set "env_bin_ok="

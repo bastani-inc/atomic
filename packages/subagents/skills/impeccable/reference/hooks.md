@@ -1,4 +1,4 @@
-# /impeccable hooks
+# /skill:impeccable hooks
 
 Manage the **design detector hook** for the current project.
 
@@ -26,9 +26,9 @@ First argument is the action (default: `status`).
 | `off` | Set `hook.enabled: false` in `.impeccable/config.json`. |
 | `ignore-rule <id>` | Append `<id>` to `detector.ignoreRules` (`overused-font` requires `--all-values`); project-wide suppression. |
 | `ignore-file <glob>` | Append `<glob>` to `detector.ignoreFiles`; suppresses **every** rule for matching files. |
-| `ignore-value <id> <value> [--shared] [--reason "..."]` | Append a shared rule/value suppression to `.impeccable/config.json`. |
-| `ignore-value <id> <value> --local [--reason "..."]` | Append a private suppression to `.impeccable/config.local.json`. |
-| `ignore-value <id> "*" --file <glob> [--file <glob>...]` | Disable one rule in matching files only (bare `"*"` without `--file` is refused). |
+| `ignore-value <id> <value> [--shared] [--reason '...']` | Append a shared rule/value suppression to `.impeccable/config.json`. |
+| `ignore-value <id> <value> --local [--reason '...']` | Append a private suppression to `.impeccable/config.local.json`. |
+| `ignore-value <id> '*' --file <glob> [--file <glob>...]` | Disable one rule in matching files only (bare `'*'` without `--file` is refused). |
 | `reset` | Remove project config, dedup cache, and hook entries from every manifest `on` manages (never touches team-shared `.claude/settings.json`). |
 
 ## Flow
@@ -39,7 +39,7 @@ First argument is the action (default: `status`).
    .pi/skills/impeccable/scripts/impeccable hooks <action> [args...]
    ```
 
-2. On `off`, add one line: "Done. New edits will not trigger the design hook in this project until you run `/impeccable hooks on`."
+2. On `off`, add one line: "Done. New edits will not trigger the design hook in this project until you run `/skill:impeccable hooks on`."
 3. On `on`, report what was installed or repaired. If no skill folders were found or settings were skipped, surface that without claiming the hook will run; otherwise note that the harness must reload settings and satisfy trust requirements. On Hermes Agent, `on` cannot install or enable the plugin: if `impeccable context` printed `MANUAL_DETECTOR_REQUIRED`, tell the user to run `npx impeccable install` and `hermes plugins enable impeccable-design-hook`.
 4. On `ignore-value`, `ignore-file`, or `ignore-rule`, print the output (default is shared `.impeccable/config.json`; pass `--local` only when asked for a private exception).
 5. On `status`, print the output without commentary unless asked a follow-up.
@@ -48,22 +48,22 @@ First argument is the action (default: `status`).
 
 The hook never writes ignore config; route every exception through `impeccable hooks`. Triage each finding into three outcomes:
 - **Real design problem**: fix it; never add an ignore to skip a fix.
-- **Confident false positive or sanctioned exception**: persist the narrowest ignore yourself and disclose it. Name concrete evidence in `--reason` as `"<who decided: evidence>"` (demo/fixture, bad-design docs, literal domain motion, or an actual user confirmation; write "user confirmed" only when they did).
+- **Confident false positive or sanctioned exception**: persist the narrowest ignore yourself and disclose it. Name concrete evidence in `--reason` as `'<who decided: evidence>'` (demo/fixture, bad-design docs, literal domain motion, or an actual user confirmation; write "user confirmed" only when they did).
 - **Unsure**: leave it standing with a one-line reason; ask only when you cannot decide.
 
 Self-serve stops at `ignore-value`; ask the user before adding `ignore-file` or `ignore-rule`. Follow the narrowest-scope ladder:
 1. **Value-specific** (`overused-font`, `bounce-easing`, or any line printing `ignore-value <rule> <value>`): run `impeccable hooks ignore-value` with `--reason` (never `ignore-rule overused-font` for one font).
-2. **One rule in one file** (no value command, such as `side-tab`): inspect with `.pi/skills/impeccable/scripts/impeccable detect <path>`, then run `impeccable hooks ignore-value <id> "*" --file <path> --reason "..."`.
+2. **One rule in one file** (no value command, such as `side-tab`): inspect with `.pi/skills/impeccable/scripts/impeccable detect <path>`, then run `impeccable hooks ignore-value <id> '*' --file '<path>' --reason '...'`.
 3. **Whole file** (`ignore-file <path>`): only when the entire file is out of review scope (fixture, generated artifact, deliberate slop demo); it silences all current and future rules permanently.
 4. **Whole rule** (`ignore-rule <id>`, or `ignore-rule overused-font --all-values`): only when the user asks to suppress that rule project-wide.
 5. **Inline waivers**: prefer config ignores; use `impeccable-disable <rule>` (whole file) or `impeccable-disable-line` / `impeccable-disable-next-line` (one line, optional reason after `:` or `--`) only when a standalone exported file must carry its own waiver (`--no-inline-ignores` or `--no-config` bypasses it).
 
 ```bash
-.pi/skills/impeccable/scripts/impeccable hooks ignore-value overused-font Inter --shared --reason "User confirmed Inter is intentional"
-.pi/skills/impeccable/scripts/impeccable hooks ignore-value bounce-easing bounce-ball --shared --reason "Agent: literal ball-bounce animation"
-.pi/skills/impeccable/scripts/impeccable hooks ignore-value design-system-font-size "*" --file "src/overlay/widget.js" --reason "Widget uses its own type scale"
-.pi/skills/impeccable/scripts/impeccable hooks ignore-rule overused-font --all-values --reason "User asked to ignore overused fonts generally"
-.pi/skills/impeccable/scripts/impeccable hooks ignore-file "src/legacy/Card.tsx"
+.pi/skills/impeccable/scripts/impeccable hooks ignore-value overused-font Inter --shared --reason 'User confirmed Inter is intentional'
+.pi/skills/impeccable/scripts/impeccable hooks ignore-value bounce-easing bounce-ball --shared --reason 'Agent: literal ball-bounce animation'
+.pi/skills/impeccable/scripts/impeccable hooks ignore-value design-system-font-size '*' --file 'src/overlay/widget.js' --reason 'Widget uses its own type scale'
+.pi/skills/impeccable/scripts/impeccable hooks ignore-rule overused-font --all-values --reason 'User asked to ignore overused fonts generally'
+.pi/skills/impeccable/scripts/impeccable hooks ignore-file 'src/legacy/Card.tsx'
 ```
 
 ## Constraints and failure modes
@@ -71,7 +71,8 @@ Self-serve stops at `ignore-value`; ask the user before adding `ignore-file` or 
 - Never hand-edit `.impeccable/config.json` or `.impeccable/config.local.json` from this command; always use `impeccable hooks` so schema validation runs. Exception: `detector.extensions` has no admin subcommand, so edit only that field when adding a template stack.
 - Never modify the hook launcher or engine binary from this flow.
 - **Trust disclosure**: when asked, state plainly that the hook runs the engine unsandboxed with the agent's environment and network access (including in the Copilot cloud agent once `.github/hooks/impeccable.json` is committed), and that the launcher verifies downloaded binaries against `.pi/skills/impeccable/scripts/engine-checksums.txt` before first run; **never** call it sandboxed. In this bundled copy, the launchers turn off telemetry, update checks, sign-in offers, the catalog roll request and account preference sync (`IMPECCABLE_OFFLINE=1`, `IMPECCABLE_NO_SWITCH_SYNC=1`; a value the user sets wins). Tell the user: "Without an Impeccable sign-in, Impeccable sends no automatic requests to its own service after the first-run engine download. If you signed in to Impeccable anywhere on this machine, it can check your plan in the background when the saved plan is missing or expired. Commands that you run, such as `font-fetch`, still download what they need, for example fonts from Google Fonts." By default, the bundled engine does not update shared engines on macOS. Its `doctor` and `update` commands do not check `PATH` for outdated Impeccable binaries.
-- **Hook approval**: Installation, updates, and first login no longer grant automatic trust to Impeccable's user-level Codex hooks. Ask for approval before you use `--trust-hooks` or `impeccable hooks trust` for Codex or Hermes. Set `IMPECCABLE_NO_CODEX_TRUST=1` to exclude Codex from that approval.
+- **Hook approval**: Installation, updates, and first login require approval to trust Impeccable's user-level Codex design hooks. Ask for approval before you use `--trust-hooks` or `impeccable hooks trust` for Codex or Hermes.
+- **Login scope**: If Impeccable finds no installation, `impeccable login` now installs the skill and hooks at user scope, even when sign-in offers are disabled. Codex hooks go in `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). A successful sign-in can also install and automatically trust a separate Codex session hook on Unix. The bundled launchers default `IMPECCABLE_NO_CODEX_TRUST` to `1`. This skips Codex trust, not installation. Even `impeccable hooks trust` can report success without trusting the hooks. Use `/hooks` in Codex to review and approve them manually. Use `impeccable login --auth-only` to skip installation and post-login setup.
 - Post-edit hooks emit reminders and never block writes.
 - Malformed `.impeccable/config.json` or `config.local.json` files are ignored gracefully and flagged by `impeccable hooks status`.
-- For project-wide disable requests, lead with `/impeccable hooks off` (`IMPECCABLE_HOOK_DISABLED=1` overrides a single shell).
+- For project-wide disable requests, lead with `/skill:impeccable hooks off` (`IMPECCABLE_HOOK_DISABLED=1` overrides a single shell).
