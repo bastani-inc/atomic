@@ -307,6 +307,30 @@ test("a package bundled in is one copy, loaded from the shared files instead of 
 	assert.doesNotMatch(readFileSync(join(pkg, "dist/vendor.js"), "utf8"), /inline-pkg/);
 });
 
+test("dynamic self-imports in an inlined package use neutral export conditions", async () => {
+	const { root, pkg } = fixture();
+	writeTree(root, {
+		"node_modules/conditional-sdk/package.json": JSON.stringify({
+			name: "conditional-sdk",
+			type: "module",
+			exports: {
+				".": "./index.js",
+				"./helper": { node: "./node.js", module: "./node.js", default: "./neutral.js" },
+			},
+		}),
+		"node_modules/conditional-sdk/index.js": `export const load = () => import("conditional-sdk/helper");\n`,
+		"node_modules/conditional-sdk/node.js": `export { platform } from "node:os";\n`,
+		"node_modules/conditional-sdk/neutral.js": `globalThis.helperLoaded = true;\nexport const platform = () => "neutral";\n`,
+		"pkg/dist/vendor.js": `export { load } from "conditional-sdk";\n`,
+	});
+	await bundlePackageDist(pkg, { inline: ["conditional-sdk"], strictExecutionOrder: false, log: () => {} });
+	const result = inChild(
+		join(pkg, "dist/vendor.js"),
+		`console.log(JSON.stringify([globalThis.helperLoaded ?? false, (await m.load()).platform()]));`,
+	);
+	assert.deepEqual(result, [false, "neutral"]);
+});
+
 test("shared files are named by their group and first module, the same in every build", async () => {
 	const first = fixture();
 	const second = fixture();
@@ -670,12 +694,14 @@ test("strictExecutionOrder: false routes dynamic imports of inlined chunks throu
 	// namespace re-export for earlier releases that read Rolldown 1.2's synthetic `node_helper_exports` namespace.
 	const pkgV2 = makeInlinedFixture("0.10.6");
 	const earlierHashAlias = "_lazy-e0123456.js";
+	const earlierTarget = "_lazy-ABCDEFGH.js";
 	await bundlePackageDist(pkgV2, {
 		inline: ["inlined-sdk"],
 		strictExecutionOrder: false,
-		compatNoopExports: { [legacyTarget]: ["init_node_helper"] },
+		compatNoopExports: { [legacyTarget]: ["init_node_helper"], [earlierTarget]: ["init_helper"] },
 		compatNamespaceExports: { [legacyTarget]: ["node_helper_exports"] },
-		compatAliases: { [legacyTarget]: [earlierHashAlias] },
+		compatAliases: { [legacyTarget]: [earlierHashAlias, earlierTarget] },
+		compatReexports: { [earlierTarget]: ["sdkVersion:inlined-sdk"] },
 		log: () => {},
 	});
 	const sharedV2 = sharedFiles(pkgV2);
@@ -720,6 +746,11 @@ test("strictExecutionOrder: false routes dynamic imports of inlined chunks throu
 		`process.stdout.write(JSON.stringify({ initType: typeof m.init_node_helper, ns: m.node_helper_exports.helperValue }));`,
 	);
 	assert.deepEqual(legacyOut, { initType: "function", ns: "helper:0.10.6" });
+	const earlierOut = inChild(
+		join(pkgV2, "dist", earlierTarget),
+		`m.init_helper(); console.log(JSON.stringify([m.helperValue, m.sdkVersion]));`,
+	);
+	assert.deepEqual(earlierOut, ["helper:0.10.6", "0.10.6"]);
 });
 
 /** Extracts every balanced `__toESM(...)` call from generated JS source. */
