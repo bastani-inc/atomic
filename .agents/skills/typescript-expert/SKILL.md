@@ -4,9 +4,9 @@ date_added: "2026-02-27"
 description: TypeScript and JavaScript expert with deep knowledge of type-level programming, performance optimization, monorepo management, migration strategies, and modern tooling. Use when diagnosing TypeScript compiler errors, speeding up slow type checking, builds or the language server, migrating JavaScript to TypeScript or turning on strict mode, moving a package to ESM, setting up project references in a monorepo, or choosing and configuring TypeScript tooling such as Biome, ESLint, bundlers and type tests.
 metadata:
     github-path: skills/typescript-expert
-    github-ref: refs/tags/v21.12.0
+    github-ref: refs/tags/v22.4.0
     github-repo: https://github.com/sickn33/agentic-awesome-skills
-    github-tree-sha: cfadb9556076e4ef9f561c7762f28bf61f457011
+    github-tree-sha: 17643dc68c22bfd7e4436ae903eb29628ac2c2e5
     internal: true
     local-patches: Correct compiler examples and diagnostics for the repository's toolchain, and keep Atomic's "Use when" description triggers; see LICENSE.txt.
 name: typescript-expert
@@ -219,8 +219,9 @@ Compare each tool's task graph, cache behavior, and required plugins against
 representative builds. Package count alone doesn't determine the better tool.
 
 **TypeScript Monorepo Configuration**
+**Root tsconfig.json**
+
 ```json
-// Root tsconfig.json
 {
   "references": [
     { "path": "./packages/core" },
@@ -424,7 +425,7 @@ Slow language server? → Exclude node_modules, limit files in tsconfig
 Always validate changes don't break existing functionality before considering the issue resolved.
 
 ## When to Use
-This skill is applicable to execute the workflow or actions described in the overview.
+Use when investigating TypeScript inference, compiler errors, module resolution or build configuration. Reproduce the issue with the project compiler and tsconfig.
 
 ## Limitations
 - Use this skill only when the task clearly matches the scope described above.

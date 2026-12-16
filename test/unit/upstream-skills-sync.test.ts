@@ -117,7 +117,8 @@ const agentDesktopSkillBodySha256 = "543373ad7b11fa7a59ba1cd3f87661e06f017c6144a
 const agentDesktopUpstreamSkillBodySha256 = "bbc6f8d9a5e6db0406cb0852e32c9d6953c716a6964d010057f43d5fd6f3c87a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.13.13 at ec3bd985e7 / commit 364be355e50c8f0773522b81f3290f3f4d1326ae (engine 0.1.48, upstream beta)
+// skill-v4.13.18 at 0f7da93524 / commit a298c522abcf1b4640b05982050d46b808d155df (engine 0.1.53, upstream beta)
+// prior skill-v4.13.13 at ec3bd985e7 / commit 364be355e50c8f0773522b81f3290f3f4d1326ae (engine 0.1.48, upstream beta)
 // prior skill-v4.13.9 at 67f00b2d92 / commit 6a527d044d25b547437fac2a982c2e4466cdf9e7 (engine 0.1.44, upstream beta)
 // prior skill-v4.13.8 at 865341d8ce / commit 246123e2cff965b81ae1faafcacd793fb3fea470 (engine 0.1.42)
 // prior skill-v4.13.6 at 1337b6b631 / commit cfbddd632568e4d04a591ed7d5aec543c71cc32e (engine 0.1.40)
@@ -239,8 +240,9 @@ const impeccableLauncherOptOuts: ReadonlyArray<readonly [path: string, atomic: s
 : "\${IMPECCABLE_NO_SWITCH_SYNC:=1}"
 : "\${IMPECCABLE_NO_ENGINE_CONSOLIDATION:=1}"
 : "\${IMPECCABLE_NO_PATH_PROBE:=1}"
+: "\${IMPECCABLE_NO_CODEX_TRUST:=1}"
 export IMPECCABLE_NO_TELEMETRY IMPECCABLE_NO_UPDATE_CHECK IMPECCABLE_NO_SIGN_IN_OFFER IMPECCABLE_OFFLINE IMPECCABLE_NO_SWITCH_SYNC
-export IMPECCABLE_NO_ENGINE_CONSOLIDATION IMPECCABLE_NO_PATH_PROBE
+export IMPECCABLE_NO_ENGINE_CONSOLIDATION IMPECCABLE_NO_PATH_PROBE IMPECCABLE_NO_CODEX_TRUST
 
 `,
 		"daa210c706c4768caf643e2ddcdc72bfca665f1303cb2996a3bc1144a89fedf5",
@@ -261,6 +263,7 @@ if not defined IMPECCABLE_OFFLINE set "IMPECCABLE_OFFLINE=1"
 if not defined IMPECCABLE_NO_SWITCH_SYNC set "IMPECCABLE_NO_SWITCH_SYNC=1"
 if not defined IMPECCABLE_NO_ENGINE_CONSOLIDATION set "IMPECCABLE_NO_ENGINE_CONSOLIDATION=1"
 if not defined IMPECCABLE_NO_PATH_PROBE set "IMPECCABLE_NO_PATH_PROBE=1"
+if not defined IMPECCABLE_NO_CODEX_TRUST set "IMPECCABLE_NO_CODEX_TRUST=1"
 rem Clear the IMPECCABLE_BIN check result below, so a value inherited from the
 rem caller's environment cannot run an unchecked or empty IMPECCABLE_BIN.
 set "env_bin_ok="
@@ -268,7 +271,7 @@ set "env_bin_ok="
 		"98725af885fc23f1349b8b59e43843501b653a354360591f7ca2fc4de0867df8",
 	],
 ];
-const IMPECCABLE_ENGINE_VERSION = "0.1.48";
+const IMPECCABLE_ENGINE_VERSION = "0.1.53";
 const impeccableEngineSwitches = [
 	"IMPECCABLE_NO_TELEMETRY",
 	"IMPECCABLE_NO_UPDATE_CHECK",
@@ -277,6 +280,7 @@ const impeccableEngineSwitches = [
 	"IMPECCABLE_NO_SWITCH_SYNC",
 	"IMPECCABLE_NO_ENGINE_CONSOLIDATION",
 	"IMPECCABLE_NO_PATH_PROBE",
+	"IMPECCABLE_NO_CODEX_TRUST",
 ];
 const IMPECCABLE_ENGINE_ASSETS = [
 	"impeccable-darwin-arm64",
@@ -529,7 +533,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.13\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.18\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -565,19 +569,19 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.13.13 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.18 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
-		// pins shortcuts under the `/` command prefix; `.agents` would print
+		// pins shortcuts under the `/skill:` command prefix; `.agents` would print
 		// `.agents/...` paths and `$` shortcuts into every agent transcript.
 		const skill = readFileSync(join(skillRoot, "SKILL.md"), "utf8");
 		const { frontmatter } = splitFrontmatter(canonicalText(skill));
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.13.13"],
-			["github-tree-sha", "ec3bd985e702ad1e5d51b7d050aa2dc7f01b318a"],
+			["github-ref", "refs/tags/skill-v4.13.18"],
+			["github-tree-sha", "0f7da93524f738461b71b8ebc5cbb202581755ce"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -585,12 +589,13 @@ describe("synced upstream skill trees", () => {
 		assert.match(skill, /\.pi\/skills\/impeccable\/scripts\/impeccable <verb>/u);
 		assert.match(skill, /creates or removes a standalone shortcut/u);
 		assert.doesNotMatch(skill, /\.agents\/skills\/impeccable|\$<command>|\.mjs/u);
+		assert.match(readFileSync(join(skillRoot, "reference/routing.md"), "utf8"), /`\/skill:impeccable init`/u);
 
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "d153afc8a73be89b10383a1c362ba8117532a7e881573e3ed42460d9d37f3a7e"],
-			[true, "59f9e48563c5865c6433de10f81b9bab33359b179981c656cc7bd0329389bb7a"],
+			[false, "916d0f345f6d21b26fccaf42dcb047a81878be8f2565921ffbd603aa4332ea26"],
+			[true, "b9aaf37ae478d02b856328820c3495964d363fef818dc73aabeca971f12adf2f"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -831,7 +836,8 @@ describe("synced upstream skill trees", () => {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`), key);
 		}
 		// test-audit.md is adapted from OpenClaw's test-audit skill, so both copyright notices ship. The adaptation was last
-		// reviewed against openclaw/openclaw `.agents/skills/test-audit` at 1d823ecb640480569c085fbe4706d194f4bd2001.
+		// reviewed against openclaw/openclaw `.agents/skills/test-audit` at 1584a62f7b5d732d49c2897353ebd6d0cc3cd0b3
+		// (tree 82f5f7ef5f7b1a8e3ded5d84b960060f84078f43).
 		const license = canonicalText(readFileSync(join(skillRoot, "LICENSE.txt")));
 		assert.match(license, /^Copyright \(c\) 2026 Matt Pocock$/mu);
 		assert.match(license, /^Copyright \(c\) 2026 OpenClaw Foundation$/mu);
@@ -846,6 +852,13 @@ describe("synced upstream skill trees", () => {
 			readFileSync(join(skillRoot, "SKILL.md"), "utf8"),
 			/^\[ \] Expected values are independent literals, not recomputed from the code\r?$/mu,
 		);
+	});
+
+	test("keeps review-only test audits read-only in both the tdd prompt and its audit guide", () => {
+		for (const file of ["SKILL.md", "test-audit.md"]) {
+			const text = canonicalText(readFileSync(join(subagentSkills, "tdd", file)));
+			assert.match(text, /For a review-only request, report findings without editing\./u, file);
+		}
 	});
 
 	test("ships wondelai/skills v1.8.0's technical-documentation unchanged apart from its frontmatter", () => {
@@ -1397,7 +1410,7 @@ describe("synced upstream skill trees", () => {
 			assert.equal(
 				sha256(launcher.replace(atomic, "")),
 				upstreamSha256,
-				`${path} differs from skill-v4.13.13's launcher by more than Atomic's opt-out block`,
+				`${path} differs from skill-v4.13.18's launcher by more than Atomic's opt-out block`,
 			);
 		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
@@ -1433,8 +1446,8 @@ describe("synced upstream skill trees", () => {
 			writeFileSync(
 				engine,
 				`#!/bin/sh
-printf '%s %s %s %s\\n' "\${IMPECCABLE_OFFLINE-unset}" "\${IMPECCABLE_NO_SWITCH_SYNC-unset}" \\
-  "\${IMPECCABLE_NO_ENGINE_CONSOLIDATION-unset}" "\${IMPECCABLE_NO_PATH_PROBE-unset}"
+printf '%s %s %s %s %s\\n' "\${IMPECCABLE_OFFLINE-unset}" "\${IMPECCABLE_NO_SWITCH_SYNC-unset}" \\
+  "\${IMPECCABLE_NO_ENGINE_CONSOLIDATION-unset}" "\${IMPECCABLE_NO_PATH_PROBE-unset}" "\${IMPECCABLE_NO_CODEX_TRUST-unset}"
 `,
 				{ mode: 0o755 },
 			);
@@ -1448,13 +1461,14 @@ printf '%s %s %s %s\\n' "\${IMPECCABLE_OFFLINE-unset}" "\${IMPECCABLE_NO_SWITCH_
 						IMPECCABLE_NO_SWITCH_SYNC: overrides ? "yes" : undefined,
 						IMPECCABLE_NO_ENGINE_CONSOLIDATION: overrides ? "true" : undefined,
 						IMPECCABLE_NO_PATH_PROBE: overrides ? "0" : undefined,
+						IMPECCABLE_NO_CODEX_TRUST: overrides ? "0" : undefined,
 					},
 				});
 				assert.equal(result.exitCode, 0, result.stderr.toString());
 				return result.stdout.toString().trim();
 			};
-			assert.equal(switchesSeenByEngine(false), "1 1 1 1");
-			assert.equal(switchesSeenByEngine(true), "0 yes true 0");
+			assert.equal(switchesSeenByEngine(false), "1 1 1 1 1");
+			assert.equal(switchesSeenByEngine(true), "0 yes true 0 0");
 		} finally {
 			rmSync(fixture, { recursive: true, force: true });
 		}
