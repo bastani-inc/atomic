@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.12.11] - 2026-12-16
+
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.18 (beta, engine v0.1.53). The guides now use `/skill:impeccable`, quote command arguments, and limit live edits to the project. Live previews support Vue components. Telemetry, critique uploads, update checks, sign-in offers, catalog requests, and preference sync remain disabled by default.
+- If Impeccable finds no installation, `impeccable login` now installs the skill and hooks for your user account instead of the project. This can happen even when sign-in offers are disabled. Atomic disables automatic Codex hook trust by default. Use `impeccable login --auth-only` to skip installation and post-login setup.
+- When you post a design round to Impeccable Loop, the engine can also publish the HTML sketches and local assets to Impeccable Studio. This requires a session with Studio publishing tools.
+- The bundled `tdd` skill now tells the agent to report findings without editing for review-only requests, check for behavior changes when a refactor breaks a test, and flag missing evidence when it can't run a regression test before the fix.
+
+### Fixed
+
+- Nested subagents can receive answers to `ask_user_question` through the main chat's agent panel. ([#8216](https://github.com/bastani-inc/atomic/issues/8216))
+
 ## [0.12.11-alpha.1] - 2026-12-16
 
 ### Changed
