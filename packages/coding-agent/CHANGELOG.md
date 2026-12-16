@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.12.11] - 2026-12-16
+
+Atomic 0.12.11 makes it easier to follow subagents and answer their questions.
+
+- **Switch chats.** The composer shows the selected subagent’s token counts, cost, and context usage. Return to main to see its numbers again. ([#8219](https://github.com/bastani-inc/atomic/pull/8219))
+- **Answer nested questions.** Open the top-level subagent’s **Needs input** row in the agent panel or `/tasks`. Your answer goes to the subagent that asked. ([#8216](https://github.com/bastani-inc/atomic/issues/8216))
+- **Keep your nesting limit.** New chats save `subagents.maxDepth` after the project trust prompt, just like chats started with `/new`. ([#8217](https://github.com/bastani-inc/atomic/issues/8217))
+- **Preview Vue components.** The bundled Impeccable skill adds Vue previews. To sign in without installing user-level hooks, use `impeccable login --auth-only`. ([#8220](https://github.com/bastani-inc/atomic/pull/8220))
+- **Choose what to share.** Posting to Impeccable Loop can upload HTML sketches and local assets to Studio even if the post fails. The skill asks for permission first and uses a local page without it. ([#8220](https://github.com/bastani-inc/atomic/pull/8220))
+- **Review tests without edits.** The TDD skill now reports findings without changing files when you ask for a review only. ([#8220](https://github.com/bastani-inc/atomic/pull/8220))
+- **Update running sessions.** The Anthropic SDK update preserves the modules older sessions load on demand, so they can keep working after an in-place update. ([#8215](https://github.com/bastani-inc/atomic/pull/8215))
+
+### Fixed
+
+- You can answer a nested subagent's questions from the **Needs input** row of its top-level subagent in the agent panel or `/tasks`. ([#8216](https://github.com/bastani-inc/atomic/issues/8216))
+- New chats now save `subagents.maxDepth` (three levels by default) after you answer the project trust prompt. ([#8217](https://github.com/bastani-inc/atomic/issues/8217))
+- When you switch to a subagent, the composer shows its token counts, cost, and context usage instead of the main chat's. ([#8218](https://github.com/bastani-inc/atomic/issues/8218))
+
 ## [0.12.11-alpha.1] - 2026-12-16
 
 Atomic 0.12.11-alpha.1 makes it easier to follow subagents and answer their questions.
