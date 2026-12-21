@@ -256,6 +256,13 @@ test(
 );
 
 /**
+ * Bun's `BuildMessage` for a removed `removed.mjs`: `ENOENT reading "<file>"` up to Bun 1.4,
+ * `Could not read "<file>": … (ENOENT)` from Bun 1.5.
+ */
+const BUN_REMOVED_MODULE =
+	/^(?:ENOENT reading ".*removed\.mjs"|Could not read ".*removed\.mjs": No such file or directory \(ENOENT\))$/;
+
+/**
  * Under Bun, a module of the installation that an update removed after Bun read its folder: Bun fails it with a
  * `BuildMessage` that names the file and carries no code. With `update`, the installation's package.json names a new
  * version first.
@@ -306,13 +313,42 @@ test(
 			first,
 			"atomic was updated to 0.10.91 while this session was running; restart it to keep using the probe.",
 		);
-		assert.match(rest.join("\n"), /^ENOENT reading ".*removed\.mjs"$/);
+		assert.match(rest.join("\n"), BUN_REMOVED_MODULE);
 		const unchanged = loadRemovedUnderBun(false);
 		assert.equal(unchanged.name, "BuildMessage");
-		assert.match(unchanged.message ?? "", /^ENOENT reading ".*removed\.mjs"$/);
+		assert.match(unchanged.message ?? "", BUN_REMOVED_MODULE);
 	},
 	CHILD_TIMEOUT_MS,
 );
+
+test("both Bun 1.4's and Bun 1.5's error for a removed module of the installation say to restart", async () => {
+	const { updatedInstallMessage } = await import(join(SOURCE, "utils/updated-install.ts"));
+	const { getPackageDir } = await import(join(SOURCE, "config.ts"));
+	const inside = join(getPackageDir(), "dist", "removed.js");
+	const elsewhere = makeTempDirectory("atomic-load-on-demand-outside-");
+	dirs.push(elsewhere);
+	const outside = join(elsewhere, "removed.js");
+	const updated = { kind: "updated", version: "0.10.91" } as const;
+	for (const [file, restarts] of [
+		[inside, true],
+		[outside, false],
+	] as const) {
+		for (const text of [`ENOENT reading "${file}"`, `Could not read "${file}": No such file or directory (ENOENT)`]) {
+			const error = Object.assign(new Error(text), { name: "BuildMessage" });
+			const message: string | undefined = updatedInstallMessage(error, "the probe", updated);
+			if (!restarts) {
+				assert.equal(message, undefined, text);
+				continue;
+			}
+			const [first, ...rest] = (message ?? "").split("\n");
+			assert.match(
+				first ?? "",
+				/ was updated to 0\.10\.91 while this session was running; restart it to keep using the probe\.$/,
+			);
+			assert.equal(rest.join("\n"), text);
+		}
+	}
+});
 
 test("a load on demand names its feature when a guarded import inside it says to restart", async () => {
 	const { loadOnDemand, UpdatedInstallError } = await import(join(SOURCE, "utils/updated-install.ts"));

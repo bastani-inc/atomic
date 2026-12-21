@@ -51,7 +51,7 @@ If you change a doc, or a setting, flag, environment variable, RPC command, or s
 
 The docs facts check fails when a doc names a setting, `atomic` command or flag, environment variable, RPC command, slash command, extension event, keybinding, npm script, or repository path that the code doesn't have. It also fails when the code has a setting, environment variable, RPC command, or extension event that no doc names. It checks flags in `atomic` commands, in code blocks and inline code, and in the first column of tables headed **Option** or **Flag** in the CLI reference and `packages/coding-agent/README.md`, or anywhere else when the sentence before the table names an `atomic` command. It reads files as text and needs no build or network.
 
-Before you begin, install Bun 1.4.5 or later, as [Atomic development setup](DEV_SETUP.md) describes.
+Before you begin, install Bun 1.5.0 or later, as [Atomic development setup](DEV_SETUP.md) describes.
 
 1. From the repository root, run the docs checks:
 

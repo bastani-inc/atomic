@@ -1729,7 +1729,10 @@ for (const [label, input, needle] of cases) {
 	assert.equal(out.includes(needle), false, label + " leaked on Bun");
 }
 const huge = "x\\nPASSWORD=" + "a ".repeat(4 * 1024 * 1024) + "\\ny";
-assert.equal(redactCredentialShapes(huge), "x\\nPASSWORD= [redacted]\\ny");
+// Bun 1.4's regular expression engine gives up on this line without an error, so the long-line fallback redacts the
+// value up to the line's end; Bun 1.5's matches it as it matches a short value, leaving the space after the value.
+const hugeRedacted = redactCredentialShapes(huge);
+assert.ok(["x\\nPASSWORD= [redacted]\\ny", "x\\nPASSWORD= [redacted] \\ny"].includes(hugeRedacted), JSON.stringify(hugeRedacted.slice(0, 40)));
 for (const ansi of ["\\x1b]".repeat(100_000), "\\x1b[0".repeat(100_000)]) {
 	assert.equal(redactCredentialShapes(ansi), ansi);
 }

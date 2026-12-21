@@ -30,7 +30,7 @@ The following table lists every example script in order of complexity:
 
 Before you run an example, confirm you have the following:
 
-- Bun 1.4.5 or later installed on your `PATH`
+- Bun 1.5.0 or later installed on your `PATH`
 - Provider credentials configured (for example, export `ANTHROPIC_API_KEY` or sign in with `atomic auth login`)
 
 ## Run an example
