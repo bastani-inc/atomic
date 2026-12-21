@@ -935,8 +935,9 @@ describe("synced upstream skill trees", () => {
 	});
 
 	test("ships the pinned tmux helpers with the socket directory rename and the strict wait deadline", () => {
-		// main, not the latest calendar release: v2026.12.1's skills/tmux tree (65bac7c6) predates the interactive-session
-		// and default-server wording that main's ef913135 added to SKILL.md; the scripts are the same in both.
+		// main, not the latest calendar release: v2026.12.17's skills/tmux tree (5e0f9052) predates main's 8b3a6f90, which
+		// filters prompts with `grep -E` instead of `rg`; the scripts are the same in both. Upstream also runs the helpers
+		// from OpenClaw's `{baseDir}` placeholder, which Atomic does not expand, so Atomic keeps the skill-relative paths.
 		const skillRoot = join(subagentSkills, "tmux");
 		const skill = canonicalText(readFileSync(join(skillRoot, "SKILL.md")));
 		const { frontmatter } = splitFrontmatter(skill);
@@ -945,7 +946,7 @@ describe("synced upstream skill trees", () => {
 			["github-repo", "https://github.com/openclaw/openclaw"],
 			["github-path", "skills/tmux"],
 			["github-ref", "refs/heads/main"],
-			["github-tree-sha", "5e0f9052fbc40523c8fab5c828cffdbacde383e1"],
+			["github-tree-sha", "059cfb1c8be2a56aa557f6004979ac1268378081"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    "${key}": "${value}",`), key);
 		}
