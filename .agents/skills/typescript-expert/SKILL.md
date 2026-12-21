@@ -2,11 +2,14 @@
 category: framework
 date_added: "2026-02-27"
 description: TypeScript and JavaScript expert with deep knowledge of type-level programming, performance optimization, monorepo management, migration strategies, and modern tooling. Use when diagnosing TypeScript compiler errors, speeding up slow type checking, builds or the language server, migrating JavaScript to TypeScript or turning on strict mode, moving a package to ESM, setting up project references in a monorepo, or choosing and configuring TypeScript tooling such as Biome, ESLint, bundlers and type tests.
+license: MIT
+license_attribution: Adapted for AAS from vudovn/ag-kit (.agent/skills/typescript-expert/SKILL.md).
+license_source: https://github.com/vudovn/ag-kit/blob/d64d2fcf56908aaf76ed86e124c7616397ea72f5/LICENSE
 metadata:
     github-path: skills/typescript-expert
-    github-ref: refs/tags/v22.4.0
+    github-ref: refs/tags/v23.0.0
     github-repo: https://github.com/sickn33/agentic-awesome-skills
-    github-tree-sha: 17643dc68c22bfd7e4436ae903eb29628ac2c2e5
+    github-tree-sha: d9ff7907399ba9d67daa8dcc4156b1570f2cb153
     internal: true
     local-patches: Correct compiler examples and diagnostics for the repository's toolchain, and keep Atomic's "Use when" description triggers; see LICENSE.txt.
 name: typescript-expert

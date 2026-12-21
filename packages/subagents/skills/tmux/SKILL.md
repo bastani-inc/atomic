@@ -7,7 +7,7 @@ metadata:
     "github-repo": "https://github.com/openclaw/openclaw",
     "github-path": "skills/tmux",
     "github-ref": "refs/heads/main",
-    "github-tree-sha": "5e0f9052fbc40523c8fab5c828cffdbacde383e1",
+    "github-tree-sha": "059cfb1c8be2a56aa557f6004979ac1268378081",
     "atomic":
       {
         "os": ["darwin", "linux", "windows"],
@@ -157,7 +157,7 @@ tmux kill-session -t worker
 
 ```bash
 tmux capture-pane -t worker-3 -p | tail -20
-tmux capture-pane -t worker-3 -p | rg "proceed|permission|Yes|No|❯"
+tmux capture-pane -t worker-3 -p | grep -E "proceed|permission|Yes|No|❯"
 ```
 
 Approve/select only when the prompt is understood:

@@ -1,0 +1,3 @@
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.20 (beta, engine v0.1.55). After documenting a design system, the agent now runs `impeccable design-sidecar stamp` to record a fingerprint of the final `DESIGN.md` in `.impeccable/design.json`, and the live overlay's stale notice says the sidecar may be out of date with `DESIGN.md`. The `harden` guide covers Turkish and Azerbaijani casing, and the hooks guide covers the new Pi and DeepSeek Harness design hooks. On Windows, the launcher now runs `certutil` from System32, so MSYS2's unrelated `certutil` no longer breaks the engine download check. Telemetry, critique uploads, update checks, sign-in offers, catalog requests, preference sync and automatic Codex hook trust remain disabled by default.
