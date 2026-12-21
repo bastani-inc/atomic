@@ -27,9 +27,16 @@ const LINK_FAILURE =
 const LOAD_FAILURE_CODES = new Set(["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"]);
 /**
  * Bun, for a module file that went away after it read the file's directory: a `BuildMessage` with no code, naming the
- * file it could not read.
+ * file it could not read. Bun 1.4 writes `ENOENT reading "<file>"`; Bun 1.5 writes
+ * `Could not read "<file>": No such file or directory (ENOENT)`.
  */
-const BUN_MISSING_FILE = /^ENOENT reading "(.+)"$/;
+const BUN_MISSING_FILE = /^(?:ENOENT reading "(.+)"|Could not read "(.+)": [^\n]*\(ENOENT\))$/;
+
+function bunMissingFile(message: string): string | undefined {
+	const match = BUN_MISSING_FILE.exec(message);
+	return match?.[1] ?? match?.[2];
+}
+
 /** Atomic's own packages, by name or installed (a package manager that hoists dependencies, Bun, puts them beside it). */
 const OWN_PACKAGE =
 	/^@bastani\/atomic(?:-(?:ai|tui|agent-core|codemode|schema|telemetry|natives))?(?:\/|$)|[\\/]node_modules[\\/]@bastani[\\/]atomic(?:-(?:ai|tui|agent-core|codemode|schema|telemetry|natives))?[\\/]/;
@@ -80,7 +87,7 @@ function requested(request: string, importer: string | undefined): string {
 function failedLoadLocation(error: ModuleLoadError): string | undefined {
 	const message = typeof error.message === "string" ? error.message : "";
 	if (typeof error.url === "string") return error.url;
-	if (error.name === "BuildMessage") return BUN_MISSING_FILE.exec(message)?.[1];
+	if (error.name === "BuildMessage") return bunMissingFile(message);
 	if (typeof error.referrer === "string" && typeof error.specifier === "string")
 		return requested(error.specifier, error.referrer);
 	if (Array.isArray(error.requireStack)) {
