@@ -154,6 +154,8 @@ When you configure Anthropic with environment variables instead of `/login`, Ato
 
 The Anthropic catalog includes these models:
 
+- Claude Opus 5.6 (`anthropic/claude-opus-5-6`): $4 input and $20 output for each million tokens, 1M context, and 128K maximum output. Anthropic requires 30-day data retention for it unless your organization is eligible for zero data retention.
+- Claude Sonnet 5.6 (`anthropic/claude-sonnet-5-6`): $2 input and $10 output for each million tokens, 1M context, and 128K maximum output.
 - Claude Opus 5.5 (`anthropic/claude-opus-5-5`, the default).
 - Claude Sonnet 5.5 (`anthropic/claude-sonnet-5-5`).
 - Claude Haiku 5.5 (`anthropic/claude-haiku-5-5`).

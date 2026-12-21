@@ -773,16 +773,24 @@ export const MID_CONVO_EFFORT_UNSUPPORTED_ANTHROPIC_MODELS = new Set(["openroute
 export function supportsAnthropicMidConvoEffort(modelId: string): boolean {
 	const id = modelId.toLowerCase().replace(/^~?anthropic\//, "");
 	return (
-		/^claude-opus-(?:5|5[.-]5)(?:-\d{8})?$/.test(id) ||
-		/^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$/.test(id) ||
+		/^claude-opus-5(?:[.-][56])?(?:-\d{8})?$/.test(id) ||
+		/^claude-sonnet-5[.-][56](?:-\d{8})?$/.test(id) ||
+		/^claude-haiku-5[.-]5(?:-\d{8})?$/.test(id) ||
 		/^claude-(?:fable|mythos)-5[.-][12](?:-\d{8})?$/.test(id)
 	);
 }
 
 // Claude models that accept `thinking: {type: "disabled"}` alongside per-message effort.
-// Opus 5.5, Sonnet 5.5, Fable 5.1/5.2, and Mythos 5.1/5.2 reject it.
+// Opus 5.5/5.6, Sonnet 5.5/5.6, Fable 5.1/5.2, and Mythos 5.1/5.2 reject it.
 // https://platform.claude.com/docs/en/build-with-claude/thinking#configuring-thinking
 export const ANTHROPIC_DISABLED_THINKING_MODELS = new Set(["claude-opus-5", "claude-haiku-5-5", "claude-haiku-5.5"]);
+
+const ANTHROPIC_MANAGED_EFFORT_MODEL_IDS = new Set([
+	"claude-opus-5-5",
+	"claude-sonnet-5-5",
+	"claude-opus-5-6",
+	"claude-sonnet-5-6",
+]);
 
 export function supportsAnthropicDisabledThinkingWithMidConvoEffort(modelId: string): boolean {
 	// Strip OpenRouter's "anthropic/" or "~anthropic/" prefix and any dated snapshot suffix.
@@ -795,8 +803,9 @@ export function supportsAnthropicDisabledThinkingWithMidConvoEffort(modelId: str
 
 export function supportsAnthropicMidConvoSystemMessages(modelId: string): boolean {
 	return (
-		/^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$/.test(modelId) ||
-		/^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$/.test(modelId) ||
+		/^claude-opus-(?:4[.-]8|5(?:[.-][56])?)(?:-\d{8})?$/.test(modelId) ||
+		/^claude-sonnet-5[.-][56](?:-\d{8})?$/.test(modelId) ||
+		/^claude-haiku-5[.-]5(?:-\d{8})?$/.test(modelId) ||
 		/^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$/.test(modelId)
 	);
 }
@@ -1395,8 +1404,8 @@ export function applyThinkingLevelMetadata(model: Model<any>): void {
 	if (model.id.includes("fable-5")) {
 		mergeThinkingLevelMap(model, { off: null, xhigh: "xhigh", max: "max" });
 	}
-	// Anthropic publishes exactly five efforts for Claude Fable 5.1 and 5.2, Claude Opus 5.5, and Claude
-	// Sonnet 5.5 — low, medium, high, xhigh, max — and no `minimal`. `getSupportedThinkingLevels`
+	// Anthropic publishes exactly five efforts for Claude Fable 5.1 and 5.2, Claude Opus 5.5 and 5.6, and Claude
+	// Sonnet 5.5 and 5.6 — low, medium, high, xhigh, max — and no `minimal`. `getSupportedThinkingLevels`
 	// includes any level the map leaves undefined, so on the sparse Anthropic-side maps `minimal` was
 	// offered as a sixth option. It is not an API error (`mapThinkingLevelToEffort` collapses it to
 	// `low`), but it is not a level the model publishes, so deny it explicitly. The OpenRouter entries
@@ -1406,7 +1415,9 @@ export function applyThinkingLevelMetadata(model: Model<any>): void {
 	// https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
 	// https://platform.claude.com/docs/en/models/opus-5-5/overview
 	// https://platform.claude.com/docs/en/models/sonnet-5-5/overview
-	if (/fable-5[-.][12]|opus-5[-.]5|(?:sonnet|haiku)-5[-.]5/.test(model.id)) {
+	// https://platform.claude.com/docs/en/models/opus-5-6/overview
+	// https://platform.claude.com/docs/en/models/sonnet-5-6/overview
+	if (/fable-5[-.][12]|(?:opus|sonnet)-5[-.][56]|haiku-5[-.]5/.test(model.id)) {
 		mergeThinkingLevelMap(model, { minimal: null });
 	}
 	if (model.api === "anthropic-messages" && isAnthropicAdaptiveThinkingModel(model.id)) {
@@ -2852,10 +2863,9 @@ export function finalizeChatModels(sourceModels: readonly Model<any>[]): Model<A
 			candidate.contextWindow = 1000000;
 		}
 
-		// models.dev may list Opus 5.5 and Sonnet 5.5 before their effort metadata is complete.
+		// models.dev may list Opus 5.5/5.6 and Sonnet 5.5/5.6 before their effort metadata is complete.
 		if (
-			(candidate.provider === "anthropic" &&
-				(candidate.id === "claude-opus-5-5" || candidate.id === "claude-sonnet-5-5")) ||
+			(candidate.provider === "anthropic" && ANTHROPIC_MANAGED_EFFORT_MODEL_IDS.has(candidate.id)) ||
 			(candidate.provider === "github-copilot" && candidate.id === "claude-opus-5.5")
 		) {
 			mergeThinkingLevelMap(candidate, {
