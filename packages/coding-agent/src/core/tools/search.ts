@@ -46,6 +46,8 @@ import { isPlainObject, observationWaitSchema, waitableCallIntent } from "./wait
 
 export type { SearchToolDetails } from "./search-details.ts";
 
+const MAX_LIMIT = 200;
+
 const searchBaseSchema = Type.Object(
 	{
 		pattern: Type.String({
@@ -67,6 +69,14 @@ const searchBaseSchema = Type.Object(
 		),
 		i: Type.Optional(Type.Boolean({ description: "Case-insensitive search." })),
 		gitignore: Type.Optional(Type.Boolean({ description: "Respect gitignore." })),
+		limit: Type.Optional(
+			Type.Number({
+				description:
+					"Matching files per page (default 20), or matches when searching one file (default 200); clamped to 1-200.",
+				minimum: 1,
+				maximum: MAX_LIMIT,
+			}),
+		),
 		skip: Type.Optional(
 			Type.Union([
 				Type.Number({
@@ -250,6 +260,12 @@ const DEFAULT_LIMIT = 20,
 	INTERNAL_SKIP_LIMIT = 2000,
 	MULTI_FILE_PER_FILE_MATCHES = 20,
 	SINGLE_FILE_MATCHES = 200;
+
+function normalizeLimit(limit: number | undefined, fallback: number): number {
+	return limit === undefined || !Number.isFinite(limit)
+		? fallback
+		: Math.max(1, Math.min(MAX_LIMIT, Math.floor(limit)));
+}
 
 function normalizeSkip(skip: number | null | undefined): number {
 	if (skip === undefined || skip === null) return 0;
@@ -628,7 +644,7 @@ export function createSearchToolDefinition(
 			(await fsStat(await resolveToCwdAsync(targets[0]!.path, executionCwd))
 				.then((stat) => stat.isFile())
 				.catch(() => false));
-		const limit = isSingleFileSearch ? SINGLE_FILE_MATCHES : DEFAULT_LIMIT;
+		const limit = normalizeLimit(params.limit, isSingleFileSearch ? SINGLE_FILE_MATCHES : DEFAULT_LIMIT);
 		let skip = normalizeSkip(params.skip);
 		const singleFileSkipIgnored = skip > 0 && isSingleFileSearch;
 		if (singleFileSkipIgnored) skip = 0;
@@ -824,7 +840,7 @@ export function createSearchToolDefinition(
 					ignoreCase,
 					literal: false,
 					context: searchContext,
-					maxCountPerFile: isSingleFileSearch ? SINGLE_FILE_MATCHES : MULTI_FILE_PER_FILE_MATCHES,
+					maxCountPerFile: isSingleFileSearch ? limit : MULTI_FILE_PER_FILE_MATCHES,
 					limit: INTERNAL_SKIP_LIMIT,
 					gitignore: params.gitignore,
 				},

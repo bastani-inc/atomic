@@ -35,6 +35,55 @@ describe("search pagination feedback", () => {
 		expect(hints).toHaveLength(1);
 	});
 
+	it("pages matching files by the requested limit", async () => {
+		const dir = await tempDir();
+		for (let i = 0; i < 12; i++)
+			await writeFile(join(dir, `file-${String(i).padStart(2, "0")}.txt`), "needle\n", "utf8");
+		const search = createSearchToolDefinition(dir);
+		const run = async (params: { limit: number; skip?: number }) =>
+			text(
+				await search.execute(
+					"search-limit",
+					{ pattern: "needle", paths: ".", ...params },
+					undefined,
+					undefined,
+					{} as never,
+				),
+			);
+		const shownFiles = (output: string) => output.match(/file-\d+\.txt/g) ?? [];
+
+		const first = await run({ limit: 5 });
+		expect(shownFiles(first)).toHaveLength(5);
+		expect(first).toContain("[5 matching files shown. Use skip=5 to view more.]");
+
+		const second = await run({ limit: 5, skip: 5 });
+		expect(shownFiles(second)).toHaveLength(5);
+		expect(shownFiles(second)).not.toContain(shownFiles(first)[0]);
+		expect(second).toContain("[5 matching files shown. Use skip=10 to view more.]");
+
+		const clamped = await run({ limit: 1000 });
+		expect(shownFiles(clamped)).toHaveLength(12);
+		expect(clamped).not.toContain("matching files shown");
+	});
+
+	it("caps a single file's matches at the requested limit", async () => {
+		const dir = await tempDir();
+		const lines = Array.from({ length: 10 }, (_, index) => `needle ${index}`);
+		await writeFile(join(dir, "one.txt"), `${lines.join("\n")}\n`, "utf8");
+		const search = createSearchToolDefinition(dir);
+		const output = text(
+			await search.execute(
+				"search-single-limit",
+				{ pattern: "needle", paths: "one.txt", limit: 3 },
+				undefined,
+				undefined,
+				{} as never,
+			),
+		);
+		expect(output).toContain("needle 2");
+		expect(output).not.toMatch(/:\d+: needle 3/);
+	});
+
 	it("surfaces the internal collection cap when skip moves beyond it", async () => {
 		const dir = await tempDir();
 		const filesDir = join(dir, "many");
