@@ -40,6 +40,7 @@ describe("find and search builtins", () => {
 			"gitignore",
 			"i",
 			"id",
+			"limit",
 			"paths",
 			"pattern",
 			"skip",
