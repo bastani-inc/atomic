@@ -753,6 +753,74 @@ test("strictExecutionOrder: false routes dynamic imports of inlined chunks throu
 	assert.deepEqual(earlierOut, ["helper:0.10.6", "0.10.6"]);
 });
 
+test("a process of an earlier build still reads the namespace members it read through a _dyn-* facade after an in-place update", async () => {
+	const makeSdkFixture = (version, files) => {
+		const root = tempRoot("bundle-dyn-namespace-");
+		writeTree(root, {
+			"node_modules/builtins/package.json": JSON.stringify({ name: "builtins", type: "module", main: "index.js" }),
+			"node_modules/builtins/index.js": `export const fs = { name: "fs" };\nexport const path = { name: "path" };\n`,
+			"node_modules/inlined-sdk/package.json": JSON.stringify({
+				name: "inlined-sdk",
+				type: "module",
+				main: "index.js",
+			}),
+			"node_modules/inlined-sdk/index.js": `export { readSecret } from "./creds.js";\nexport { runTool } from "./tool.js";\n`,
+			"node_modules/inlined-sdk/tool.js": `export async function runTool() { return (await import("./toolset.js")).toolName; }\n`,
+			"node_modules/inlined-sdk/toolset.js": `import * as node from "./node.js";\nexport const toolName = "tool:" + Object.keys(node).length;\n`,
+			"pkg/package.json": JSON.stringify({
+				name: "@bastani/atomic-ai",
+				version,
+				type: "module",
+				main: "./dist/index.js",
+				exports: {
+					".": {
+						module: "./dist/_modules/index.js",
+						browser: "./dist/_modules/index.js",
+						import: "./dist/index.js",
+					},
+				},
+			}),
+			"pkg/dist/index.js": `export { readSecret, runTool } from "inlined-sdk";\n`,
+			...files,
+		});
+		return join(root, "pkg");
+	};
+	// The earlier build reads the builtins through the `node_exports` namespace of the facade's shared chunk; the later
+	// one names a module with other exports `node.js`, so the chunk's `node_exports` lacks them.
+	const earlier = makeSdkFixture("1.0.0", {
+		"node_modules/inlined-sdk/node.js": `export { fs, path } from "builtins";\n`,
+		"node_modules/inlined-sdk/creds.js": `export async function readSecret() { const { fs, path } = await import("./node.js"); return [fs.name, path.name]; }\n`,
+	});
+	await bundlePackageDist(earlier, { inline: ["inlined-sdk"], strictExecutionOrder: false, log: () => {} });
+	const [facade] = sharedFiles(earlier).filter((name) => name.startsWith("_dyn-"));
+	assert.ok(facade, `expected a _dyn-* facade, got ${sharedFiles(earlier).join(", ")}`);
+	const later = makeSdkFixture("1.1.0", {
+		"node_modules/inlined-sdk/node.js": `export function readSecretFile() { return "secret"; }\n`,
+		"node_modules/inlined-sdk/creds.js": `export async function readSecret() { const { readSecretFile } = await import("./node.js"); return readSecretFile(); }\n`,
+	});
+	await bundlePackageDist(later, {
+		inline: ["inlined-sdk"],
+		strictExecutionOrder: false,
+		compatReexports: { [facade]: ["node_exports.fs:builtins", "node_exports.path:builtins"] },
+		log: () => {},
+	});
+	assert.equal(sharedFiles(later).includes(facade), true, `the later build must keep ${facade}`);
+
+	const out = inChild(
+		join(earlier, "dist/index.js"),
+		`import { cpSync, rmSync } from "node:fs";
+		rmSync(${JSON.stringify(join(earlier, "dist"))}, { recursive: true, force: true });
+		cpSync(${JSON.stringify(join(later, "dist"))}, ${JSON.stringify(join(earlier, "dist"))}, { recursive: true });
+		const updated = await import(${JSON.stringify(pathToFileURL(join(earlier, "dist/index.js")).href)} + "?updated");
+		process.stdout.write(JSON.stringify({
+			earlier: await m.readSecret(),
+			later: await updated.readSecret(),
+			tool: await updated.runTool(),
+		}));`,
+	);
+	assert.deepEqual(out, { earlier: ["fs", "path"], later: "secret", tool: "tool:1" });
+});
+
 /** Extracts every balanced `__toESM(...)` call from generated JS source. */
 function extractToEsmCalls(code) {
 	const calls = [];
