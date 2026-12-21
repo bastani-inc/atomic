@@ -285,7 +285,6 @@ describe("package metadata", () => {
 	// unless the user passes --ignore-scripts.
 	test("every package an install of Atomic runs install scripts for has been reviewed", () => {
 		const reviewed = new Map([
-			["@google/genai@2.32.0", "preinstall is a no-op in the published package"],
 			["protobufjs@7.6.6", "postinstall only warns about protobufjs version scheme mismatches"],
 		]);
 		const withScripts = codingAgentDependencyClosure()

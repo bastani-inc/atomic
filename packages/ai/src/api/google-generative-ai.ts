@@ -381,7 +381,7 @@ function createClient(
 	identity?: ClientIdentity,
 	fetch?: FetchFunction,
 ): GoogleGenAI {
-	const httpOptions: HttpOptions = { fetch: transportFetch(fetch) };
+	const httpOptions: HttpOptions = { fetch: transportFetch(fetch), apiVersion: "v1beta" };
 	if (model.baseUrl) {
 		httpOptions.baseUrl = model.baseUrl;
 		httpOptions.apiVersion = ""; // baseUrl already includes version path, don't append
