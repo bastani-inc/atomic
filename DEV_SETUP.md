@@ -7,7 +7,7 @@ This guide is for contributors setting up a local checkout to build, run, and te
 Before you clone and build Atomic, confirm you have the following tools installed:
 
 - [Node.js](https://nodejs.org) 24.20.0 or later for npm and most tests. CI runs the newest Node.js release that satisfies `engines.node` in the root `package.json`.
-- [Bun](https://bun.sh) 1.4.5 or later to run the CLI from source, typecheck, and run TypeScript scripts. On Linux, its installer needs `unzip`.
+- [Bun](https://bun.sh) 1.5.0 or later to run the CLI from source, typecheck, and run TypeScript scripts. On Linux, its installer needs `unzip`.
 - [rustup](https://rustup.rs) with `cargo` on your `PATH` to build the native bindings. The first time `cargo` runs in the checkout, rustup installs the Rust release that `rust-toolchain.toml` pins, the one CI and the release build use.
 - A C compiler and linker for the native bindings: `build-essential` on Debian or Ubuntu, the Xcode Command Line Tools on macOS, or the Visual Studio C++ Build Tools on Windows.
 

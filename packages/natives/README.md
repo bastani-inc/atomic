@@ -78,7 +78,7 @@ atomic
 
 ## Build from source
 
-Building requires a Rust toolchain (`rustup` / `cargo`) and Bun (`1.4.5+`). From the repository root:
+Building requires a Rust toolchain (`rustup` / `cargo`) and Bun (`1.5.0+`). From the repository root:
 
 ```bash
 npm run build --workspace=@bastani/atomic-natives

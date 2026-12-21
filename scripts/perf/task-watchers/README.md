@@ -7,7 +7,7 @@ to check a change to how task watchers wake and drain: the native `watchOwnerTas
 
 ## Before you begin
 
-- Use a checkout of this repository on Linux or macOS, with Bun 1.4.5 or later on your `PATH`.
+- Use a checkout of this repository on Linux or macOS, with Bun 1.5.0 or later on your `PATH`.
 - Build it with `npm run build`, which also builds the native module the benchmark loads.
 - To compare with another build, such as `main`, have a second checkout of that build, built with `npm run build` too.
 
