@@ -125,7 +125,7 @@
 		"@aws-sdk/client-bedrock-runtime": "3.1127.0",
 		"@bastani/atomic-schema": "0.0.0",
 		"@bastani/atomic-telemetry": "0.0.0",
-		"@google/genai": "2.32.0",
+		"@google/genai": "3.12.0",
 		"@smithy/node-http-handler": "4.14.2",
 		"http-proxy-agent": "9.1.0",
 		"https-proxy-agent": "9.1.0",
