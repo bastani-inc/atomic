@@ -398,7 +398,10 @@ async function analyzeModules(esbuild, owningPackageDir, packageDir, dist, sourc
  *   `compatAliases` for earlier releases that read Rolldown 1.2's synthetic `<stem>_exports` namespace object from a
  *   chunk that Rolldown 1.3+ emits as a direct dynamic-entry facade. `compatAliases`: additional unreachable filenames
  *   for earlier builds with a different content hash or first module. `compatReexports`: `name:specifier` pairs for
- *   each alias that needs an export still provided by a dependency but no longer exported by its shared chunk.
+ *   each alias or `_dyn-*` facade that needs an export still provided by a dependency but no longer exported by its
+ *   shared chunk; `namespace.member:specifier` adds that member to the namespace object of that name (the chunk's own,
+ *   when it has one) for earlier builds that read it through a namespace this build's chunk gives other members.
+ *   `compatNoopExports` and `compatNamespaceExports` apply to aliases and `_dyn-*` facades by their filenames too.
  */
 export async function bundlePackageDist(packageDir, options = {}) {
 	const { rolldown } = await import("rolldown");
@@ -1006,7 +1009,28 @@ export async function bundlePackageDist(packageDir, options = {}) {
 	 * @param {readonly string[]} [reexports]
 	 */
 	const buildReexportShim = (item, noopNames = [], namespaceNames = [], reexports = []) => {
-		const namedExports = item.exports.filter((name) => name !== "default").sort();
+		/** @type {Map<string, [member: string, specifier: string][]>} */
+		const namespaceMembers = new Map();
+		/** @type {[name: string, specifier: string][]} */
+		const namedReexports = [];
+		for (const entry of reexports) {
+			const split = entry.indexOf(":");
+			if (split <= 0 || split === entry.length - 1) throw new Error(`Invalid compat re-export: ${entry}`);
+			const name = entry.slice(0, split);
+			const specifier = entry.slice(split + 1);
+			const dot = name.indexOf(".");
+			if (dot === -1) {
+				namedReexports.push([name, specifier]);
+				continue;
+			}
+			const namespace = name.slice(0, dot);
+			const member = name.slice(dot + 1);
+			if (namespace === "" || member === "" || member.includes(".") || namespaceNames.includes(namespace)) {
+				throw new Error(`Invalid compat re-export: ${entry}`);
+			}
+			namespaceMembers.set(namespace, [...(namespaceMembers.get(namespace) ?? []), [member, specifier]]);
+		}
+		const namedExports = item.exports.filter((name) => name !== "default" && !namespaceMembers.has(name)).sort();
 		const shimLines = [];
 		if (namedExports.length > 0) {
 			shimLines.push(`export { ${namedExports.join(", ")} } from ${codeStringLiteral(`./${item.fileName}`)};`);
@@ -1022,13 +1046,25 @@ export async function bundlePackageDist(packageDir, options = {}) {
 		for (const name of noopNames) {
 			if (!item.exports.includes(name)) shimLines.push(`export function ${name}() {}`);
 		}
-		for (const entry of reexports) {
-			const split = entry.indexOf(":");
-			if (split <= 0 || split === entry.length - 1) throw new Error(`Invalid compat re-export: ${entry}`);
-			const name = entry.slice(0, split);
+		for (const [name, specifier] of namedReexports) {
 			if (!item.exports.includes(name)) {
-				shimLines.push(`export { ${name} } from ${codeStringLiteral(entry.slice(split + 1))};`);
+				shimLines.push(`export { ${name} } from ${codeStringLiteral(specifier)};`);
 			}
+		}
+		// A namespace object an earlier build read members from that this build's chunk no longer has: the chunk's own
+		// namespace of that name (its members win) plus each missing member from its specifier.
+		for (const [namespace, members] of namespaceMembers) {
+			const local = `__compat_${namespace}`;
+			const properties = [];
+			for (const [member, specifier] of members) {
+				shimLines.push(`import { ${member} as ${local}_${member} } from ${codeStringLiteral(specifier)};`);
+				properties.push(`${member}: ${local}_${member}`);
+			}
+			if (item.exports.includes(namespace)) {
+				shimLines.push(`import { ${namespace} as ${local} } from ${codeStringLiteral(`./${item.fileName}`)};`);
+				properties.push(`...${local}`);
+			}
+			shimLines.push(`export const ${namespace} = Object.freeze({ __proto__: null, ${properties.join(", ")} });`);
 		}
 		if (shimLines.length === 0) {
 			shimLines.push(`import ${codeStringLiteral(`./${item.fileName}`)};`);
@@ -1147,7 +1183,12 @@ export async function bundlePackageDist(packageDir, options = {}) {
 			if (dynamicFacade !== undefined) {
 				extraShims.push({
 					shimPath: join(dist, dynamicFacade),
-					shimContents: buildReexportShim(item),
+					shimContents: buildReexportShim(
+						item,
+						compatNoopExports[dynamicFacade],
+						compatNamespaceExports[dynamicFacade],
+						compatReexports[dynamicFacade],
+					),
 					shimName: dynamicFacade,
 				});
 			}
