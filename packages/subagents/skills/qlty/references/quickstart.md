@@ -1,6 +1,6 @@
 # Getting Started with the Qlty CLI
 
-> **Source:** <https://docs.qlty.sh/cli/quickstart.md> (retrieved 2026-11-18).
+> **Source:** <https://docs.qlty.sh/cli/quickstart.md> (retrieved 2026-12-21).
 > Copied from the upstream page. Text is unchanged; the page's MDX wrappers (`<Steps>`,
 > `<CodeGroup>`, `<Accordion>`) and its embedded video iframes are rendered as plain Markdown
 > headings and code blocks. Fetch the live page via <https://docs.qlty.sh/llms.txt> when in doubt.
@@ -80,6 +80,11 @@ qlty check web/
 ```bash
 # Auto-format changed files on your current branch
 qlty fmt
+```
+
+```bash
+# Auto-format files in a directory
+qlty fmt web/
 ```
 
 ## System requirements
