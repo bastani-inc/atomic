@@ -749,7 +749,7 @@ The parent session can split a task across subagents, collect their results, and
 
 ### 2. Skills
 
-Skills are reusable expert instructions and process modules. Atomic can select a skill automatically from its description, or you can invoke it directly with `/skill:<name>`. The following table lists the 22 bundled skills:
+Skills are reusable expert instructions and process modules. Atomic can select a skill automatically from its description, or you can invoke it directly with `/skill:<name>`. The following table lists the 23 bundled skills:
 
 | Skill | Purpose |
 | --- | --- |
@@ -766,6 +766,7 @@ Skills are reusable expert instructions and process modules. Atomic can select a
 | `no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints. |
 | `qlty` | Lint, auto-format, and measure code quality across 70+ linters through the `qlty` CLI. |
 | `research-codebase` | Analyze a focused area and write a dated research document. |
+| `rex` | Manage Rex sessions, tabs, and panes, run commands, and read terminal output when running inside Rex (`REX_BLOCK` set). |
 | `show-me` | Explain topics visually with concise diagrams, code-shape sketches, and focused HTML artifacts (HumanLayer, MIT). |
 | `skill-creator` | Create, improve, and evaluate reusable skills. |
 | `subagent` | Delegate work through single agents, parallel groups, or forked context. |

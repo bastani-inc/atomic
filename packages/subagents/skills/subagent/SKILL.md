@@ -34,8 +34,8 @@ Precedence by parsed runtime name, highest first: project (`.atomic/agents/**`, 
 | `codebase-research-analyzer` | Extract active constraints from prior docs | Read-only | Filters for what still applies today. |
 | `codebase-online-researcher` | Authoritative web research | Read-only | Returns cited findings. |
 | `code-simplifier` | Clean up recent edits | **Writer** | Preserves all observable behavior. |
-| `debugger` | Reproduce, diagnose, and fix failures | **Writer** | Has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills plus `qlty`, `how`, `why`, `show-me`, `no-comments`, `intercom`, and `todo`; inspect-only requires explicit instruction. |
-| `worker` | Implement normal tasks/handoffs | **Writer** | Defaults to forked context; has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills plus `qlty`, `no-comments`, `intercom`, and `todo`. |
+| `debugger` | Reproduce, diagnose, and fix failures | **Writer** | Has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `rex`, and `tmux` skills plus `qlty`, `how`, `why`, `show-me`, `no-comments`, `intercom`, and `todo`; inspect-only requires explicit instruction. |
+| `worker` | Implement normal tasks/handoffs | **Writer** | Defaults to forked context; has `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `rex`, and `tmux` skills plus `qlty`, `no-comments`, `intercom`, and `todo`. |
 
 Each builtin defaults to `model: "auto"`, with no pinned fallback chain (uses your configured default model at its default thinking level, else the launching session's model). Concrete model overrides run as named and fall back only to the agent's own `fallbackModels`. Inspect effective config with `subagent({ action: "get", agent: "debugger" })` or customize persistently under `subagents.agentOverrides` in `~/.atomic/agent/settings.json` or `.atomic/settings.json`.
 

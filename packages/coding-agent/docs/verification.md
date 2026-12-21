@@ -10,7 +10,7 @@ Use this guide to do these tasks:
 - Capture reproducible before-and-after evidence across CLI, terminal, browser, and desktop interfaces.
 - Attach media safely to pull requests.
 
-To install and operate automation tools (`agent-desktop`, `agent-browser`, Herdr, and `tmux`), see [Automate apps, browsers, and terminals](/computer-use).
+To install and operate automation tools (`agent-desktop`, `agent-browser`, Herdr, Rex, and `tmux`), see [Automate apps, browsers, and terminals](/computer-use).
 
 Good verification exercises the exact behavior that changed. For a library fix, a unit test and its output can be sufficient. When a change affects what people see or use, test that interaction directly. Screen recordings help when motion or timing matters, though they never replace required automated tests.
 
@@ -65,7 +65,7 @@ Match your capture method to the interface that changed—terminal, browser, or 
 
 ### Terminal changes
 
-Use Herdr when explicitly requested inside a Herdr-managed pane; otherwise use a dedicated `tmux` session (macOS/Linux) or native `psmux` (Windows). See [Terminal automation with Herdr](/computer-use#terminal-automation-with-herdr) for setup and commands.
+Use Herdr when explicitly requested inside a Herdr-managed pane, or Rex inside a Rex terminal or when requested; otherwise use a dedicated `tmux` session (macOS/Linux) or native `psmux` (Windows). See [Terminal automation with Herdr](/computer-use#terminal-automation-with-herdr) and [Rex](/computer-use#terminal-automation-with-rex) for setup and commands.
 
 Set the relevant terminal dimensions, send real keystrokes, wait for a fresh result, and capture the pane before leaving the alternate screen. For a shortcut change, capture selection before and after pressing it and confirm which item opened. An idle indicator or successful `send-keys` call is not proof. A browser rendering terminal text is not terminal user interface (TUI) evidence, and Windows Subsystem for Linux (WSL) is not native Windows terminal coverage.
 
@@ -160,7 +160,7 @@ Confirm that the hosted links render by reading back the pull request or comment
 
 <Columns cols={2}>
   <Card title="Automate apps and browsers" href="/computer-use">
-    Prepare and safely operate `agent-desktop`, `agent-browser`, Herdr, and `tmux`.
+    Prepare and safely operate `agent-desktop`, `agent-browser`, Herdr, Rex, and `tmux`.
   </Card>
   <Card title="Run subagents" href="/subagents">
     Delegate bounded implementation and verification tasks to isolated contexts.
@@ -169,6 +169,6 @@ Confirm that the hosted links render by reading back the pull request or comment
     Run quick JavaScript verification scripts directly from your main session.
   </Card>
   <Card title="Skills" href="/skills">
-    Use bundled skills such as `qlty`, `tmux`, and `herdr`, or author reusable check scripts.
+    Use bundled skills such as `qlty`, `tmux`, `herdr`, and `rex`, or author reusable check scripts.
   </Card>
 </Columns>

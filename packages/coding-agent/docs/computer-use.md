@@ -8,7 +8,7 @@ Use this guide to prepare and safely run these tools on macOS, Linux, and Window
 
 - Desktop app automation (`agent-desktop`).
 - Browser automation (`agent-browser`).
-- Interactive terminal automation (Herdr, `tmux`, or Windows `psmux`).
+- Interactive terminal automation (Herdr, Rex, `tmux`, or Windows `psmux`).
 - Direct file-generation scripts.
 
 To choose checks and attach visual evidence to pull requests, see [Verify changes with evidence](/verification).
@@ -22,8 +22,8 @@ The following links jump directly to each automation tool:
   <Card title="Web browsers (agent-browser)" href="#browser-automation-with-agent-browser">
     Automate Chrome/Chromium, Mobile Safari in iOS Simulator, and Electron apps.
   </Card>
-  <Card title="Interactive terminals (Herdr & tmux)" href="#terminal-automation-with-herdr">
-    Send real keystrokes and inspect TUI panes with Herdr, tmux, or Windows psmux.
+  <Card title="Interactive terminals (Herdr, Rex & tmux)" href="#terminal-automation-with-herdr">
+    Send real keystrokes and inspect TUI panes with Herdr, Rex, tmux, or Windows psmux.
   </Card>
   <Card title="Verify changes with evidence" href="/verification">
     Choose checks, reproduce bugs cleanly, and attach screenshots or clips to PRs.
@@ -39,14 +39,14 @@ The following table matches common tasks to the preferred tool and when to switc
 | Task | Preferred tool | When to switch |
 | --- | --- | --- |
 | Create or edit presentations, documents, spreadsheets, or media | **File library or CLI** (`python-pptx`, `openpyxl`, FFmpeg, Blender Python) | Switch to UI automation when you need rendered visual checks or UI-only controls. |
-| Interactive terminal or terminal user interface (TUI) | **Herdr** (inside a Herdr pane) | Fall back to `tmux` (macOS/Linux) or `psmux` (Windows). Ordinary commands need no multiplexer. |
+| Interactive terminal or terminal user interface (TUI) | **Herdr** (inside a Herdr pane) or **Rex** (inside a Rex terminal) | Fall back to `tmux` (macOS/Linux) or `psmux` (Windows). Ordinary commands need no multiplexer. |
 | Websites, Mobile Safari (iOS Simulator/device), Electron apps (VS Code, Slack, Figma), or other Chrome DevTools Protocol (CDP) apps | **`agent-browser`** | Prefer it for any reachable web content—text snapshots cost far fewer tokens than screenshots. Switch to `agent-desktop` for native dialogs, browser chrome, or unsupported browsers. |
 | Native desktop apps, desktop Safari/Firefox, menu bars, OS dialogs, cross-app flows | **`agent-desktop`** | Switch to native mobile tooling (`xcrun simctl`, Appium/XCUITest, `adb`) for native iOS/Android apps. |
 
 You can use more than one tool in a task. For example, make slides with `python-pptx`, and examine them in a viewer. Or build Blender geometry with Python, and then adjust the scene visually.
 
 <Note>
-**Bundled skills versus installed binaries.** Atomic bundles `agent-desktop`, `agent-browser`, `herdr`, and `tmux` skills as operating guides. `/skills` does not list `agent-desktop` and `agent-browser`, because Atomic activates them through its system prompt. Installing the actual CLI binaries and granting OS permissions happen on your machine.
+**Bundled skills versus installed binaries.** Atomic bundles `agent-desktop`, `agent-browser`, `herdr`, `rex`, and `tmux` skills as operating guides. `/skills` does not list `agent-desktop` and `agent-browser`, because Atomic activates them through its system prompt. Installing the actual CLI binaries and granting OS permissions happen on your machine.
 </Note>
 
 ## Prepare the session
@@ -285,9 +285,29 @@ Replace the following:
 
 Prepend `--machine LABEL_OR_ID` (the saved SSH profile's label or ID) to target saved SSH machine profiles (do not combine `--machine` with `--session`, `--remote`, or `--current`). Herdr exits `1` on server JSON errors and `2` on CLI syntax errors.
 
+### Rex {#terminal-automation-with-rex}
+
+When Atomic runs inside a [Rex](https://www.superlogical.com/rex/docs/reference/cli) terminal (`REX_BLOCK` is set), or when you ask for Rex, Atomic uses the bundled `rex` skill. The skill runs `rex skill show` and follows the guide it prints, which matches the installed `rex` CLI. Atomic bundles the skill, so you do not need to run `rex skill setup` for Atomic. If you install Rex's skill for other agents, a user-level `rex` skill takes precedence over the bundled one.
+
+The following commands open a background pane, run a command in it, read its output, and close it:
+
+```bash
+rex run --focus=false --label atomic-test --json -- bash
+rex send -b BLOCK_ID 'npm test'
+rex send-key -b BLOCK_ID enter
+rex capture -b BLOCK_ID --trim
+rex block close BLOCK_ID
+```
+
+Replace the following:
+
+- `BLOCK_ID`: The `.block_ids[0]` value returned by `rex run --json`.
+
+Atomic closes only panes it created, and never terminates Rex processes or restarts the Rex server unless you ask.
+
 ### `tmux` and `psmux` fallbacks
 
-When Herdr is unavailable, use `tmux` on macOS and Linux, or [psmux](https://github.com/psmux/psmux) for native Windows terminals. Never hijack an unrelated pane or stop the whole server during cleanup.
+When Herdr and Rex are unavailable, use `tmux` on macOS and Linux, or [psmux](https://github.com/psmux/psmux) for native Windows terminals. Never hijack an unrelated pane or stop the whole server during cleanup.
 
 The following commands create an isolated `tmux` session, run a command with a split completion marker, and capture the pane:
 

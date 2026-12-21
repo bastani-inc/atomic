@@ -81,6 +81,22 @@ describe("subagent skill resolution", () => {
 		assert.match(buildSkillInjection(result.resolved), /<skill name="herdr" location="skill:\/\/herdr">/);
 	});
 
+	test("resolves the builtin rex skill, which defers to the installed CLI's guide and closes only its own panes", async () => {
+		const result = await resolveSkills(["rex"], repoRoot);
+		assert.deepEqual(result.missing, []);
+		const rex = result.resolved.find((skill) => skill.name === "rex");
+		assert.equal(rex?.source, "builtin");
+		assert.equal(rex?.path, join(builtinSubagentsSkillsRoot, "rex", "SKILL.md"));
+		const content = rex?.content ?? "";
+		assert.match(content, /rex skill show/);
+		assert.match(content, /do not run `rex skill setup` for Atomic/);
+		assert.match(content, /--focus=false/);
+		assert.match(content, /Never send input to `\$REX_BLOCK`/);
+		assert.match(content, /Close only blocks you created/);
+		assert.match(content, /Never terminate Rex processes, restart the Rex server/);
+		assert.match(buildSkillInjection(result.resolved), /<skill name="rex" location="skill:\/\/rex">/);
+	});
+
 	test("builds skill injection for builtin skills without YAML frontmatter", async () => {
 		const result = await resolveSkills(["tdd", "agent-browser"], repoRoot);
 		const injection = buildSkillInjection(result.resolved);
@@ -226,7 +242,7 @@ describe("subagent skill resolution", () => {
 			assert.match(debuggerRow, new RegExp(`\\b${capability}\\b`));
 		}
 		assert.doesNotMatch(debuggerRow, /`browser`/);
-		assert.match(guidance, /`tdd`, `agent-browser`, `agent-desktop`, `herdr`, and `tmux` skills/);
+		assert.match(guidance, /`tdd`, `agent-browser`, `agent-desktop`, `herdr`, `rex`, and `tmux` skills/);
 		assert.match(guidance, /including codemode and MCP/);
 		assert.match(
 			guidance,

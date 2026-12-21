@@ -350,7 +350,7 @@ Injected skills appear inside `<skill name="...">...</skill>` blocks with frontm
 
 ### Bundled skills
 
-This package ships 21 of Atomic's 22 bundled skills (covering research, specs, TDD, browser and desktop automation, terminal control, code quality, comment audits, visual explanations, technical documentation, and workflow migration; `@bastani/intercom` ships the `intercom` skill). Atomic omits the `subagent` skill from fresh child prompts. A fork retains the skills in the inherited conversation, but they grant no tools or control over inherited tasks.
+This package ships 22 of Atomic's 23 bundled skills (covering research, specs, TDD, browser and desktop automation, terminal control, code quality, comment audits, visual explanations, technical documentation, and workflow migration; `@bastani/intercom` ships the `intercom` skill). Atomic omits the `subagent` skill from fresh child prompts. A fork retains the skills in the inherited conversation, but they grant no tools or control over inherited tasks.
 
 ## Programmatic tool usage
 

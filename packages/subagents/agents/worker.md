@@ -5,7 +5,7 @@ systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
 model: auto
-skills: tdd, agent-browser, agent-desktop, herdr, tmux, qlty, no-comments
+skills: tdd, agent-browser, agent-desktop, herdr, rex, tmux, qlty, no-comments
 defaultContext: fork
 defaultProgress: true
 ---
