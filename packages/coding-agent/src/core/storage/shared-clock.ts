@@ -26,6 +26,17 @@ export function windowsTemporaryFiles(): typeof native | undefined {
 	}
 }
 
+/**
+ * Whether the runtime does its file operations through libuv, which the native probe creates its file with. Bun 1.5
+ * dropped libuv on Windows: it still exports `uv_fs_open`, but calling it ends the process (oven-sh/bun#18546).
+ */
+function runtimeHasLibuvFileOperations(): boolean {
+	const bun = process.versions.bun;
+	if (bun === undefined) return true;
+	const [major = 0, minor = 0] = bun.split(".").map(Number);
+	return major < 1 || (major === 1 && minor < 5);
+}
+
 const PROBE_NAME = /^\.clock-[0-9a-f]{16}\.probe$/;
 
 /**
@@ -147,7 +158,9 @@ async function windowsReading(directory: string, binding: typeof native, fallbac
 		const before = Date.now();
 		try {
 			// Runtime fs.open namespaces Windows paths before passing them to libuv (e.g. a literal trailing dot).
-			reading = await binding.readWindowsClockProbe(toNamespacedPath(probe));
+			reading = runtimeHasLibuvFileOperations()
+				? await binding.readWindowsClockProbe(toNamespacedPath(probe))
+				: null;
 			// No native create was attempted if this host did not export its file operations.
 			if (!reading) return ordinaryReading(directory, fallback, attempt === 0);
 			// Both ends use the worker's monotonic clock, so a pause before native entry never ages the file.

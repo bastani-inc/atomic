@@ -885,6 +885,37 @@ test("on Windows a native module without the probe falls back to an ordinary pro
 	}
 });
 
+test("on Windows under Bun 1.5, which has no libuv file operations, the native probe is not called and an ordinary probe file is", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "clock-native-bun-"));
+	const hadBun = Object.getOwnPropertyDescriptor(process.versions, "bun");
+	const underBun = async (version: string, native: ReturnType<typeof windowsStandIn>) => {
+		Object.defineProperty(process.versions, "bun", { value: version, configurable: true, enumerable: true });
+		try {
+			await onWindows(native.binding, async () => {
+				const offset = await sharedClockOffset(directory);
+				assert.ok(Math.abs(offset + 180_000) < 10_000, `expected a filesystem reading; got ${offset}`);
+			});
+		} finally {
+			if (hadBun) Object.defineProperty(process.versions, "bun", hadBun);
+			else delete (process.versions as Record<string, string | undefined>).bun;
+		}
+	};
+	try {
+		const wall = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => wall() + 180_000);
+		const bun15 = windowsStandIn([{ mtimeMs: MTIME, sampledAtMs: SAMPLED_AT }], SAMPLED_AT);
+		await underBun("1.5.0", bun15);
+		assert.deepEqual(bun15.calls, []);
+		assert.deepEqual(readdirSync(directory), []);
+
+		const bun14 = windowsStandIn([null], SAMPLED_AT);
+		await underBun("1.4.5", bun14);
+		assert.deepEqual(bun14.calls, ["sample"]);
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
 test("on Windows the ordinary probe that replaces a missing native one gets a second name only on the first try", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "clock-native-missing-taken-"));
 	try {
