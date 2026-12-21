@@ -135,7 +135,7 @@
 	},
 	"devDependencies": {
 		"@types/node": "24.12.4",
-		"canvas": "3.2.3",
+		"canvas": "3.2.5",
 		"typescript": "7.0.2",
 		"vitest": "5.1.2"
 	},
