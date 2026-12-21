@@ -219,7 +219,14 @@ describe("Anthropic mid-conversation effort", () => {
 			expect(model.compat?.supportsMidConvoEffort).toBe(true);
 			expect(model.thinkingLevelMap?.off).not.toBeNull();
 		}
-		for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"] as const) {
+		for (const id of [
+			"claude-opus-5-5",
+			"claude-opus-5-6",
+			"claude-sonnet-5-5",
+			"claude-sonnet-5-6",
+			"claude-fable-5-1",
+			"claude-fable-5-2",
+		] as const) {
 			expect(getFixtureModel("anthropic", id).thinkingLevelMap?.off).toBeNull();
 		}
 	});

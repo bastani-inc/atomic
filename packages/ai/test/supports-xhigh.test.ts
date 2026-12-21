@@ -61,6 +61,26 @@ describe("getSupportedThinkingLevels", () => {
 		expect(getSupportedThinkingLevels(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
 	});
 
+	it.each([
+		["claude-opus-5-6", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 }],
+		["claude-sonnet-5-6", { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }],
+	] as const)("includes %s with always-on managed effort levels and official pricing", (id, cost) => {
+		const model = getFixtureModel("anthropic", id);
+		expect(model).toMatchObject({
+			cost,
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+			compat: {
+				forceAdaptiveThinking: true,
+				supportsMidConvoEffort: true,
+				supportsMidConvoSystemMessages: true,
+				supportsMidConvoToolChanges: true,
+				supportsTemperature: false,
+			},
+		});
+		expect(getSupportedThinkingLevels(model)).toEqual(["low", "medium", "high", "xhigh", "max"]);
+	});
+
 	it("includes Claude Sonnet 5.5 with managed effort levels and official pricing", () => {
 		const model = getFixtureModel("anthropic", "claude-sonnet-5-5");
 		expect(model).toMatchObject({

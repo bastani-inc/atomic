@@ -124,6 +124,24 @@ function createResponseModelSseResponse(model: string, contentBlock: ResponseCon
 }
 
 describe("Anthropic raw SSE parsing", () => {
+	it.each(["claude-opus-5-6", "claude-sonnet-5-6"] as const)("asks %s for progress updates by default", async (id) => {
+		const requests: Array<{ display: string; betas: string[] }> = [];
+		const fetch: FetchFunction = async (_input, init) => {
+			const body = JSON.parse(String(init?.body));
+			const betas = new Headers(init?.headers).get("anthropic-beta")?.split(",") ?? [];
+			requests.push({ display: body.thinking.display, betas });
+			return createSseResponse(minimalAnthropicEvents);
+		};
+		const messages = [{ role: "user" as const, content: "Keep me posted", timestamp: 1 }];
+		await streamAnthropic(getFixtureModel("anthropic", id), normalizeContext({ messages }), {
+			apiKey: "test-key",
+			fetch,
+		}).result();
+		expect(requests).toEqual([
+			{ display: "updates", betas: expect.arrayContaining(["thinking-display-updates-2026-08-18"]) },
+		]);
+	});
+
 	it("streams Opus 5.5 progress as text while replaying its signed thinking block (#6776)", async () => {
 		const model = getFixtureModel("anthropic", "claude-opus-5-5");
 		const messages = [{ role: "user" as const, content: "Keep me posted", timestamp: 1 }];

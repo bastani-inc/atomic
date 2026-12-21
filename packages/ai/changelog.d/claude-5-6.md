@@ -1,0 +1,3 @@
+### Added
+
+- Added Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) to the `anthropic` provider at Anthropic's published prices: $4 input and $20 output per million tokens for Opus 5.6, and $2 input and $10 output for Sonnet 5.6, each with a 1M context window and 128K maximum output. As on Claude 5.5, they have effort levels `low` to `max` with no `off`, per-message effort changes, system prompt and tool changes in the middle of a conversation, and progress updates before tool calls. OpenRouter and Vercel AI Gateway copies get the same effort settings. Anthropic subscription requests now identify as Claude Code `2.1.354`, the release that shipped with these models
