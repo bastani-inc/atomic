@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.12.12-alpha.1] - 2026-12-21
+
+Atomic 0.12.12-alpha.1 adds Claude Opus 5.6 and Sonnet 5.6, and lets Atomic test terminal programs in Rex.
+
+- **Use Claude Opus 5.6 and Sonnet 5.6.** Pick `anthropic/claude-opus-5-6` or `anthropic/claude-sonnet-5-6`. They work like Claude 5.5, with effort from `low` to `max`, effort changes between messages, and progress updates before tool calls. ([#8235](https://github.com/bastani-inc/atomic/pull/8235))
+- **Test terminals in Rex.** Inside a Rex terminal, Atomic runs and tests terminal programs in panes it opens itself, through the bundled `rex` skill. You don't need to run `rex skill setup` for Atomic. ([#8240](https://github.com/bastani-inc/atomic/pull/8240))
+- **Limit search results.** `search` takes a `limit`, as `find` does: matching files per page, or matches in one file, from 1 to 200. ([#8236](https://github.com/bastani-inc/atomic/pull/8236))
+- **Use the latest skills.** The bundled Impeccable skill moves to v4.13.20, the tmux skill's prompt check no longer needs ripgrep, and the qlty references cover Qlty CLI v0.682.1. ([#8239](https://github.com/bastani-inc/atomic/pull/8239))
+
 ### Added
 
 - Atomic uses Rex for terminal automation and testing when it runs inside a Rex terminal (`REX_BLOCK` set) or when you ask for Rex, through the bundled `rex` skill. You don't need to run `rex skill setup` for Atomic. ([#8240](https://github.com/bastani-inc/atomic/pull/8240))
