@@ -11,7 +11,7 @@ This guide is for developers who run Atomic interactively in tmux. It configures
 - Operating System Command (OSC) 52 clipboard copying.
 - OSC 8 clickable hyperlinks.
 
-Without configuration, tmux removes modifier keys, delays `Escape`, and filters hyperlinks by default. Then `Shift+Enter` and `Ctrl+Enter` arrive as plain `Enter`. For terminal automation, prefer [Herdr](/herdr) when available, with tmux or native Windows psmux as fallbacks (see [Computer use](/computer-use#terminal-automation-with-herdr) and `/skill:tmux` in [Bundled skills](/skills#bundled-skills)).
+Without configuration, tmux removes modifier keys, delays `Escape`, and filters hyperlinks by default. Then `Shift+Enter` and `Ctrl+Enter` arrive as plain `Enter`. For terminal automation, prefer [Herdr](/herdr) when available, or [Rex](/computer-use#terminal-automation-with-rex) inside a Rex terminal, with tmux or native Windows psmux as fallbacks (see [Computer use](/computer-use#terminal-automation-with-herdr) and `/skill:tmux` in [Bundled skills](/skills#bundled-skills)).
 
 ## Before you begin
 

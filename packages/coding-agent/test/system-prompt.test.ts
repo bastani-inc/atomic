@@ -339,6 +339,10 @@ describe("buildSystemPrompt", () => {
 		assert.match(guidance, /terminal automation\/testing, prefer herdr on macOS, Linux and Windows/);
 		assert.match(guidance, /install it if missing/);
 		assert.match(guidance, /fall back to tmux or native Windows psmux/);
+		assert.match(
+			guidance,
+			/inside a Rex terminal \(`REX_BLOCK` set\) or when the user asks for Rex, use Rex through the bundled rex skill, in panes you open yourself/,
+		);
 		assert.match(guidance, /explicit-request and HERDR_ENV=1 requirements/);
 		assert.match(guidance, /skills do not grant tools or authorization/);
 	}

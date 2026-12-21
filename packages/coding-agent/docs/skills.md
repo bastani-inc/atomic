@@ -149,7 +149,7 @@ To share a skill directory at the project level, add a relative path to `.atomic
 To do these tasks from Node.js, see [SDK skills](/sdk/reference#skills):
 
 - Load, filter, or override skills programmatically.
-- Disable the 21 bundled `@bastani/subagents` skills (`builtins: { subagents: false }`).
+- Disable the 22 bundled `@bastani/subagents` skills (`builtins: { subagents: false }`).
 - Keep the bundled skills, but do not expose the `subagent` tool (`excludedTools: ["subagent"]`).
 </Note>
 
@@ -271,7 +271,7 @@ Ask `/skill:workflow` to help design a workflow skill, explain how orchestration
 
 ## Bundled skills
 
-Atomic ships 22 bundled skills: 21 from `@bastani/subagents` and `intercom` from `@bastani/intercom`. The model can load any bundled skill automatically when a task matches, or you can invoke it directly with `/skill:SKILL_NAME`.
+Atomic ships 23 bundled skills: 22 from `@bastani/subagents` and `intercom` from `@bastani/intercom`. The model can load any bundled skill automatically when a task matches, or you can invoke it directly with `/skill:SKILL_NAME`.
 
 The following table lists every bundled skill:
 
@@ -290,6 +290,7 @@ The following table lists every bundled skill:
 | `no-comments` | Auto or `/skill:no-comments` | Audit and remove unnecessary comments, fix underlying workarounds, and encode real constraints. |
 | `qlty` | Auto or `/skill:qlty` | Run linting, formatting, complexity metrics, and code-smell checks with the `qlty` CLI. |
 | `research-codebase` | Auto or `/skill:research-codebase` | Document a codebase as-is into a research directory for historical context. |
+| `rex` | Auto or `/skill:rex` | Manage Rex sessions, tabs, and panes, run commands, and read terminal output inside a Rex terminal. |
 | `show-me` | Auto or `/skill:show-me` | Explain a topic visually with diagrams, code sketches, and focused HTML artifacts. |
 | `skill-creator` | Auto or `/skill:skill-creator` | Create, edit, benchmark, and optimize custom skills and their trigger descriptions. |
 | `subagent` | Auto or `/skill:subagent` | Delegate focused work to built-in or custom subagents within [the depth limit](/subagents#delegation-boundaries). |
@@ -308,7 +309,7 @@ Some bundled skills require external CLIs or permissions. The following table li
 | --- | --- |
 | `qlty` | Install the `qlty` CLI separately (`curl https://qlty.sh \| sh` on macOS or Linux, or `powershell -c "iwr https://qlty.sh \| iex"` on Windows) and keep `~/.qlty/bin` on `PATH`. Run `qlty init` per repository. `qlty metrics` and `qlty smells` run offline; `qlty check` and `qlty fmt` need network access on first use to download plugins. |
 | `liteparse` | Requires Node.js 18 or later and `@llamaindex/liteparse` (`npm i -g @llamaindex/liteparse`), plus LibreOffice for Office files, ImageMagick for images, and `uv` for local search helpers. |
-| `agent-browser`, `agent-desktop`, `herdr`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when requested. |
+| `agent-browser`, `agent-desktop`, `herdr`, `rex`, `tmux` | See [Computer use](/computer-use) for install commands, readiness checks, coverage limits, and safety rules. `agent-desktop` leaves OS accessibility permissions to you (`agent-desktop permissions --guide` on macOS). `herdr` runs only inside a Herdr-managed pane (`HERDR_ENV=1`) when requested. `rex` needs the `rex` CLI and follows the guide `rex skill show` prints; you do not need to run `rex skill setup` for Atomic. |
 | `feedback` | Run `/skill:feedback SUMMARY` to draft a bug report (runs a debugger pass) or enhancement (no subagent) and review the privacy-scrubbed Markdown before posting through your authenticated `gh` CLI login. Redaction strips recognized tokens, keys, emails, and home paths, though custom secrets or business details can remain and content already sent to your model provider cannot be undone. |
 | `why` | Reads commit history with `git`. To read pull request discussions too, sign in to the GitHub CLI (`gh auth login`) or connect a GitHub MCP server; without either, `why` answers from local commits alone. |
 | `skill-creator` | Evaluates skill trigger descriptions in isolated non-interactive `atomic -p` runs (pass `--model provider/id` to test a specific model) and generates a browser review viewer. On Windows, configure an API key or non-interactive credential because evaluation runs cannot accept interactive sign-in prompts. |

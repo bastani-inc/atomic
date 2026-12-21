@@ -54,9 +54,9 @@ The table describes each role under its default settings. The role describes the
 | `codebase-research-locator` | Find related `research/` and `specs/` documents. | `fresh` | No | `how`, `why` |
 | `codebase-research-analyzer` | Extract decisions and active constraints from local docs. | `fresh` | No | `how`, `why`, `show-me` |
 | `codebase-online-researcher` | Research official docs, libraries, and open-source code online (`bash` included; no `edit`/`write`). | `fresh` | Research notes only | `how`, `why`, `show-me` |
-| `debugger` | Reproduce a failure, prove root cause, apply the minimal fix, and validate it. | `fresh` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, `how`, `why`, `show-me`, `no-comments` |
+| `debugger` | Reproduce a failure, prove root cause, apply the minimal fix, and validate it. | `fresh` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `rex`, `tmux`, `qlty`, `how`, `why`, `show-me`, `no-comments` |
 | `code-simplifier` | Simplify recent changes while preserving behavior. | `fresh` | Yes | `tdd`, `qlty`, `no-comments`, `how`, `why` |
-| `worker` | Implement an approved task, validate the change, and escalate scope decisions. | `fork` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `tmux`, `qlty`, `no-comments` |
+| `worker` | Implement an approved task, validate the change, and escalate scope decisions. | `fork` | Yes | `tdd`, `agent-browser`, `agent-desktop`, `herdr`, `rex`, `tmux`, `qlty`, `no-comments` |
 
 Every [fork](#fresh-vs-forked-context) inherits all tools the parent can use. For a review with fewer tools, start fresh with a restricted agent.
 

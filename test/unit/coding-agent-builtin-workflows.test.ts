@@ -167,6 +167,7 @@ describe("coding-agent builtin resources", () => {
 				"no-comments",
 				"qlty",
 				"research-codebase",
+				"rex",
 				"show-me",
 				"skill-creator",
 				"subagent",

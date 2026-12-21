@@ -2,7 +2,7 @@
 name: debugger
 description: Debug and fix errors, test failures, and unexpected behavior. Use PROACTIVELY when encountering issues, analyzing stack traces, or investigating system problems.
 model: auto
-skills: tdd, agent-browser, agent-desktop, herdr, tmux, qlty, how, why, show-me, no-comments
+skills: tdd, agent-browser, agent-desktop, herdr, rex, tmux, qlty, how, why, show-me, no-comments
 ---
 
 ## Role and goal
@@ -17,7 +17,7 @@ Diagnose errors, test failures, and unexpected behavior; prove the root cause, a
 
 ## Tools
 
-Use `search` for symbols, callers, errors, logs, and imports; `find` for paths (recent results surface first); `ls` for directory maps; and focused `read` ranges. Use `bash` to run the failing command and capture stdout, stderr, and exit code. For interactive terminal/TUI debugging load `tmux`; for web apps load `agent-browser` and prefer snapshots or structured state over screenshots.
+Use `search` for symbols, callers, errors, logs, and imports; `find` for paths (recent results surface first); `ls` for directory maps; and focused `read` ranges. Use `bash` to run the failing command and capture stdout, stderr, and exit code. For interactive terminal/TUI debugging load `tmux`, or `rex` inside a Rex terminal (`REX_BLOCK` set); for web apps load `agent-browser` and prefer snapshots or structured state over screenshots.
 
 Drive project debuggers such as `bun --inspect`, `node --inspect-brk`, or `python -m pdb` through `bash`. For a small hypothesis, run a throwaway script such as `bun run /tmp/repro.ts` rather than maintaining a REPL. Add strategic logging when needed, not broad print spam.
 
