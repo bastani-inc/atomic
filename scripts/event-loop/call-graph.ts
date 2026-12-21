@@ -8,6 +8,7 @@ import {
 	type FunctionDeclaration,
 	type FunctionExpression,
 	type GetAccessorDeclaration,
+	type HeritageClauseElement,
 	type InterfaceDeclaration,
 	isBinaryExpression,
 	isCallExpression,
@@ -17,6 +18,7 @@ import {
 	isNewExpression,
 	isNoSubstitutionTemplateLiteral,
 	isPropertyAccessExpression,
+	isQualifiedName,
 	isStringLiteral,
 	type MethodDeclaration,
 	ModifierFlags,
@@ -25,14 +27,14 @@ import {
 	type SourceFile,
 	SyntaxKind,
 	skipTrivia,
-} from "typescript/unstable/ast";
+} from "typescript/ast";
 import {
 	type NodeHandle,
 	type Project,
 	SymbolFlags,
 	type Symbol as TsSymbol,
 	type Type as TsType,
-} from "typescript/unstable/sync";
+} from "typescript/sync";
 import {
 	type BlockingApi,
 	CLOCK_READS,
@@ -250,6 +252,11 @@ const HANDLER_PROPERTY = /^on[A-Z]/;
 
 function declarationKey(path: string, node: Node): string {
 	return `${path}:${node.pos}:${node.end}:${node.kind}`;
+}
+
+/** TypeScript 7.1 parses `implements` entries and interface `extends` entries as type references, with a type name. */
+function heritageName(element: HeritageClauseElement): Node {
+	return element.kind === SyntaxKind.ExpressionWithTypeArguments ? element.expression : element.typeName;
 }
 
 function unwrapExpression(node: Node): Node {
@@ -1058,8 +1065,9 @@ export class CallGraphBuilder {
 		}
 		for (const clause of node.heritageClauses ?? []) {
 			for (const type of clause.types) {
-				info.heritage.push({ expression: type.expression, extends: clause.token === SyntaxKind.ExtendsKeyword });
-				this.visit(type.expression, context);
+				const expression = heritageName(type);
+				info.heritage.push({ expression, extends: clause.token === SyntaxKind.ExtendsKeyword });
+				this.visit(expression, context);
 			}
 		}
 		const classContext: WalkContext = { ...context, className, classKey: key };
@@ -1097,7 +1105,7 @@ export class CallGraphBuilder {
 		const key = declarationKey(context.file.path, node);
 		const heritage: Node[] = [];
 		for (const clause of node.heritageClauses ?? []) {
-			for (const type of clause.types) heritage.push(type.expression);
+			for (const type of clause.types) heritage.push(heritageName(type));
 		}
 		const members = new Map<string, string[]>();
 		for (const member of node.members) {
@@ -1973,7 +1981,8 @@ export class CallGraphBuilder {
 
 	private resolvableNode(node: Node): Node {
 		const target = unwrapExpression(node);
-		return isPropertyAccessExpression(target) ? target.name : target;
+		if (isPropertyAccessExpression(target)) return target.name;
+		return isQualifiedName(target) ? target.right : target;
 	}
 
 	private resolveReferences(): void {

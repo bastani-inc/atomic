@@ -170,7 +170,7 @@
     "semver": "7.8.6",
     "stream-json": "3.9.0",
     "turndown": "7.2.5",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "unpdf": "2.2.3",
     "vitest": "5.1.2",
     "yaml": "2.9.0"

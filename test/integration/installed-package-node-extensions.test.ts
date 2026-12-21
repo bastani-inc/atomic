@@ -560,7 +560,7 @@ runTest(
 				"--save-exact",
 				...archives,
 				platformArchive,
-				"typescript@7.0.2",
+				"typescript@7.1.2",
 				"@types/node@24.12.4",
 			],
 			consumer,

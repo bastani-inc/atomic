@@ -1,6 +1,6 @@
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { API, type Project } from "typescript/unstable/sync";
+import { API, type Project } from "typescript/sync";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const ANALYSIS_TSCONFIG = join(REPO_ROOT, "scripts", "event-loop", "tsconfig.analysis.json");
@@ -12,7 +12,7 @@ export interface OpenedProject {
 
 export function openProject(tsconfig = ANALYSIS_TSCONFIG, cwd = REPO_ROOT): OpenedProject {
 	const api = new API({ cwd });
-	const snapshot = api.updateSnapshot({ openProjects: [tsconfig] });
+	const snapshot = api.createSnapshot({ openProjects: [tsconfig] });
 	const project = snapshot.getProjects()[0];
 	if (project === undefined) {
 		api.close();

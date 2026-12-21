@@ -3,8 +3,8 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { globSync } from "tinyglobby";
-import * as ts from "typescript/unstable/ast";
-import { API, SymbolFlags } from "typescript/unstable/sync";
+import * as ts from "typescript/ast";
+import { API, SymbolFlags } from "typescript/sync";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CONFIG = resolve(ROOT, "scripts/timer-audit.tsconfig.json");
@@ -12,9 +12,9 @@ const MAX_NATIVE_DELAY = 2_147_483_647;
 const timerNames = new Set(["setTimeout", "setInterval", "timeout"]);
 const VARIABLE_FLAGS = SymbolFlags.BlockScopedVariable | SymbolFlags.FunctionScopedVariable;
 
-/** @typedef {import('typescript/unstable/ast').Node} Node */
-/** @typedef {import('typescript/unstable/sync').Checker} Checker */
-/** @typedef {import('typescript/unstable/sync').Symbol} Symbol */
+/** @typedef {import('typescript/ast').Node} Node */
+/** @typedef {import('typescript/sync').Checker} Checker */
+/** @typedef {import('typescript/sync').Symbol} Symbol */
 
 /** @param {Node} node @param {(node: Node) => void} visit */
 function walk(node, visit) {
@@ -82,7 +82,7 @@ function delayPosition(checker, symbol, cache, seen = new Set()) {
 	return result;
 }
 
-/** @param {import('typescript/unstable/sync').Type | undefined} type @returns {number[]} */
+/** @param {import('typescript/sync').Type | undefined} type @returns {number[]} */
 function literalNumbers(type) {
 	if (type?.isNumberLiteralType()) return [type.value];
 	if (type?.isUnionType()) {
@@ -152,9 +152,9 @@ function values(checker, node, seen = new Set()) {
 export function scanNativeTimers(root, config, files, all = false) {
 	const api = new API({ cwd: root });
 	try {
-		const snapshot = api.updateSnapshot({ openProjects: [config] });
+		const snapshot = api.createSnapshot({ openProjects: [config] });
 		try {
-			const project = snapshot.getProject(config);
+			const project = snapshot.getConfiguredProject(config);
 			if (!project) throw new Error(`Timer guard cannot open ${config}`);
 			const { checker } = project;
 			const calls = [];
