@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Atomic uses Rex for terminal automation and testing when it runs inside a Rex terminal (`REX_BLOCK` set) or when you ask for Rex, through the bundled `rex` skill. You don't need to run `rex skill setup` for Atomic. ([#8240](https://github.com/bastani-inc/atomic/pull/8240))
+- `search` takes an optional `limit`, as `find` does: the number of matching files on each page (default 20), or the number of matches when it searches one file (default 200), limited to 1–200. Models that send `limit`, such as GPT-6.3 Astra, no longer get the call refused ([#8236](https://github.com/bastani-inc/atomic/pull/8236))
+
 ## [0.12.11] - 2026-12-16
 
 Atomic 0.12.11 makes it easier to follow subagents and answer their questions.

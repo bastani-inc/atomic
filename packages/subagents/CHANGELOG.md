@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- A bundled `rex` skill for [Rex](https://www.superlogical.com/rex/docs/reference/cli) terminals. It loads the guide that `rex skill show` prints for the installed CLI, then runs and tests terminal programs in panes it opens itself and closes only those panes. The `worker` and `debugger` subagents carry it beside `herdr` and `tmux`. ([#8240](https://github.com/bastani-inc/atomic/pull/8240))
+
+### Changed
+
+- Updated the bundled `impeccable` skill to v4.13.20 (beta, engine v0.1.55). After documenting a design system, the agent now runs `impeccable design-sidecar stamp` to record a fingerprint of the final `DESIGN.md` in `.impeccable/design.json`, and the live overlay's stale notice says the sidecar may be out of date with `DESIGN.md`. The `harden` guide covers Turkish and Azerbaijani casing, and the hooks guide covers the new Pi and DeepSeek Harness design hooks. On Windows, the launcher now runs `certutil` from System32, so MSYS2's unrelated `certutil` no longer breaks the engine download check. Telemetry, critique uploads, update checks, sign-in offers, catalog requests, preference sync and automatic Codex hook trust remain disabled by default.
+- The bundled `qlty` skill's references now document Qlty CLI v0.682.1 and show how to auto-format one directory with `qlty fmt <dir>`.
+- The bundled `tmux` skill's prompt check filters captured pane output with `grep -E` instead of `rg`, so it works where ripgrep isn't installed.
+
 ## [0.12.11] - 2026-12-16
 
 ### Changed
