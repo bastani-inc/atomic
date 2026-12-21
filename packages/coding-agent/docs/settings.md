@@ -97,7 +97,7 @@ Keep these model selection and cache-warming rules in mind:
 
 ### Claude progress updates and reasoning summaries
 
-On the API of Anthropic, Atomic asks Claude Opus 5.5, Sonnet 5.5, Fable 5/5.1/5.2, and Mythos 5.1/5.2 for progress updates only (`display: "updates"`). The reason is that in summarized mode, these models mix their progress updates into their reasoning summaries. The updates appear as assistant text before tool calls, even when `hideThinkingBlock` is on. No change to your settings is needed to see them. Print mode writes progress to stderr and leaves only the final answer on stdout.
+On the API of Anthropic, Atomic asks Claude Opus 5.5/5.6, Sonnet 5.5/5.6, Fable 5/5.1/5.2, and Mythos 5.1/5.2 for progress updates only (`display: "updates"`). The reason is that in summarized mode, these models mix their progress updates into their reasoning summaries. The updates appear as assistant text before tool calls, even when `hideThinkingBlock` is on. No change to your settings is needed to see them. Print mode writes progress to stderr and leaves only the final answer on stdout.
 
 Anthropic sends a short summary of each update, not the full note, and does not send reasoning summaries in this mode. To get reasoning summaries instead, add these settings to `~/.atomic/agent/settings.json`:
 

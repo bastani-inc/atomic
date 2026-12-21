@@ -513,11 +513,12 @@ Entries in `paths` can be files, directories (also file system roots), globs, or
   - `paths`: a string or a string array. Without it, or when it is empty, Atomic searches `.`.
   - `i`: a boolean. `true` matches without case sensitivity.
   - `gitignore`: default `true`.
+  - `limit`: the number of matching files on each page (default `20`), or the number of matches when `paths` names one file (default `200`). Atomic rounds it down and limits it to `1`–`200`.
   - `skip`: an integer that is not negative, or `null`. Atomic rounds it down. It ignores `skip` in single-file mode.
   - `wait`: used when `paths` includes a `history://` URL.
 
   By default, Atomic searches hidden files.
-- **Wait on a background history search:** Give `action: "wait"`, `id` (such as `"history-3"`), and the optional `budgetMs`. Without `budgetMs`, the wait is the default of 10 seconds. To check immediately, give `0`. A wait ignores the search fields (`pattern`, `paths`, `i`, `gitignore`, `skip`, and `wait`). As a `read` wait does, it observes only `history-N` tasks.
+- **Wait on a background history search:** Give `action: "wait"`, `id` (such as `"history-3"`), and the optional `budgetMs`. Without `budgetMs`, the wait is the default of 10 seconds. To check immediately, give `0`. A wait ignores the search fields (`pattern`, `paths`, `i`, `gitignore`, `limit`, `skip`, and `wait`). As a `read` wait does, it observes only `history-N` tasks.
 
 `search` tells the two modes apart in the same way as [`bash`](#bash). `pattern` with no `history-N` task ID searches. A task ID with no `pattern`, or with `action: "wait"`, waits. Atomic refuses a call with `pattern` and a task ID but no `action: "wait"`, and shows both corrected calls.
 
