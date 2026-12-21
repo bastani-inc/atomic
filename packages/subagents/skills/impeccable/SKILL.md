@@ -1,13 +1,13 @@
 ---
 name: impeccable
 description: "Use when the user wants to design, redesign, shape, critique, audit, polish, simplify, harden, animate, or otherwise improve a frontend interface: websites, landing pages, dashboards, product UI, components, forms, settings, onboarding, empty states, and native iOS or Android screens. Handles UX review, hierarchy, layout, typography, color, motion, UX copy, accessibility, responsive behavior, edge cases, and capturing or documenting design systems (DESIGN.md, tokens). Also for making bland UI bolder, loud UI quieter, or ambitious visual effects. Not for backend-only or non-UI tasks."
-version: 4.13.18
+version: 4.13.20
 license: Apache 2.0
 metadata:
     github-repo: https://github.com/pbakaus/impeccable
     github-path: .pi/skills/impeccable
-    github-ref: refs/tags/skill-v4.13.18
-    github-tree-sha: 0f7da93524f738461b71b8ebc5cbb202581755ce
+    github-ref: refs/tags/skill-v4.13.20
+    github-tree-sha: 3eeb7001d39b0b97113ecfefca49a22d063ea21f
 allowed-tools:
   - Bash(npx impeccable *)
   - Bash(.pi/skills/impeccable/scripts/impeccable *)
@@ -24,7 +24,7 @@ Core principles:
 
 ## Setup
 
-1. Run `<skill-base-dir>/scripts/impeccable context` once per session, keeping cwd at the user's project, where `<skill-base-dir>` is the skill folder, not a plugin root (on Windows without `sh`, call `.pi/skills/impeccable/scripts/impeccable.cmd`). That base directory resolves every `.pi/skills/impeccable/scripts/impeccable <verb>` command in this skill and its references, and `.pi/skills/impeccable/scripts` is the fallback only when the runtime reports no base directory. Pass `--target <path>` for a named source file or route. Read the relevant map sections and follow the directives without rerunning the command. Before following `LOOP_ROUND`, get the user's permission to publish the HTML sketches and local assets to Impeccable Studio. The upload can happen even if the Loop post fails. Without that permission, use the local decision page.
+1. Run `<skill-base-dir>/scripts/impeccable context` once per session, keeping cwd at the user's project, where `<skill-base-dir>` is the skill folder, not a plugin root (on Windows without `sh`, call `.pi/skills/impeccable/scripts/impeccable.cmd`). That base directory resolves every `.pi/skills/impeccable/scripts/impeccable <verb>` command in this skill and its references, and `.pi/skills/impeccable/scripts` is the fallback only when the runtime reports no base directory. Pass `--target <path>` for a named source file or route. Read the relevant map sections and follow the directives without rerunning the command. On `UPDATE_REQUIRED_FOR_WORLD_BUILDER` for new design work, send only its message; stop. Before following `LOOP_ROUND`, get the user's permission to publish the HTML sketches and local assets to Impeccable Studio. The upload can happen even if the Loop post fails. Without that permission, use the local decision page.
 2. Load the request's playbook: its Commands-table reference for an explicit/implied sub-command (ask once if two fit), or `reference/new-work.md` for a new surface, replacement visual world, or build from an approved comp. Load split parts together: `reference/new-work-world.md` for a new or replacement world, `reference/new-work-comp.md` for an approved comp or comp-led build path, and `reference/critique-rubric.md` for an inline or native critique (a delegated Assessment A gets the rubric path instead). Inspect the target files first.
 3. Read `reference/craft-floor.md` immediately before any UI edit, including small refinements; skip it for planning-only work.
 

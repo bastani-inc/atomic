@@ -117,7 +117,8 @@ const agentDesktopSkillBodySha256 = "543373ad7b11fa7a59ba1cd3f87661e06f017c6144a
 const agentDesktopUpstreamSkillBodySha256 = "bbc6f8d9a5e6db0406cb0852e32c9d6953c716a6964d010057f43d5fd6f3c87a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
-// skill-v4.13.18 at 0f7da93524 / commit a298c522abcf1b4640b05982050d46b808d155df (engine 0.1.53, upstream beta)
+// skill-v4.13.20 at 3eeb7001d3 / commit d2467a4db581015a38ace64c73ed188ce4e1fd00 (engine 0.1.55, upstream beta)
+// prior skill-v4.13.18 at 0f7da93524 / commit a298c522abcf1b4640b05982050d46b808d155df (engine 0.1.53, upstream beta)
 // prior skill-v4.13.13 at ec3bd985e7 / commit 364be355e50c8f0773522b81f3290f3f4d1326ae (engine 0.1.48, upstream beta)
 // prior skill-v4.13.9 at 67f00b2d92 / commit 6a527d044d25b547437fac2a982c2e4466cdf9e7 (engine 0.1.44, upstream beta)
 // prior skill-v4.13.8 at 865341d8ce / commit 246123e2cff965b81ae1faafcacd793fb3fea470 (engine 0.1.42)
@@ -268,10 +269,10 @@ rem Clear the IMPECCABLE_BIN check result below, so a value inherited from the
 rem caller's environment cannot run an unchecked or empty IMPECCABLE_BIN.
 set "env_bin_ok="
 `,
-		"98725af885fc23f1349b8b59e43843501b653a354360591f7ca2fc4de0867df8",
+		"e6c3edad330e2dd54909ad57fa66551e1b01f0ad4336d090e85452c2d540b820",
 	],
 ];
-const IMPECCABLE_ENGINE_VERSION = "0.1.53";
+const IMPECCABLE_ENGINE_VERSION = "0.1.55";
 const impeccableEngineSwitches = [
 	"IMPECCABLE_NO_TELEMETRY",
 	"IMPECCABLE_NO_UPDATE_CHECK",
@@ -533,7 +534,7 @@ describe("synced upstream skill trees", () => {
 			"scripts/live-browser-ignores.js",
 			"scripts/modern-screenshot.umd.js",
 		]);
-		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.18\r?$/m);
+		assert.match(readFileSync(join(subagentSkills, "impeccable/SKILL.md"), "utf8"), /^version: 4\.13\.20\r?$/m);
 		assert.equal(
 			readFileSync(join(subagentSkills, "impeccable/scripts/VERSION"), "utf8").trim(),
 			IMPECCABLE_ENGINE_VERSION,
@@ -569,7 +570,7 @@ describe("synced upstream skill trees", () => {
 		]);
 	});
 
-	test("ships the exact Impeccable 4.13.18 tree with the pi distribution's launcher paths and modes", () => {
+	test("ships the exact Impeccable 4.13.20 tree with the pi distribution's launcher paths and modes", () => {
 		const skillRoot = join(subagentSkills, "impeccable");
 		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), [...impeccableTree]);
 		// The `.pi` distribution names the launcher by its pi-native skill path and
@@ -580,8 +581,8 @@ describe("synced upstream skill trees", () => {
 		for (const [key, value] of [
 			["github-repo", "https://github.com/pbakaus/impeccable"],
 			["github-path", ".pi/skills/impeccable"],
-			["github-ref", "refs/tags/skill-v4.13.18"],
-			["github-tree-sha", "0f7da93524f738461b71b8ebc5cbb202581755ce"],
+			["github-ref", "refs/tags/skill-v4.13.20"],
+			["github-tree-sha", "3eeb7001d39b0b97113ecfefca49a22d063ea21f"],
 		] as const) {
 			assert.ok(frontmatter.split("\n").includes(`    ${key}: ${value}`));
 		}
@@ -594,8 +595,8 @@ describe("synced upstream skill trees", () => {
 		// Hash the sorted path and normalized content digest of each file. The
 		// unadapted snapshot comes directly from the tagged upstream tree.
 		for (const [adapted, expected] of [
-			[false, "916d0f345f6d21b26fccaf42dcb047a81878be8f2565921ffbd603aa4332ea26"],
-			[true, "b9aaf37ae478d02b856328820c3495964d363fef818dc73aabeca971f12adf2f"],
+			[false, "b881f5849f248d94a441c2a5584da59d9e9849cf1da46bd634b58edf139bbd50"],
+			[true, "02addd7c971609fb53ef9cdaf18ffd69aeadea57a1f1d4783f1e314c0886a98e"],
 		] as const) {
 			const manifest = impeccableTree
 				.filter((path) => impeccableAdaptedPaths.has(path) === adapted)
@@ -1410,7 +1411,7 @@ describe("synced upstream skill trees", () => {
 			assert.equal(
 				sha256(launcher.replace(atomic, "")),
 				upstreamSha256,
-				`${path} differs from skill-v4.13.18's launcher by more than Atomic's opt-out block`,
+				`${path} differs from skill-v4.13.20's launcher by more than Atomic's opt-out block`,
 			);
 		}
 		assert.match(posix, /engine-v\$version\/\$asset"\r?\n/u, "download stays pinned to the VERSION file");
