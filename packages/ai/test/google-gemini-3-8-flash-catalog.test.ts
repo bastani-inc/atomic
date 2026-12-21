@@ -18,12 +18,19 @@ import { publishedModel } from "./live-catalog-model.ts";
  * - https://deepmind.google/models/model-cards/gemini-3-8-flash/
  * 1,048,576 context, 65,536 max output, text/image/video/audio/pdf in, text out, thinking with
  * effort low | medium | high ("MINIMAL is unsupported for this model"), and $0.75 / $3.75 /
- * $0.075 cache read per million tokens.
+ * $0.075 cache read per million tokens through 2026-12-31, then $1.50 / $7.50 / $0.15 from 2027-01-01.
+ * models.dev moved the google and google-vertex rows to the 2027 prices early, so either schedule passes.
+ * https://ai.google.dev/gemini-api/docs/pricing
  *
  * The GitHub Copilot assertions pin the current models.dev row. GitHub shipped the model in
  * Copilot on 2026-09-03:
  * - https://github.blog/changelog/2026-09-03-gemini-3-8-flash-is-now-available-in-github-copilot/
  */
+
+const GOOGLE_PUBLISHED_COSTS = [
+	{ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+	{ input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
+];
 
 interface CapturedCompletionsPayload {
 	model?: string;
@@ -73,7 +80,7 @@ describe("Gemini 3.8 Flash Google catalogs", () => {
 		// `Model.input` advertises what Atomic can serialize on this API, not every modality
 		// Google accepts, so the published five input modalities collapse to text+image.
 		expect(model.input).toEqual(["text", "image"]);
-		expect(model.cost).toEqual({ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 });
+		expect(GOOGLE_PUBLISHED_COSTS).toContainEqual(model.cost);
 	});
 
 	it("publishes the same model on Vertex under the plain, unprefixed model id", (ctx) => {
@@ -90,7 +97,7 @@ describe("Gemini 3.8 Flash Google catalogs", () => {
 		expect(model.maxTokens).toBe(65_536);
 		expect(model.input).toEqual(["text", "image"]);
 		// Vertex accounts only cachedContentTokenCount as a cache read; there is no cache write price.
-		expect(model.cost).toEqual({ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 });
+		expect(GOOGLE_PUBLISHED_COSTS).toContainEqual(model.cost);
 	});
 
 	// Google publishes exactly LOW | MEDIUM | HIGH for this model and says "MINIMAL is unsupported
