@@ -1,5 +1,5 @@
 > [!WARNING]
-> **This repository is being archived and is no longer maintained.**
+> **This repository will be archived on January 1, 2027, and is no longer maintained.**
 
 <h1 align="center">Atomic</h1>
 
