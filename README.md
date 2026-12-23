@@ -1,3 +1,6 @@
+> [!WARNING]
+> **This repository is being archived and is no longer maintained.**
+
 <h1 align="center">Atomic</h1>
 
 <p align="center"><img width="800" height="450" alt="Atomic coding agent runtime" src="./assets/atomic-promo.gif" /></p>
